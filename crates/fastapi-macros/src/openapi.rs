@@ -697,6 +697,33 @@ fn generate_enum_schema(data: &DataEnum, attributes: &[Attribute]) -> syn::Resul
     }
 }
 
+fn schema_impl(input: &DeriveInput, body: TokenStream2) -> TokenStream {
+    let name = &input.ident;
+    let name_str = name.to_string();
+    let mut generics = input.generics.clone();
+    for param in generics.type_params_mut() {
+        param.bounds.push(syn::parse_quote!(fastapi_openapi::JsonSchema));
+    }
+    // A single component named Page would conflate Page<User> and Page<u64>.
+    // Inline each concrete instantiation in the enclosing operation or model.
+    let component_name = if generics.type_params().next().is_some()
+        || generics.const_params().next().is_some()
+    {
+        quote! { None }
+    } else {
+        quote! { Some(#name_str) }
+    };
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    quote! {
+        impl #impl_generics fastapi_openapi::JsonSchema for #name #ty_generics #where_clause {
+            fn schema() -> fastapi_openapi::Schema { #body }
+
+            fn schema_name() -> Option<&'static str> { #component_name }
+        }
+    }
+    .into()
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -745,32 +772,19 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
                     })
                 })
                 .collect::<Vec<_>>(),
-            Fields::Unnamed(_) => {
-                // Tuple structs - not supported for object schema
-                return quote! {
-                    compile_error!("JsonSchema derive does not support tuple structs");
-                }
-                .into();
+            Fields::Unnamed(_) | Fields::Unit => {
+                return match enum_payload(&data.fields, None, false, None) {
+                    Ok((payload, _)) => schema_impl(&input, payload),
+                    Err(error) => error.to_compile_error().into(),
+                };
             }
-            Fields::Unit => Vec::new(),
         },
         Data::Enum(data) => {
             let schema = match generate_enum_schema(data, &input.attrs) {
                 Ok(schema) => schema,
                 Err(error) => return error.to_compile_error().into(),
             };
-            let expanded = quote! {
-                impl fastapi_openapi::JsonSchema for #name {
-                    fn schema() -> fastapi_openapi::Schema {
-                        #schema
-                    }
-
-                    fn schema_name() -> Option<&'static str> {
-                        Some(#name_str)
-                    }
-                }
-            };
-            return TokenStream::from(expanded);
+            return schema_impl(&input, schema);
         }
         Data::Union(_) => {
             return quote! {
@@ -799,30 +813,22 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
         .map(|f| f.name.as_str())
         .collect();
 
-    let expanded = quote! {
-        impl fastapi_openapi::JsonSchema for #name {
-            fn schema() -> fastapi_openapi::Schema {
-                let mut properties = std::collections::HashMap::new();
-                #(#property_insertions)*
-
-                let required = vec![#(#required_fields.to_string()),*];
-
-                fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
-                    title: #title,
-                    description: #description,
-                    properties,
-                    required,
-                    additional_properties: None,
-                })
-            }
-
-            fn schema_name() -> Option<&'static str> {
-                Some(#name_str)
-            }
-        }
+    let additional = if serde_attrs.deny_unknown_fields {
+        quote! { Some(Box::new(fastapi_openapi::Schema::Boolean(false))) }
+    } else {
+        quote! { None }
     };
-
-    TokenStream::from(expanded)
+    schema_impl(&input, quote! {
+        let mut properties = std::collections::HashMap::new();
+        #(#property_insertions)*
+        fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
+            title: #title,
+            description: #description,
+            properties,
+            required: vec![#(#required_fields.to_string()),*],
+            additional_properties: #additional,
+        })
+    })
 }
 
 #[cfg(test)]

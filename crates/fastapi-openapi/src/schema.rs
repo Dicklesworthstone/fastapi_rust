@@ -189,6 +189,14 @@ impl Schema {
 
     /// Describe an ordered tuple, rejecting missing or additional elements.
     pub fn tuple(items: Vec<Schema>) -> Self {
+        // JSON Schema requires prefixItems to contain at least one schema.
+        if items.is_empty() {
+            return Self::Array(ArraySchema {
+                items: Box::new(Self::Boolean(false)),
+                min_items: Some(0),
+                max_items: Some(0),
+            });
+        }
         let len = items.len();
         Schema::Tuple(TupleSchema {
             prefix_items: items,
