@@ -383,7 +383,17 @@ fn find_body_extractor(
     None
 }
 
-/// Extract the inner type from Result<T, E> or impl Trait return types.
+/// Opaque types can occur inside a Result or another return type. Such types
+/// cannot name a generic argument in the generated standalone route factory.
+fn has_opaque_type(tokens: proc_macro2::TokenStream) -> bool {
+    tokens.into_iter().any(|token| match token {
+        proc_macro2::TokenTree::Ident(ident) => ident == "impl",
+        proc_macro2::TokenTree::Group(group) => has_opaque_type(group.stream()),
+        _ => false,
+    })
+}
+
+/// Return the type if the route factory can name it.
 fn get_return_type(output: &ReturnType) -> Option<proc_macro2::TokenStream> {
     match output {
         ReturnType::Default => {
@@ -391,15 +401,8 @@ fn get_return_type(output: &ReturnType) -> Option<proc_macro2::TokenStream> {
             Some(quote! { () })
         }
         ReturnType::Type(_, ty) => {
-            // For Result<T, E>, we need to check both T and E implement IntoResponse
-            // For impl IntoResponse, we can't check at macro time (handled by compiler)
-            // For concrete types, we can generate the assertion
-            if let Type::ImplTrait(_) = &**ty {
-                // Can't validate impl Trait at macro time - compiler will check
-                None
-            } else {
-                Some(quote! { #ty })
-            }
+            let tokens = quote! { #ty };
+            (!has_opaque_type(tokens.clone())).then_some(tokens)
         }
     }
 }
@@ -642,6 +645,8 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         }
     });
 
+    let return_ty = get_return_type(fn_output);
+    let return_type_call = return_ty.as_ref().map(|ty| quote! { .return_type::<#ty>() });
     let mut typed_response_calls: Vec<proc_macro2::TokenStream> = attrs
         .responses
         .iter()
@@ -652,10 +657,8 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             quote! { .response_schema::<#ty>(#status, #description) }
         })
         .collect();
-    if !attrs
-        .responses
-        .iter()
-        .any(|response| response.status == 200)
+    if return_ty.is_some()
+        && !attrs.responses.iter().any(|response| response.status == 200)
         && let ReturnType::Type(_, return_ty) = fn_output
     {
         let success_ty = generic_types(return_ty, "Result")
@@ -914,6 +917,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             });
             #request_schema_call
             __entry
+            #return_type_call
             #(#typed_response_calls)*
             #(#parameter_calls)*
             #(#extractor_metadata_calls)*

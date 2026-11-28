@@ -248,6 +248,7 @@ impl<T> FormRequestSchema for &std::marker::PhantomData<T> {
 
 #[derive(Clone, Default)]
 struct RouteOpenApi {
+    success_response: Option<(StatusCode, fastapi_openapi::Response)>,
     schemas: HashMap<String, fastapi_openapi::Schema>,
     request_body: Option<fastapi_openapi::RequestBody>,
     responses: HashMap<String, fastapi_openapi::Response>,
@@ -390,6 +391,7 @@ impl RouteEntry {
             Box::pin(async move { fut.await.into_response_with_context(ctx, req) })
                 as BoxFuture<'_, Response>
         })
+        .return_type::<R>()
     }
 
     /// Creates a new route entry from a handler that returns a [`BoxFuture`]
@@ -555,6 +557,13 @@ impl RouteEntry {
             )]),
             description: None,
         });
+        self
+    }
+
+    /// Infer a fixed status and media type from the handler's successful return value.
+    #[must_use]
+    pub fn return_type<R: crate::IntoResponse>(mut self) -> Self {
+        self.openapi.success_response = R::openapi_success_response();
         self
     }
 
@@ -1977,6 +1986,16 @@ impl AppBuilder {
             if let Some(route) = entry.route_meta().or(fallback.as_ref())
                 && let Some(operation) = builder.add_route(route)
             {
+                if let Some((status, response)) = &entry.openapi.success_response {
+                    // add_route supplies a placeholder 200 when there are no declarations.
+                    if route.responses.is_empty() {
+                        operation.responses.remove("200");
+                    }
+                    operation
+                        .responses
+                        .entry(status.as_u16().to_string())
+                        .or_insert_with(|| response.clone());
+                }
                 entry.openapi.apply(operation, &self.exception_handlers);
             }
         }

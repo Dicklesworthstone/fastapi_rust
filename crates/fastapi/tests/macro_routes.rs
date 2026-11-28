@@ -2872,3 +2872,81 @@ mod typed_forms {
         );
     }
 }
+
+mod response_media {
+    use super::*;
+    use fastapi_rust::core::{Binary, Html, NoContent};
+    use serde_json::Value;
+
+    #[get("/notice")]
+    async fn notice() -> Html {
+        Html::new("<p>Ready</p>")
+    }
+
+    #[get("/bytes")]
+    async fn bytes() -> Binary {
+        Binary::new(vec![0xFF])
+    }
+
+    type EraseResult = Result<NoContent, HttpError>;
+
+    #[delete("/erase", response(404, String, "Missing record"))]
+    async fn erase() -> EraseResult {
+        Ok(NoContent)
+    }
+
+    #[post("/empty")]
+    async fn empty() {}
+
+    #[get("/opaque-return")]
+    async fn opaque_return() -> Result<impl IntoResponse, HttpError> {
+        Ok("ready")
+    }
+
+    #[test]
+    fn fixed_responses_publish_the_runtime_status_and_media_type() {
+        let client = TestClient::new(
+            App::builder()
+                .openapi(fastapi_rust::OpenApiConfig::new())
+                .route_entry(notice_route())
+                .route_entry(bytes_route())
+                .route_entry(erase_route())
+                .route_entry(empty_route())
+                .route_entry(opaque_return_route())
+                .get("/text", |_, _| std::future::ready(String::from("ready")))
+                .build(),
+        );
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        let paths = &spec["paths"];
+        for (path, media) in [
+            ("/notice", "text/html"),
+            ("/text", "text/plain"),
+            ("/bytes", "application/octet-stream"),
+        ] {
+            let response = client.get(path).send();
+            assert_eq!(response.status(), StatusCode::OK);
+            let header = std::str::from_utf8(response.header("content-type").unwrap()).unwrap();
+            assert_eq!(header.split(';').next().unwrap(), media);
+            let content = &paths[path]["get"]["responses"]["200"]["content"][media];
+            assert!(content.is_object());
+            if media.starts_with("text/") {
+                assert_eq!(content["schema"]["type"], "string");
+            } else {
+                assert!(content.get("schema").is_none());
+            }
+        }
+        assert_eq!(client.get("/opaque-return").send().text(), "ready");
+        assert_eq!(client.post("/empty").send().status(), StatusCode::NO_CONTENT);
+        assert_eq!(client.delete("/erase").send().status(), StatusCode::NO_CONTENT);
+        for (path, method) in [("/empty", "post"), ("/erase", "delete")] {
+            let responses = &paths[path][method]["responses"];
+            assert!(responses.get("200").is_none());
+            assert_eq!(responses["204"]["description"], "No Content");
+            assert!(responses["204"].get("content").is_none());
+        }
+        assert_eq!(
+            paths["/erase"]["delete"]["responses"]["404"]["description"],
+            "Missing record"
+        );
+    }
+}

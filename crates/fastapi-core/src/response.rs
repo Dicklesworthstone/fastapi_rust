@@ -695,6 +695,15 @@ impl Response {
 
 /// Trait for types that can be converted into a response.
 pub trait IntoResponse {
+    /// The documented successful response when this type has a fixed wire format.
+    /// Dynamic responses leave their status and content to explicit route metadata.
+    fn openapi_success_response() -> Option<(StatusCode, fastapi_openapi::Response)>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Convert into a response.
     fn into_response(self) -> Response;
 
@@ -725,24 +734,40 @@ impl IntoResponse for Response {
 }
 
 impl IntoResponse for () {
+    fn openapi_success_response() -> Option<(StatusCode, fastapi_openapi::Response)> {
+        NoContent::openapi_success_response()
+    }
+
     fn into_response(self) -> Response {
         Response::no_content()
     }
 }
 
 impl IntoResponse for &'static str {
+    fn openapi_success_response() -> Option<(StatusCode, fastapi_openapi::Response)> {
+        Text::openapi_success_response()
+    }
+
     fn into_response(self) -> Response {
         Response::ok().body_text(self)
     }
 }
 
 impl IntoResponse for String {
+    fn openapi_success_response() -> Option<(StatusCode, fastapi_openapi::Response)> {
+        Text::openapi_success_response()
+    }
+
     fn into_response(self) -> Response {
         Response::ok().body_text(self)
     }
 }
 
 impl<T: IntoResponse, E: IntoResponse + 'static> IntoResponse for Result<T, E> {
+    fn openapi_success_response() -> Option<(StatusCode, fastapi_openapi::Response)> {
+        T::openapi_success_response()
+    }
+
     fn into_response(self) -> Response {
         match self {
             Ok(v) => v.into_response(),
@@ -986,7 +1011,33 @@ fn escape_html(s: &str) -> String {
     out
 }
 
+fn documented_body(
+    content_type: &str,
+    schema: Option<fastapi_openapi::Schema>,
+) -> (StatusCode, fastapi_openapi::Response) {
+    (
+        StatusCode::OK,
+        fastapi_openapi::Response {
+            description: "Successful response".into(),
+            content: std::collections::HashMap::from([(
+                content_type.into(),
+                fastapi_openapi::MediaType {
+                    schema,
+                    example: None,
+                },
+            )]),
+        },
+    )
+}
+
 impl IntoResponse for Html {
+    fn openapi_success_response() -> Option<(StatusCode, fastapi_openapi::Response)> {
+        Some(documented_body(
+            "text/html",
+            Some(fastapi_openapi::Schema::string()),
+        ))
+    }
+
     fn into_response(self) -> Response {
         Response::ok()
             .header("content-type", b"text/html; charset=utf-8".to_vec())
@@ -1030,6 +1081,13 @@ impl Text {
 }
 
 impl IntoResponse for Text {
+    fn openapi_success_response() -> Option<(StatusCode, fastapi_openapi::Response)> {
+        Some(documented_body(
+            "text/plain",
+            Some(fastapi_openapi::Schema::string()),
+        ))
+    }
+
     fn into_response(self) -> Response {
         Response::ok()
             .header("content-type", b"text/plain; charset=utf-8".to_vec())
@@ -1060,6 +1118,16 @@ impl<S: Into<String>> From<S> for Text {
 pub struct NoContent;
 
 impl IntoResponse for NoContent {
+    fn openapi_success_response() -> Option<(StatusCode, fastapi_openapi::Response)> {
+        Some((
+            StatusCode::NO_CONTENT,
+            fastapi_openapi::Response {
+                description: "No Content".into(),
+                content: std::collections::HashMap::new(),
+            },
+        ))
+    }
+
     fn into_response(self) -> Response {
         Response::no_content()
     }
@@ -1104,6 +1172,11 @@ impl Binary {
 }
 
 impl IntoResponse for Binary {
+    fn openapi_success_response() -> Option<(StatusCode, fastapi_openapi::Response)> {
+        // OpenAPI 3.1 represents arbitrary octets with the media type alone.
+        Some(documented_body("application/octet-stream", None))
+    }
+
     fn into_response(self) -> Response {
         Response::ok()
             .header("content-type", b"application/octet-stream".to_vec())
