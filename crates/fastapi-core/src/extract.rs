@@ -16,6 +16,11 @@ use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::task::Context;
 
+fn extractor_config<T: Send + Sync + 'static>(req: &Request) -> Option<&T> {
+    req.get_extension::<T>()
+        .or_else(|| req.get_extension::<AppState>()?.get::<T>())
+}
+
 async fn collect_body_limited(
     ctx: &RequestContext,
     body: Body,
@@ -327,8 +332,12 @@ impl FromRequest for multipart::MultipartForm {
                 message: e.to_string(),
             })?;
 
-        let multipart_config = multipart::MultipartConfig::default();
-        let limit = multipart_config.get_max_total_size();
+        let multipart_config = extractor_config::<multipart::MultipartConfig>(req)
+            .cloned()
+            .unwrap_or_default();
+        let limit = multipart_config
+            .get_max_total_size()
+            .min(ctx.max_body_size());
         let spool_threshold = multipart_config.get_spool_threshold();
         let parser = multipart::MultipartParser::new(&boundary, multipart_config);
         let parts = parse_multipart_limited(ctx, req.take_body(), limit, &parser).await?;
@@ -460,7 +469,11 @@ mod multipart_extractor_tests {
 
     #[test]
     fn multipart_extract_file_too_large_maps_to_payload_too_large() {
-        let ctx = test_context();
+        let ctx = RequestContext::with_body_limit(
+            asupersync::Cx::for_testing(),
+            1,
+            multipart::DEFAULT_MAX_TOTAL_SIZE,
+        );
         let boundary = "----boundary";
         let oversized = vec![b'a'; multipart::DEFAULT_MAX_FILE_SIZE + 1];
 
@@ -529,6 +542,10 @@ impl FromRequest for RequestContext {
 pub const DEFAULT_JSON_LIMIT: usize = 1024 * 1024;
 
 /// Configuration for JSON extraction.
+///
+/// Set the application default with `App::builder().state(JsonConfig::new().limit(bytes))`.
+/// A `JsonConfig` inserted into the request's extensions takes precedence. The
+/// request context's body size limit always bounds the number of bytes read.
 #[derive(Debug, Clone)]
 pub struct JsonConfig {
     /// Maximum body size in bytes.
@@ -561,7 +578,7 @@ impl JsonConfig {
         self
     }
 
-    /// Set a specific Content-Type to accept.
+    /// Accept only this media type. Matching ignores case and media type parameters.
     #[must_use]
     pub fn content_type(mut self, content_type: impl Into<String>) -> Self {
         self.content_type = Some(content_type.into());
@@ -661,9 +678,9 @@ impl std::fmt::Display for JsonExtractError {
         match self {
             Self::UnsupportedMediaType { actual } => {
                 if let Some(ct) = actual {
-                    write!(f, "Expected Content-Type: application/json, got: {ct}")
+                    write!(f, "Unsupported Content-Type for JSON body: {ct}")
                 } else {
-                    write!(f, "Missing Content-Type header, expected application/json")
+                    write!(f, "Missing Content-Type header for JSON body")
                 }
             }
             Self::PayloadTooLarge { size, limit } => {
@@ -693,16 +710,9 @@ impl std::error::Error for JsonExtractError {}
 impl IntoResponse for JsonExtractError {
     fn into_response(self) -> crate::response::Response {
         match self {
-            Self::UnsupportedMediaType { actual } => {
-                let detail = if let Some(ct) = actual {
-                    format!("Expected Content-Type: application/json, got: {ct}")
-                } else {
-                    "Missing Content-Type header, expected application/json".to_string()
-                };
-                HttpError::unsupported_media_type()
-                    .with_detail(detail)
-                    .into_response()
-            }
+            Self::UnsupportedMediaType { .. } => HttpError::unsupported_media_type()
+                .with_detail(self.to_string())
+                .into_response(),
             Self::PayloadTooLarge { size, limit } => HttpError::payload_too_large()
                 .with_detail(format!(
                     "Request body too large: {size} bytes exceeds {limit} byte limit"
@@ -745,13 +755,21 @@ impl<T: DeserializeOwned> FromRequest for Json<T> {
             .get("content-type")
             .and_then(|v| std::str::from_utf8(v).ok());
 
+        let default_config = JsonConfig::default();
+        let config = extractor_config::<JsonConfig>(req).unwrap_or(&default_config);
         let is_json = content_type.is_some_and(|ct| {
-            let ct_lower = ct.to_ascii_lowercase();
-            // Check for exact "application/json" possibly followed by parameters (";")
-            // Reject near-miss types like "application/jsonl" or "application/json-seq"
-            let base_type = ct_lower.split(';').next().unwrap_or("").trim();
-            base_type == "application/json"
-                || (base_type.starts_with("application/") && base_type.ends_with("+json"))
+            let media_type = ct.split(';').next().unwrap_or_default().trim();
+            if let Some(expected) = &config.content_type {
+                let expected = expected.split(';').next().unwrap_or_default().trim();
+                return !expected.is_empty() && media_type.eq_ignore_ascii_case(expected);
+            }
+            media_type.split_once('/').is_some_and(|(kind, subtype)| {
+                kind.eq_ignore_ascii_case("application")
+                    && (subtype.eq_ignore_ascii_case("json")
+                        || subtype.rsplit_once('+').is_some_and(|(name, suffix)| {
+                            !name.is_empty() && suffix.eq_ignore_ascii_case("json")
+                        }))
+            })
         });
 
         if !is_json {
@@ -761,8 +779,8 @@ impl<T: DeserializeOwned> FromRequest for Json<T> {
         }
 
         // Get body bytes
+        let limit = config.limit.min(ctx.max_body_size());
         let body = req.take_body();
-        let limit = DEFAULT_JSON_LIMIT;
         let bytes = collect_body_limited(ctx, body, limit)
             .await
             .map_err(|e| match e {
@@ -821,6 +839,26 @@ mod tests {
     fn json_config_custom() {
         let config = JsonConfig::new().limit(1024);
         assert_eq!(config.get_limit(), 1024);
+    }
+
+    #[test]
+    fn json_request_override_and_stream_limit() {
+        let ctx = RequestContext::with_body_limit(asupersync::Cx::for_testing(), 1, 10);
+        for known_length in [false, true] {
+            let mut req = json_request("");
+            req.insert_extension(AppState::new().with(JsonConfig::new().limit(9)));
+            req.insert_extension(JsonConfig::new().limit(2));
+            let chunks = asupersync::stream::iter([Ok(b"12".to_vec()), Ok(b"3".to_vec())]);
+            req.set_body(if known_length {
+                Body::streaming_with_size(chunks, 3)
+            } else {
+                Body::streaming(chunks)
+            });
+            assert!(matches!(
+                futures_executor::block_on(Json::<u64>::from_request(&ctx, &mut req)),
+                Err(JsonExtractError::PayloadTooLarge { size: 3, limit: 2 })
+            ));
+        }
     }
 
     #[test]

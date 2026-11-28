@@ -25,6 +25,10 @@ pub const DEFAULT_SPOOL_THRESHOLD: usize = 1024 * 1024;
 const MAX_BOUNDARY_LEN: usize = 70;
 
 /// Configuration for multipart parsing.
+///
+/// Register this with `App::builder().state(config)` to configure the
+/// `MultipartForm` extractor. Request extensions can override the parser
+/// settings, subject to the body limit in the request context.
 #[derive(Debug, Clone)]
 pub struct MultipartConfig {
     /// Maximum size per file in bytes.
@@ -750,16 +754,16 @@ impl MultipartParser {
         pos = self.find_boundary_from(body, pos)?;
 
         loop {
+            let boundary_end = pos + self.boundary.len();
+            if boundary_end + 2 <= body.len() && body[boundary_end..boundary_end + 2] == *b"--" {
+                break;
+            }
+
             if parts.len() >= self.config.max_fields {
                 return Err(MultipartError::TooManyFields {
                     count: parts.len() + 1,
                     max: self.config.max_fields,
                 });
-            }
-
-            let boundary_end = pos + self.boundary.len();
-            if boundary_end + 2 <= body.len() && body[boundary_end..boundary_end + 2] == *b"--" {
-                break;
             }
 
             pos = boundary_end;

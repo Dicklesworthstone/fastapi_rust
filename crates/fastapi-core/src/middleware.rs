@@ -215,6 +215,11 @@ pub trait Handler: Send + Sync {
     fn dependency_overrides(&self) -> Option<Arc<DependencyOverrides>> {
         None
     }
+
+    /// Maximum body size to use when constructing a context for this handler.
+    fn max_body_size(&self) -> usize {
+        crate::context::DEFAULT_MAX_BODY_SIZE
+    }
 }
 
 /// Implement Handler for async functions.
@@ -251,6 +256,10 @@ impl<H: Handler + ?Sized> Handler for Arc<H> {
 
     fn dependency_overrides(&self) -> Option<Arc<DependencyOverrides>> {
         (**self).dependency_overrides()
+    }
+
+    fn max_body_size(&self) -> usize {
+        (**self).max_body_size()
     }
 }
 

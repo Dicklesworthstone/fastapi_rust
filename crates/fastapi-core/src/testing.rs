@@ -892,8 +892,12 @@ impl<H: Handler + 'static> TestClient<H> {
         // Create test context with Cx::for_testing()
         let cx = Cx::for_testing();
         let request_id = self.next_request_id();
-        let ctx =
-            RequestContext::with_overrides(cx, request_id, Arc::clone(&self.dependency_overrides));
+        let ctx = RequestContext::with_overrides_and_body_limit(
+            cx,
+            request_id,
+            Arc::clone(&self.dependency_overrides),
+            self.handler.max_body_size(),
+        );
 
         // Complete body consumption and deferred work before releasing dependencies.
         let response = block_on(async {
@@ -4596,7 +4600,12 @@ impl TestServer {
         let request_id = request_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dependency_overrides = Handler::dependency_overrides(app.as_ref())
             .unwrap_or_else(|| Arc::new(crate::dependency::DependencyOverrides::new()));
-        let ctx = RequestContext::with_overrides(cx, request_id, dependency_overrides);
+        let ctx = RequestContext::with_overrides_and_body_limit(
+            cx,
+            request_id,
+            dependency_overrides,
+            app.config().max_body_size,
+        );
 
         // Consume finite streams while their dependency resources are still live.
         let response = block_on(async {

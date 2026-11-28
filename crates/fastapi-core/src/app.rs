@@ -2380,6 +2380,10 @@ impl Handler for App {
     fn dependency_overrides(&self) -> Option<Arc<crate::dependency::DependencyOverrides>> {
         Some(Arc::clone(&self.dependency_overrides))
     }
+
+    fn max_body_size(&self) -> usize {
+        self.config.max_body_size
+    }
 }
 
 /// Terminal dispatch so middleware can wrap both routes and routing responses.

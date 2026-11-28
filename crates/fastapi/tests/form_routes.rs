@@ -2,8 +2,87 @@
 #![cfg(feature = "testing")]
 #![allow(clippy::unused_async)]
 
+use fastapi_rust::core::{JsonConfig, MultipartConfig, MultipartForm};
 use fastapi_rust::prelude::*;
 use fastapi_rust::testing::TestClient;
+
+#[post("/number")]
+async fn number(_cx: &Cx, body: Json<u64>) -> Json<u64> {
+    body
+}
+
+#[test]
+fn json_extraction_honors_application_limits_and_media_type() {
+    let client = TestClient::new(
+        App::builder()
+            .config(AppConfig::new().max_body_size(2))
+            .state(
+                JsonConfig::new()
+                    .limit(10)
+                    .content_type("application/vnd.number+json"),
+            )
+            .route_entry(number_route())
+            .build(),
+    );
+    let send = |media_type: &str, body: &str| {
+        client
+            .post("/number")
+            .header_str("content-type", media_type)
+            .body_str(body)
+            .send()
+    };
+    let accepted = send("Application/Vnd.Number+Json; charset=utf-8", "42");
+    assert_eq!(accepted.status(), StatusCode::OK);
+    assert_eq!(accepted.json::<u64>().unwrap(), 42);
+    assert_eq!(
+        send("application/json", "42").status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert_eq!(
+        send("application/vnd.number+json", "123").status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[post("/upload")]
+async fn upload(_cx: &Cx, mut form: MultipartForm) -> String {
+    let file = form.take_file("file").unwrap();
+    format!("{}:{}", file.size(), file.is_spooled())
+}
+
+#[test]
+fn multipart_route_uses_configured_file_count_size_and_spool_threshold() {
+    let client = TestClient::new(
+        App::builder()
+            .state(
+                MultipartConfig::new()
+                    .max_fields(1)
+                    .max_file_size(2)
+                    .spool_threshold(1),
+            )
+            .route_entry(upload_route())
+            .build(),
+    );
+    let send = |payload: &str, extra: &str| {
+        client
+        .post("/upload")
+        .header_str("content-type", "multipart/form-data; boundary=b")
+        .body_str(&format!("--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n{payload}\r\n{extra}--b--\r\n"))
+        .send()
+    };
+    let accepted = send("ab", "");
+    assert_eq!(accepted.status(), StatusCode::OK);
+    assert_eq!(accepted.text(), "2:true");
+    assert_eq!(send("abc", "").status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        send(
+            "ab",
+            "--b\r\nContent-Disposition: form-data; name=\"extra\"\r\n\r\nx\r\n"
+        )
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 struct Order {
