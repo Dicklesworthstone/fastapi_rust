@@ -216,6 +216,16 @@ pub trait FromRequest: Sized {
         None
     }
 
+    /// Location of values checked by [`Valid`].
+    ///
+    /// Model validators use body-relative locations. Extractors override this
+    /// prefix to report validation failures against their actual request source,
+    /// while retaining nested field names and array indices. This is evaluated
+    /// only on validation failure, never on the successful extraction path.
+    fn validation_location() -> Vec<crate::error::LocItem> {
+        crate::error::loc::body()
+    }
+
     /// Extract a value from the request.
     ///
     /// # Parameters
@@ -485,6 +495,10 @@ mod multipart_extractor_tests {
 // Implement for Option to make extractors optional
 impl<T: FromRequest> FromRequest for Option<T> {
     type Error = std::convert::Infallible;
+
+    fn validation_location() -> Vec<crate::error::LocItem> {
+        T::validation_location()
+    }
 
     fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
         T::security_metadata().map(|mut metadata| {
@@ -1198,6 +1212,10 @@ impl IntoResponse for PathExtractError {
 
 impl<T: DeserializeOwned> FromRequest for Path<T> {
     type Error = PathExtractError;
+
+    fn validation_location() -> Vec<crate::error::LocItem> {
+        vec![crate::error::LocItem::field("path")]
+    }
 
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         // Get path params from request extensions
@@ -2426,6 +2444,10 @@ fn hex_digit(b: u8) -> Option<u8> {
 
 impl<T: DeserializeOwned> FromRequest for Query<T> {
     type Error = QueryExtractError;
+
+    fn validation_location() -> Vec<crate::error::LocItem> {
+        vec![crate::error::LocItem::field("query")]
+    }
 
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         // Get or parse query params
@@ -4643,6 +4665,13 @@ where
 {
     type Error = HeaderExtractError;
 
+    fn validation_location() -> Vec<crate::error::LocItem> {
+        vec![
+            crate::error::LocItem::field("header"),
+            crate::error::LocItem::field(N::NAME),
+        ]
+    }
+
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         let header_name = N::NAME;
 
@@ -5837,6 +5866,13 @@ where
 {
     type Error = CookieExtractError;
 
+    fn validation_location() -> Vec<crate::error::LocItem> {
+        vec![
+            crate::error::LocItem::field("cookie"),
+            crate::error::LocItem::field(N::NAME),
+        ]
+    }
+
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         let cookie_name = N::NAME;
 
@@ -6294,6 +6330,14 @@ where
 {
     type Error = ValidExtractError<T::Error>;
 
+    fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
+        T::security_metadata()
+    }
+
+    fn validation_location() -> Vec<crate::error::LocItem> {
+        T::validation_location()
+    }
+
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         // First, extract the inner value
         let inner = T::from_request(ctx, req)
@@ -6301,7 +6345,21 @@ where
             .map_err(ValidExtractError::Extract)?;
 
         // Then validate it
-        inner.validate().map_err(ValidExtractError::Validation)?;
+        inner.validate().map_err(|mut errors| {
+            let prefix = T::validation_location();
+            for error in &mut errors.errors {
+                let mut location = prefix.clone();
+                let relative =
+                    if error.loc.first().and_then(crate::error::LocItem::as_str) == Some("body") {
+                        &error.loc[1..]
+                    } else {
+                        &error.loc[..]
+                    };
+                location.extend_from_slice(relative);
+                error.loc = location;
+            }
+            ValidExtractError::Validation(errors)
+        })?;
 
         Ok(Valid(inner))
     }
@@ -8413,5 +8471,51 @@ mod valid_tests {
             ValidExtractError::Validation(Box::new(ValidationErrors::new()));
         let display = format!("{}", validation_err);
         assert!(display.contains("validation error"));
+    }
+
+    #[test]
+    fn valid_header_and_cookie_errors_identify_the_named_input() {
+        struct ExampleHeader;
+        impl HeaderName for ExampleHeader {
+            const NAME: &'static str = "x-example";
+        }
+        struct ExampleCookie;
+        impl CookieName for ExampleCookie {
+            const NAME: &'static str = "example";
+        }
+
+        let ctx = test_context();
+        let mut req = Request::new(Method::Get, "/");
+        req.headers_mut().insert("x-example", vec![b'a'; 101]);
+        req.headers_mut().insert(
+            "cookie",
+            format!("example={}", "a".repeat(101)).into_bytes(),
+        );
+        let header = futures_executor::block_on(
+            Valid::<NamedHeader<String, ExampleHeader>>::from_request(&ctx, &mut req),
+        );
+        let Err(ValidExtractError::Validation(errors)) = header else {
+            panic!("expected a header validation error");
+        };
+        assert_eq!(
+            errors.errors[0].loc,
+            vec![
+                crate::error::LocItem::field("header"),
+                crate::error::LocItem::field("x-example")
+            ]
+        );
+        let cookie = futures_executor::block_on(
+            Valid::<Cookie<String, ExampleCookie>>::from_request(&ctx, &mut req),
+        );
+        let Err(ValidExtractError::Validation(errors)) = cookie else {
+            panic!("expected a cookie validation error");
+        };
+        assert_eq!(
+            errors.errors[0].loc,
+            vec![
+                crate::error::LocItem::field("cookie"),
+                crate::error::LocItem::field("example")
+            ]
+        );
     }
 }

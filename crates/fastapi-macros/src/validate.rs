@@ -20,8 +20,9 @@
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
+use syn::ext::IdentExt;
 use syn::{
-    Attribute, Data, DeriveInput, Expr, Fields, Index, Lit, Member, Type, parse_macro_input,
+    Attribute, Data, DeriveInput, Expr, Fields, Index, Lit, Member, Meta, Type, parse_macro_input,
 };
 
 /// Validation constraint parsed from attributes.
@@ -67,7 +68,10 @@ pub fn derive_validate_impl(input: TokenStream) -> TokenStream {
     let name = &input.ident;
 
     let validations = match &input.data {
-        Data::Struct(data) => match generate_struct_validations(&data.fields) {
+        Data::Struct(data) => match generate_struct_validations(
+            &data.fields,
+            serde_input_name(&input.attrs, "rename_all").as_deref(),
+        ) {
             Ok(v) => v,
             Err(e) => return e.to_compile_error().into(),
         },
@@ -119,14 +123,61 @@ pub fn derive_validate_impl(input: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
-fn generate_struct_validations(fields: &Fields) -> Result<TokenStream2, syn::Error> {
+/// Read the name Serde accepts on input, including directional renames.
+fn serde_input_name(attrs: &[Attribute], key: &str) -> Option<String> {
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
+        let Ok(items) = attr
+            .parse_args_with(syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+        else {
+            continue;
+        };
+        for item in items {
+            let value = match item {
+                Meta::NameValue(value) if value.path.is_ident(key) => Some(value.value),
+                Meta::List(list) if list.path.is_ident(key) => list
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+                    )
+                    .ok()?
+                    .into_iter()
+                    .find_map(|item| match item {
+                        Meta::NameValue(value) if value.path.is_ident("deserialize") => {
+                            Some(value.value)
+                        }
+                        _ => None,
+                    }),
+                _ => None,
+            };
+            if let Some(Expr::Lit(syn::ExprLit {
+                lit: Lit::Str(name),
+                ..
+            })) = value
+            {
+                return Some(name.value());
+            }
+        }
+    }
+    None
+}
+
+fn generate_struct_validations(
+    fields: &Fields,
+    rename_all: Option<&str>,
+) -> Result<TokenStream2, syn::Error> {
     let mut validations = Vec::new();
 
     match fields {
         Fields::Named(named) => {
             for field in &named.named {
                 let field_name = field.ident.as_ref().unwrap();
-                let field_name_str = field_name.to_string();
+                let field_name_str =
+                    serde_input_name(&field.attrs, "rename").unwrap_or_else(|| {
+                        let canonical = field_name.unraw().to_string();
+                        rename_all.map_or_else(
+                            || canonical.clone(),
+                            |rule| crate::response_model::apply_rename_all(rule, &canonical),
+                        )
+                    });
                 let field_type = &field.ty;
 
                 let validation = parse_validation_attrs(&field.attrs)?;

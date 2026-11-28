@@ -181,11 +181,30 @@ fn is_path_extractor(ty: &Type) -> bool {
     path_inner_type(ty).is_some()
 }
 
-/// Read a Path model, including an optional extractor wrapper.
+/// Read through wrappers that preserve an extractor's request source.
+///
+/// Optional extraction changes requiredness; validation does not. Keep this
+/// shared by signature checks and schema generation so adding validation cannot
+/// make a path disappear or a JSON body lose its documentation.
+fn unwrap_extractor(mut ty: &Type) -> (&Type, bool) {
+    let mut required = true;
+    loop {
+        if let Some(inner) = generic_types(ty, "Option").and_then(|types| types.first().copied()) {
+            required = false;
+            ty = inner;
+        } else if let Some(inner) =
+            generic_types(ty, "Valid").and_then(|types| types.first().copied())
+        {
+            ty = inner;
+        } else {
+            return (ty, required);
+        }
+    }
+}
+
+/// Read a Path model, including optional and validated extractor wrappers.
 fn path_inner_type(ty: &Type) -> Option<&Type> {
-    let extractor = generic_types(ty, "Option")
-        .and_then(|types| types.first().copied())
-        .unwrap_or(ty);
+    let (extractor, _) = unwrap_extractor(ty);
     generic_types(extractor, "Path").and_then(|types| types.first().copied())
 }
 
@@ -308,22 +327,12 @@ struct BodyExtractorInfo {
 /// Check if a type is a body extractor (Json<T>) and extract its info.
 ///
 /// Returns None if the type is not a body extractor.
-/// Handles both `Json<T>` and `Option<Json<T>>`.
+/// Handles optional and validated JSON extractors.
 fn extract_body_info(ty: &Type) -> Option<BodyExtractorInfo> {
-    // Check for Option<Json<T>> first
-    if let Type::Path(type_path) = ty
-        && let Some(segment) = type_path.path.segments.last()
-        && segment.ident == "Option"
-        && let PathArguments::AngleBracketed(args) = &segment.arguments
-        && let Some(GenericArgument::Type(inner_ty)) = args.args.first()
-        && let Some(mut info) = extract_json_info(inner_ty)
-    {
-        info.required = false;
-        return Some(info);
-    }
-
-    // Check for Json<T> directly
-    extract_json_info(ty)
+    let (extractor, required) = unwrap_extractor(ty);
+    let mut info = extract_json_info(extractor)?;
+    info.required = required;
+    Some(info)
 }
 
 /// Extract type info from a Json<T> type.
@@ -656,9 +665,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         .iter()
         .filter_map(extract_param_type)
         .filter_map(|ty| {
-            let optional = generic_types(ty, "Option").and_then(|types| types.first().copied());
-            let extractor = optional.unwrap_or(ty);
-            let required = optional.is_none();
+            let (extractor, required) = unwrap_extractor(ty);
             if let Some(model) = path_inner_type(ty) {
                 if let Type::Tuple(tuple) = model {
                     let calls: Vec<_> = path_params

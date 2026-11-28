@@ -2423,3 +2423,153 @@ fn exception_handler_fluent_routes_accept_into_response_and_results() {
     assert_eq!(explicit_res.status().as_u16(), 202);
     assert_eq!(explicit_res.text(), "fluent-explicit");
 }
+
+mod validated_extractors {
+    use super::*;
+    use fastapi_rust::Valid;
+
+    #[derive(Serialize, Deserialize, JsonSchema, Validate)]
+    #[serde(rename_all = "camelCase")]
+    struct PageInput {
+        #[validate(range(ge = 1, le = 100))]
+        page_size: u32,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema, Validate)]
+    struct NestedInput {
+        #[validate(nested)]
+        settings: PageInput,
+    }
+
+    #[get("/validated/{pageSize}")]
+    async fn validated_path(input: Valid<Path<PageInput>>) -> Json<u32> {
+        Json(input.0.0.page_size)
+    }
+
+    #[get("/validated-query")]
+    async fn validated_query(input: Valid<Query<PageInput>>) -> Json<u32> {
+        Json(input.0.0.page_size)
+    }
+
+    #[get("/optional-validated-query")]
+    async fn optional_validated_query(input: Option<Valid<Query<PageInput>>>) -> Json<Option<u32>> {
+        Json(input.map(|input| input.0.0.page_size))
+    }
+
+    #[post("/validated-json")]
+    async fn validated_json(input: Valid<Json<NestedInput>>) -> Json<u32> {
+        Json(input.0.0.settings.page_size)
+    }
+
+    #[post("/optional-validated-json")]
+    async fn optional_validated_json(input: Option<Valid<Json<NestedInput>>>) -> Json<Option<u32>> {
+        Json(input.map(|input| input.0.0.settings.page_size))
+    }
+
+    fn app() -> App {
+        App::builder()
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .route_entry(validated_path_route())
+            .route_entry(validated_query_route())
+            .route_entry(optional_validated_query_route())
+            .route_entry(validated_json_route())
+            .route_entry(optional_validated_json_route())
+            .build()
+    }
+
+    #[test]
+    fn validated_paths_queries_and_json_enforce_constraints_at_the_correct_location() {
+        let client = TestClient::new(app());
+        for value in [1, 100] {
+            let response = client.get(&format!("/validated/{value}")).send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<u32>().unwrap(), value);
+            let response = client
+                .get(&format!("/validated-query?pageSize={value}"))
+                .send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<u32>().unwrap(), value);
+        }
+        for (url, source) in [
+            ("/validated/0", "path"),
+            ("/validated-query?pageSize=101", "query"),
+        ] {
+            let response = client.get(url).send();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let error: serde_json::Value = response.json().unwrap();
+            assert_eq!(
+                error["detail"][0]["loc"],
+                serde_json::json!([source, "pageSize"])
+            );
+        }
+
+        // Validation failure and extraction failure preserve the same source.
+        let malformed = client.get("/validated-query?pageSize=bad").send();
+        assert_eq!(malformed.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            malformed.json::<serde_json::Value>().unwrap()["detail"][0]["loc"],
+            serde_json::json!(["query", "pageSize"])
+        );
+        let invalid_body = client
+            .post("/validated-json")
+            .json(&serde_json::json!({"settings": {"pageSize": 0}}))
+            .send();
+        assert_eq!(invalid_body.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            invalid_body.json::<serde_json::Value>().unwrap()["detail"][0]["loc"],
+            serde_json::json!(["body", "settings", "pageSize"])
+        );
+        assert_eq!(
+            client
+                .post("/validated-json")
+                .json(&serde_json::json!({"settings": {"pageSize": 25}}))
+                .send()
+                .json::<u32>()
+                .unwrap(),
+            25
+        );
+    }
+
+    #[test]
+    fn validated_extractors_retain_served_openapi_types_and_requiredness() {
+        let client = TestClient::new(app());
+        let spec: serde_json::Value = client.get("/openapi.json").send().json().unwrap();
+        let path = &spec["paths"]["/validated/{pageSize}"]["get"]["parameters"][0];
+        assert_eq!(path["name"], "pageSize");
+        assert_eq!(path["in"], "path");
+        assert_eq!(path["required"], true);
+        assert_eq!(path["schema"]["type"], "integer");
+
+        for (url, required) in [
+            ("/validated-query", true),
+            ("/optional-validated-query", false),
+        ] {
+            let parameter = &spec["paths"][url]["get"]["parameters"][0];
+            assert_eq!(parameter["name"], "pageSize");
+            assert_eq!(parameter["in"], "query");
+            assert_eq!(parameter["required"], required);
+            assert_eq!(parameter["schema"]["type"], "integer");
+        }
+        for (url, required) in [
+            ("/validated-json", true),
+            ("/optional-validated-json", false),
+        ] {
+            let body = &spec["paths"][url]["post"]["requestBody"];
+            // Optional requiredness is omitted when false in OpenAPI.
+            assert_eq!(body["required"].as_bool().unwrap_or(false), required);
+            assert_eq!(
+                body["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/NestedInput"
+            );
+        }
+        assert!(spec["components"]["schemas"]["NestedInput"].is_object());
+        assert_eq!(
+            client.get("/optional-validated-query").send().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client.post("/optional-validated-json").send().status(),
+            StatusCode::OK
+        );
+    }
+}
