@@ -697,7 +697,7 @@ fn generate_enum_schema(data: &DataEnum, attributes: &[Attribute]) -> syn::Resul
     }
 }
 
-fn schema_impl(input: &DeriveInput, body: TokenStream2) -> TokenStream {
+fn schema_impl(input: &DeriveInput, body: &TokenStream2) -> TokenStream {
     let name = &input.ident;
     let name_str = name.to_string();
     let mut generics = input.generics.clone();
@@ -775,7 +775,7 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
                 .collect::<Vec<_>>(),
             Fields::Unnamed(_) | Fields::Unit => {
                 return match enum_payload(&data.fields, None, false, None) {
-                    Ok((payload, _)) => schema_impl(&input, payload),
+                    Ok((payload, _)) => schema_impl(&input, &payload),
                     Err(error) => error.to_compile_error().into(),
                 };
             }
@@ -785,7 +785,7 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
                 Ok(schema) => schema,
                 Err(error) => return error.to_compile_error().into(),
             };
-            return schema_impl(&input, schema);
+            return schema_impl(&input, &schema);
         }
         Data::Union(_) => {
             return quote! {
@@ -821,7 +821,7 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
     };
     schema_impl(
         &input,
-        quote! {
+        &quote! {
             let mut properties = std::collections::HashMap::new();
             #(#property_insertions)*
             fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
@@ -886,18 +886,16 @@ mod enum_tests {
             error_for(r#"enum E { #[serde(rename = "same")] A, #[serde(rename = "same")] B }"#)
                 .contains("duplicate serialized")
         );
-        assert!(
-            error_for(r#"enum E { #[serde(untagged)] A(String), B }"#).contains("ordered last")
-        );
+        assert!(error_for(r"enum E { #[serde(untagged)] A(String), B }").contains("ordered last"));
     }
 
     #[test]
     fn rejects_uninferable_custom_or_directional_representations() {
         for source in [
             r#"enum E { #[serde(rename(serialize = "out", deserialize = "in"))] A }"#,
-            r#"enum E { A { #[serde(flatten)] field: String } }"#,
+            r"enum E { A { #[serde(flatten)] field: String } }",
             r#"enum E { A { #[serde(with = "codec")] field: String } }"#,
-            r#"enum E { #[serde(skip_serializing)] A }"#,
+            r"enum E { #[serde(skip_serializing)] A }",
         ] {
             assert!(error_for(source).contains("implement JsonSchema explicitly"));
         }

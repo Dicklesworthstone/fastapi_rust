@@ -398,11 +398,11 @@ mod serde_enum_schemas {
         value: T,
         expected: &Value,
     ) {
-        assert_eq!(&serde_json::to_value(&value).unwrap(), expected);
         assert_eq!(
             serde_json::from_value::<T>(expected.clone()).unwrap(),
             value
         );
+        assert_eq!(&serde_json::to_value(value).unwrap(), expected);
     }
 
     #[test]

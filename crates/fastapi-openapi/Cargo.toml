@@ -12,5 +12,8 @@ serde_json = { workspace = true }
 fastapi-router = { workspace = true }
 fastapi-types = { workspace = true }
 
+[dev-dependencies]
+fastapi-macros = { workspace = true }
+
 [lints]
 workspace = true

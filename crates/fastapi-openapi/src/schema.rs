@@ -207,9 +207,11 @@ impl Schema {
 
     /// Add the literal discriminator used by an internally tagged Serde enum.
     ///
-    /// Merge direct object schemas so `additionalProperties` applies to the
-    /// payload fields and tag together. Other schema forms retain their own
-    /// constraints through `allOf`.
+    /// Merge object schemas, including union branches, so
+    /// `additionalProperties` applies to the payload fields and tag together.
+    /// Nested external unit variants become an object property with a null
+    /// value, matching Serde's internally tagged newtype serialization. Other
+    /// schema forms retain their own constraints through `allOf`.
     #[must_use]
     pub fn with_discriminator(self, tag: &str, variant: &str) -> Self {
         let literal = Self::string_enum(vec![variant.to_string()]);
@@ -221,6 +223,35 @@ impl Schema {
                 }
                 Schema::Object(object)
             }
+            Schema::Enum(inner) => Self::one_of(
+                inner
+                    .enum_values
+                    .into_iter()
+                    .map(|name| {
+                        Schema::Object(ObjectSchema {
+                            properties: HashMap::from([(name.clone(), <()>::schema())]),
+                            required: vec![name],
+                            additional_properties: Some(Box::new(Schema::Boolean(false))),
+                            ..ObjectSchema::default()
+                        })
+                        .with_discriminator(tag, variant)
+                    })
+                    .collect(),
+            ),
+            Schema::OneOf(union) => Self::one_of(
+                union
+                    .one_of
+                    .into_iter()
+                    .map(|schema| schema.with_discriminator(tag, variant))
+                    .collect(),
+            ),
+            Schema::AnyOf(union) => Self::any_of(
+                union
+                    .any_of
+                    .into_iter()
+                    .map(|schema| schema.with_discriminator(tag, variant))
+                    .collect(),
+            ),
             Schema::Primitive(primitive) if matches!(primitive.schema_type, SchemaType::Null) => {
                 Self::object(
                     HashMap::from([(tag.to_string(), literal)]),

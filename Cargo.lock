@@ -868,6 +868,7 @@ dependencies = [
 name = "fastapi-openapi"
 version = "0.6.0"
 dependencies = [
+ "fastapi-macros",
  "fastapi-router",
  "fastapi-types",
  "serde",
