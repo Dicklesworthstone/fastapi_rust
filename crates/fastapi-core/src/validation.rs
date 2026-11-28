@@ -3,7 +3,7 @@
 //! These functions provide runtime validation for common constraints like
 //! email format, URL format, and regex pattern matching.
 
-use crate::error::ValidationErrors;
+use crate::error::{LocItem, ValidationErrors};
 
 /// Trait for types that can be validated.
 ///
@@ -44,6 +44,55 @@ pub trait Validate {
     ///
     /// Returns `ValidationErrors` if any constraints are violated.
     fn validate(&self) -> Result<(), Box<ValidationErrors>>;
+}
+
+/// Validate every element, retaining its position in each error location.
+impl<T: Validate> Validate for [T] {
+    fn validate(&self) -> Result<(), Box<ValidationErrors>> {
+        let mut errors = ValidationErrors::new();
+        for (index, item) in self.iter().enumerate() {
+            if let Err(mut item_errors) = item.validate() {
+                for error in &mut item_errors.errors {
+                    // Derived models include the body root. Custom validators
+                    // may supply a location relative to the element instead.
+                    let has_root = error.loc.first().and_then(LocItem::as_str) == Some("body");
+                    error
+                        .loc
+                        .insert(usize::from(has_root), LocItem::index(index));
+                }
+                errors.merge(*item_errors);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(Box::new(errors))
+        }
+    }
+}
+
+impl<T: Validate> Validate for Vec<T> {
+    fn validate(&self) -> Result<(), Box<ValidationErrors>> {
+        self.as_slice().validate()
+    }
+}
+
+impl<T: Validate, const N: usize> Validate for [T; N] {
+    fn validate(&self) -> Result<(), Box<ValidationErrors>> {
+        self.as_slice().validate()
+    }
+}
+
+impl<T: Validate> Validate for Option<T> {
+    fn validate(&self) -> Result<(), Box<ValidationErrors>> {
+        self.as_ref().map_or(Ok(()), Validate::validate)
+    }
+}
+
+impl<T: Validate + ?Sized> Validate for Box<T> {
+    fn validate(&self) -> Result<(), Box<ValidationErrors>> {
+        (**self).validate()
+    }
 }
 
 /// Check if a string is a valid email address.
@@ -613,6 +662,30 @@ fn parse_braced_number(chars: &[char], mut i: usize) -> Result<(usize, usize), (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collection_validation_preserves_relative_errors_and_array_positions() {
+        struct Invalid;
+        impl Validate for Invalid {
+            fn validate(&self) -> Result<(), Box<ValidationErrors>> {
+                let error = crate::error::ValidationError::value_error(
+                    vec![LocItem::field("name")],
+                    "missing name",
+                );
+                Err(Box::new(ValidationErrors::single(error)))
+            }
+        }
+
+        let values = [None, Some(Box::new(Invalid))];
+        let errors = values.validate().unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            errors.errors[0].loc,
+            [LocItem::index(1), LocItem::field("name")]
+        );
+        let empty: [Invalid; 0] = [];
+        assert!(empty.validate().is_ok());
+    }
 
     #[test]
     fn test_valid_emails() {

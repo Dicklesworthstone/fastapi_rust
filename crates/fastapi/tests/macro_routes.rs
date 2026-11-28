@@ -2523,6 +2523,51 @@ mod validated_extractors {
         settings: PageInput,
     }
 
+    #[derive(Deserialize, JsonSchema, Validate)]
+    struct BatchInput {
+        #[validate(nested)]
+        pages: Vec<Option<PageInput>>,
+    }
+
+    #[post("/validated-batches")]
+    async fn validated_batches(input: Valid<Json<Vec<BatchInput>>>) -> Json<usize> {
+        Json(input.0.0.len())
+    }
+
+    #[test]
+    fn validated_batches_report_all_invalid_indices_through_the_route() {
+        use serde_json::{Value, json};
+        let client = TestClient::new(App::builder().route_entry(validated_batches_route()).build());
+        let send = |payload: Value| client.post("/validated-batches").json(&payload).send();
+        assert_eq!(send(json!([])).json::<usize>().unwrap(), 0);
+        assert_eq!(
+            send(json!([{"pages":[null, {"pageSize":1}]}]))
+                .json::<usize>()
+                .unwrap(),
+            1
+        );
+        let response = send(json!([
+            {"pages":[null, {"pageSize":0}, {"pageSize":3}]},
+            {"pages":[{"pageSize":101}, {"pageSize":0}]}
+        ]));
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let errors: Value = response.json().unwrap();
+        let locations: Vec<_> = errors["detail"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|error| error["loc"].clone())
+            .collect();
+        assert_eq!(
+            locations,
+            [
+                json!(["body", 0, "pages", 1, "pageSize"]),
+                json!(["body", 1, "pages", 0, "pageSize"]),
+                json!(["body", 1, "pages", 1, "pageSize"])
+            ]
+        );
+    }
+
     #[get("/validated/{pageSize}")]
     async fn validated_path(input: Valid<Path<PageInput>>) -> Json<u32> {
         Json(input.0.0.page_size)
