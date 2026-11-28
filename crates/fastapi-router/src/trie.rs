@@ -943,13 +943,12 @@ impl Router {
             return Err(RouteAddError::Conflict(conflict));
         }
 
-        let route_idx = self.routes.len();
         let path = route.path.clone();
-        let method = route.method;
-        self.routes.push(route);
-
         let segments = parse_path(&path);
         validate_path_segments(&path, &segments)?;
+        let route_idx = self.routes.len();
+        let method = route.method;
+        self.routes.push(route);
         let mut node = &mut self.root;
 
         for seg in segments {
@@ -962,7 +961,11 @@ impl Router {
             };
 
             // Find or create child
-            let child_idx = node.children.iter().position(|c| c.segment == segment);
+            let child_idx = node.children.iter().position(|child| {
+                child.segment == segment
+                    && child.param.as_ref().map(|p| p.converter)
+                        == param.as_ref().map(|p| p.converter)
+            });
 
             if let Some(idx) = child_idx {
                 node = &mut node.children[idx];
@@ -981,34 +984,36 @@ impl Router {
     /// Match a path and method with 404/405 distinction.
     #[must_use]
     pub fn lookup<'a>(&'a self, path: &'a str, method: Method) -> RouteLookup<'a> {
-        let (node, params) = match self.match_node(path) {
-            Some(found) => found,
-            None => return RouteLookup::NotFound,
-        };
-
-        if let Some(&idx) = node.routes.get(&method) {
-            return RouteLookup::Match(RouteMatch {
-                route: &self.routes[idx],
-                params,
-            });
+        let mut allowed = Vec::new();
+        let matched = self.find_route(path, |node| {
+            if let Some(&index) = node.routes.get(&method) {
+                return Some(index);
+            }
+            for candidate in node.routes.keys() {
+                if !allowed.contains(candidate) {
+                    allowed.push(*candidate);
+                }
+            }
+            None
+        });
+        if let Some(matched) = matched {
+            return RouteLookup::Match(matched);
         }
-
-        // Allow HEAD when GET is registered.
+        // Give an explicitly registered HEAD route the first chance to respond.
         if method == Method::Head
-            && let Some(&idx) = node.routes.get(&Method::Get)
+            && allowed.contains(&Method::Get)
+            && let Some(matched) =
+                self.find_route(path, |node| node.routes.get(&Method::Get).copied())
         {
-            return RouteLookup::Match(RouteMatch {
-                route: &self.routes[idx],
-                params,
-            });
+            return RouteLookup::Match(matched);
         }
-
-        if node.routes.is_empty() {
-            return RouteLookup::NotFound;
+        if allowed.is_empty() {
+            RouteLookup::NotFound
+        } else {
+            RouteLookup::MethodNotAllowed {
+                allowed: AllowedMethods::new(allowed),
+            }
         }
-
-        let allowed = AllowedMethods::new(node.routes.keys().copied().collect());
-        RouteLookup::MethodNotAllowed { allowed }
     }
 
     /// Match a path and method.
@@ -1132,7 +1137,11 @@ impl Router {
         None
     }
 
-    fn match_node<'a>(&'a self, path: &'a str) -> Option<(&'a Node, Vec<(&'a str, &'a str)>)> {
+    fn find_route<'a>(
+        &'a self,
+        path: &'a str,
+        mut select: impl FnMut(&Node) -> Option<usize>,
+    ) -> Option<RouteMatch<'a>> {
         // Use zero-allocation iterator for segment ranges
         let mut range_iter = SegmentRangeIter::new(path);
 
@@ -1165,75 +1174,60 @@ impl Router {
             &ranges_vec
         };
 
-        let last_end = ranges.last().map_or(0, |(_, end)| *end);
         let mut params = Vec::new();
-        let node = Self::walk(&self.root, path, ranges, 0, last_end, &mut params)?;
-        Some((node, params))
+        let index = Self::walk(&self.root, path, ranges, &mut params, &mut select)?;
+        Some(RouteMatch {
+            route: &self.routes[index],
+            params,
+        })
     }
 
-    /// Depth-first walk from `node` over `ranges[idx..]`, in priority order: the static child
-    /// first, then every parameter child in registration order. A candidate whose subtree
-    /// dead-ends is abandoned and the next candidate is tried, so sibling parameter nodes with
-    /// different names (`/x/{a}/{b}/list` beside `/x/{key}/body` — registrable, because
-    /// `paths_conflict` stops at the first static/param difference) and a static prefix that
-    /// only covers part of the pattern space (`/x/static/only` beside `/x/{p}/other`) are all
-    /// reachable. Before this walk existed the matcher committed to the first static or
-    /// parameter child it saw and every later sibling was silently unroutable (404 at runtime
-    /// with no registration error). Backtracking never changes an existing match: a path that
-    /// resolved before still takes the same first candidate; only paths that previously
-    /// returned `None` can now resolve.
-    ///
-    /// A terminal node must carry at least one route: an intermediate node reached exactly at
-    /// the end of the path is not a match, so `/x/s` under `/x/s/list` + `/x/{b}` resolves to
-    /// `/x/{b}` instead of dead-ending on the routeless static `s`.
+    /// Visit matching terminals in priority order. A method mismatch or a dead end
+    /// restores captures and leaves sibling routes eligible.
     fn walk<'a>(
         node: &'a Node,
         path: &'a str,
         ranges: &[(usize, usize)],
-        idx: usize,
-        last_end: usize,
         params: &mut Vec<(&'a str, &'a str)>,
-    ) -> Option<&'a Node> {
-        if idx == ranges.len() {
-            return if node.routes.is_empty() {
-                None
-            } else {
-                Some(node)
-            };
-        }
-        let (start, end) = ranges[idx];
+        select: &mut impl FnMut(&Node) -> Option<usize>,
+    ) -> Option<usize> {
+        let Some((&(start, end), tail)) = ranges.split_first() else {
+            return select(node);
+        };
         let segment = &path[start..end];
 
         // Static segments take priority over parameters.
         if let Some(child) = node.find_static(segment)
-            && let Some(found) = Self::walk(child, path, ranges, idx + 1, last_end, params)
+            && let Some(found) = Self::walk(child, path, tail, params, select)
         {
             return Some(found);
         }
 
-        // Parameter children, in registration order.
-        for child in node.children.iter().filter(|c| c.param.is_some()) {
+        for child in &node.children {
             let Some(ref info) = child.param else {
                 continue;
             };
-            if info.converter == Converter::Path {
-                // Path converter consumes the rest of the path.
-                if child.routes.is_empty() {
-                    continue;
-                }
-                params.push((info.name.as_str(), &path[start..last_end]));
-                return Some(child);
-            }
-            if !info.converter.matches(segment) {
+            if info.converter == Converter::Path || !info.converter.matches(segment) {
                 continue;
             }
             params.push((info.name.as_str(), segment));
-            if let Some(found) = Self::walk(child, path, ranges, idx + 1, last_end, params) {
+            if let Some(found) = Self::walk(child, path, tail, params, select) {
                 return Some(found);
             }
             params.pop();
         }
 
+        // Catch-alls come after every matching single-segment parameter.
+        for child in &node.children {
+            if let Some(info) = &child.param
+                && info.converter == Converter::Path
+                && let Some(index) = select(child)
+            {
+                let last_end = tail.last().map_or(end, |&(_, end)| end);
+                params.push((info.name.as_str(), &path[start..last_end]));
+                return Some(index);
+            }
+        }
         None
     }
 }
@@ -4068,5 +4062,124 @@ mod tests {
         let m = router.match_path("/r/1/flat", Method::Get).unwrap();
         assert_eq!(m.route.path, "/r/{only}/flat");
         assert_eq!(m.params, vec![("only", "1")]);
+    }
+
+    #[test]
+    fn overlapping_methods_keep_their_own_converters_and_parameter_names() {
+        for reverse in [false, true] {
+            let mut routes = [
+                route(Method::Get, "/items/{id:int}"),
+                route(Method::Put, "/items/{id:uuid}"),
+                route(Method::Post, "/items/{slug}"),
+                route(Method::Delete, "/items/current"),
+            ];
+            if reverse {
+                routes.reverse();
+            }
+            let mut router = Router::new();
+            for route in routes {
+                router.add(route).unwrap();
+            }
+
+            let uuid = "550e8400-e29b-41d4-a716-446655440000";
+            let uuid_path = format!("/items/{uuid}");
+            assert_eq!(
+                router.match_path(&uuid_path, Method::Put).unwrap().params,
+                [("id", uuid)]
+            );
+            assert_eq!(
+                router.match_path("/items/42", Method::Get).unwrap().params,
+                [("id", "42")]
+            );
+            assert_eq!(
+                router
+                    .match_path("/items/current", Method::Post)
+                    .unwrap()
+                    .params,
+                [("slug", "current")]
+            );
+            assert_eq!(
+                router
+                    .match_path("/items/current", Method::Delete)
+                    .unwrap()
+                    .param_count(),
+                0
+            );
+            for (path, expected) in [
+                ("/items/42", "GET, HEAD, POST"),
+                (&uuid_path, "POST, PUT"),
+                ("/items/current", "POST, DELETE"),
+            ] {
+                let RouteLookup::MethodNotAllowed { allowed } =
+                    router.lookup(path, Method::Options)
+                else {
+                    panic!("expected matching methods for {path}");
+                };
+                assert_eq!(allowed.header_value(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_head_precedes_implicit_get_across_matching_patterns() {
+        let mut router = Router::new();
+        router.add(route(Method::Get, "/items/{id}")).unwrap();
+        router
+            .add(route(Method::Head, "/items/{item:int}"))
+            .unwrap();
+        let matched = router.match_path("/items/7", Method::Head).unwrap();
+        assert_eq!(matched.route.method, Method::Head);
+        assert_eq!(matched.params, [("item", "7")]);
+        assert_eq!(
+            router
+                .match_path("/items/abc", Method::Head)
+                .unwrap()
+                .route
+                .method,
+            Method::Get
+        );
+    }
+
+    #[test]
+    fn catchall_and_single_segment_matches_keep_separate_methods() {
+        let mut router = Router::new();
+        router.add(route(Method::Post, "/files/{*name}")).unwrap();
+        router.add(route(Method::Get, "/files/{name}")).unwrap();
+        assert_eq!(
+            router
+                .match_path("/files/x", Method::Get)
+                .unwrap()
+                .route
+                .path,
+            "/files/{name}"
+        );
+        assert_eq!(
+            router
+                .match_path("/files/x/y", Method::Post)
+                .unwrap()
+                .params,
+            [("name", "x/y")]
+        );
+        let RouteLookup::MethodNotAllowed { allowed } = router.lookup("/files/x/y", Method::Get)
+        else {
+            panic!("only the catch-all matches two segments");
+        };
+        assert_eq!(allowed.header_value(), "POST");
+    }
+
+    #[test]
+    fn rejected_registration_leaves_the_router_usable() {
+        let mut router = Router::new();
+        assert!(
+            router
+                .add(route(Method::Get, "/files/{*path}/invalid"))
+                .is_err()
+        );
+        assert!(router.routes().is_empty());
+        router.add(route(Method::Get, "/files/{*path}")).unwrap();
+        assert_eq!(
+            router.match_path("/files/a/b", Method::Get).unwrap().params,
+            [("path", "a/b")]
+        );
     }
 }
