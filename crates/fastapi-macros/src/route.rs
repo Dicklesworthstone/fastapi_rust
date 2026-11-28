@@ -538,9 +538,9 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     // Collect types that need FromRequest validation
     let extractable_types = get_extractable_types(fn_inputs);
 
-    let security_calls: Vec<_> = extractable_types
+    let extractor_metadata_calls: Vec<_> = extractable_types
         .iter()
-        .map(|ty| quote! { .security_schema::<#ty>() })
+        .map(|ty| quote! { .security_schema::<#ty>().validation_error_schema::<#ty>() })
         .collect();
 
     // Generate compile-time assertions for FromRequest
@@ -916,7 +916,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             __entry
             #(#typed_response_calls)*
             #(#parameter_calls)*
-            #(#security_calls)*
+            #(#extractor_metadata_calls)*
         }
 
         // Static registration for route discovery

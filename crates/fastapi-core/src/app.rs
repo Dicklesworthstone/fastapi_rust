@@ -251,6 +251,7 @@ struct RouteOpenApi {
     schemas: HashMap<String, fastapi_openapi::Schema>,
     request_body: Option<fastapi_openapi::RequestBody>,
     responses: HashMap<String, fastapi_openapi::Response>,
+    validation_error_types: Vec<TypeId>,
     parameters: Vec<fastapi_openapi::Parameter>,
     path_schemas: HashMap<String, fastapi_openapi::Schema>,
     security: Vec<fastapi_openapi::SecurityMetadata>,
@@ -285,11 +286,34 @@ impl RouteOpenApi {
         }
     }
 
-    fn apply(&self, operation: &mut fastapi_openapi::Operation) {
+    fn apply(&self, operation: &mut fastapi_openapi::Operation, handlers: &ExceptionHandlers) {
         if let Some(body) = &self.request_body {
             operation.request_body = Some(body.clone());
         }
         operation.responses.extend(self.responses.clone());
+        if self
+            .validation_error_types
+            .iter()
+            .any(|error| !handlers.handlers.contains_key(error))
+            && !["422", "4XX", "default"]
+                .iter()
+                .any(|key| operation.responses.contains_key(*key))
+        {
+            use fastapi_openapi::JsonSchema as _;
+            operation.responses.insert(
+                "422".into(),
+                fastapi_openapi::Response {
+                    description: "Validation Error".into(),
+                    content: HashMap::from([(
+                        "application/json".into(),
+                        fastapi_openapi::MediaType {
+                            schema: Some(crate::ValidationErrors::schema()),
+                            example: None,
+                        },
+                    )]),
+                },
+            );
+        }
         for parameter in &mut operation.parameters {
             if matches!(parameter.location, fastapi_openapi::ParameterLocation::Path)
                 && let Some(schema) = self.path_schemas.get(&parameter.name)
@@ -606,6 +630,21 @@ impl RouteEntry {
     pub fn security_schema<T: crate::extract::FromRequest>(mut self) -> Self {
         if let Some(metadata) = T::security_metadata() {
             self.openapi.security.push(metadata);
+        }
+        self
+    }
+
+    /// Describe the default 422 response if this extractor performs validation.
+    /// An app-level handler for its exact error type can change the wire response.
+    #[must_use]
+    pub fn validation_error_schema<T: crate::extract::FromRequest>(mut self) -> Self
+    where
+        T::Error: 'static,
+    {
+        if T::HAS_VALIDATION_RESPONSE {
+            self.openapi
+                .validation_error_types
+                .push(TypeId::of::<T::Error>());
         }
         self
     }
@@ -1938,7 +1977,7 @@ impl AppBuilder {
             if let Some(route) = entry.route_meta().or(fallback.as_ref())
                 && let Some(operation) = builder.add_route(route)
             {
-                entry.openapi.apply(operation);
+                entry.openapi.apply(operation, &self.exception_handlers);
             }
         }
 

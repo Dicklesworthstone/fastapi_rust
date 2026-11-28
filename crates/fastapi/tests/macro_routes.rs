@@ -1280,6 +1280,88 @@ fn schema_app() -> App {
         .build()
 }
 
+#[test]
+fn openapi_validation_response_matches_runtime_and_extractor_optionality() {
+    use serde_json::{Value, json};
+
+    let client = TestClient::new(schema_app());
+    let spec: Value = client.get("/openapi.json").send().json().unwrap();
+    let paths = &spec["paths"];
+    for (path, method) in [("/optional", "post"), ("/optional-filters", "get")] {
+        assert!(paths[path][method]["responses"].get("422").is_none());
+    }
+    let schema =
+        &paths["/batch"]["post"]["responses"]["422"]["content"]["application/json"]["schema"];
+    for (path, method) in [
+        ("/nullable-item", "post"),
+        ("/aliases/{id}", "get"),
+        ("/filters", "get"),
+    ] {
+        assert_eq!(
+            paths[path][method]["responses"]["422"]["content"]["application/json"]["schema"],
+            *schema
+        );
+    }
+    assert_eq!(schema["required"], json!(["detail"]));
+    let detail = &schema["properties"]["detail"];
+    assert_eq!(detail["type"], "array");
+    assert_eq!(detail["items"]["required"], json!(["loc", "msg", "type"]));
+    let properties = &detail["items"]["properties"];
+    let location = &properties["loc"]["items"]["anyOf"];
+    assert_eq!(location[0]["type"], "string");
+    assert_eq!(location[1]["type"], "integer");
+    assert_eq!(properties["input"], true);
+    assert_eq!(properties["ctx"]["type"], "object");
+
+    let response = client.get("/filters").send();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let actual: Value = response.json().unwrap();
+    let first = &actual["detail"][0];
+    assert!(first["msg"].is_string());
+    assert!(first["type"].is_string());
+    assert_eq!(first["loc"][0], "query");
+}
+
+#[test]
+fn openapi_validation_response_respects_declared_responses_and_exception_handlers() {
+    use fastapi_rust::core::{PathExtractError, QueryExtractError};
+    use serde_json::Value;
+
+    let client = TestClient::new(
+        App::builder()
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .exception_handler::<PathExtractError, _>(|_, _| {
+                Response::with_status(StatusCode::BAD_REQUEST)
+            })
+            .exception_handler::<QueryExtractError, _>(|_, _| {
+                Response::with_status(StatusCode::BAD_REQUEST)
+            })
+            .route_entry(small_path_route())
+            .route_entry(filters_route())
+            .route_entry(create_batch_route().response_schema::<String>(422, "Custom errors"))
+            .build(),
+    );
+    let spec: Value = client.get("/openapi.json").send().json().unwrap();
+    let paths = &spec["paths"];
+    assert!(
+        paths["/small/{id}"]["get"]["responses"]
+            .get("422")
+            .is_none()
+    );
+    assert_eq!(
+        client.get("/small/bad").send().status(),
+        StatusCode::BAD_REQUEST
+    );
+    // The header extractor can still reject independently of the query handler.
+    assert!(paths["/filters"]["get"]["responses"].get("422").is_some());
+    let declared = &paths["/batch"]["post"]["responses"]["422"];
+    assert_eq!(declared["description"], "Custom errors");
+    assert_eq!(
+        declared["content"]["application/json"]["schema"]["type"],
+        "string"
+    );
+}
+
 type SmallPathId = std::primitive::u32;
 
 #[get("/small/{id}")]

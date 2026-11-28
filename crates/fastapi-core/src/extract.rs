@@ -213,6 +213,10 @@ pub trait FromRequest: Sized {
     /// Error type when extraction fails.
     type Error: IntoResponse;
 
+    /// Whether extraction can return the framework's standard 422 validation
+    /// response. Optional extraction absorbs failures and retains the default.
+    const HAS_VALIDATION_RESPONSE: bool = false;
+
     /// Describe authentication performed by this extractor for OpenAPI.
     ///
     /// Route registration calls this once; it does not extract credentials or
@@ -744,6 +748,7 @@ impl IntoResponse for JsonExtractError {
 
 impl<T: DeserializeOwned> FromRequest for Json<T> {
     type Error = JsonExtractError;
+    const HAS_VALIDATION_RESPONSE: bool = true;
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         // Check cancellation at start
@@ -1250,6 +1255,7 @@ impl IntoResponse for PathExtractError {
 
 impl<T: DeserializeOwned> FromRequest for Path<T> {
     type Error = PathExtractError;
+    const HAS_VALIDATION_RESPONSE: bool = true;
 
     fn validation_location() -> Vec<crate::error::LocItem> {
         vec![crate::error::LocItem::field("path")]
@@ -2501,6 +2507,7 @@ fn hex_digit(b: u8) -> Option<u8> {
 
 impl<T: DeserializeOwned> FromRequest for Query<T> {
     type Error = QueryExtractError;
+    const HAS_VALIDATION_RESPONSE: bool = true;
 
     fn validation_location() -> Vec<crate::error::LocItem> {
         vec![crate::error::LocItem::field("query")]
@@ -2626,6 +2633,7 @@ impl Pagination {
 
 impl FromRequest for Pagination {
     type Error = QueryExtractError;
+    const HAS_VALIDATION_RESPONSE: bool = true;
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         // Allow users/middleware to install an override per-request.
@@ -4730,6 +4738,7 @@ where
     N: HeaderName + Send + Sync + 'static,
 {
     type Error = HeaderExtractError;
+    const HAS_VALIDATION_RESPONSE: bool = true;
 
     fn validation_location() -> Vec<crate::error::LocItem> {
         vec![
@@ -5931,6 +5940,7 @@ where
     N: CookieName + Send + Sync + 'static,
 {
     type Error = CookieExtractError;
+    const HAS_VALIDATION_RESPONSE: bool = true;
 
     fn validation_location() -> Vec<crate::error::LocItem> {
         vec![
@@ -6210,6 +6220,7 @@ where
     T: serde::de::DeserializeOwned + Send + Sync + 'static,
 {
     type Error = FormExtractError;
+    const HAS_VALIDATION_RESPONSE: bool = true;
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         // Check content type
@@ -6398,6 +6409,7 @@ where
     T: Deref,
 {
     type Error = ValidExtractError<T::Error>;
+    const HAS_VALIDATION_RESPONSE: bool = true;
 
     fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
         T::security_metadata()

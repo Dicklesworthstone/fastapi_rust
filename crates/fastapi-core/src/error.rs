@@ -1195,6 +1195,32 @@ impl std::fmt::Display for ValidationErrors {
 
 impl std::error::Error for ValidationErrors {}
 
+impl fastapi_openapi::JsonSchema for ValidationErrors {
+    /// Describe the serialized 422 envelope, including optional error context.
+    fn schema() -> fastapi_openapi::Schema {
+        use fastapi_openapi::{JsonSchema as _, Schema};
+
+        let location = Schema::array(Schema::any_of(vec![Schema::string(), usize::schema()]));
+        let error = Schema::object(
+            HashMap::from([
+                ("loc".into(), location),
+                ("msg".into(), Schema::string()),
+                ("type".into(), Schema::string()),
+                ("input".into(), Schema::Boolean(true)),
+                ("ctx".into(), HashMap::<String, serde_json::Value>::schema()),
+            ]),
+            vec!["loc".into(), "msg".into(), "type".into()],
+        );
+        Schema::object(
+            HashMap::from([
+                ("detail".into(), Schema::array(error)),
+                ("debug".into(), Schema::object(HashMap::new(), Vec::new())),
+            ]),
+            vec!["detail".into()],
+        )
+    }
+}
+
 impl IntoResponse for ValidationErrors {
     fn into_response(self) -> Response {
         // Conditionally include debug info based on global debug mode flag
