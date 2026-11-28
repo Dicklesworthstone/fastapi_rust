@@ -3484,11 +3484,39 @@ impl<'de> Deserializer<'de> for QueryValueDeserializer<'de> {
 struct QueryFieldDeserializer<'de> {
     name: &'de str,
     values: Vec<&'de str>,
+    form: Option<FormFieldKind>,
+}
+
+/// Bracketed form keys retain their array shape when deserializing an untyped value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormFieldKind {
+    Plain,
+    Bracketed,
 }
 
 impl<'de> QueryFieldDeserializer<'de> {
     fn new(name: &'de str, values: Vec<&'de str>) -> Self {
-        Self { name, values }
+        Self {
+            name,
+            values,
+            form: None,
+        }
+    }
+
+    fn scalar(&self) -> Option<&&'de str> {
+        if self.form.is_some() {
+            self.values.last()
+        } else {
+            self.values.first()
+        }
+    }
+}
+
+impl<'de> IntoDeserializer<'de, QueryExtractError> for QueryFieldDeserializer<'de> {
+    type Deserializer = Self;
+
+    fn into_deserializer(self) -> Self {
+        self
     }
 }
 
@@ -3499,8 +3527,10 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
     where
         V: Visitor<'de>,
     {
-        // Default to first value as string
-        if let Some(value) = self.values.first() {
+        if self.form == Some(FormFieldKind::Bracketed) {
+            return self.deserialize_seq(visitor);
+        }
+        if let Some(value) = self.scalar() {
             visitor.visit_str(value)
         } else {
             visitor.visit_none()
@@ -3512,8 +3542,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3531,8 +3560,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3552,8 +3580,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3573,8 +3600,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3594,8 +3620,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3615,8 +3640,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3636,8 +3660,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3657,8 +3680,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3678,8 +3700,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3699,8 +3720,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3720,8 +3740,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3741,8 +3760,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3763,8 +3781,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3776,8 +3793,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3789,8 +3805,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3802,8 +3817,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3908,8 +3922,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -3921,8 +3934,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         let value = self
-            .values
-            .first()
+            .scalar()
             .ok_or_else(|| QueryExtractError::MissingParam {
                 name: self.name.to_string(),
             })?;
@@ -5906,10 +5918,11 @@ impl CookieName for CsrfTokenCookie {
 ///
 /// # Error Responses
 ///
-/// Returns **422 Unprocessable Entity** when:
-/// - Content-Type is not `application/x-www-form-urlencoded`
-/// - Body cannot be read
-/// - Deserialization fails
+/// Invalid fields return 422, an unsupported media type returns 415, an
+/// unreadable body returns 400, and a body over the size limit returns 413.
+/// Repeated fields deserialize into sequences in submission order. For scalar
+/// fields the last value wins. Both `tag=a&tag=b` and `tag[]=a&tag[]=b`
+/// are supported for sequences.
 #[derive(Debug, Clone)]
 pub struct Form<T>(pub T);
 
@@ -6058,63 +6071,33 @@ impl IntoResponse for FormExtractError {
     }
 }
 
-/// Parse URL-encoded form data into key-value pairs.
-fn parse_urlencoded(data: &str) -> impl Iterator<Item = (String, String)> + '_ {
-    data.split('&').filter_map(|pair| {
-        let mut parts = pair.splitn(2, '=');
-        let key = parts.next()?;
-        let value = parts.next().unwrap_or("");
-
-        // URL decode both key and value
-        let key = url_decode(key);
-        let value = url_decode(value);
-
-        Some((key, value))
-    })
-}
-
-/// URL-decode a string (percent-decoding).
-///
-/// Uses byte-level decoding to correctly handle multi-byte UTF-8 sequences
-/// (e.g., `%C3%A9` → `é`). Falls back to the replacement character for
-/// invalid UTF-8 after decoding.
-fn url_decode(input: &str) -> String {
-    let mut bytes = Vec::with_capacity(input.len());
-    let mut chars = input.as_bytes().iter().copied();
-
-    while let Some(b) = chars.next() {
-        if b == b'%' {
-            // Try to read two hex digits
-            let hi = chars.next();
-            let lo = chars.next();
-            if let (Some(h), Some(l)) = (hi, lo) {
-                let hex_str = [h, l];
-                if let Ok(decoded) =
-                    u8::from_str_radix(std::str::from_utf8(&hex_str).unwrap_or(""), 16)
-                {
-                    bytes.push(decoded);
-                    continue;
-                }
-                // Invalid hex — keep raw bytes
-                bytes.push(b'%');
-                bytes.push(h);
-                bytes.push(l);
-            } else {
-                // Truncated escape — keep raw bytes
-                bytes.push(b'%');
-                if let Some(h) = hi {
-                    bytes.push(h);
-                }
-            }
-        } else if b == b'+' {
-            // Plus signs decode to spaces in form data
-            bytes.push(b' ');
-        } else {
-            bytes.push(b);
-        }
+/// Decode each field according to its target type. Scalar fields keep their last
+/// submitted value, while sequence fields see every occurrence in submission order.
+fn deserialize_form<T: DeserializeOwned>(body: &str) -> Result<T, FormExtractError> {
+    let pairs = QueryParams::parse(body);
+    let mut fields = std::collections::BTreeMap::new();
+    for (name, value) in pairs.pairs() {
+        let (name, kind) = name
+            .strip_suffix("[]")
+            .map_or((name.as_str(), FormFieldKind::Plain), |base| {
+                (base, FormFieldKind::Bracketed)
+            });
+        let field = fields
+            .entry(name)
+            .or_insert_with(|| QueryFieldDeserializer::new(name, Vec::new()));
+        field.form = Some(kind);
+        field.values.push(value.as_str());
     }
-
-    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    T::deserialize(de::value::MapDeserializer::new(fields.into_iter())).map_err(|err| {
+        let message = match err {
+            QueryExtractError::MissingParam { name } => format!("Missing form field '{name}'"),
+            QueryExtractError::InvalidValue { name, expected, .. } => {
+                format!("Invalid form field '{name}': expected {expected}")
+            }
+            QueryExtractError::DeserializeError { message } => message,
+        };
+        FormExtractError::deserialize_error(message)
+    })
 }
 
 impl<T> FromRequest for Form<T>
@@ -6130,12 +6113,13 @@ where
             .get("content-type")
             .and_then(|v| std::str::from_utf8(v).ok());
 
-        let is_form = content_type
-            .map(|ct| {
-                ct.starts_with("application/x-www-form-urlencoded")
-                    || ct.starts_with("application/x-www-form-urlencoded;")
-            })
-            .unwrap_or(false);
+        let is_form = content_type.is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        });
 
         if !is_form {
             return Err(FormExtractError::wrong_content_type(
@@ -6156,32 +6140,7 @@ where
         let body_str = std::str::from_utf8(&body)
             .map_err(|e| FormExtractError::read_error(format!("Invalid UTF-8: {}", e)))?;
 
-        // Parse form data into a map for serde
-        let pairs: Vec<(String, String)> = parse_urlencoded(body_str).collect();
-
-        // Use serde_json as an intermediary (form data → JSON object → T)
-        // This handles nested structures and arrays properly
-        let mut map = serde_json::Map::new();
-        for (key, value) in pairs {
-            // Handle array notation (key[] or key[0])
-            if key.ends_with("[]") {
-                let base_key = &key[..key.len() - 2];
-                let entry = map
-                    .entry(base_key.to_string())
-                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-                if let serde_json::Value::Array(arr) = entry {
-                    arr.push(serde_json::Value::String(value));
-                }
-            } else {
-                map.insert(key, serde_json::Value::String(value));
-            }
-        }
-
-        let json_value = serde_json::Value::Object(map);
-        let result: T = serde_json::from_value(json_value)
-            .map_err(|e| FormExtractError::deserialize_error(e.to_string()))?;
-
-        Ok(Form(result))
+        deserialize_form(body_str).map(Form)
     }
 }
 
@@ -8258,19 +8217,19 @@ mod security_tests {
     #[test]
     fn form_url_decode_handles_multibyte_utf8() {
         // %C3%A9 is the UTF-8 encoding of "é"
-        let decoded = url_decode("caf%C3%A9");
+        let decoded = percent_decode("caf%C3%A9");
         assert_eq!(decoded, "café");
 
         // Japanese: %E6%97%A5%E6%9C%AC = "日本"
-        let decoded = url_decode("%E6%97%A5%E6%9C%AC");
+        let decoded = percent_decode("%E6%97%A5%E6%9C%AC");
         assert_eq!(decoded, "日本");
 
         // Plus sign and mixed
-        let decoded = url_decode("hello+w%C3%B6rld");
+        let decoded = percent_decode("hello+w%C3%B6rld");
         assert_eq!(decoded, "hello wörld");
 
         // ASCII only
-        let decoded = url_decode("hello+world");
+        let decoded = percent_decode("hello+world");
         assert_eq!(decoded, "hello world");
     }
 

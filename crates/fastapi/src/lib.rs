@@ -325,6 +325,9 @@ pub use fastapi_core::{
     HeaderValues,
     Host,
     // Body extractors
+    Form,
+    FormExtractError,
+    FormExtractErrorKind,
     Json,
     JsonConfig,
     JsonExtractError,
@@ -409,6 +412,7 @@ pub mod prelude {
         Depends,
         DependsCleanup,
         DependsConfig,
+        Form,
         FromDependency,
         FromDependencyWithCleanup,
         FromRequest,
