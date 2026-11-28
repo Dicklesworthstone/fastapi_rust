@@ -66,7 +66,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -236,9 +236,11 @@ pub struct ServerConfig {
     pub http2_prior_knowledge: bool,
     /// Maximum requests per connection (0 = unlimited).
     pub max_requests_per_connection: usize,
-    /// Drain timeout (time to wait for in-flight requests on shutdown).
-    /// After this timeout, the server stops waiting for lingering connection
-    /// tasks and returns to the caller.
+    /// Grace period for in-flight connections on shutdown.
+    /// Concurrent App serving force-closes remaining connections after this
+    /// interval, then gives request finalization up to one additional interval
+    /// before joining every task. App shutdown hooks run after those joins.
+    /// The low-level generic concurrent server only waits for the first interval.
     pub drain_timeout: Duration,
     /// Pre-body validation hooks (run after parsing headers but before any body is read).
     ///
@@ -404,9 +406,9 @@ impl ServerConfig {
 
     /// Sets the drain timeout.
     ///
-    /// This is the time to wait for in-flight requests to complete during
-    /// shutdown. After this timeout, the server stops waiting for lingering
-    /// connection tasks and returns.
+    /// Concurrent App serving gives requests this long to finish, then closes
+    /// overdue connections and allows one additional interval for cleanup.
+    /// All connection tasks are joined before App shutdown hooks run.
     #[must_use]
     pub fn with_drain_timeout(mut self, timeout: Duration) -> Self {
         self.drain_timeout = timeout;
@@ -1802,10 +1804,121 @@ pub struct TcpServer {
     draining: Arc<AtomicBool>,
     /// Handles to spawned connection tasks for graceful shutdown.
     connection_handles: Mutex<Vec<JoinHandle<()>>>,
+    /// Forces owned App connection tasks to stop after their graceful drain budget.
+    app_connection_abort: Arc<AppConnectionAbort>,
+    /// The current request retained by an owned App connection task for finalization.
+    app_connection_state: Option<Arc<AppConnectionState>>,
     /// Shutdown controller for coordinated graceful shutdown.
     shutdown_controller: Arc<ShutdownController>,
     /// Connection pool metrics counters.
     metrics_counters: Arc<MetricsCounters>,
+}
+
+#[derive(Default)]
+struct AppConnectionState {
+    request: Mutex<Option<RequestContext>>,
+    finalizing: AtomicBool,
+    abort: ShutdownController,
+}
+
+/// Each connection owns its shutdown waiter so completed tasks do not leave
+/// wakers registered in a server-wide controller until the server stops.
+#[derive(Default)]
+struct AppConnectionAbort {
+    shutdown: AtomicBool,
+    connections: Mutex<Vec<Weak<AppConnectionState>>>,
+}
+
+impl AppConnectionAbort {
+    fn register(&self, state: &Arc<AppConnectionState>) {
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        connections.retain(|connection| connection.strong_count() != 0);
+        if self.shutdown.load(Ordering::Acquire) {
+            state.abort.shutdown();
+        } else {
+            connections.push(Arc::downgrade(state));
+        }
+    }
+
+    fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        let connections = std::mem::take(
+            &mut *self
+                .connections
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for state in connections.into_iter().filter_map(|state| state.upgrade()) {
+            state.abort.shutdown();
+        }
+    }
+}
+
+/// Cancelling the accept future must also stop the connection tasks it owns.
+struct AppConnectionAbortGuard {
+    abort: Arc<AppConnectionAbort>,
+    draining: Arc<AtomicBool>,
+}
+
+impl Drop for AppConnectionAbortGuard {
+    fn drop(&mut self) {
+        self.draining.store(true, Ordering::Release);
+        self.abort.shutdown();
+    }
+}
+
+/// A forced connection close drops I/O and handler futures before finalizing
+/// their retained request. Cleanup gets a separate bounded grace period;
+/// callbacks that do not complete within it are dropped with the connection.
+async fn run_app_connection_task<F>(
+    cx: &Cx,
+    state: &AppConnectionState,
+    abort: ShutdownReceiver,
+    cleanup_budget: Duration,
+    connection: F,
+) -> Result<(), ServerError>
+where
+    F: Future<Output = Result<(), ServerError>>,
+{
+    let mut connection = Box::pin(CatchUnwind::new(connection));
+    let mut aborted = Box::pin(abort.wait());
+    let mut outcome = std::future::poll_fn(|task| {
+        if aborted.as_mut().poll(task).is_ready() {
+            return Poll::Ready(None);
+        }
+        connection.as_mut().poll(task).map(Some)
+    })
+    .await;
+    let cleanup_deadline = current_time() + cleanup_budget;
+
+    // A callback already running in finish_request must retain its future:
+    // its cleanup stack may have transferred callbacks into that future.
+    if outcome.is_none() && state.finalizing.load(Ordering::Acquire) {
+        outcome = timeout_at(cleanup_deadline, connection.as_mut()).await.ok();
+    }
+    drop(connection);
+
+    let request = state
+        .request
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(ctx) = request
+        && timeout_at(cleanup_deadline, ctx.cleanup_stack().run_cleanups())
+            .await
+            .is_err()
+    {
+        cx.trace("Connection cleanup exceeded its shutdown cleanup budget");
+    }
+
+    match outcome {
+        Some(Ok(result)) => result,
+        Some(Err(payload)) => std::panic::resume_unwind(payload),
+        None => Ok(()),
+    }
 }
 
 struct ConnectionSlotGuard {
@@ -1851,6 +1964,8 @@ impl TcpServer {
             connection_counter: Arc::new(AtomicU64::new(0)),
             draining: Arc::new(AtomicBool::new(false)),
             connection_handles: Mutex::new(Vec::new()),
+            app_connection_abort: Arc::new(AppConnectionAbort::default()),
+            app_connection_state: None,
             shutdown_controller: Arc::new(ShutdownController::new()),
             metrics_counters: Arc::new(MetricsCounters::new()),
         }
@@ -1863,6 +1978,8 @@ impl TcpServer {
             connection_counter: Arc::clone(&self.connection_counter),
             draining: Arc::clone(&self.draining),
             connection_handles: Mutex::new(Vec::new()),
+            app_connection_abort: Arc::clone(&self.app_connection_abort),
+            app_connection_state: None,
             shutdown_controller: Arc::clone(&self.shutdown_controller),
             metrics_counters: Arc::clone(&self.metrics_counters),
         }
@@ -2313,7 +2430,9 @@ impl TcpServer {
     ///
     /// This keeps the same app-aware request path as [`Self::serve_app`], but each accepted
     /// connection is spawned on the current asupersync runtime instead of being handled inline by
-    /// the accept loop.
+    /// the accept loop. On shutdown, connections receive the configured drain grace period,
+    /// then are force-closed and finalized within a second bounded cleanup period. Every
+    /// connection task is joined before this method returns.
     ///
     /// # Panics
     ///
@@ -2449,6 +2568,10 @@ impl TcpServer {
     ) -> Result<(), ServerError> {
         let runtime_handle = Runtime::current_handle()
             .expect("serve_app_concurrent must be called inside an asupersync runtime");
+        let _owned_connections = AppConnectionAbortGuard {
+            abort: Arc::clone(&self.app_connection_abort),
+            draining: Arc::clone(&self.draining),
+        };
         let accept_poll_interval = Duration::from_millis(50);
 
         loop {
@@ -2456,7 +2579,8 @@ impl TcpServer {
 
             if cx.is_cancel_requested() || self.is_draining() {
                 cx.trace("Server shutting down, draining app connections");
-                self.drain_connection_tasks(cx).await;
+                self.start_drain();
+                self.drain_app_connection_tasks(cx).await;
                 return Ok(());
             }
 
@@ -2468,6 +2592,8 @@ impl TcpServer {
                     Ok(Err(e)) => {
                         cx.trace(&format!("Accept error: {e}"));
                         if is_fatal_accept_error(&e) {
+                            self.start_drain();
+                            self.drain_app_connection_tasks(cx).await;
                             return Err(ServerError::Io(e));
                         }
                         continue;
@@ -2514,9 +2640,10 @@ impl TcpServer {
                 Arc::clone(&app),
             ) {
                 Ok(handle) => {
-                    if let Ok(mut handles) = self.connection_handles.lock() {
-                        handles.push(handle);
-                    }
+                    self.connection_handles
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(handle);
                     self.cleanup_completed_handles(cx).await;
                 }
                 Err(e) => {
@@ -2790,16 +2917,23 @@ impl TcpServer {
         peer_addr: SocketAddr,
         app: Arc<App>,
     ) -> Result<JoinHandle<()>, SpawnError> {
-        let server = self.clone_for_connection_task();
+        let mut server = self.clone_for_connection_task();
+        let state = Arc::new(AppConnectionState::default());
+        server.app_connection_state = Some(Arc::clone(&state));
+        self.app_connection_abort.register(&state);
+        let abort = state.abort.subscribe();
+        let cleanup_budget = self.config.drain_timeout;
         let connection_cx = cx.clone();
         let connection_counter = Arc::clone(&self.connection_counter);
         let connection_slot = ConnectionSlotGuard::new(connection_counter);
 
         handle.try_spawn(async move {
             let _connection_slot = connection_slot;
-            let result = server
-                .handle_connection_app(&connection_cx, stream, peer_addr, app.as_ref())
-                .await;
+            let connection =
+                server.handle_connection_app(&connection_cx, stream, peer_addr, app.as_ref());
+            let result =
+                run_app_connection_task(&connection_cx, &state, abort, cleanup_budget, connection)
+                    .await;
 
             if let Err(e) = result {
                 eprintln!("Connection error from {peer_addr}: {e}");
@@ -2861,17 +2995,69 @@ impl TcpServer {
                 return;
             }
 
-            // Yield to allow tasks to make progress
-            asupersync::runtime::yield_now().await;
+            // Let other tasks progress without spinning throughout the drain budget.
+            asupersync::time::sleep(current_time(), Duration::from_millis(10)).await;
         }
 
         self.cleanup_completed_handles(cx).await;
         cx.trace(&format!(
-            "Drain timeout reached with {} tasks still running; lingering connection tasks will continue in the background",
+            "Drain timeout reached with {} tasks still running",
             self.connection_handles
                 .lock()
                 .map_or(0, |h| h.iter().filter(|t| !t.is_finished()).count())
         ));
+    }
+
+    /// App serving owns its tasks through force-close and bounded finalization;
+    /// shutdown hooks may run only after every connection task has retired.
+    async fn drain_app_connection_tasks(&self, cx: &Cx) {
+        self.drain_connection_tasks(cx).await;
+        self.app_connection_abort.shutdown();
+        let handles = std::mem::take(
+            &mut *self
+                .connection_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for handle in handles {
+            if let Err(payload) = CatchUnwind::new(handle).await {
+                let message = panic_payload_message(payload.as_ref());
+                cx.trace(&format!(
+                    "Connection task panicked during shutdown: {message}"
+                ));
+            }
+        }
+    }
+
+    fn retain_app_request(&self, ctx: &RequestContext) {
+        if let Some(state) = &self.app_connection_state {
+            *state
+                .request
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ctx.clone());
+            state.finalizing.store(false, Ordering::Release);
+        }
+    }
+
+    async fn finish_app_request(
+        &self,
+        ctx: &RequestContext,
+        request: &mut Request,
+        written: Result<(), ServerError>,
+    ) -> Result<(), ServerError> {
+        if let Some(state) = &self.app_connection_state {
+            state.finalizing.store(true, Ordering::Release);
+        }
+        let result = finish_request(ctx, request, written).await;
+        if let Some(state) = &self.app_connection_state {
+            state
+                .request
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            state.finalizing.store(false, Ordering::Release);
+        }
+        result
     }
 
     async fn handle_connection_app(
@@ -2902,7 +3088,7 @@ impl TcpServer {
         let mut request_started = sniff_started;
 
         loop {
-            if cx.is_cancel_requested() {
+            if cx.is_cancel_requested() || self.is_draining() {
                 return Ok(());
             }
 
@@ -3002,6 +3188,7 @@ impl TcpServer {
                 app.config().max_body_size,
             )
             .with_deadline(deadline);
+            self.retain_app_request(&ctx);
 
             // Validate Host header
             if let Err(err) = admit_host_header(&mut request, &self.config) {
@@ -3100,10 +3287,12 @@ impl TcpServer {
                     app.dependency_overrides(),
                     app.config().max_body_size,
                 );
+                self.retain_app_request(&ws_ctx);
 
                 let ws = fastapi_core::WebSocket::new(stream, buffered);
                 let _ = app.handle_websocket(&ws_ctx, &mut request, ws).await;
-                finish_request(&ws_ctx, &mut request, Ok(())).await?;
+                self.finish_app_request(&ws_ctx, &mut request, Ok(()))
+                    .await?;
                 return Ok(());
             }
 
@@ -3133,6 +3322,7 @@ impl TcpServer {
 
             let client_wants_keep_alive = should_keep_alive(&request);
             let mut server_will_keep_alive = client_wants_keep_alive
+                && !self.is_draining()
                 && (max_requests == 0 || requests_on_connection < max_requests);
 
             // Race the handler (including its middleware chain) against the
@@ -3154,6 +3344,7 @@ impl TcpServer {
                     request_timeout_response()
                 }
             };
+            server_will_keep_alive &= !self.is_draining();
 
             response = if server_will_keep_alive {
                 response.header("connection", b"keep-alive".to_vec())
@@ -3168,7 +3359,7 @@ impl TcpServer {
             let written = write_response(&mut stream, response_write)
                 .await
                 .map_err(ServerError::Io);
-            finish_request(&ctx, &mut request, written).await?;
+            self.finish_app_request(&ctx, &mut request, written).await?;
 
             if !server_will_keep_alive {
                 return Ok(());
@@ -3225,7 +3416,7 @@ impl TcpServer {
         let mut last_stream_id: u32 = 0;
 
         loop {
-            if cx.is_cancel_requested() {
+            if cx.is_cancel_requested() || self.is_draining() {
                 let _ = send_goaway(&mut framed, last_stream_id, h2_error_code::NO_ERROR).await;
                 return Ok(());
             }
@@ -3499,6 +3690,7 @@ impl TcpServer {
                         app.config().max_body_size,
                     )
                     .with_deadline(deadline);
+                    self.retain_app_request(&ctx);
 
                     if let Err(err) = admit_host_header(&mut request, &self.config) {
                         ctx.trace(&format!("Rejecting HTTP/2 request: {}", err.detail));
@@ -3545,7 +3737,7 @@ impl TcpServer {
                             Some(&mut flow_control),
                         )
                         .await;
-                    finish_request(&ctx, &mut request, written).await?;
+                    self.finish_app_request(&ctx, &mut request, written).await?;
 
                     // Yield to keep cancellation responsive.
                     asupersync::runtime::yield_now().await;
@@ -7184,8 +7376,9 @@ impl AppServeExt for App {
             let bind_addr = &server.config().bind_addr;
             println!("🚀 Server starting on http://{bind_addr}");
 
-            // Run the server with App-aware routing (enables protocol upgrades like WebSocket).
-            let result = server.serve_app(&cx, Arc::clone(&app)).await;
+            // Each connection is owned and drained by the server; a persistent
+            // HTTP or WebSocket connection must not monopolize the accept loop.
+            let result = server.serve_app_concurrent(&cx, Arc::clone(&app)).await;
 
             // Run shutdown hooks (use the original Arc<App>)
             app.run_shutdown_hooks().await;

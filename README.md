@@ -606,6 +606,10 @@ async fn get_item(_cx: &Cx, id: Path<i64>) -> Result<Json<i64>, ValidationErrors
 
 ## Graceful Shutdown
 
+`App::serve` and `serve_with_config` handle connections concurrently in the
+caller's asupersync runtime. A persistent HTTP or WebSocket connection can stay
+open while the server accepts and serves other clients.
+
 The TCP server exposes a shutdown controller and a configurable drain timeout:
 
 ```rust
@@ -620,9 +624,20 @@ let shutdown = server.shutdown_controller().clone();
 shutdown.shutdown();
 ```
 
-Use `serve_with_shutdown` or a concurrent serving method to stop accepting
-connections and drain active work. Application shutdown hooks use
-`.on_shutdown(|| { ... })` or `.on_shutdown_async(|| async { ... })`.
+Concurrent App serving stops accepting connections when shutdown begins and
+allows active connection tasks to finish during the first `drain_timeout`
+interval. If work remains, it stops the remaining connection I/O and allows one
+additional `drain_timeout` interval for bounded, best-effort request finalization
+and dependency cleanup. The example therefore allows a 30-second graceful
+interval followed, when needed, by a separate 30-second cleanup interval.
+
+On normal shutdown, `App::serve` and `serve_with_config` join the connection
+tasks before running application hooks registered with `.on_shutdown(|| { ... })`
+or `.on_shutdown_async(|| async { ... })`. The drain intervals do not impose a
+deadline on those application shutdown hooks. For explicit server/controller
+ownership, use `TcpServer::serve_app_concurrent` or
+`TcpServer::serve_on_app_concurrent`; callers of these low-level methods also
+manage application hook invocation.
 
 ---
 

@@ -1,10 +1,395 @@
 use asupersync::runtime::RuntimeBuilder;
-use fastapi_core::{App, Request, RequestContext, WebSocket, WebSocketError};
-use fastapi_http::{ServerConfig, TcpServer};
+use fastapi_core::{
+    App, Request, RequestContext, Response, ResponseBody, ShutdownController, ShutdownReceiver,
+    WebSocket, WebSocketError,
+};
+use fastapi_http::{AppServeExt, ServerConfig, TcpServer};
+use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[test]
+fn default_app_serves_http_while_websocket_is_open_and_runs_lifecycle_hooks() {
+    // App::serve binds its own listener. Reserve an ephemeral port before
+    // starting it, then retry only connection refusal until binding finishes.
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve address");
+    let addr = reservation.local_addr().expect("address");
+    drop(reservation);
+    let (cx_tx, cx_rx) = mpsc::channel();
+    let (cleanup_tx, cleanup_rx) = mpsc::channel();
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let startup_events = Arc::clone(&events);
+    let shutdown_events = Arc::clone(&events);
+    let websocket_events = Arc::clone(&events);
+    let app = App::builder()
+        .on_startup(move || {
+            startup_events.lock().expect("events").push("startup");
+            cx_tx
+                .send(asupersync::Cx::current().expect("startup context"))
+                .expect("send context");
+            Ok(())
+        })
+        .on_shutdown(move || {
+            shutdown_events.lock().expect("events").push("shutdown");
+        })
+        .get("/health", |_: &RequestContext, _: &mut Request| async {
+            Response::ok().body(ResponseBody::Bytes(b"ready".to_vec()))
+        })
+        .websocket(
+            "/ws",
+            move |ctx: &RequestContext, _: &mut Request, mut ws: WebSocket| {
+                let events = Arc::clone(&websocket_events);
+                let cleanup_tx = cleanup_tx.clone();
+                ctx.cleanup_stack().push(Box::new(move || {
+                    Box::pin(async move {
+                        events.lock().expect("events").push("websocket cleanup");
+                        cleanup_tx.send(()).expect("cleanup signal");
+                    })
+                }));
+                async move {
+                    let text = ws.read_text().await?;
+                    ws.send_text(&text).await
+                }
+            },
+        )
+        .build();
+    let server_thread = std::thread::spawn(move || {
+        let reactor = asupersync::runtime::reactor::create_reactor().expect("reactor");
+        let runtime = RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .build()
+            .expect("runtime");
+        runtime
+            .block_on(app.serve_with_config(
+                ServerConfig::new(addr.to_string()).with_drain_timeout(Duration::from_secs(2)),
+            ))
+            .expect("default App server exits cleanly");
+    });
+    let server_cx = cx_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("startup hook");
+    let mut ws = upgrade_websocket(connect_default_server(addr), addr);
+
+    // Keep the upgraded connection blocked on a client message. The ordinary
+    // HTTP request must complete before we allow the WebSocket to finish.
+    let mut http = TcpStream::connect(addr).expect("HTTP connect");
+    http.set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("HTTP timeout");
+    write!(
+        http,
+        "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .expect("health request");
+    let mut response = String::new();
+    http.read_to_string(&mut response)
+        .expect("concurrent response");
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.ends_with("ready"));
+
+    ws.write_all(&ws_masked_frame(0x1, b"done", [1, 2, 3, 4]))
+        .expect("finish WebSocket");
+    assert_eq!(ws_read_unmasked_frame(&mut ws), (0x1, b"done".to_vec()));
+    cleanup_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("WebSocket resource cleanup");
+    ws.shutdown(Shutdown::Both).expect("close WebSocket");
+    server_cx.set_cancel_requested(true);
+    server_thread.join().expect("default server join");
+    assert_eq!(
+        *events.lock().expect("events"),
+        ["startup", "websocket cleanup", "shutdown"]
+    );
+}
+
+fn connect_default_server(addr: SocketAddr) -> TcpStream {
+    let started = Instant::now();
+    loop {
+        match TcpStream::connect(addr) {
+            Ok(stream) => return stream,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ConnectionRefused
+                    && started.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("connect to default App server: {error}"),
+        }
+    }
+}
+
+fn upgrade_websocket(mut stream: TcpStream, addr: SocketAddr) -> TcpStream {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("WebSocket timeout");
+    write!(
+        stream,
+        "GET /ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    )
+    .expect("upgrade request");
+    assert!(read_until_double_crlf(&mut stream, 16384).starts_with(b"HTTP/1.1 101"));
+    stream
+}
+
+struct DrainingApp {
+    server: Arc<TcpServer>,
+    addr: SocketAddr,
+    finished: mpsc::Receiver<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl DrainingApp {
+    fn join(self) {
+        self.finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("connection tasks and shutdown hooks must finish within their budgets");
+        self.thread.join().expect("drained server join");
+        assert_eq!(self.server.current_connections(), 0);
+    }
+}
+
+fn spawn_draining_app(
+    app: App,
+    drain_timeout: Duration,
+    drop_accept: Option<ShutdownReceiver>,
+) -> DrainingApp {
+    let server = Arc::new(TcpServer::new(
+        ServerConfig::new("127.0.0.1:0").with_drain_timeout(drain_timeout),
+    ));
+    let (addr_tx, addr_rx) = mpsc::channel();
+    let (finished_tx, finished) = mpsc::channel();
+    let thread_server = Arc::clone(&server);
+    let thread = std::thread::spawn(move || {
+        let reactor = asupersync::runtime::reactor::create_reactor().expect("reactor");
+        let runtime = RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async move {
+            let cx = asupersync::Cx::current().expect("runtime Cx");
+            let listener = asupersync::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            addr_tx
+                .send(listener.local_addr().expect("address"))
+                .expect("send address");
+            let app = Arc::new(app);
+            {
+                let mut serving = Box::pin(thread_server.serve_on_app_concurrent(
+                    &cx,
+                    listener,
+                    Arc::clone(&app),
+                ));
+                if let Some(drop_accept) = drop_accept {
+                    let mut cancelled = Box::pin(drop_accept.wait());
+                    std::future::poll_fn(|task| {
+                        assert!(serving.as_mut().poll(task).is_pending());
+                        cancelled.as_mut().poll(task)
+                    })
+                    .await;
+                } else {
+                    serving.await.expect("shutdown");
+                }
+            }
+            // After dropping the accept future, keep its runtime alive while
+            // owned connection tasks finish their bounded cancellation path.
+            asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(2),
+                async {
+                    while thread_server.current_connections() != 0 {
+                        asupersync::time::sleep(
+                            asupersync::time::wall_now(),
+                            Duration::from_millis(10),
+                        )
+                        .await;
+                    }
+                },
+            )
+            .await
+            .expect("owned connection tasks retire after accept cancellation");
+            app.run_shutdown_hooks().await;
+            finished_tx.send(()).expect("shutdown completion signal");
+        });
+    });
+    let addr = addr_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("address");
+    DrainingApp {
+        server,
+        addr,
+        finished,
+        thread,
+    }
+}
+
+#[test]
+fn app_shutdown_finalizes_forced_connections_before_shutdown_hooks() {
+    for cleanup_in_progress in [false, true] {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handler_events = Arc::clone(&events);
+        let shutdown_events = Arc::clone(&events);
+        let (cleanup_started_tx, cleanup_started_rx) = mpsc::channel();
+        let app = App::builder()
+            .websocket(
+                "/ws",
+                move |ctx: &RequestContext, _: &mut Request, mut ws: WebSocket| {
+                    let events = Arc::clone(&handler_events);
+                    let cleanup_started_tx = cleanup_started_tx.clone();
+                    ctx.cleanup_stack().push(Box::new(move || {
+                        Box::pin(async move {
+                            events.lock().expect("events").push("cleanup started");
+                            cleanup_started_tx.send(()).expect("cleanup signal");
+                            // For the in-progress case this outlives the first
+                            // drain interval, but fits within the cleanup grace.
+                            asupersync::time::sleep(
+                                asupersync::time::wall_now(),
+                                Duration::from_millis(if cleanup_in_progress { 700 } else { 300 }),
+                            )
+                            .await;
+                            events.lock().expect("events").push("cleanup finished");
+                        })
+                    }));
+                    async move {
+                        if cleanup_in_progress {
+                            ws.send_text("finishing").await?;
+                            Ok(())
+                        } else {
+                            let _ = ws.read_text().await?;
+                            Ok(())
+                        }
+                    }
+                },
+            )
+            .on_shutdown(move || {
+                shutdown_events.lock().expect("events").push("shutdown");
+            })
+            .build();
+        let fixture = spawn_draining_app(app, Duration::from_millis(500), None);
+        let addr = fixture.addr;
+        let _ws = upgrade_websocket(TcpStream::connect(addr).expect("connect"), addr);
+        if cleanup_in_progress {
+            cleanup_started_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("cleanup began before shutdown");
+        }
+        fixture.server.shutdown();
+        fixture.join();
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["cleanup started", "cleanup finished", "shutdown"],
+            "cleanup in progress: {cleanup_in_progress}"
+        );
+    }
+}
+
+struct CleanupDropProbe(Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+impl Drop for CleanupDropProbe {
+    fn drop(&mut self) {
+        self.0.lock().expect("events").push("cleanup dropped");
+    }
+}
+
+#[test]
+fn app_shutdown_bounds_hung_cleanup_before_running_shutdown_hooks() {
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let handler_events = Arc::clone(&events);
+    let shutdown_events = Arc::clone(&events);
+    let (cleanup_started_tx, cleanup_started_rx) = mpsc::channel();
+    let app = App::builder()
+        .websocket(
+            "/ws",
+            move |ctx: &RequestContext, _: &mut Request, _: WebSocket| {
+                let events = Arc::clone(&handler_events);
+                let cleanup_started_tx = cleanup_started_tx.clone();
+                ctx.cleanup_stack().push(Box::new(move || {
+                    Box::pin(async move {
+                        let _drop_probe = CleanupDropProbe(Arc::clone(&events));
+                        events.lock().expect("events").push("cleanup started");
+                        cleanup_started_tx.send(()).expect("cleanup signal");
+                        std::future::pending::<()>().await;
+                    })
+                }));
+                async { Ok(()) }
+            },
+        )
+        .on_shutdown(move || {
+            shutdown_events.lock().expect("events").push("shutdown");
+        })
+        .build();
+    let fixture = spawn_draining_app(app, Duration::from_millis(100), None);
+    let addr = fixture.addr;
+    let _ws = upgrade_websocket(TcpStream::connect(addr).expect("connect"), addr);
+    cleanup_started_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("cleanup is running before shutdown");
+    fixture.server.shutdown();
+    fixture.join();
+    assert_eq!(
+        *events.lock().expect("events"),
+        ["cleanup started", "cleanup dropped", "shutdown"]
+    );
+}
+
+#[test]
+fn dropping_accept_during_cleanup_rejects_queued_keep_alive_request() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler_calls = Arc::clone(&calls);
+    let (cleanup_started_tx, cleanup_started_rx) = mpsc::channel();
+    let (cleanup_finished_tx, cleanup_finished_rx) = mpsc::channel();
+    let release_cleanup = ShutdownController::new();
+    let handler_release = release_cleanup.clone();
+    let app = App::builder()
+        .get("/first", move |ctx: &RequestContext, _: &mut Request| {
+            let cleanup_started_tx = cleanup_started_tx.clone();
+            let cleanup_finished_tx = cleanup_finished_tx.clone();
+            let release = handler_release.subscribe();
+            ctx.cleanup_stack().push(Box::new(move || {
+                Box::pin(async move {
+                    cleanup_started_tx.send(()).expect("cleanup started");
+                    release.wait().await;
+                    cleanup_finished_tx.send(()).expect("cleanup finished");
+                })
+            }));
+            async { Response::ok() }
+        })
+        .get("/queued", move |_: &RequestContext, _: &mut Request| {
+            handler_calls.fetch_add(1, Ordering::SeqCst);
+            async { Response::ok() }
+        })
+        .build();
+    let drop_accept = ShutdownController::new();
+    let fixture = spawn_draining_app(app, Duration::from_secs(1), Some(drop_accept.subscribe()));
+    let addr = fixture.addr;
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("read timeout");
+    write!(stream, "GET /first HTTP/1.1\r\nHost: {addr}\r\n\r\n").expect("first request");
+    assert!(read_until_double_crlf(&mut stream, 16384).starts_with(b"HTTP/1.1 200"));
+    cleanup_started_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("cleanup is running");
+    write!(stream, "GET /queued HTTP/1.1\r\nHost: {addr}\r\n\r\n").expect("queued request");
+    drop_accept.shutdown();
+    let started = Instant::now();
+    while !fixture.server.is_draining() && started.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        fixture.server.is_draining(),
+        "accept future drop must stop admission"
+    );
+    release_cleanup.shutdown();
+    cleanup_finished_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("in-progress cleanup completes after accept future drop");
+    fixture.join();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
 
 #[test]
 fn websocket_completion_releases_resources_from_its_configured_state() {
