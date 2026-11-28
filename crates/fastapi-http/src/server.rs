@@ -51,7 +51,7 @@ use crate::expect::{
 };
 use crate::http2;
 use crate::parser::{ParseError, ParseLimits, ParseStatus, Parser, StatefulParser};
-use crate::response::{ResponseWrite, ResponseWriter};
+use crate::response::{ResponseWrite, ResponseWriter, WireResponse};
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use asupersync::net::{TcpListener, TcpStream};
 use asupersync::runtime::{JoinHandle, Runtime, RuntimeHandle, SpawnError};
@@ -598,7 +598,11 @@ async fn admit_request_head(
         return Ok(HeadAdmission::Admitted);
     };
     let response = response.header("connection", b"close".to_vec());
-    write_response(stream, response_writer.write(response)).await?;
+    write_response(
+        stream,
+        response_writer.write_for_method(head.method(), response),
+    )
+    .await?;
     linger_after_refusal(stream, read_buffer, config).await;
     Ok(HeadAdmission::Refused)
 }
@@ -1070,6 +1074,7 @@ where
                 }
             }
         };
+        let request_method = request.method();
         let head_was_admitted = std::mem::take(&mut head_admitted);
         request_started = None;
 
@@ -1086,7 +1091,7 @@ where
         if let Err(err) = admit_host_header(&mut request, config) {
             ctx.trace(&format!("Rejecting request: {}", err.detail));
             let response = err.response().header("connection", b"close".to_vec());
-            let response_write = response_writer.write(response);
+            let response_write = response_writer.write_for_method(request_method, response);
             write_response(&mut stream, response_write).await?;
             return Ok(());
         }
@@ -1094,7 +1099,7 @@ where
         // Run header-only validators before honoring Expect: 100-continue or reading any body bytes.
         if let Err(response) = config.pre_body_validators.validate_all(&request) {
             let response = response.header("connection", b"close".to_vec());
-            let response_write = response_writer.write(response);
+            let response_write = response_writer.write_for_method(request_method, response);
             write_response(&mut stream, response_write).await?;
             return Ok(());
         }
@@ -1123,7 +1128,7 @@ where
                 ctx.trace(&format!("Rejecting unknown Expect value: {}", value));
                 let response =
                     ExpectHandler::expectation_failed(format!("Unsupported Expect value: {value}"));
-                let response_write = response_writer.write(response);
+                let response_write = response_writer.write_for_method(request_method, response);
                 write_response(&mut stream, response_write).await?;
                 return Ok(());
             }
@@ -1157,7 +1162,7 @@ where
             response.header("connection", b"close".to_vec())
         };
 
-        let response_write = response_writer.write(response);
+        let response_write = response_writer.write_for_method(request_method, response);
         let written = write_response(&mut stream, response_write)
             .await
             .map_err(ServerError::Io);
@@ -1330,6 +1335,7 @@ where
                     .decode(&header_block)
                     .map_err(http2::Http2Error::from)?;
                 let mut request = request_from_h2_headers(headers)?;
+                let request_method = request.method();
 
                 if !end_stream {
                     let mut body = Vec::new();
@@ -1478,7 +1484,7 @@ where
                     let response = err.response();
                     process_connection_http2_write_response(
                         &mut framed,
-                        response,
+                        WireResponse::new(request_method, response),
                         stream_id,
                         peer_max_frame_size,
                         recv_max_frame_size,
@@ -1491,7 +1497,7 @@ where
                 if let Err(response) = config.pre_body_validators.validate_all(&request) {
                     process_connection_http2_write_response(
                         &mut framed,
-                        response,
+                        WireResponse::new(request_method, response),
                         stream_id,
                         peer_max_frame_size,
                         recv_max_frame_size,
@@ -1512,7 +1518,7 @@ where
                 };
                 let written = process_connection_http2_write_response(
                     &mut framed,
-                    response,
+                    WireResponse::new(request_method, response),
                     stream_id,
                     peer_max_frame_size,
                     recv_max_frame_size,
@@ -1542,7 +1548,7 @@ where
 
 async fn process_connection_http2_write_response(
     framed: &mut http2::FramedH2,
-    response: Response,
+    response: WireResponse,
     stream_id: u32,
     mut peer_max_frame_size: u32,
     recv_max_frame_size: u32,
@@ -1553,10 +1559,12 @@ async fn process_connection_http2_write_response(
     const FLAG_END_STREAM: u8 = 0x1;
     const FLAG_END_HEADERS: u8 = 0x4;
 
-    let (status, mut headers, mut body) = response.into_parts();
-    if !status.allows_body() {
-        body = fastapi_core::ResponseBody::Empty;
-    }
+    let WireResponse {
+        status,
+        mut headers,
+        body,
+    } = response;
+    let body = body.unwrap_or(fastapi_core::ResponseBody::Empty);
 
     let mut add_content_length = matches!(body, fastapi_core::ResponseBody::Bytes(_));
     for (name, _) in &headers {
@@ -3169,6 +3177,7 @@ impl TcpServer {
                     }
                 }
             };
+            let request_method = request.method();
             let head_was_admitted = std::mem::take(&mut head_admitted);
             request_started = None;
 
@@ -3197,7 +3206,7 @@ impl TcpServer {
                     err.detail
                 ));
                 let response = err.response().header("connection", b"close".to_vec());
-                let response_write = response_writer.write(response);
+                let response_write = response_writer.write_for_method(request_method, response);
                 write_response(&mut stream, response_write).await?;
                 return Ok(());
             }
@@ -3205,7 +3214,7 @@ impl TcpServer {
             // Header-only validators before any body reads / 100-continue.
             if let Err(response) = self.config.pre_body_validators.validate_all(&request) {
                 let response = response.header("connection", b"close".to_vec());
-                let response_write = response_writer.write(response);
+                let response_write = response_writer.write_for_method(request_method, response);
                 write_response(&mut stream, response_write).await?;
                 return Ok(());
             }
@@ -3225,7 +3234,7 @@ impl TcpServer {
                         .body(fastapi_core::ResponseBody::Bytes(
                             b"Bad Request: websocket handshake must not include a body".to_vec(),
                         ));
-                    let response_write = response_writer.write(response);
+                    let response_write = response_writer.write_for_method(request_method, response);
                     write_response(&mut stream, response_write).await?;
                     return Ok(());
                 }
@@ -3236,7 +3245,7 @@ impl TcpServer {
                         .body(fastapi_core::ResponseBody::Bytes(
                             b"Bad Request: missing Sec-WebSocket-Key".to_vec(),
                         ));
-                    let response_write = response_writer.write(response);
+                    let response_write = response_writer.write_for_method(request_method, response);
                     write_response(&mut stream, response_write).await?;
                     return Ok(());
                 };
@@ -3248,7 +3257,8 @@ impl TcpServer {
                             .body(fastapi_core::ResponseBody::Bytes(
                                 b"Bad Request: invalid Sec-WebSocket-Key".to_vec(),
                             ));
-                        let response_write = response_writer.write(response);
+                        let response_write =
+                            response_writer.write_for_method(request_method, response);
                         write_response(&mut stream, response_write).await?;
                         return Ok(());
                     }
@@ -3261,7 +3271,7 @@ impl TcpServer {
                         .body(fastapi_core::ResponseBody::Bytes(
                             b"Bad Request: unsupported Sec-WebSocket-Version".to_vec(),
                         ));
-                    let response_write = response_writer.write(response);
+                    let response_write = response_writer.write_for_method(request_method, response);
                     write_response(&mut stream, response_write).await?;
                     return Ok(());
                 }
@@ -3270,7 +3280,7 @@ impl TcpServer {
                     .header("upgrade", b"websocket".to_vec())
                     .header("connection", b"Upgrade".to_vec())
                     .header("sec-websocket-accept", accept.into_bytes());
-                let response_write = response_writer.write(response);
+                let response_write = response_writer.write_for_method(request_method, response);
                 if let ResponseWrite::Full(ref bytes) = response_write {
                     self.record_bytes_out(bytes.len() as u64);
                 }
@@ -3314,7 +3324,7 @@ impl TcpServer {
                     let response = ExpectHandler::expectation_failed(format!(
                         "Unsupported Expect value: {value}"
                     ));
-                    let response_write = response_writer.write(response);
+                    let response_write = response_writer.write_for_method(request_method, response);
                     write_response(&mut stream, response_write).await?;
                     return Ok(());
                 }
@@ -3352,7 +3362,7 @@ impl TcpServer {
                 response.header("connection", b"close".to_vec())
             };
 
-            let response_write = response_writer.write(response);
+            let response_write = response_writer.write_for_method(request_method, response);
             if let ResponseWrite::Full(ref bytes) = response_write {
                 self.record_bytes_out(bytes.len() as u64);
             }
@@ -3524,6 +3534,7 @@ impl TcpServer {
                         .decode(&header_block)
                         .map_err(http2::Http2Error::from)?;
                     let mut request = request_from_h2_headers(headers)?;
+                    let request_method = request.method();
                     request.set_version(fastapi_core::HttpVersion::Http2);
 
                     // If there is a body, read DATA frames until END_STREAM.
@@ -3697,7 +3708,7 @@ impl TcpServer {
                         let response = err.response();
                         self.write_h2_response(
                             &mut framed,
-                            response,
+                            WireResponse::new(request_method, response),
                             stream_id,
                             peer_max_frame_size,
                             recv_max_frame_size,
@@ -3710,7 +3721,7 @@ impl TcpServer {
                     if let Err(response) = self.config.pre_body_validators.validate_all(&request) {
                         self.write_h2_response(
                             &mut framed,
-                            response,
+                            WireResponse::new(request_method, response),
                             stream_id,
                             peer_max_frame_size,
                             recv_max_frame_size,
@@ -3730,7 +3741,7 @@ impl TcpServer {
                     let written = self
                         .write_h2_response(
                             &mut framed,
-                            response,
+                            WireResponse::new(request_method, response),
                             stream_id,
                             peer_max_frame_size,
                             recv_max_frame_size,
@@ -3764,7 +3775,7 @@ impl TcpServer {
     async fn write_h2_response(
         &self,
         framed: &mut http2::FramedH2,
-        response: Response,
+        response: WireResponse,
         stream_id: u32,
         mut peer_max_frame_size: u32,
         recv_max_frame_size: u32,
@@ -3775,10 +3786,12 @@ impl TcpServer {
         const FLAG_END_STREAM: u8 = 0x1;
         const FLAG_END_HEADERS: u8 = 0x4;
 
-        let (status, mut headers, mut body) = response.into_parts();
-        if !status.allows_body() {
-            body = fastapi_core::ResponseBody::Empty;
-        }
+        let WireResponse {
+            status,
+            mut headers,
+            body,
+        } = response;
+        let body = body.unwrap_or(fastapi_core::ResponseBody::Empty);
 
         let mut add_content_length = matches!(body, fastapi_core::ResponseBody::Bytes(_));
         for (name, _) in &headers {
@@ -4084,6 +4097,7 @@ impl TcpServer {
                         .decode(&header_block)
                         .map_err(http2::Http2Error::from)?;
                     let mut request = request_from_h2_headers(headers)?;
+                    let request_method = request.method();
 
                     if !end_stream {
                         let mut body = Vec::new();
@@ -4256,7 +4270,7 @@ impl TcpServer {
                         let response = err.response();
                         self.write_h2_response(
                             &mut framed,
-                            response,
+                            WireResponse::new(request_method, response),
                             stream_id,
                             peer_max_frame_size,
                             recv_max_frame_size,
@@ -4268,7 +4282,7 @@ impl TcpServer {
                     if let Err(response) = self.config.pre_body_validators.validate_all(&request) {
                         self.write_h2_response(
                             &mut framed,
-                            response,
+                            WireResponse::new(request_method, response),
                             stream_id,
                             peer_max_frame_size,
                             recv_max_frame_size,
@@ -4286,7 +4300,7 @@ impl TcpServer {
                     let written = self
                         .write_h2_response(
                             &mut framed,
-                            response,
+                            WireResponse::new(request_method, response),
                             stream_id,
                             peer_max_frame_size,
                             recv_max_frame_size,
@@ -4428,6 +4442,7 @@ impl TcpServer {
                     }
                 }
             };
+            let request_method = request.method();
             let head_was_admitted = std::mem::take(&mut head_admitted);
             request_started = None;
 
@@ -4443,7 +4458,7 @@ impl TcpServer {
             // Validate Host header
             if let Err(err) = admit_host_header(&mut request, &self.config) {
                 let response = err.response().header("connection", b"close".to_vec());
-                let response_write = response_writer.write(response);
+                let response_write = response_writer.write_for_method(request_method, response);
                 write_response(&mut stream, response_write).await?;
                 return Ok(());
             }
@@ -4451,7 +4466,7 @@ impl TcpServer {
             // Run header-only validators before reading any body bytes.
             if let Err(response) = self.config.pre_body_validators.validate_all(&request) {
                 let response = response.header("connection", b"close".to_vec());
-                let response_write = response_writer.write(response);
+                let response_write = response_writer.write_for_method(request_method, response);
                 write_response(&mut stream, response_write).await?;
                 return Ok(());
             }
@@ -4471,7 +4486,7 @@ impl TcpServer {
                 ExpectResult::UnknownExpectation(_) => {
                     let response =
                         ExpectHandler::expectation_failed("Unsupported Expect value".to_string());
-                    let response_write = response_writer.write(response);
+                    let response_write = response_writer.write_for_method(request_method, response);
                     write_response(&mut stream, response_write).await?;
                     return Ok(());
                 }
@@ -4496,7 +4511,7 @@ impl TcpServer {
                 response.header("connection", b"close".to_vec())
             };
 
-            let response_write = response_writer.write(response);
+            let response_write = response_writer.write_for_method(request_method, response);
             if let ResponseWrite::Full(ref bytes) = response_write {
                 self.record_bytes_out(bytes.len() as u64);
             }

@@ -7,6 +7,116 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 #[test]
+fn head_and_bodyless_statuses_end_at_headers_on_http1_and_http2() {
+    use fastapi_core::StatusCode;
+
+    let app = App::builder()
+        .get("/bytes", |_, _| async {
+            Response::ok().body(ResponseBody::Bytes(b"hello".to_vec()))
+        })
+        .get("/stream", |_, _| async {
+            let stream = asupersync::stream::iter(std::iter::once_with(|| -> Vec<u8> {
+                panic!("HEAD must never poll a response stream")
+            }));
+            Response::ok()
+                .header("content-length", b"87".to_vec())
+                .body(ResponseBody::stream(stream))
+        })
+        .get("/empty", |_, _| async {
+            Response::with_status(StatusCode::NO_CONTENT)
+                .header("content-length", b"99".to_vec())
+                .body(ResponseBody::Bytes(b"suppressed".to_vec()))
+        })
+        .get("/cached", |_, _| async {
+            Response::with_status(StatusCode::NOT_MODIFIED)
+                .header("content-length", b"42".to_vec())
+                .header("etag", b"\"v1\"".to_vec())
+                .body(ResponseBody::Bytes(b"suppressed".to_vec()))
+        })
+        .build();
+    let (server, addr, thread) = spawn_server(app);
+    let cases = [
+        ("HEAD", "/bytes", "200", Some("5")),
+        ("HEAD", "/stream", "200", Some("87")),
+        ("GET", "/empty", "204", None),
+        ("HEAD", "/empty", "204", None),
+        ("GET", "/cached", "304", Some("42")),
+        ("HEAD", "/cached", "304", Some("42")),
+    ];
+
+    // Every header terminator must be followed immediately by the next
+    // response, including when a selected representation had a nonzero size.
+    let mut h1 = TcpStream::connect(addr).expect("connect HTTP/1");
+    h1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    for (method, path, _, _) in cases {
+        write!(h1, "{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    }
+    h1.write_all(b"GET /bytes HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut replies = String::new();
+    h1.read_to_string(&mut replies)
+        .expect("all pipelined responses");
+    let mut sections = replies.split("\r\n\r\n");
+    for (_, _, status, length) in cases {
+        let header = sections.next().expect("response").to_ascii_lowercase();
+        assert!(
+            header.starts_with(&format!("http/1.1 {status} ")),
+            "{header}"
+        );
+        let actual = header
+            .lines()
+            .find_map(|s| s.strip_prefix("content-length: "));
+        assert_eq!(actual, length);
+        assert!(!header.contains("transfer-encoding:"));
+    }
+    assert!(sections.next().unwrap().starts_with("HTTP/1.1 200 "));
+    assert_eq!(sections.next(), Some("hello"));
+    assert_eq!(sections.next(), None);
+
+    let mut h2 = TcpStream::connect(addr).expect("connect HTTP/2");
+    h2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    h2.write_all(PREFACE).unwrap();
+    write_frame(&mut h2, 0x4, 0, 0, &[]);
+    read_settings_handshake(&mut h2);
+    write_frame(&mut h2, 0x4, 1, 0, &[]);
+    for (id, (method, path, status, length)) in (1..).step_by(2).zip(cases) {
+        let mut request = Vec::new();
+        for (name, value) in [
+            (":method", method),
+            (":path", path),
+            (":scheme", "http"),
+            (":authority", "localhost"),
+        ] {
+            fastapi_http::http2::hpack_encode_literal_without_indexing(
+                &mut request,
+                name.as_bytes(),
+                value.as_bytes(),
+            );
+        }
+        write_frame(&mut h2, 0x1, 0x5, id, &request);
+        let (ty, flags, sid, payload) = read_frame(&mut h2);
+        assert_eq!(
+            (ty, flags & 0x5, sid),
+            (0x1, 0x5, id),
+            "HEADERS must end stream"
+        );
+        let headers = fastapi_http::http2::HpackDecoder::new()
+            .decode(&payload)
+            .unwrap();
+        assert!(headers.contains(&(b":status".to_vec(), status.as_bytes().to_vec())));
+        let actual = headers
+            .iter()
+            .find(|(n, _)| n == b"content-length")
+            .map(|(_, v)| v.as_slice());
+        assert_eq!(actual, length.map(str::as_bytes));
+    }
+    h2.shutdown(Shutdown::Both).unwrap();
+    server.shutdown();
+    drop(TcpStream::connect(addr));
+    thread.join().expect("join bodyless response server");
+}
+
+#[test]
 fn all_dispatch_modes_enforce_handler_deadlines_on_http1_and_http2() {
     for mode in 0..3 {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));

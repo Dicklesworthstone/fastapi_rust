@@ -1,7 +1,7 @@
 //! HTTP response writer.
 
 use asupersync::stream::Stream;
-use fastapi_core::{BodyStream, Response, ResponseBody, StatusCode};
+use fastapi_core::{BodyStream, Method, Response, ResponseBody, StatusCode};
 use std::borrow::Cow;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -159,6 +159,55 @@ impl Stream for ChunkedEncoder {
     }
 }
 
+/// A body of `None` means the response ends with its header section.
+pub(crate) struct WireResponse {
+    pub status: StatusCode,
+    pub headers: Vec<(String, Vec<u8>)>,
+    pub body: Option<ResponseBody>,
+}
+
+impl WireResponse {
+    pub(crate) fn new(method: Method, response: Response) -> Self {
+        let (status, mut headers, body) = response.into_parts();
+        if method != Method::Head && status.allows_body() {
+            return Self {
+                status,
+                headers,
+                body: Some(body),
+            };
+        }
+
+        // HEAD and 304 can describe the size of the selected representation.
+        // A 304 without an explicit length has no such metadata. Never poll a
+        // stream to measure it, or add any chunk framing to a header-only reply.
+        let length = match status.as_u16() {
+            100..=199 | 204 => None,
+            205 => Some(b"0".to_vec()),
+            304 => representation_length(&headers),
+            _ => match body {
+                ResponseBody::Bytes(bytes) => Some(bytes.len().to_string().into_bytes()),
+                ResponseBody::Empty | ResponseBody::Stream(_) => representation_length(&headers),
+            },
+        };
+        headers.retain(|(name, _)| !is_content_length(name) && !is_transfer_encoding(name));
+        if let Some(length) = length {
+            headers.push(("content-length".to_owned(), length));
+        }
+        Self {
+            status,
+            headers,
+            body: None,
+        }
+    }
+}
+
+fn representation_length(headers: &[(String, Vec<u8>)]) -> Option<Vec<u8>> {
+    let mut values = headers.iter().filter(|(name, _)| is_content_length(name));
+    let (_, value) = values.next()?;
+    (values.next().is_none() && !value.is_empty() && value.iter().all(u8::is_ascii_digit))
+        .then(|| value.clone())
+}
+
 /// Writes HTTP responses to a buffer.
 pub struct ResponseWriter {
     buffer: Vec<u8>,
@@ -176,7 +225,25 @@ impl ResponseWriter {
     /// Write a response into either a full buffer or a stream.
     #[must_use]
     pub fn write(&mut self, response: Response) -> ResponseWrite {
-        let (status, headers, body) = response.into_parts();
+        self.write_for_method(Method::Get, response)
+    }
+
+    /// Serialize a response with the original request method's wire semantics.
+    #[must_use]
+    pub fn write_for_method(&mut self, method: Method, response: Response) -> ResponseWrite {
+        let WireResponse {
+            status,
+            headers,
+            body,
+        } = WireResponse::new(method, response);
+        let Some(body) = body else {
+            self.start_response(status);
+            for (name, value) in headers {
+                write_header_line(&mut self.buffer, &name, &value);
+            }
+            self.buffer.extend_from_slice(b"\r\n");
+            return ResponseWrite::Full(self.take_buffer());
+        };
         match body {
             ResponseBody::Empty => {
                 let bytes = self.write_full(status, &headers, &[]);
@@ -199,12 +266,7 @@ impl ResponseWriter {
         headers: &[(String, Vec<u8>)],
         body: &[u8],
     ) -> Vec<u8> {
-        self.buffer.clear();
-
-        // Status line
-        self.buffer.extend_from_slice(b"HTTP/1.1 ");
-        self.write_status(status);
-        self.buffer.extend_from_slice(b"\r\n");
+        self.start_response(status);
 
         // Headers (filter hop-by-hop content-length/transfer-encoding)
         for (name, value) in headers {
@@ -230,12 +292,7 @@ impl ResponseWriter {
     }
 
     fn write_stream_head(&mut self, status: StatusCode, headers: &[(String, Vec<u8>)]) -> Vec<u8> {
-        self.buffer.clear();
-
-        // Status line
-        self.buffer.extend_from_slice(b"HTTP/1.1 ");
-        self.write_status(status);
-        self.buffer.extend_from_slice(b"\r\n");
+        self.start_response(status);
 
         // Headers (filter hop-by-hop content-length/transfer-encoding)
         for (name, value) in headers {
@@ -253,6 +310,13 @@ impl ResponseWriter {
         self.buffer.extend_from_slice(b"\r\n");
 
         self.take_buffer()
+    }
+
+    fn start_response(&mut self, status: StatusCode) {
+        self.buffer.clear();
+        self.buffer.extend_from_slice(b"HTTP/1.1 ");
+        self.write_status(status);
+        self.buffer.extend_from_slice(b"\r\n");
     }
 
     fn write_status(&mut self, status: StatusCode) {

@@ -107,7 +107,7 @@ impl StatusCode {
     /// Check if status code allows a body.
     #[must_use]
     pub const fn allows_body(self) -> bool {
-        !matches!(self.0, 100..=103 | 204 | 304)
+        !matches!(self.0, 100..=199 | 204 | 205 | 304)
     }
 
     /// Get the canonical reason phrase.
@@ -573,6 +573,24 @@ impl Response {
         self
     }
 
+    /// Set a UTF-8 plain-text body and its media type.
+    ///
+    /// ```
+    /// use fastapi_core::{Response, ResponseBody, StatusCode};
+    ///
+    /// let response = Response::created().header("x-id", b"7".to_vec()).body_text("café");
+    /// assert_eq!(response.status(), StatusCode::CREATED);
+    /// assert!(response.headers().contains(&("x-id".into(), b"7".to_vec())));
+    /// assert!(matches!(response.body_ref(), ResponseBody::Bytes(b) if b == "café".as_bytes()));
+    /// ```
+    #[must_use]
+    pub fn body_text(self, text: impl Into<String>) -> Self {
+        self.remove_header("content-type")
+            .remove_header("content-length")
+            .header("content-type", b"text/plain; charset=utf-8".to_vec())
+            .body(ResponseBody::Bytes(text.into().into_bytes()))
+    }
+
     /// Set a cookie on the response.
     ///
     /// Adds a `Set-Cookie` header with the serialized cookie value.
@@ -714,17 +732,13 @@ impl IntoResponse for () {
 
 impl IntoResponse for &'static str {
     fn into_response(self) -> Response {
-        Response::ok()
-            .header("content-type", b"text/plain; charset=utf-8".to_vec())
-            .body(ResponseBody::Bytes(self.as_bytes().to_vec()))
+        Response::ok().body_text(self)
     }
 }
 
 impl IntoResponse for String {
     fn into_response(self) -> Response {
-        Response::ok()
-            .header("content-type", b"text/plain; charset=utf-8".to_vec())
-            .body(ResponseBody::Bytes(self.into_bytes()))
+        Response::ok().body_text(self)
     }
 }
 
