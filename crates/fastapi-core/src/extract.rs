@@ -2262,36 +2262,55 @@ impl de::Error for QueryExtractError {
             message: msg.to_string(),
         }
     }
+
+    fn missing_field(field: &'static str) -> Self {
+        Self::MissingParam {
+            name: field.to_string(),
+        }
+    }
 }
 
-impl IntoResponse for QueryExtractError {
-    fn into_response(self) -> crate::response::Response {
+impl QueryExtractError {
+    /// URL query strings and form bodies share typed text deserialization.
+    fn into_validation_errors(self, source: &str) -> ValidationErrors {
+        let field_location = |name: &str| {
+            vec![
+                crate::error::LocItem::field(source),
+                crate::error::LocItem::field(name),
+            ]
+        };
         match self {
             Self::MissingParam { name } => ValidationErrors::single(
-                ValidationError::missing(crate::error::loc::query(&name))
-                    .with_msg("Query parameter is required"),
-            )
-            .into_response(),
+                ValidationError::missing(field_location(&name)).with_msg(if source == "query" {
+                    "Query parameter is required"
+                } else {
+                    "Field required"
+                }),
+            ),
             Self::InvalidValue {
                 name,
                 value,
                 expected,
                 message,
             } => ValidationErrors::single(
-                ValidationError::type_error(crate::error::loc::query(&name), &expected)
+                ValidationError::type_error(field_location(&name), &expected)
                     .with_msg(format!("Expected {expected}: {message}"))
                     .with_input(serde_json::Value::String(value)),
-            )
-            .into_response(),
+            ),
             Self::DeserializeError { message } => ValidationErrors::single(
                 ValidationError::new(
                     crate::error::error_types::VALUE_ERROR,
-                    vec![crate::error::LocItem::field("query")],
+                    vec![crate::error::LocItem::field(source)],
                 )
                 .with_msg(message),
-            )
-            .into_response(),
+            ),
         }
+    }
+}
+
+impl IntoResponse for QueryExtractError {
+    fn into_response(self) -> crate::response::Response {
+        self.into_validation_errors("query").into_response()
     }
 }
 
@@ -3063,11 +3082,20 @@ fn parse_bool(s: &str) -> Result<bool, String> {
 struct QuerySeqAccess<'de> {
     values: Vec<&'de str>,
     index: usize,
+    name: Option<&'de str>,
 }
 
 impl<'de> QuerySeqAccess<'de> {
     fn new(values: Vec<&'de str>) -> Self {
-        Self { values, index: 0 }
+        Self::with_name(values, None)
+    }
+
+    fn with_name(values: Vec<&'de str>, name: Option<&'de str>) -> Self {
+        Self {
+            values,
+            index: 0,
+            name,
+        }
     }
 }
 
@@ -3085,7 +3113,7 @@ impl<'de> SeqAccess<'de> for QuerySeqAccess<'de> {
         let value = self.values[self.index];
         self.index += 1;
 
-        seed.deserialize(QueryValueDeserializer::new(value, None))
+        seed.deserialize(QueryValueDeserializer::new(value, self.name))
             .map(Some)
     }
 
@@ -3429,14 +3457,14 @@ impl<'de> Deserializer<'de> for QueryValueDeserializer<'de> {
         V: Visitor<'de>,
     {
         // Single value as sequence of one
-        visitor.visit_seq(QuerySeqAccess::new(vec![self.value]))
+        visitor.visit_seq(QuerySeqAccess::with_name(vec![self.value], self.name))
     }
 
     fn deserialize_tuple<V>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        visitor.visit_seq(QuerySeqAccess::new(vec![self.value]))
+        visitor.visit_seq(QuerySeqAccess::with_name(vec![self.value], self.name))
     }
 
     fn deserialize_tuple_struct<V>(
@@ -3448,7 +3476,7 @@ impl<'de> Deserializer<'de> for QueryValueDeserializer<'de> {
     where
         V: Visitor<'de>,
     {
-        visitor.visit_seq(QuerySeqAccess::new(vec![self.value]))
+        visitor.visit_seq(QuerySeqAccess::with_name(vec![self.value], self.name))
     }
 
     fn deserialize_map<V>(self, _visitor: V) -> Result<V::Value, Self::Error>
@@ -3891,14 +3919,14 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         V: Visitor<'de>,
     {
         // This is the Vec<T> case: return all values as a sequence
-        visitor.visit_seq(QuerySeqAccess::new(self.values))
+        visitor.visit_seq(QuerySeqAccess::with_name(self.values, Some(self.name)))
     }
 
     fn deserialize_tuple<V>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        visitor.visit_seq(QuerySeqAccess::new(self.values))
+        visitor.visit_seq(QuerySeqAccess::with_name(self.values, Some(self.name)))
     }
 
     fn deserialize_tuple_struct<V>(
@@ -3910,7 +3938,7 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
     where
         V: Visitor<'de>,
     {
-        visitor.visit_seq(QuerySeqAccess::new(self.values))
+        visitor.visit_seq(QuerySeqAccess::with_name(self.values, Some(self.name)))
     }
 
     fn deserialize_map<V>(self, _visitor: V) -> Result<V::Value, Self::Error>
@@ -6011,6 +6039,8 @@ pub enum FormExtractErrorKind {
     PayloadTooLarge { size: usize, limit: usize },
     /// Failed to deserialize.
     DeserializeError(String),
+    /// Typed field errors, including the body field name and invalid input.
+    Validation(Box<ValidationErrors>),
 }
 
 impl FormExtractError {
@@ -6076,6 +6106,7 @@ impl fmt::Display for FormExtractError {
             FormExtractErrorKind::DeserializeError(msg) => {
                 write!(f, "Failed to deserialize form data: {}", msg)
             }
+            FormExtractErrorKind::Validation(errors) => errors.fmt(f),
         }
     }
 }
@@ -6083,6 +6114,10 @@ impl fmt::Display for FormExtractError {
 impl IntoResponse for FormExtractError {
     fn into_response(self) -> crate::response::Response {
         use crate::response::{Response, ResponseBody, StatusCode};
+
+        if let FormExtractErrorKind::Validation(errors) = self.kind {
+            return (*errors).into_response();
+        }
 
         let (status, detail) = match &self.kind {
             FormExtractErrorKind::WrongContentType { .. } => {
@@ -6095,6 +6130,7 @@ impl IntoResponse for FormExtractError {
             FormExtractErrorKind::DeserializeError(msg) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, msg.clone())
             }
+            FormExtractErrorKind::Validation(_) => unreachable!("handled above"),
         };
 
         let body = serde_json::json!({
@@ -6124,15 +6160,10 @@ fn deserialize_form<T: DeserializeOwned>(body: &str) -> Result<T, FormExtractErr
         field.form = Some(kind);
         field.values.push(value.as_str());
     }
-    T::deserialize(de::value::MapDeserializer::new(fields.into_iter())).map_err(|err| {
-        let message = match err {
-            QueryExtractError::MissingParam { name } => format!("Missing form field '{name}'"),
-            QueryExtractError::InvalidValue { name, expected, .. } => {
-                format!("Invalid form field '{name}': expected {expected}")
-            }
-            QueryExtractError::DeserializeError { message } => message,
-        };
-        FormExtractError::deserialize_error(message)
+    T::deserialize(de::value::MapDeserializer::new(fields.into_iter())).map_err(|error| {
+        FormExtractError {
+            kind: FormExtractErrorKind::Validation(Box::new(error.into_validation_errors("body"))),
+        }
     })
 }
 
@@ -6164,7 +6195,7 @@ where
         }
 
         // Read body
-        let limit = DEFAULT_JSON_LIMIT;
+        let limit = DEFAULT_JSON_LIMIT.min(ctx.max_body_size());
         let body = collect_body_limited(ctx, req.take_body(), limit)
             .await
             .map_err(|e| match e {
@@ -8270,6 +8301,57 @@ mod security_tests {
             result.is_ok(),
             "application/vnd.api+json should be accepted"
         );
+    }
+
+    #[test]
+    fn form_untyped_values_preserve_last_scalar_and_bracketed_array_order() {
+        let value =
+            deserialize_form::<serde_json::Value>("name=first&name=last&tag[]=red&tag[]=blue")
+                .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"name": "last", "tag": ["red", "blue"]})
+        );
+    }
+
+    #[test]
+    fn form_respects_context_body_limit_for_buffered_and_streamed_bodies() {
+        type Fields = std::collections::HashMap<String, String>;
+
+        for limit in [6, 7] {
+            let bodies = [
+                Body::Bytes(b"name=ok".to_vec()),
+                Body::streaming(asupersync::stream::iter(vec![
+                    Ok(b"name=".to_vec()),
+                    Ok(b"ok".to_vec()),
+                ])),
+            ];
+            for body in bodies {
+                let ctx = RequestContext::with_body_limit(asupersync::Cx::for_testing(), 1, limit);
+                let mut req = Request::new(Method::Post, "/form");
+                req.headers_mut().insert(
+                    "content-type",
+                    b"application/x-www-form-urlencoded".to_vec(),
+                );
+                req.set_body(body);
+
+                let result =
+                    futures_executor::block_on(Form::<Fields>::from_request(&ctx, &mut req));
+                if limit == 7 {
+                    assert_eq!(result.unwrap().0["name"], "ok");
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(matches!(
+                        &error.kind,
+                        FormExtractErrorKind::PayloadTooLarge { size: 7, limit: 6 }
+                    ));
+                    assert_eq!(
+                        error.into_response().status(),
+                        crate::response::StatusCode::PAYLOAD_TOO_LARGE
+                    );
+                }
+            }
+        }
     }
 
     #[test]

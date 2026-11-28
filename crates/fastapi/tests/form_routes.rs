@@ -94,7 +94,8 @@ struct PlainForm {
 
 #[post("/optional-form")]
 async fn optional_form(_cx: &Cx, form: Option<Form<PlainForm>>) -> String {
-    form.map(|value| value.into_inner().name).unwrap_or_default()
+    form.map(|value| value.into_inner().name)
+        .unwrap_or_default()
 }
 
 #[test]
@@ -115,14 +116,25 @@ fn form_bodies_in_served_openapi_match_the_handler_contract() {
     let order = &doc["paths"]["/order"]["post"]["requestBody"];
     assert_eq!(order["required"], true);
     assert_eq!(order["content"].as_object().unwrap().len(), 1);
-    assert_eq!(order["content"][media_type]["schema"]["$ref"], "#/components/schemas/Order");
-    assert_eq!(doc["components"]["schemas"]["Order"]["properties"]["item"]["type"], "array");
+    assert_eq!(
+        order["content"][media_type]["schema"]["$ref"],
+        "#/components/schemas/Order"
+    );
+    assert_eq!(
+        doc["components"]["schemas"]["Order"]["properties"]["item"]["type"],
+        "array"
+    );
 
     let optional = &doc["paths"]["/optional-form"]["post"]["requestBody"];
     assert_eq!(optional["required"], false);
     assert_eq!(optional["content"][media_type]["schema"]["type"], "object");
-    assert!(optional["content"][media_type]["schema"].get("$ref").is_none());
-    let response = client.post("/optional-form")
+    assert!(
+        optional["content"][media_type]["schema"]
+            .get("$ref")
+            .is_none()
+    );
+    let response = client
+        .post("/optional-form")
         .header_str("content-type", media_type)
         .body_str("name=hello")
         .send();

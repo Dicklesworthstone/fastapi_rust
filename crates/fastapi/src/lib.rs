@@ -319,15 +319,15 @@ pub use fastapi_core::{
     Cookie,
     DEFAULT_PAGE,
     DEFAULT_PER_PAGE,
+    // Body extractors
+    Form,
+    FormExtractError,
+    FormExtractErrorKind,
     // Headers
     Header,
     HeaderExtractError,
     HeaderValues,
     Host,
-    // Body extractors
-    Form,
-    FormExtractError,
-    FormExtractErrorKind,
     Json,
     JsonConfig,
     JsonExtractError,
@@ -413,6 +413,8 @@ pub mod prelude {
         DependsCleanup,
         DependsConfig,
         Form,
+        FormExtractError,
+        FormExtractErrorKind,
         FromDependency,
         FromDependencyWithCleanup,
         FromRequest,
@@ -479,20 +481,21 @@ pub mod testing {
 pub mod extractors {
     pub use fastapi_core::{
         Accept, AppState, Authorization, BackgroundTasks, BasicAuth, BearerToken, ContentType,
-        Cookie, Header, HeaderValues, Host, Json, JsonConfig, NamedHeader, OAuth2PasswordBearer,
-        Page, Pagination, PaginationConfig, Path, PathParams, Query, QueryParams, State, UserAgent,
-        Valid, ValidExtractError, XRequestId,
+        Cookie, Form, FormExtractError, FormExtractErrorKind, Header, HeaderValues, Host, Json,
+        JsonConfig, NamedHeader, OAuth2PasswordBearer, Page, Pagination, PaginationConfig, Path,
+        PathParams, Query, QueryParams, State, UserAgent, Valid, ValidExtractError, XRequestId,
     };
 }
 
 /// Extractors module for request data extraction (extended).
 pub mod extract {
     pub use fastapi_core::{
-        Accept, AppState, Authorization, ContentType, FromHeaderValue, Header, HeaderExtractError,
-        HeaderName, HeaderValues, Host, Json, JsonConfig, JsonExtractError, NamedHeader,
-        OAuth2BearerError, OAuth2BearerErrorKind, OAuth2PasswordBearer, OAuth2PasswordBearerConfig,
-        Path, PathExtractError, PathParams, Query, QueryExtractError, QueryParams, State,
-        StateExtractError, UserAgent, Valid, ValidExtractError, XRequestId,
+        Accept, AppState, Authorization, ContentType, Form, FormExtractError, FormExtractErrorKind,
+        FromHeaderValue, Header, HeaderExtractError, HeaderName, HeaderValues, Host, Json,
+        JsonConfig, JsonExtractError, NamedHeader, OAuth2BearerError, OAuth2BearerErrorKind,
+        OAuth2PasswordBearer, OAuth2PasswordBearerConfig, Path, PathExtractError, PathParams,
+        Query, QueryExtractError, QueryParams, State, StateExtractError, UserAgent, Valid,
+        ValidExtractError, XRequestId,
     };
 }
 

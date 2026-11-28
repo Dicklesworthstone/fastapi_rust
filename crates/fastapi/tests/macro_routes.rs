@@ -2573,3 +2573,175 @@ mod validated_extractors {
         );
     }
 }
+
+mod typed_forms {
+    use super::*;
+    use fastapi_rust::{Form, Valid};
+
+    #[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
+    #[serde(rename_all = "camelCase")]
+    struct OrderForm {
+        #[validate(range(ge = 1, le = 20))]
+        item_count: u16,
+        price: f64,
+        enabled: bool,
+        #[serde(default)]
+        labels: Vec<String>,
+        #[serde(default)]
+        numbers: Vec<i32>,
+        note: Option<String>,
+    }
+
+    #[post("/typed-form")]
+    async fn typed_form(input: Valid<Form<OrderForm>>) -> Json<OrderForm> {
+        Json(input.0.0)
+    }
+
+    #[post("/optional-typed-form")]
+    async fn optional_typed_form(input: Option<Form<OrderForm>>) -> Json<Option<OrderForm>> {
+        Json(input.map(|input| input.0))
+    }
+
+    #[get("/typed-query")]
+    async fn typed_query(input: Query<OrderForm>) -> Json<OrderForm> {
+        Json(input.0)
+    }
+
+    fn client() -> TestClient<App> {
+        TestClient::new(
+            App::builder()
+                .openapi(fastapi_rust::OpenApiConfig::new())
+                .route_entry(typed_form_route())
+                .route_entry(optional_typed_form_route())
+                .route_entry(typed_query_route())
+                .build(),
+        )
+    }
+
+    #[test]
+    fn typed_forms_parse_numbers_booleans_repeated_values_and_utf8() {
+        let client = client();
+        for labels in ["labels=red&labels=blue", "labels[]=red&labels[]=blue"] {
+            let response = client.post("/typed-form")
+                .header("content-type", b"Application/X-WWW-Form-Urlencoded; charset=utf-8".to_vec())
+                .body_str(&format!("itemCount=3&price=12.5&enabled=true&{labels}&numbers=7&numbers=-9&note=caf%C3%A9+menu"))
+                .send();
+            assert_eq!(response.status(), StatusCode::OK, "{}", response.text());
+            let body: OrderForm = response.json().unwrap();
+            assert_eq!(body.item_count, 3);
+            assert!((body.price - 12.5).abs() < f64::EPSILON);
+            assert!(body.enabled);
+            assert_eq!(body.labels, ["red", "blue"]);
+            assert_eq!(body.numbers, [7, -9]);
+            assert_eq!(body.note.as_deref(), Some("café menu"));
+        }
+        let response = client
+            .post("/typed-form")
+            .header(
+                "content-type",
+                b"application/x-www-form-urlencoded".to_vec(),
+            )
+            .body_str("itemCount=1&price=0&enabled=false")
+            .send();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: OrderForm = response.json().unwrap();
+        assert!(!body.enabled);
+        assert!(body.labels.is_empty());
+        assert!(body.numbers.is_empty());
+        assert!(body.note.is_none());
+    }
+
+    #[test]
+    fn duplicate_scalar_forms_keep_the_last_value_without_changing_query_or_list_order() {
+        let client = client();
+        let encoded = "itemCount=2&itemCount=5&price=7&price=8&enabled=true&enabled=false&labels=red&labels=blue&note=first&note=last";
+        let form = client
+            .post("/typed-form")
+            .header(
+                "content-type",
+                b"application/x-www-form-urlencoded".to_vec(),
+            )
+            .body_str(encoded)
+            .send();
+        assert_eq!(form.status(), StatusCode::OK, "{}", form.text());
+        let form: OrderForm = form.json().unwrap();
+        assert_eq!(form.item_count, 5);
+        assert!((form.price - 8.0).abs() < f64::EPSILON);
+        assert!(!form.enabled);
+        assert_eq!(form.labels, ["red", "blue"]);
+        assert_eq!(form.note.as_deref(), Some("last"));
+
+        let query = client.get(&format!("/typed-query?{encoded}")).send();
+        assert_eq!(query.status(), StatusCode::OK, "{}", query.text());
+        let query: OrderForm = query.json().unwrap();
+        assert_eq!(query.item_count, 2);
+        assert!((query.price - 7.0).abs() < f64::EPSILON);
+        assert!(query.enabled);
+        assert_eq!(query.labels, ["red", "blue"]);
+        assert_eq!(query.note.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn typed_forms_report_field_errors_and_apply_validation() {
+        let client = client();
+        for (body, field) in [
+            ("itemCount=bad&price=1&enabled=true", "itemCount"),
+            ("itemCount=1&price=1&enabled=invalid", "enabled"),
+            ("itemCount=1&price=1&enabled=true&numbers=bad", "numbers"),
+            ("price=1&enabled=true", "itemCount"),
+            ("itemCount=0&price=1&enabled=true", "itemCount"),
+        ] {
+            let response = client
+                .post("/typed-form")
+                .header(
+                    "content-type",
+                    b"application/x-www-form-urlencoded".to_vec(),
+                )
+                .body_str(body)
+                .send();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{body}"
+            );
+            let error: serde_json::Value = response.json().unwrap();
+            assert_eq!(
+                error["detail"][0]["loc"],
+                serde_json::json!(["body", field]),
+                "{body}"
+            );
+        }
+        let response = client
+            .post("/typed-form")
+            .header(
+                "content-type",
+                b"application/x-www-form-urlencoded-not-a-form".to_vec(),
+            )
+            .body_str("itemCount=1&price=1&enabled=true")
+            .send();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[test]
+    fn typed_form_schemas_use_the_actual_media_type_and_preserve_optionality() {
+        let client = client();
+        let spec: serde_json::Value = client.get("/openapi.json").send().json().unwrap();
+        for (path, required) in [("/typed-form", true), ("/optional-typed-form", false)] {
+            let body = &spec["paths"][path]["post"]["requestBody"];
+            assert_eq!(body["required"].as_bool().unwrap_or(false), required);
+            assert_eq!(
+                body["content"]["application/x-www-form-urlencoded"]["schema"]["$ref"],
+                "#/components/schemas/OrderForm"
+            );
+            assert!(body["content"]["application/json"].is_null());
+        }
+        let model = &spec["components"]["schemas"]["OrderForm"];
+        assert_eq!(model["properties"]["itemCount"]["type"], "integer");
+        assert_eq!(model["properties"]["enabled"]["type"], "boolean");
+        assert_eq!(model["properties"]["numbers"]["items"]["type"], "integer");
+        assert_eq!(
+            client.post("/optional-typed-form").send().status(),
+            StatusCode::OK
+        );
+    }
+}
