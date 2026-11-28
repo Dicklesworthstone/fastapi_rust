@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -185,7 +186,7 @@ pub struct Part {
     pub data: Vec<u8>,
     /// Additional headers.
     pub headers: HashMap<String, String>,
-    spooled_path: Option<PathBuf>,
+    spooled_path: Option<Arc<SpoolFile>>,
     spooled_len: Option<usize>,
 }
 
@@ -225,13 +226,13 @@ impl Part {
     /// Path to the spooled temporary file, if this part is backed by disk.
     #[must_use]
     pub fn spooled_path(&self) -> Option<&Path> {
-        self.spooled_path.as_deref()
+        self.spooled_path.as_ref().map(|file| file.0.as_path())
     }
 
     /// Read part bytes regardless of in-memory or spooled backing.
     pub fn bytes(&self) -> std::io::Result<Vec<u8>> {
         if let Some(path) = &self.spooled_path {
-            std::fs::read(path)
+            std::fs::read(&path.0)
         } else {
             Ok(self.data.clone())
         }
@@ -285,7 +286,7 @@ impl UploadFile {
 
         let storage = if let Some(path) = spooled_path {
             UploadStorage::SpooledTempFile {
-                path,
+                path: SpoolFile::into_upload_path(path).ok()?,
                 len: u64::try_from(spooled_len.unwrap_or(data.len())).unwrap_or(u64::MAX),
             }
         } else if data.len() > spool_threshold {
@@ -509,7 +510,40 @@ fn resolve_seek(current: u64, len: u64, position: SeekFrom) -> std::io::Result<u
 
 static UPLOAD_SPOOL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-fn create_spool_tempfile() -> std::io::Result<(PathBuf, std::fs::File)> {
+// Own the path from creation until a mutable UploadFile takes responsibility.
+// Completed parser parts share ownership across clones and clean up on errors.
+#[derive(Debug)]
+struct SpoolFile(PathBuf);
+
+impl SpoolFile {
+    fn into_path(mut self) -> PathBuf {
+        std::mem::take(&mut self.0)
+    }
+
+    fn into_upload_path(file: Arc<Self>) -> std::io::Result<PathBuf> {
+        match Arc::try_unwrap(file) {
+            Ok(owned) => Ok(owned.into_path()),
+            Err(shared) => {
+                // The upload may be written or closed while another Part still
+                // reads its original data. Copy directly between files.
+                let mut source = std::fs::File::open(&shared.0)?;
+                let (copy, mut destination) = create_spool_tempfile()?;
+                std::io::copy(&mut source, &mut destination)?;
+                Ok(copy.into_path())
+            }
+        }
+    }
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+fn create_spool_tempfile() -> std::io::Result<(SpoolFile, std::fs::File)> {
     let temp_dir = std::env::temp_dir();
     let ts_nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -523,12 +557,12 @@ fn create_spool_tempfile() -> std::io::Result<(PathBuf, std::fs::File)> {
             std::process::id()
         ));
 
-        match OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&candidate)
-        {
-            Ok(file) => return Ok((candidate, file)),
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&candidate) {
+            Ok(file) => return Ok((SpoolFile(candidate), file)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
         }
@@ -543,7 +577,7 @@ fn create_spool_tempfile() -> std::io::Result<(PathBuf, std::fs::File)> {
 fn spool_to_tempfile(data: &[u8]) -> std::io::Result<PathBuf> {
     let (path, mut file) = create_spool_tempfile()?;
     file.write_all(data)?;
-    Ok(path)
+    Ok(path.into_path())
 }
 
 /// Parse boundary from Content-Type header.
@@ -591,13 +625,13 @@ pub struct MultipartStreamState {
     current_part: Option<StreamingPartState>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum PartStreamingStorage {
     InMemory(Vec<u8>),
-    SpooledTempFile { path: PathBuf, len: usize },
+    SpooledTempFile { path: SpoolFile, len: usize },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct StreamingPartState {
     name: String,
     filename: Option<String>,
@@ -672,13 +706,11 @@ impl StreamingPartState {
                 }
             }
             PartStreamingStorage::SpooledTempFile { path, len } => {
-                let mut file =
-                    OpenOptions::new()
-                        .append(true)
-                        .open(path)
-                        .map_err(|e| MultipartError::Io {
-                            detail: format!("failed to open spool tempfile for append: {e}"),
-                        })?;
+                let mut file = OpenOptions::new().append(true).open(&path.0).map_err(|e| {
+                    MultipartError::Io {
+                        detail: format!("failed to open spool tempfile for append: {e}"),
+                    }
+                })?;
                 file.write_all(chunk).map_err(|e| MultipartError::Io {
                     detail: format!("failed to append spool tempfile: {e}"),
                 })?;
@@ -691,37 +723,25 @@ impl StreamingPartState {
         Ok(())
     }
 
-    fn into_part(mut self) -> Part {
-        let storage = std::mem::replace(
-            &mut self.storage,
-            PartStreamingStorage::InMemory(Vec::new()),
-        );
-        let (data, spooled_path, spooled_len) = match storage {
+    fn into_part(self) -> Part {
+        let (data, spooled_path, spooled_len) = match self.storage {
             PartStreamingStorage::InMemory(data) => {
                 let len = data.len();
                 (data, None, Some(len))
             }
             PartStreamingStorage::SpooledTempFile { path, len } => {
-                (Vec::new(), Some(path), Some(len))
+                (Vec::new(), Some(Arc::new(path)), Some(len))
             }
         };
 
         Part {
-            name: std::mem::take(&mut self.name),
-            filename: std::mem::take(&mut self.filename),
-            content_type: std::mem::take(&mut self.content_type),
+            name: self.name,
+            filename: self.filename,
+            content_type: self.content_type,
             data,
-            headers: std::mem::take(&mut self.headers),
+            headers: self.headers,
             spooled_path,
             spooled_len,
-        }
-    }
-}
-
-impl Drop for StreamingPartState {
-    fn drop(&mut self) {
-        if let PartStreamingStorage::SpooledTempFile { path, .. } = &self.storage {
-            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -1218,8 +1238,8 @@ impl MultipartForm {
 
     /// Consume the form and return all parsed parts.
     #[must_use]
-    pub fn into_parts(mut self) -> Vec<Part> {
-        std::mem::take(&mut self.parts)
+    pub fn into_parts(self) -> Vec<Part> {
+        self.parts
     }
 
     /// Get a form field value by name.
@@ -1262,9 +1282,9 @@ impl MultipartForm {
 
     /// Consume the form and return all file uploads without cloning part data.
     #[must_use]
-    pub fn into_files(mut self) -> Vec<UploadFile> {
+    pub fn into_files(self) -> Vec<UploadFile> {
         let spool_threshold = self.spool_threshold;
-        std::mem::take(&mut self.parts)
+        self.parts
             .into_iter()
             .filter_map(|part| UploadFile::from_part_with_spool_threshold(part, spool_threshold))
             .collect()
@@ -1309,27 +1329,7 @@ impl MultipartForm {
     }
 
     fn upload_from_borrowed_part(part: &Part, spool_threshold: usize) -> Option<UploadFile> {
-        let data = part.bytes().ok()?;
-        let owned_part = Part {
-            name: part.name.clone(),
-            filename: part.filename.clone(),
-            content_type: part.content_type.clone(),
-            data,
-            headers: part.headers.clone(),
-            spooled_path: None,
-            spooled_len: None,
-        };
-        UploadFile::from_part_with_spool_threshold(owned_part, spool_threshold)
-    }
-}
-
-impl Drop for MultipartForm {
-    fn drop(&mut self) {
-        for part in &self.parts {
-            if let Some(path) = part.spooled_path() {
-                let _ = std::fs::remove_file(path);
-            }
-        }
+        UploadFile::from_part_with_spool_threshold(part.clone(), spool_threshold)
     }
 }
 
@@ -1792,7 +1792,8 @@ mod tests {
         let spooled_path = parts[0].spooled_path().expect("spooled path").to_path_buf();
         assert!(parts[0].data.is_empty());
         assert_eq!(parts[0].bytes().expect("read spooled bytes"), payload);
-        std::fs::remove_file(spooled_path).expect("cleanup spooled test file");
+        drop(parts);
+        assert!(!spooled_path.exists());
 
         // During streamed parsing, parser buffer should stay bounded rather than
         // growing with the whole payload size.
@@ -1800,6 +1801,54 @@ mod tests {
             max_buffer_len < 8 * 1024,
             "incremental parser buffer grew too large: {max_buffer_len}"
         );
+    }
+
+    #[test]
+    fn later_parse_error_cleans_completed_spooled_part() {
+        let parser = MultipartParser::new("b", MultipartConfig::new().spool_threshold(1));
+        let mut state = MultipartStreamState::default();
+        let mut buffer =
+            b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n0123456789012345".to_vec();
+        assert!(
+            parser
+                .parse_incremental(&mut buffer, &mut state, false)
+                .unwrap()
+                .is_empty()
+        );
+        let PartStreamingStorage::SpooledTempFile { path, .. } =
+            &state.current_part.as_ref().unwrap().storage
+        else {
+            panic!("file should have spooled");
+        };
+        let path = path.0.clone();
+        assert!(path.exists());
+        // Finish the file and encounter a malformed field in the same parser call.
+        buffer.extend_from_slice(b"\r\n--b\r\nContent-Type: text/plain\r\n\r\nbad\r\n--b--\r\n");
+        assert!(matches!(
+            parser.parse_incremental(&mut buffer, &mut state, true),
+            Err(MultipartError::MissingContentDisposition)
+        ));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn cloned_parts_and_mutable_uploads_have_independent_lifetimes() {
+        let parser = MultipartParser::new("b", MultipartConfig::new().spool_threshold(1));
+        let mut buffer = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\nhello\r\n--b--\r\n".to_vec();
+        let parts = parser
+            .parse_incremental(&mut buffer, &mut MultipartStreamState::default(), true)
+            .unwrap();
+        let form = MultipartForm::from_parts(parts);
+        let part = form.parts()[0].clone();
+        let path = part.spooled_path().unwrap().to_owned();
+        let mut upload = form.into_files().pop().unwrap();
+        assert_ne!(upload.spooled_path(), Some(path.as_path()));
+        futures_executor::block_on(upload.write(b"X")).unwrap();
+        assert_eq!(part.bytes().unwrap(), b"hello");
+        futures_executor::block_on(upload.close()).unwrap();
+        assert!(path.exists());
+        drop(part);
+        assert!(!path.exists());
     }
 
     #[test]
