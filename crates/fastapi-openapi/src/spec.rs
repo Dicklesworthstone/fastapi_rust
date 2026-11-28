@@ -418,6 +418,9 @@ pub struct MediaType {
     /// Schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<Schema>,
+    /// Example value for this media type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example: Option<serde_json::Value>,
 }
 
 /// Response definition.
@@ -1399,6 +1402,7 @@ impl OpenApiBuilder {
                 content_type,
                 MediaType {
                     schema: Some(Schema::reference(schema_name)),
+                    example: None,
                 },
             );
             op.request_body = Some(RequestBody {
@@ -1419,6 +1423,7 @@ impl OpenApiBuilder {
                     "application/json".to_string(),
                     MediaType {
                         schema: Some(Schema::reference(&r.schema_name)),
+                        example: None,
                     },
                 );
                 responses.insert(

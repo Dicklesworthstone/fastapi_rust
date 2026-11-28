@@ -30,11 +30,11 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::app::{BoxHandler, RouteEntry};
+use crate::app::RouteEntry;
 use crate::context::RequestContext;
+use crate::middleware::BoxFuture;
 use crate::request::{Method, Request};
 use crate::response::Response;
 
@@ -80,10 +80,7 @@ impl ResponseDef {
 /// Dependencies are executed before route handlers and can short-circuit
 /// the request by returning an error response.
 pub type BoxDependency = Arc<
-    dyn Fn(
-            &RequestContext,
-            &mut Request,
-        ) -> Pin<Box<dyn Future<Output = Result<(), Response>> + Send>>
+    dyn for<'a> Fn(&'a RequestContext, &'a mut Request) -> BoxFuture<'a, Result<(), Response>>
         + Send
         + Sync,
 >;
@@ -110,8 +107,19 @@ impl RouterDependency {
         F: Fn(&RequestContext, &mut Request) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), Response>> + Send + 'static,
     {
+        Self::new_boxed(name, move |ctx, req| Box::pin(f(ctx, req)))
+    }
+
+    /// Creates a dependency that can borrow the request across asynchronous extraction.
+    pub fn new_boxed<F>(name: impl Into<String>, f: F) -> Self
+    where
+        F: for<'a> Fn(&'a RequestContext, &'a mut Request) -> BoxFuture<'a, Result<(), Response>>
+            + Send
+            + Sync
+            + 'static,
+    {
         Self {
-            handler: Arc::new(move |ctx, req| Box::pin(f(ctx, req))),
+            handler: Arc::new(f),
             name: name.into(),
         }
     }
@@ -301,8 +309,8 @@ pub struct RouterRoute {
     pub method: Method,
     /// The path (without prefix).
     pub path: String,
-    /// The handler function.
-    pub(crate) handler: Arc<BoxHandler>,
+    /// The handler and its complete typed OpenAPI metadata.
+    entry: RouteEntry,
     /// Route-specific tags (merged with router tags).
     pub tags: Vec<String>,
     /// Route-specific dependencies (run after router dependencies).
@@ -311,6 +319,8 @@ pub struct RouterRoute {
     pub deprecated: Option<bool>,
     /// Whether to include in OpenAPI schema.
     pub include_in_schema: bool,
+    /// Response defaults inherited by this route, isolated from sibling routers.
+    pub responses: HashMap<u16, ResponseDef>,
 }
 
 impl std::fmt::Debug for RouterRoute {
@@ -350,7 +360,7 @@ impl std::fmt::Debug for RouterRoute {
 ///     .include_router(items_router)
 ///     .build();
 /// ```
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct APIRouter {
     /// URL prefix for all routes.
     prefix: String,
@@ -366,6 +376,12 @@ pub struct APIRouter {
     include_in_schema: bool,
     /// The routes in this router.
     routes: Vec<RouterRoute>,
+}
+
+impl Default for APIRouter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl APIRouter {
@@ -474,25 +490,33 @@ impl APIRouter {
 
     /// Adds a route with the given method and path.
     #[must_use]
-    pub fn route<H, Fut, R>(mut self, path: impl Into<String>, method: Method, handler: H) -> Self
+    pub fn route<H, Fut, R>(self, path: impl Into<String>, method: Method, handler: H) -> Self
     where
         H: Fn(&RequestContext, &mut Request) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = R> + Send + 'static,
         R: crate::IntoResponse + 'static,
     {
-        let boxed: BoxHandler = Box::new(move |ctx, req| {
-            let fut = handler(ctx, req);
-            Box::pin(async move { fut.await.into_response_with_context(ctx, req) })
-                as crate::middleware::BoxFuture<'_, Response>
-        });
+        self.route_entry(RouteEntry::new(method, path, handler))
+    }
+
+    /// Adds a pre-built route, preserving macro-generated extractors and OpenAPI schemas.
+    #[must_use]
+    pub fn route_entry(mut self, entry: RouteEntry) -> Self {
+        let tags = entry
+            .route_meta()
+            .map_or_else(Vec::new, |route| route.tags.clone());
+        let deprecated = entry
+            .route_meta()
+            .and_then(|route| route.deprecated.then_some(true));
         self.routes.push(RouterRoute {
-            method,
-            path: path.into(),
-            handler: Arc::new(boxed),
-            tags: Vec::new(),
+            method: entry.method,
+            path: entry.path.clone(),
+            tags,
             dependencies: Vec::new(),
-            deprecated: None,
-            include_in_schema: true,
+            deprecated,
+            include_in_schema: entry.is_in_schema(),
+            responses: HashMap::new(),
+            entry,
         });
         self
     }
@@ -659,6 +683,12 @@ impl APIRouter {
             merged_deps.extend(route.dependencies);
             route.dependencies = merged_deps;
 
+            // Defaults belong to the included routes, never to their siblings.
+            let mut merged_responses = config.responses.clone();
+            merged_responses.extend(other.responses.clone());
+            merged_responses.extend(route.responses);
+            route.responses = merged_responses;
+
             // Apply deprecated override
             if route.deprecated.is_none() {
                 route.deprecated = effective_deprecated;
@@ -670,16 +700,6 @@ impl APIRouter {
             }
 
             self.routes.push(route);
-        }
-
-        // Merge response definitions: route > router > config
-        // First add config responses (lowest priority)
-        for (code, def) in config.responses {
-            self.responses.entry(code).or_insert(def);
-        }
-        // Then add router responses (higher priority)
-        for (code, def) in other.responses {
-            self.responses.insert(code, def);
         }
 
         self
@@ -734,17 +754,14 @@ impl APIRouter {
     #[must_use]
     pub fn into_route_entries(self) -> Vec<RouteEntry> {
         let prefix = self.prefix;
-        let _router_tags = self.tags;
+        let router_tags = self.tags;
         let router_deps = self.dependencies;
-        let _router_deprecated = self.deprecated;
+        let router_deprecated = self.deprecated;
         let router_include_in_schema = self.include_in_schema;
+        let router_responses = self.responses;
 
         self.routes
             .into_iter()
-            .filter(|route| {
-                // Only include routes that should be in schema
-                router_include_in_schema && route.include_in_schema
-            })
             .map(move |route| {
                 // Combine prefix with route path
                 let full_path = combine_paths(&prefix, &route.path);
@@ -756,33 +773,21 @@ impl APIRouter {
                     .chain(route.dependencies)
                     .collect();
 
-                let handler = route.handler;
+                let mut tags = router_tags.clone();
+                tags.extend(route.tags);
+                let mut responses = router_responses.clone();
+                responses.extend(route.responses);
 
-                // Create a wrapper handler that runs dependencies first
-                if deps.is_empty() {
-                    // No dependencies, use handler directly
-                    RouteEntry::new_boxed(route.method, full_path, move |ctx, req| {
-                        let handler = Arc::clone(&handler);
-                        (handler)(ctx, req)
-                    })
-                } else {
-                    // Wrap handler to run dependencies first
-                    let deps = Arc::new(deps);
-                    RouteEntry::new_boxed(route.method, full_path, move |ctx, req| {
-                        let handler = Arc::clone(&handler);
-                        let deps = Arc::clone(&deps);
-                        Box::pin(async move {
-                            // Run all dependencies
-                            for dep in deps.iter() {
-                                if let Err(response) = dep.execute(ctx, req).await {
-                                    return response;
-                                }
-                            }
-                            // All dependencies passed, run handler
-                            (handler)(ctx, req).await
-                        })
-                    })
-                }
+                route
+                    .entry
+                    .include_in_schema(router_include_in_schema && route.include_in_schema)
+                    .configure_router(
+                        full_path,
+                        tags,
+                        route.deprecated.or(router_deprecated).unwrap_or(false),
+                        responses,
+                        deps,
+                    )
             })
             .collect()
     }
@@ -815,6 +820,178 @@ fn combine_paths(prefix: &str, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{App, FromRequest, OpenApiConfig, Path, ResponseBody, StatusCode};
+
+    fn ok_handler(_ctx: &RequestContext, _req: &mut Request) -> std::future::Ready<Response> {
+        std::future::ready(Response::ok().body_text("router response"))
+    }
+
+    fn spec_for(app: &App) -> serde_json::Value {
+        serde_json::from_str(app.openapi_spec().expect("OpenAPI enabled")).unwrap()
+    }
+
+    #[test]
+    fn hidden_router_routes_remain_callable() {
+        let hidden = APIRouter::new()
+            .prefix("/internal")
+            .include_in_schema(false)
+            .get("/status", ok_handler);
+        let visible = APIRouter::default()
+            .prefix("/public")
+            .get("/status", ok_handler);
+        let hidden_entry =
+            RouteEntry::new(Method::Get, "/hidden", ok_handler).include_in_schema(false);
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .include_router(hidden)
+            .include_router(visible.route_entry(hidden_entry))
+            .build();
+
+        for path in ["/internal/status", "/public/status", "/public/hidden"] {
+            let ctx = RequestContext::new(asupersync::Cx::for_testing(), 1);
+            let mut request = Request::new(Method::Get, path);
+            let response = futures_executor::block_on(app.handle(&ctx, &mut request));
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert!(
+                matches!(response.body_ref(), ResponseBody::Bytes(body) if body == b"router response")
+            );
+        }
+        let spec = spec_for(&app);
+        assert!(spec["paths"].get("/internal/status").is_none());
+        assert!(spec["paths"].get("/public/hidden").is_none());
+        assert!(spec["paths"].get("/public/status").is_some());
+    }
+
+    #[test]
+    fn nested_router_dependencies_borrow_request_and_short_circuit() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recording_dependency = |name: &'static str| {
+            let events = Arc::clone(&events);
+            RouterDependency::new_boxed(name, move |ctx, req| {
+                let events = Arc::clone(&events);
+                Box::pin(async move {
+                    let Path(id) = Path::<String>::from_request(ctx, req).await.unwrap();
+                    events.lock().unwrap().push(name);
+                    if name == "auth" && id == "blocked" {
+                        return Err(Response::with_status(StatusCode::FORBIDDEN));
+                    }
+                    req.insert_extension(id);
+                    Ok(())
+                })
+            })
+        };
+        let handler_events = Arc::clone(&events);
+        let entry = RouteEntry::new_boxed(Method::Get, "/{id}", move |_ctx, req| {
+            let events = Arc::clone(&handler_events);
+            Box::pin(async move {
+                events.lock().unwrap().push("handler");
+                Response::ok().body_text(req.get_extension::<String>().unwrap())
+            })
+        });
+        let router = APIRouter::new()
+            .prefix("/users")
+            .dependency(recording_dependency("inner"))
+            .route_entry(entry);
+        let router = APIRouter::new()
+            .prefix("/v1")
+            .dependency(recording_dependency("outer"))
+            .include_router_with_config(
+                router,
+                IncludeConfig::new().dependency(recording_dependency("auth")),
+            );
+        let app = App::builder()
+            .include_router_with_config(router, IncludeConfig::new().prefix("/api"))
+            .build();
+
+        let ctx = RequestContext::new(asupersync::Cx::for_testing(), 1);
+        let mut request = Request::new(Method::Get, "/api/v1/users/42");
+        let response = futures_executor::block_on(app.handle(&ctx, &mut request));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(matches!(response.body_ref(), ResponseBody::Bytes(body) if body == b"42"));
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["outer", "auth", "inner", "handler"]
+        );
+
+        events.lock().unwrap().clear();
+        let mut request = Request::new(Method::Get, "/api/v1/users/blocked");
+        let response = futures_executor::block_on(app.handle(&ctx, &mut request));
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(*events.lock().unwrap(), ["outer", "auth"]);
+    }
+
+    #[test]
+    fn nested_router_preserves_typed_metadata_and_scopes_response_defaults() {
+        let entry = RouteEntry::from_route(
+            fastapi_router::Route::new(Method::Post, "/{id:int}")
+                .operation_id("create_item")
+                .tag("operation")
+                .summary("Create an item"),
+            |_ctx, _req| Box::pin(std::future::ready(Response::created())),
+        )
+        .request_schema::<String>(true)
+        .response_schema::<String>(201, "Created item");
+        let child = APIRouter::new()
+            .prefix("/items")
+            .tag("items")
+            .deprecated(true)
+            .response(201, ResponseDef::new("Must not replace typed response"))
+            .response(404, ResponseDef::new("Item not found"))
+            .route_entry(entry);
+        let parent = APIRouter::new()
+            .prefix("/v1")
+            .tag("version")
+            .response(503, ResponseDef::new("Service unavailable"))
+            .get("/health", ok_handler)
+            .include_router_with_config(
+                child,
+                IncludeConfig::new()
+                    .tag("included")
+                    .response(404, ResponseDef::new("Lower priority"))
+                    .response(
+                        401,
+                        ResponseDef::new("Unauthorized")
+                            .with_content_type("application/problem+json")
+                            .with_example(serde_json::json!({"detail": "login required"})),
+                    ),
+            );
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .include_router_with_config(parent, IncludeConfig::new().prefix("/api").tag("api"))
+            .build();
+        let spec = spec_for(&app);
+        let operation = &spec["paths"]["/api/v1/items/{id}"]["post"];
+        assert_eq!(operation["operationId"], "create_item");
+        assert_eq!(operation["summary"], "Create an item");
+        assert_eq!(operation["deprecated"], true);
+        assert_eq!(
+            operation["tags"],
+            serde_json::json!(["api", "version", "included", "items", "operation"])
+        );
+        assert_eq!(operation["parameters"][0]["schema"]["type"], "integer");
+        assert_eq!(
+            operation["requestBody"]["content"]["application/json"]["schema"]["type"],
+            "string"
+        );
+        assert_eq!(operation["responses"]["201"]["description"], "Created item");
+        assert_eq!(
+            operation["responses"]["201"]["content"]["application/json"]["schema"]["type"],
+            "string"
+        );
+        assert_eq!(
+            operation["responses"]["404"]["description"],
+            "Item not found"
+        );
+        assert_eq!(
+            operation["responses"]["401"]["content"]["application/problem+json"]["example"],
+            serde_json::json!({"detail": "login required"})
+        );
+        assert!(operation["responses"].get("503").is_some());
+        let sibling = &spec["paths"]["/api/v1/health"]["get"]["responses"];
+        assert!(sibling.get("503").is_some());
+        assert!(sibling.get("401").is_none());
+        assert!(sibling.get("404").is_none());
+    }
 
     #[test]
     fn test_combine_paths() {
@@ -1080,7 +1257,8 @@ mod tests {
         // route > router > config for responses
         let inner = APIRouter::new()
             .response(200, ResponseDef::new("Router Success"))
-            .response(404, ResponseDef::new("Router Not Found"));
+            .response(404, ResponseDef::new("Router Not Found"))
+            .get("/items", ok_handler);
 
         let config = IncludeConfig::new()
             .response(200, ResponseDef::new("Config Success"))
@@ -1088,7 +1266,9 @@ mod tests {
 
         let outer = APIRouter::new().include_router_with_config(inner, config);
 
-        let responses = outer.get_responses();
+        // Included responses belong to these routes, not the outer router's siblings.
+        assert!(outer.get_responses().is_empty());
+        let responses = &outer.get_routes()[0].responses;
         // Router's 200 should override config's 200
         assert_eq!(responses.get(&200).unwrap().description, "Router Success");
         // Config's 500 should be present

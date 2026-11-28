@@ -292,12 +292,12 @@ pub use fastapi_router;
 
 // Re-export commonly used types
 pub use fastapi_core::{
-    App, AppBuilder, AppConfig, CleanupFn, Cors, CorsConfig, Cx, DefaultConfig,
+    APIRouter, App, AppBuilder, AppConfig, CleanupFn, Cors, CorsConfig, Cx, DefaultConfig,
     DefaultDependencyConfig, DependencyOverrides, DependencyScope, Depends, DependsCleanup,
-    DependsConfig, FromDependency, FromDependencyWithCleanup, FromRequest, HttpError, IntoResponse,
-    Method, NoCache, OpenApiConfig, Request, RequestAuthority, RequestId, RequestIdConfig,
-    RequestIdMiddleware, Response, ResponseBody, StateContainer, StatusCode, ValidationError,
-    ValidationErrors,
+    DependsConfig, FromDependency, FromDependencyWithCleanup, FromRequest, HttpError,
+    IncludeConfig, IntoResponse, Method, NoCache, OpenApiConfig, Request, RequestAuthority,
+    RequestId, RequestIdConfig, RequestIdMiddleware, Response, ResponseBody, ResponseDef,
+    RouterDependency, RouterRoute, StateContainer, StatusCode, ValidationError, ValidationErrors,
 };
 
 // Re-export extractors
@@ -350,6 +350,8 @@ pub use fastapi_core::{
     // State
     State,
     UserAgent,
+    Valid,
+    ValidExtractError,
     XRequestId,
 };
 
@@ -387,6 +389,7 @@ pub use fastapi_http::{
 pub mod prelude {
     pub use crate::{
         // Core types
+        APIRouter,
         App,
         AppBuilder,
         AppConfig,
@@ -411,6 +414,7 @@ pub mod prelude {
         FromRequest,
         Header,
         HttpError,
+        IncludeConfig,
         IntoResponse,
         // Extractors
         Json,
@@ -432,13 +436,17 @@ pub mod prelude {
         RequestId,
         RequestIdMiddleware,
         Response,
+        ResponseDef,
         Route,
         Router,
+        RouterDependency,
         // Server
         Server,
         ServerConfig,
         State,
         StatusCode,
+        Valid,
+        ValidExtractError,
         Validate,
         ValidationError,
         ValidationErrors,
@@ -469,7 +477,7 @@ pub mod extractors {
         Accept, AppState, Authorization, BackgroundTasks, BasicAuth, BearerToken, ContentType,
         Cookie, Header, HeaderValues, Host, Json, JsonConfig, NamedHeader, OAuth2PasswordBearer,
         Page, Pagination, PaginationConfig, Path, PathParams, Query, QueryParams, State, UserAgent,
-        XRequestId,
+        Valid, ValidExtractError, XRequestId,
     };
 }
 
@@ -480,7 +488,7 @@ pub mod extract {
         HeaderName, HeaderValues, Host, Json, JsonConfig, JsonExtractError, NamedHeader,
         OAuth2BearerError, OAuth2BearerErrorKind, OAuth2PasswordBearer, OAuth2PasswordBearerConfig,
         Path, PathExtractError, PathParams, Query, QueryExtractError, QueryParams, State,
-        StateExtractError, UserAgent, XRequestId,
+        StateExtractError, UserAgent, Valid, ValidExtractError, XRequestId,
     };
 }
 

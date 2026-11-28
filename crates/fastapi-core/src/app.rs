@@ -219,6 +219,8 @@ pub struct RouteEntry {
     meta: Option<fastapi_router::Route>,
     /// Typed metadata generated at registration, never on the request hot path.
     openapi: RouteOpenApi,
+    /// Whether this route is documented; runtime registration is independent.
+    include_in_schema: bool,
     /// The handler function.
     handler: Arc<BoxHandler>,
 }
@@ -365,6 +367,7 @@ impl RouteEntry {
             path: path.into(),
             meta: None,
             openapi: RouteOpenApi::default(),
+            include_in_schema: true,
             handler: Arc::new(handler),
         }
     }
@@ -393,6 +396,96 @@ impl RouteEntry {
         self.meta.as_ref()
     }
 
+    /// Sets whether this route appears in OpenAPI without changing its availability.
+    #[must_use]
+    pub fn include_in_schema(mut self, include: bool) -> Self {
+        self.include_in_schema = include;
+        self
+    }
+
+    /// Returns whether this route is included in OpenAPI documentation.
+    #[must_use]
+    pub fn is_in_schema(&self) -> bool {
+        self.include_in_schema
+    }
+
+    /// Apply router defaults while retaining the handler's typed OpenAPI metadata.
+    pub(crate) fn configure_router(
+        mut self,
+        path: String,
+        tags: Vec<String>,
+        deprecated: bool,
+        responses: HashMap<u16, crate::api_router::ResponseDef>,
+        dependencies: Vec<crate::api_router::RouterDependency>,
+    ) -> Self {
+        let mut route = self
+            .meta
+            .take()
+            .unwrap_or_else(|| Route::new(self.method, &path));
+        let mut path_params = Route::new(self.method, &path).path_params;
+        for parameter in &mut path_params {
+            if let Some(original) = route.path_params.iter().find(|p| p.name == parameter.name) {
+                *parameter = original.clone();
+            }
+        }
+        route.path.clone_from(&path);
+        route.path_params = path_params;
+        route.tags = tags;
+        route.deprecated = deprecated;
+        self.path = path;
+
+        for (status, definition) in responses {
+            // Explicit route responses, including typed macro metadata, win over defaults.
+            if route
+                .responses
+                .iter()
+                .any(|response| response.status == status)
+            {
+                continue;
+            }
+            self.openapi
+                .responses
+                .entry(status.to_string())
+                .or_insert_with(|| {
+                    let mut content = HashMap::new();
+                    if definition.content_type.is_some() || definition.example.is_some() {
+                        content.insert(
+                            definition
+                                .content_type
+                                .unwrap_or_else(|| "application/json".to_string()),
+                            fastapi_openapi::MediaType {
+                                schema: None,
+                                example: definition.example,
+                            },
+                        );
+                    }
+                    fastapi_openapi::Response {
+                        description: definition.description,
+                        content,
+                    }
+                });
+        }
+        self.meta = Some(route);
+
+        if !dependencies.is_empty() {
+            let handler = self.handler;
+            let dependencies = Arc::new(dependencies);
+            self.handler = Arc::new(Box::new(move |ctx, req| {
+                let handler = Arc::clone(&handler);
+                let dependencies = Arc::clone(&dependencies);
+                Box::pin(async move {
+                    for dependency in dependencies.iter() {
+                        if let Err(response) = dependency.execute(ctx, req).await {
+                            return response;
+                        }
+                    }
+                    handler(ctx, req).await
+                })
+            }));
+        }
+        self
+    }
+
     /// Describe a typed JSON request body and register its named model, if any.
     #[must_use]
     pub fn request_schema<T: fastapi_openapi::JsonSchema>(mut self, required: bool) -> Self {
@@ -403,6 +496,7 @@ impl RouteEntry {
                 "application/json".to_string(),
                 fastapi_openapi::MediaType {
                     schema: Some(schema),
+                    example: None,
                 },
             )]),
             description: None,
@@ -426,6 +520,7 @@ impl RouteEntry {
                     "application/json".to_string(),
                     fastapi_openapi::MediaType {
                         schema: Some(schema),
+                        example: None,
                     },
                 )]),
             },
@@ -1311,6 +1406,25 @@ impl AppBuilder {
         self
     }
 
+    /// Includes a group of routes, applying its prefix, dependencies and documentation.
+    #[must_use]
+    pub fn include_router(mut self, router: crate::api_router::APIRouter) -> Self {
+        self.routes.extend(router.into_route_entries());
+        self
+    }
+
+    /// Includes a router with additional prefix, dependency and OpenAPI defaults.
+    #[must_use]
+    pub fn include_router_with_config(
+        self,
+        router: crate::api_router::APIRouter,
+        config: crate::api_router::IncludeConfig,
+    ) -> Self {
+        self.include_router(
+            crate::api_router::APIRouter::new().include_router_with_config(router, config),
+        )
+    }
+
     /// Adds a websocket route to the application.
     ///
     /// WebSocket routes are matched only when the server receives a valid
@@ -1763,6 +1877,9 @@ impl AppBuilder {
 
         // Add operations for each registered route
         for entry in &self.routes {
+            if !entry.include_in_schema {
+                continue;
+            }
             for (name, schema) in &entry.openapi.schemas {
                 builder.registry().register(name, schema.clone());
             }

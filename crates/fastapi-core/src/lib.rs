@@ -51,6 +51,7 @@
 #![allow(clippy::elidable_lifetime_names)]
 #![allow(clippy::map_unwrap_or)]
 
+pub mod api_router;
 pub mod app;
 mod context;
 pub mod coverage;
@@ -72,6 +73,7 @@ pub mod testing;
 pub mod validation;
 pub mod websocket;
 
+pub use api_router::{APIRouter, IncludeConfig, ResponseDef, RouterDependency, RouterRoute};
 pub use context::{CancelledError, IntoOutcome, RequestContext};
 pub use dependency::{
     CleanupFn, DefaultConfig, DefaultDependencyConfig, DependencyCache, DependencyOverrides,
