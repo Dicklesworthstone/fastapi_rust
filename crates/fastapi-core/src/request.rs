@@ -390,13 +390,28 @@ impl BackgroundTasks {
     }
 
     /// Execute all background tasks sequentially.
+    ///
+    /// An unwinding panic in one task does not prevent subsequent tasks or
+    /// request cleanup from running. The normal panic hook still reports the
+    /// failure. Aborting panics and cancellation of this executor are not caught.
     pub async fn execute_all(self) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::task::Poll;
+
         let tasks = self
             .tasks
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for t in tasks {
-            t.await;
+        for mut task in tasks {
+            std::future::poll_fn(|cx| {
+                match catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(cx))) {
+                    Ok(result) => result,
+                    Err(_) => Poll::Ready(()),
+                }
+            })
+            .await;
+            // Dropping the completed or failed future may itself run user code.
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(task)));
         }
     }
 }
@@ -652,5 +667,106 @@ mod authority_tests {
             request.raw_target(),
             Some("/a%3Fpart%23fragment%2Fend?tag=a&tag=b")
         );
+    }
+}
+
+#[cfg(test)]
+mod background_task_tests {
+    use super::BackgroundTasks;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+
+    #[test]
+    fn synchronous_task_panic_preserves_remaining_fifo_work() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let tasks = BackgroundTasks::new();
+        let first_events = Arc::clone(&events);
+        tasks.add(move || first_events.lock().unwrap().push("first"));
+        let panic_events = Arc::clone(&events);
+        tasks.add(move || {
+            panic_events.lock().unwrap().push("panic");
+            panic!("background task failed");
+        });
+        let last_events = Arc::clone(&events);
+        tasks.add(move || last_events.lock().unwrap().push("last"));
+
+        futures_executor::block_on(tasks.execute_all());
+        assert_eq!(*events.lock().unwrap(), ["first", "panic", "last"]);
+    }
+
+    #[test]
+    fn asynchronous_task_panic_after_pending_is_dropped_before_next_task() {
+        struct PanickingFuture {
+            polls: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Future for PanickingFuture {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                if self.polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                panic!("asynchronous background task failed");
+            }
+        }
+
+        impl Drop for PanickingFuture {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let continued = Arc::new(AtomicBool::new(false));
+        let tasks = BackgroundTasks::new();
+        tasks.add_async(PanickingFuture {
+            polls: Arc::clone(&polls),
+            dropped: Arc::clone(&dropped),
+        });
+        let observed_dropped = Arc::clone(&dropped);
+        let observed_continued = Arc::clone(&continued);
+        tasks.add(move || {
+            observed_continued.store(observed_dropped.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+
+        futures_executor::block_on(tasks.execute_all());
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(continued.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn task_destructor_panic_preserves_remaining_work() {
+        struct PanickingDrop;
+
+        impl Future for PanickingDrop {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+                Poll::Ready(())
+            }
+        }
+
+        impl Drop for PanickingDrop {
+            fn drop(&mut self) {
+                panic!("background task destructor failed");
+            }
+        }
+
+        let continued = Arc::new(AtomicBool::new(false));
+        let tasks = BackgroundTasks::new();
+        tasks.add_async(PanickingDrop);
+        let observed_continued = Arc::clone(&continued);
+        tasks.add(move || observed_continued.store(true, Ordering::SeqCst));
+
+        futures_executor::block_on(tasks.execute_all());
+        assert!(continued.load(Ordering::SeqCst));
     }
 }

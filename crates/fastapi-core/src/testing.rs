@@ -7380,6 +7380,96 @@ mod test_server_tests {
     use crate::app::App;
     use serial_test::serial;
     use std::net::TcpStream as StdTcpStreamAlias;
+    use std::sync::atomic::Ordering;
+
+    fn background_failure_app(events: Arc<Mutex<Vec<&'static str>>>) -> App {
+        App::builder()
+            .get(
+                "/background-failure",
+                move |ctx: &RequestContext, req: &mut Request| {
+                    let released = Arc::new(AtomicBool::new(false));
+                    let cleanup_released = Arc::clone(&released);
+                    let cleanup_events = Arc::clone(&events);
+                    ctx.cleanup_stack().push(Box::new(move || {
+                        Box::pin(async move {
+                            cleanup_released.store(true, Ordering::SeqCst);
+                            cleanup_events.lock().push("cleanup");
+                        })
+                    }));
+
+                    let tasks = crate::request::BackgroundTasks::new();
+                    let panic_events = Arc::clone(&events);
+                    tasks.add(move || {
+                        panic_events.lock().push("panic");
+                        panic!("background task failed");
+                    });
+                    let background_released = Arc::clone(&released);
+                    let background_events = Arc::clone(&events);
+                    tasks.add(move || {
+                        background_events.lock().push(
+                            if background_released.load(Ordering::SeqCst) {
+                                "released-too-early"
+                            } else {
+                                "background"
+                            },
+                        );
+                    });
+                    req.insert_extension(tasks);
+
+                    let body_events = Arc::clone(&events);
+                    let chunks = asupersync::stream::iter(std::iter::once_with(move || {
+                        body_events.lock().push(if released.load(Ordering::SeqCst) {
+                            "released-too-early"
+                        } else {
+                            "body"
+                        });
+                        b"accepted".to_vec()
+                    }));
+                    std::future::ready(Response::ok().body(ResponseBody::stream(chunks)))
+                },
+            )
+            .get("/health", |_ctx: &RequestContext, _req: &mut Request| {
+                std::future::ready(Response::ok().body_text("healthy"))
+            })
+            .build()
+    }
+
+    #[test]
+    fn test_client_background_panic_preserves_tasks_cleanup_and_response() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let client = TestClient::new(background_failure_app(Arc::clone(&events)));
+        let response = client.get("/background-failure").send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text(), "accepted");
+        assert_eq!(*events.lock(), ["body", "panic", "background", "cleanup"]);
+
+        let health = client.get("/health").send();
+        assert_eq!(health.status(), StatusCode::OK);
+        assert_eq!(health.text(), "healthy");
+        assert_eq!(*events.lock(), ["body", "panic", "background", "cleanup"]);
+    }
+
+    #[test]
+    #[serial(testing_network)]
+    fn test_server_background_panic_preserves_tasks_cleanup_and_response() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let server = TestServer::start(background_failure_app(Arc::clone(&events)));
+        let response = send_request(
+            server.addr(),
+            b"GET /background-failure HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.ends_with("accepted"));
+        assert_eq!(*events.lock(), ["body", "panic", "background", "cleanup"]);
+
+        let health = send_request(
+            server.addr(),
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(health.starts_with("HTTP/1.1 200"));
+        assert!(health.ends_with("healthy"));
+        assert_eq!(*events.lock(), ["body", "panic", "background", "cleanup"]);
+    }
 
     fn streaming_cleanup_app(events: Arc<Mutex<Vec<&'static str>>>) -> App {
         App::builder()
