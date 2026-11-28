@@ -112,6 +112,12 @@ fn request_cx_from_parent(parent: &Cx, _budget: Budget) -> Cx {
     parent.clone()
 }
 
+fn request_timeout_response() -> Response {
+    Response::with_status(StatusCode::GATEWAY_TIMEOUT).body(fastapi_core::ResponseBody::Bytes(
+        b"Gateway Timeout: request processing exceeded time limit".to_vec(),
+    ))
+}
+
 /// Default request timeout in seconds.
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 
@@ -1139,11 +1145,7 @@ where
                 // The abandoned handler may not have consumed the request
                 // body, so the connection cannot be reused safely.
                 server_will_keep_alive = false;
-                Response::with_status(StatusCode::GATEWAY_TIMEOUT).body(
-                    fastapi_core::ResponseBody::Bytes(
-                        b"Gateway Timeout: request processing exceeded time limit".to_vec(),
-                    ),
-                )
+                request_timeout_response()
             }
         };
 
@@ -1465,10 +1467,10 @@ where
                 }
 
                 let request_id = request_counter.fetch_add(1, Ordering::Relaxed);
-                let request_budget =
-                    Budget::new().with_deadline(request_deadline(config.request_timeout));
+                let deadline = request_deadline_at(cx.now(), config.request_timeout);
+                let request_budget = Budget::new().with_deadline(deadline);
                 let request_cx = request_cx_from_parent(cx, request_budget);
-                let ctx = RequestContext::new(request_cx, request_id);
+                let ctx = RequestContext::new(request_cx, request_id).with_deadline(deadline);
 
                 if let Err(err) = admit_host_header(&mut request, config) {
                     let response = err.response();
@@ -1497,7 +1499,15 @@ where
                     continue;
                 }
 
-                let response = handler(ctx.clone(), &mut request).await;
+                // A cloned Cx does not carry the per-request budget. Race the
+                // handler explicitly, dropping it before sending a timeout.
+                // The complete request body is already consumed, so only this
+                // stream times out and the connection remains reusable.
+                let response = match timeout_at(deadline, handler(ctx.clone(), &mut request)).await
+                {
+                    Ok(response) => response,
+                    Err(_elapsed) => request_timeout_response(),
+                };
                 let written = process_connection_http2_write_response(
                     &mut framed,
                     response,
@@ -3141,11 +3151,7 @@ impl TcpServer {
                     // The abandoned handler may not have consumed the
                     // request body, so the connection cannot be reused.
                     server_will_keep_alive = false;
-                    Response::with_status(StatusCode::GATEWAY_TIMEOUT).body(
-                        fastapi_core::ResponseBody::Bytes(
-                            b"Gateway Timeout: request processing exceeded time limit".to_vec(),
-                        ),
-                    )
+                    request_timeout_response()
                 }
             };
 
@@ -3482,8 +3488,8 @@ impl TcpServer {
                     }
 
                     let request_id = self.request_counter.fetch_add(1, Ordering::Relaxed);
-                    let request_budget =
-                        Budget::new().with_deadline(request_deadline(self.config.request_timeout));
+                    let deadline = request_deadline_at(cx.now(), self.config.request_timeout);
+                    let request_budget = Budget::new().with_deadline(deadline);
                     let request_cx = request_cx_from_parent(cx, request_budget);
                     let overrides = app.dependency_overrides();
                     let ctx = RequestContext::with_overrides_and_body_limit(
@@ -3491,7 +3497,8 @@ impl TcpServer {
                         request_id,
                         overrides,
                         app.config().max_body_size,
-                    );
+                    )
+                    .with_deadline(deadline);
 
                     if let Err(err) = admit_host_header(&mut request, &self.config) {
                         ctx.trace(&format!("Rejecting HTTP/2 request: {}", err.detail));
@@ -3521,7 +3528,11 @@ impl TcpServer {
                         continue;
                     }
 
-                    let response = app.handle(&ctx, &mut request).await;
+                    let response = match timeout_at(deadline, app.handle(&ctx, &mut request)).await
+                    {
+                        Ok(response) => response,
+                        Err(_elapsed) => request_timeout_response(),
+                    };
 
                     // Send response on the same stream.
                     let written = self
@@ -4033,8 +4044,8 @@ impl TcpServer {
                     }
 
                     let request_id = self.request_counter.fetch_add(1, Ordering::Relaxed);
-                    let request_budget =
-                        Budget::new().with_deadline(request_deadline(self.config.request_timeout));
+                    let deadline = request_deadline_at(cx.now(), self.config.request_timeout);
+                    let request_budget = Budget::new().with_deadline(deadline);
                     let request_cx = request_cx_from_parent(cx, request_budget);
 
                     let overrides = handler
@@ -4046,7 +4057,8 @@ impl TcpServer {
                         request_id,
                         overrides,
                         default_body_limit,
-                    );
+                    )
+                    .with_deadline(deadline);
 
                     if let Err(err) = admit_host_header(&mut request, &self.config) {
                         let response = err.response();
@@ -4074,7 +4086,11 @@ impl TcpServer {
                         continue;
                     }
 
-                    let response = handler.call(&ctx, &mut request).await;
+                    let response =
+                        match timeout_at(deadline, handler.call(&ctx, &mut request)).await {
+                            Ok(response) => response,
+                            Err(_elapsed) => request_timeout_response(),
+                        };
                     let written = self
                         .write_h2_response(
                             &mut framed,
@@ -4227,10 +4243,10 @@ impl TcpServer {
 
             // Create request context
             let request_id = self.request_counter.fetch_add(1, Ordering::Relaxed);
-            let request_budget =
-                Budget::new().with_deadline(request_deadline(self.config.request_timeout));
+            let deadline = request_deadline_at(cx.now(), self.config.request_timeout);
+            let request_budget = Budget::new().with_deadline(deadline);
             let request_cx = request_cx_from_parent(cx, request_budget);
-            let ctx = RequestContext::new(request_cx, request_id);
+            let ctx = RequestContext::new(request_cx, request_id).with_deadline(deadline);
 
             // Validate Host header
             if let Err(err) = admit_host_header(&mut request, &self.config) {
@@ -4269,13 +4285,18 @@ impl TcpServer {
                 }
             }
 
-            // Call handler - ctx lives until after await
-            let response = handler.call(&ctx, &mut request).await;
-
             // Determine keep-alive behavior
             let client_wants_keep_alive = should_keep_alive(&request);
-            let server_will_keep_alive = client_wants_keep_alive
+            let mut server_will_keep_alive = client_wants_keep_alive
                 && (max_requests == 0 || requests_on_connection < max_requests);
+
+            let response = match timeout_at(deadline, handler.call(&ctx, &mut request)).await {
+                Ok(response) => response,
+                Err(_elapsed) => {
+                    server_will_keep_alive = false;
+                    request_timeout_response()
+                }
+            };
 
             let response = if server_will_keep_alive {
                 response.header("connection", b"keep-alive".to_vec())

@@ -4,7 +4,201 @@ use fastapi_http::{ServerConfig, TcpServer};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[test]
+fn all_dispatch_modes_enforce_handler_deadlines_on_http1_and_http2() {
+    for mode in 0..3 {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (server, addr, server_thread) = spawn_deadline_server(mode, Arc::clone(&events));
+        let mut stream = TcpStream::connect(addr).expect("connect H2");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("read timeout");
+        stream.write_all(PREFACE).expect("preface");
+        write_frame(&mut stream, 0x4, 0, 0, &[]);
+        read_settings_handshake(&mut stream);
+        write_frame(&mut stream, 0x4, 1, 0, &[]);
+
+        // A timed-out H2 stream must release its future and dependencies while
+        // preserving the connection for a fresh, independently budgeted request.
+        for (stream_id, path, status, expected_body) in [
+            (1, "/stuck", "504", "Gateway Timeout"),
+            (3, "/fast", "200", "deadline-ok"),
+        ] {
+            let mut headers = Vec::new();
+            for (name, value) in [
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":path", path),
+                (":authority", "localhost"),
+            ] {
+                fastapi_http::http2::hpack_encode_literal_without_indexing(
+                    &mut headers,
+                    name.as_bytes(),
+                    value.as_bytes(),
+                );
+            }
+            let started = Instant::now();
+            write_frame(&mut stream, 0x1, 0x5, stream_id, &headers);
+            let response_headers = read_header_block(&mut stream, stream_id);
+            let decoded = fastapi_http::http2::HpackDecoder::new()
+                .decode(&response_headers)
+                .expect("response headers");
+            assert!(
+                decoded.contains(&(b":status".to_vec(), status.as_bytes().to_vec())),
+                "mode {mode}, {path}: {decoded:?}"
+            );
+            let body = read_data_body(&mut stream, stream_id);
+            assert!(String::from_utf8_lossy(&body).starts_with(expected_body));
+            if stream_id == 1 {
+                assert!(
+                    started.elapsed() >= Duration::from_millis(150),
+                    "timeout must wait for the configured deadline"
+                );
+            }
+        }
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["deadline", "dropped", "cleanup"],
+            "H2 mode {mode} must drop the handler before resource cleanup"
+        );
+        stream.shutdown(Shutdown::Both).expect("close H2");
+
+        // HTTP/1.1 retains its close-on-timeout policy, including when using
+        // the Handler trait-object entry point instead of a concrete App.
+        for (path, status, expected_body, connection) in [
+            ("/stuck", "504", "Gateway Timeout", "keep-alive"),
+            ("/fast", "200", "deadline-ok", "close"),
+        ] {
+            let mut stream = TcpStream::connect(addr).expect("connect H1");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("read timeout");
+            write!(
+                stream,
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: {connection}\r\n\r\n"
+            )
+            .expect("request");
+            let mut response = String::new();
+            stream
+                .read_to_string(&mut response)
+                .expect("complete response");
+            assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+            assert!(response.to_ascii_lowercase().contains("connection: close"));
+            let (_, body) = response.split_once("\r\n\r\n").expect("headers");
+            assert!(body.starts_with(expected_body));
+        }
+
+        server.shutdown();
+        drop(TcpStream::connect(addr));
+        server_thread.join().expect("deadline server join");
+        assert_eq!(
+            *events.lock().expect("events"),
+            [
+                "deadline", "dropped", "cleanup", "deadline", "dropped", "cleanup"
+            ],
+            "H1 mode {mode} must finalize its timed-out handler too"
+        );
+    }
+}
+
+struct HandlerDropProbe(Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+impl Drop for HandlerDropProbe {
+    fn drop(&mut self) {
+        self.0.lock().expect("events").push("dropped");
+    }
+}
+
+fn deadline_test_response(
+    ctx: &RequestContext,
+    req: &Request,
+    events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>> {
+    let deadline_visible = ctx.deadline().is_some() && !ctx.deadline_exceeded();
+    if req.path() == "/stuck" {
+        events.lock().expect("events").push(if deadline_visible {
+            "deadline"
+        } else {
+            "missing deadline"
+        });
+        let cleanup_events = Arc::clone(&events);
+        ctx.cleanup_stack().push(Box::new(move || {
+            Box::pin(async move {
+                cleanup_events.lock().expect("events").push("cleanup");
+            })
+        }));
+        let guard = HandlerDropProbe(events);
+        Box::pin(async move {
+            let _guard = guard;
+            std::future::pending::<Response>().await
+        })
+    } else {
+        let body = if deadline_visible && !ctx.cx().is_cancel_requested() {
+            "deadline-ok"
+        } else {
+            "deadline missing or connection cancelled"
+        };
+        Box::pin(std::future::ready(
+            Response::ok().body(ResponseBody::Bytes(body.as_bytes().to_vec())),
+        ))
+    }
+}
+
+fn spawn_deadline_server(
+    mode: u8,
+    events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
+    let config =
+        ServerConfig::new("127.0.0.1:0").with_request_timeout(asupersync::Time::from_millis(300));
+    let server = Arc::new(TcpServer::new(config));
+    let thread_server = Arc::clone(&server);
+    let (addr_tx, addr_rx) = mpsc::channel();
+    let server_thread = std::thread::spawn(move || {
+        let runtime = http2_test_runtime();
+        runtime.block_on(async move {
+            let cx = runtime_cx();
+            let listener = asupersync::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            addr_tx
+                .send(listener.local_addr().expect("address"))
+                .expect("send address");
+            if mode == 2 {
+                let _ = thread_server
+                    .serve_on(&cx, listener, move |ctx, req| {
+                        deadline_test_response(&ctx, req, Arc::clone(&events))
+                    })
+                    .await;
+            } else {
+                let slow_events = Arc::clone(&events);
+                let app = Arc::new(
+                    App::builder()
+                        .get("/stuck", move |ctx: &RequestContext, req: &mut Request| {
+                            deadline_test_response(ctx, req, Arc::clone(&slow_events))
+                        })
+                        .get("/fast", move |ctx: &RequestContext, req: &mut Request| {
+                            deadline_test_response(ctx, req, Arc::clone(&events))
+                        })
+                        .build(),
+                );
+                if mode == 0 {
+                    let _ = thread_server.serve_on_app(&cx, listener, app).await;
+                } else {
+                    let _ = thread_server.serve_on_handler(&cx, listener, app).await;
+                }
+            }
+        });
+    });
+    (
+        server,
+        addr_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("address"),
+        server_thread,
+    )
+}
 
 #[test]
 fn http2_dispatch_modes_finalize_stream_and_background_resources() {
