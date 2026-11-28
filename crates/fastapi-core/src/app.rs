@@ -225,6 +225,27 @@ pub struct RouteEntry {
     handler: Arc<BoxHandler>,
 }
 
+/// Registration helper used by generated form routes. Prefer the model schema when
+/// available, and keep Deserialize-only form handlers usable with generic metadata.
+#[doc(hidden)]
+pub trait FormRequestSchema {
+    fn register_form(self, entry: RouteEntry, required: bool) -> RouteEntry;
+}
+
+impl<T: fastapi_openapi::JsonSchema> FormRequestSchema for &&std::marker::PhantomData<T> {
+    fn register_form(self, mut entry: RouteEntry, required: bool) -> RouteEntry {
+        let schema = entry.openapi.schema::<T>();
+        entry.with_body_schema(schema, "application/x-www-form-urlencoded", required)
+    }
+}
+
+impl<T> FormRequestSchema for &std::marker::PhantomData<T> {
+    fn register_form(self, entry: RouteEntry, required: bool) -> RouteEntry {
+        let schema = fastapi_openapi::Schema::object(HashMap::new(), Vec::new());
+        entry.with_body_schema(schema, "application/x-www-form-urlencoded", required)
+    }
+}
+
 #[derive(Clone, Default)]
 struct RouteOpenApi {
     schemas: HashMap<String, fastapi_openapi::Schema>,
@@ -490,10 +511,19 @@ impl RouteEntry {
     #[must_use]
     pub fn request_schema<T: fastapi_openapi::JsonSchema>(mut self, required: bool) -> Self {
         let schema = self.openapi.schema::<T>();
+        self.with_body_schema(schema, "application/json", required)
+    }
+
+    fn with_body_schema(
+        mut self,
+        schema: fastapi_openapi::Schema,
+        media_type: &str,
+        required: bool,
+    ) -> Self {
         self.openapi.request_body = Some(fastapi_openapi::RequestBody {
             required,
             content: HashMap::from([(
-                "application/json".to_string(),
+                media_type.to_owned(),
                 fastapi_openapi::MediaType {
                     schema: Some(schema),
                     example: None,

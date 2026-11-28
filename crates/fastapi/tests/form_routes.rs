@@ -73,7 +73,11 @@ fn form_handler_rejects_invalid_fields_and_unrelated_media_types() {
             .header_str("content-type", "application/x-www-form-urlencoded")
             .body_str(body)
             .send();
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
     }
     let response = client
         .post("/order")
@@ -81,4 +85,46 @@ fn form_handler_rejects_invalid_fields_and_unrelated_media_types() {
         .body_str("quantity=1&rush=on&item=1")
         .send();
     assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+#[derive(Deserialize)]
+struct PlainForm {
+    name: String,
+}
+
+#[post("/optional-form")]
+async fn optional_form(_cx: &Cx, form: Option<Form<PlainForm>>) -> String {
+    form.map(|value| value.into_inner().name).unwrap_or_default()
+}
+
+#[test]
+fn form_bodies_in_served_openapi_match_the_handler_contract() {
+    let client = TestClient::new(
+        App::builder()
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .route_entry(order_route())
+            .route_entry(optional_form_route())
+            .build(),
+    );
+    let doc = client
+        .get("/openapi.json")
+        .send()
+        .json::<serde_json::Value>()
+        .unwrap();
+    let media_type = "application/x-www-form-urlencoded";
+    let order = &doc["paths"]["/order"]["post"]["requestBody"];
+    assert_eq!(order["required"], true);
+    assert_eq!(order["content"].as_object().unwrap().len(), 1);
+    assert_eq!(order["content"][media_type]["schema"]["$ref"], "#/components/schemas/Order");
+    assert_eq!(doc["components"]["schemas"]["Order"]["properties"]["item"]["type"], "array");
+
+    let optional = &doc["paths"]["/optional-form"]["post"]["requestBody"];
+    assert_eq!(optional["required"], false);
+    assert_eq!(optional["content"][media_type]["schema"]["type"], "object");
+    assert!(optional["content"][media_type]["schema"].get("$ref").is_none());
+    let response = client.post("/optional-form")
+        .header_str("content-type", media_type)
+        .body_str("name=hello")
+        .send();
+    assert_eq!(response.text(), "hello");
 }

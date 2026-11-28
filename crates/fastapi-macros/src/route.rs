@@ -324,34 +324,33 @@ struct BodyExtractorInfo {
     required: bool,
 }
 
-/// Check if a type is a body extractor (Json<T>) and extract its info.
-///
-/// Returns None if the type is not a body extractor.
-/// Handles optional and validated JSON extractors.
+const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
+
+/// Extract the model and media type of a required or optional request body.
 fn extract_body_info(ty: &Type) -> Option<BodyExtractorInfo> {
     let (extractor, required) = unwrap_extractor(ty);
-    let mut info = extract_json_info(extractor)?;
+    let mut info = extract_json_info(extractor)
+        .or_else(|| extract_model_info(extractor, "Form", FORM_CONTENT_TYPE))?;
     info.required = required;
     Some(info)
 }
 
-/// Extract type info from a Json<T> type.
 fn extract_json_info(ty: &Type) -> Option<BodyExtractorInfo> {
-    if let Type::Path(type_path) = ty
-        && let Some(segment) = type_path.path.segments.last()
-        && segment.ident == "Json"
-        && let PathArguments::AngleBracketed(args) = &segment.arguments
-        && let Some(GenericArgument::Type(inner_ty)) = args.args.first()
-    {
-        let type_name = extract_type_name(inner_ty);
-        return Some(BodyExtractorInfo {
-            type_name,
-            ty: inner_ty.clone(),
-            content_type: "application/json",
-            required: true,
-        });
-    }
-    None
+    extract_model_info(ty, "Json", "application/json")
+}
+
+fn extract_model_info(
+    ty: &Type,
+    extractor: &str,
+    content_type: &'static str,
+) -> Option<BodyExtractorInfo> {
+    let inner = generic_types(ty, extractor)?.first().copied()?;
+    Some(BodyExtractorInfo {
+        type_name: extract_type_name(inner),
+        ty: inner.clone(),
+        content_type,
+        required: true,
+    })
 }
 
 /// Extract a simple type name from a Type.
@@ -632,7 +631,15 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     let request_schema_call = body_info.as_ref().map(|info| {
         let ty = &info.ty;
         let required = info.required;
-        quote! { .request_schema::<#ty>(#required) }
+        if info.content_type == FORM_CONTENT_TYPE {
+            quote! {
+                use fastapi_core::app::FormRequestSchema as _;
+                let __entry = (&&::core::marker::PhantomData::<#ty>)
+                    .register_form(__entry, #required);
+            }
+        } else {
+            quote! { let __entry = __entry.request_schema::<#ty>(#required); }
+        }
     });
 
     let mut typed_response_calls: Vec<proc_macro2::TokenStream> = attrs
@@ -898,14 +905,15 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             }
 
             let __route = #route_fn_name();
-            fastapi_core::RouteEntry::from_route(__route, |ctx, req| {
+            let __entry = fastapi_core::RouteEntry::from_route(__route, |ctx, req| {
                 Box::pin(async move {
                     #(#arg_extracts)*
                     let out = #call_handler;
                     __into_response_with_context(ctx, req, out)
                 }) as fastapi_core::BoxFuture<'_, fastapi_core::Response>
-            })
+            });
             #request_schema_call
+            __entry
             #(#typed_response_calls)*
             #(#parameter_calls)*
             #(#security_calls)*
