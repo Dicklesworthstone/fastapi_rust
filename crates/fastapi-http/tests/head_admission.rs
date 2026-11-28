@@ -107,6 +107,12 @@ fn spawn(mode: Mode, config: ServerConfig) -> Running {
                 .expect("send address");
             let app_calls = Arc::clone(&thread_calls);
             let app = App::builder()
+                .config(fastapi_core::AppConfig::new().max_body_size(4096))
+                .get("/body-limit", |ctx: &RequestContext, _: &mut Request| {
+                    std::future::ready(Response::ok().body(ResponseBody::Bytes(
+                        ctx.max_body_size().to_string().into_bytes(),
+                    )))
+                })
                 .post("/upload", move |_: &RequestContext, _: &mut Request| {
                     app_calls.fetch_add(1, Ordering::SeqCst);
                     std::future::ready(ok_response())
@@ -155,6 +161,24 @@ fn connect(addr: SocketAddr) -> TcpStream {
         .set_read_timeout(Some(CLIENT_READ_TIMEOUT))
         .expect("read timeout");
     stream
+}
+
+#[test]
+fn app_body_limit_reaches_handlers_served_over_tcp() {
+    for mode in [Mode::App, Mode::Handler] {
+        let running = spawn(mode, config());
+        let mut stream = connect(running.addr);
+        stream
+            .write_all(b"GET /body-limit HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let response = read_to_end(&mut stream);
+        running.stop();
+        assert!(
+            response.starts_with("HTTP/1.1 200 "),
+            "{mode:?}: {response:?}"
+        );
+        assert!(response.ends_with("4096"), "{mode:?}: {response:?}");
+    }
 }
 
 /// Reads until `done` holds for what arrived, EOF, or a read error (such as

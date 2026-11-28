@@ -896,7 +896,9 @@ impl<H: Handler + 'static> TestClient<H> {
             cx,
             request_id,
             Arc::clone(&self.dependency_overrides),
-            self.handler.max_body_size(),
+            self.handler
+                .max_body_size()
+                .unwrap_or(crate::DEFAULT_MAX_BODY_SIZE),
         );
 
         // Complete body consumption and deferred work before releasing dependencies.

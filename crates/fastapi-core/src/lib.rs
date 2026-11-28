@@ -74,7 +74,7 @@ pub mod validation;
 pub mod websocket;
 
 pub use api_router::{APIRouter, IncludeConfig, ResponseDef, RouterDependency, RouterRoute};
-pub use context::{CancelledError, IntoOutcome, RequestContext};
+pub use context::{CancelledError, DEFAULT_MAX_BODY_SIZE, IntoOutcome, RequestContext};
 pub use dependency::{
     CleanupFn, DefaultConfig, DefaultDependencyConfig, DependencyCache, DependencyOverrides,
     DependencyScope, Depends, DependsCleanup, DependsConfig, FromDependency,

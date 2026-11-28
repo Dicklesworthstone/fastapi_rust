@@ -311,6 +311,43 @@ fn spawn_deadline_server(
 }
 
 #[test]
+fn http2_handler_uses_the_apps_request_body_limit() {
+    let app = App::builder()
+        .config(fastapi_core::AppConfig::new().max_body_size(4096))
+        .get("/", |ctx: &RequestContext, _: &mut Request| {
+            std::future::ready(Response::ok().body(ResponseBody::Bytes(
+                ctx.max_body_size().to_string().into_bytes(),
+            )))
+        })
+        .build();
+    let handler: Arc<dyn fastapi_core::Handler> = Arc::new(app);
+    let (server, addr, thread) = spawn_server_handler(&handler);
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(PREFACE).unwrap();
+    write_frame(&mut stream, 0x4, 0, 0, &[]);
+    read_settings_handshake(&mut stream);
+    write_frame(&mut stream, 0x4, 1, 0, &[]);
+    // HPACK indexed GET, http, and /, followed by a literal :authority.
+    let mut headers = vec![0x82, 0x86, 0x84];
+    fastapi_http::http2::hpack_encode_literal_without_indexing(
+        &mut headers,
+        b":authority",
+        b"localhost",
+    );
+    write_frame(&mut stream, 0x1, 0x5, 1, &headers);
+    let _headers = read_header_block(&mut stream, 1);
+    let body = read_data_body(&mut stream, 1);
+    stream.shutdown(Shutdown::Both).unwrap();
+    server.shutdown();
+    drop(TcpStream::connect(addr));
+    thread.join().unwrap();
+    assert_eq!(body, b"4096");
+}
+
+#[test]
 fn http2_dispatch_modes_finalize_stream_and_background_resources() {
     for mode in 0..3 {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));

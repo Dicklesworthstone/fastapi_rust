@@ -2420,8 +2420,8 @@ impl Handler for App {
         Some(Arc::clone(&self.dependency_overrides))
     }
 
-    fn max_body_size(&self) -> usize {
-        self.config.max_body_size
+    fn max_body_size(&self) -> Option<usize> {
+        Some(self.config.max_body_size)
     }
 }
 

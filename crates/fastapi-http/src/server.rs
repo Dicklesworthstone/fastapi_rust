@@ -3989,7 +3989,11 @@ impl TcpServer {
             .await?;
         self.record_bytes_out(http2::FrameHeader::LEN as u64);
 
-        let default_body_limit = self.config.parse_limits.max_request_size;
+        let server_limit = self.config.parse_limits.max_request_size;
+        let body_limit = handler
+            .max_body_size()
+            .unwrap_or(server_limit)
+            .min(server_limit);
         let mut last_stream_id: u32 = 0;
 
         loop {
@@ -4118,7 +4122,7 @@ impl TcpServer {
                                 http2::FrameType::Data if f.header.stream_id == stream_id => {
                                     let (data, data_end_stream) =
                                         extract_data_payload(f.header.flags, &f.payload)?;
-                                    if body.len().saturating_add(data.len()) > default_body_limit {
+                                    if body.len().saturating_add(data.len()) > body_limit {
                                         return Err(http2::Http2Error::Protocol(
                                             "request body exceeds configured limit",
                                         )
@@ -4262,7 +4266,7 @@ impl TcpServer {
                         request_cx,
                         request_id,
                         overrides,
-                        default_body_limit,
+                        body_limit,
                     )
                     .with_deadline(deadline);
 
@@ -4453,7 +4457,15 @@ impl TcpServer {
             let deadline = request_deadline_at(cx.now(), self.config.request_timeout);
             let request_budget = Budget::new().with_deadline(deadline);
             let request_cx = request_cx_from_parent(cx, request_budget);
-            let ctx = RequestContext::new(request_cx, request_id).with_deadline(deadline);
+            let ctx = RequestContext::with_overrides_and_body_limit(
+                request_cx,
+                request_id,
+                handler.dependency_overrides().unwrap_or_default(),
+                handler
+                    .max_body_size()
+                    .unwrap_or(fastapi_core::DEFAULT_MAX_BODY_SIZE),
+            )
+            .with_deadline(deadline);
 
             // Validate Host header
             if let Err(err) = admit_host_header(&mut request, &self.config) {

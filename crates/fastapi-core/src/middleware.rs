@@ -216,9 +216,9 @@ pub trait Handler: Send + Sync {
         None
     }
 
-    /// Maximum body size to use when constructing a context for this handler.
-    fn max_body_size(&self) -> usize {
-        crate::context::DEFAULT_MAX_BODY_SIZE
+    /// Handler-specific body limit, or `None` to use the serving context's default.
+    fn max_body_size(&self) -> Option<usize> {
+        None
     }
 }
 
@@ -258,7 +258,7 @@ impl<H: Handler + ?Sized> Handler for Arc<H> {
         (**self).dependency_overrides()
     }
 
-    fn max_body_size(&self) -> usize {
+    fn max_body_size(&self) -> Option<usize> {
         (**self).max_body_size()
     }
 }

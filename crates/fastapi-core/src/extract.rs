@@ -472,6 +472,25 @@ mod multipart_extractor_tests {
     }
 
     #[test]
+    fn multipart_stream_limit_counts_boundaries_and_headers() {
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n--b--\r\n";
+        let ctx = RequestContext::with_body_limit(asupersync::Cx::for_testing(), 1, body.len() - 1);
+        let mut req = Request::new(Method::Post, "/upload");
+        req.headers_mut()
+            .insert("content-type", b"multipart/form-data; boundary=b".to_vec());
+        req.insert_extension(multipart::MultipartConfig::new().max_total_size(body.len() * 2));
+        let chunks: Vec<Result<Vec<u8>, RequestBodyStreamError>> =
+            body.chunks(8).map(|chunk| Ok(chunk.to_vec())).collect();
+        req.set_body(Body::streaming(asupersync::stream::iter(chunks)));
+        let result =
+            futures_executor::block_on(multipart::MultipartForm::from_request(&ctx, &mut req));
+        assert!(
+            matches!(result, Err(MultipartExtractError::PayloadTooLarge { size, limit })
+            if size == body.len() && limit == body.len() - 1)
+        );
+    }
+
+    #[test]
     fn multipart_extract_file_too_large_maps_to_payload_too_large() {
         let ctx = RequestContext::with_body_limit(
             asupersync::Cx::for_testing(),
