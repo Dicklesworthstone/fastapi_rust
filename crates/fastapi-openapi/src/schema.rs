@@ -17,6 +17,11 @@ pub enum Schema {
     OneOf(OneOfSchema),
     /// AnyOf schema (a union whose branches may overlap).
     AnyOf(AnyOfSchema),
+    /// AllOf schema (all constraints must hold).
+    AllOf(AllOfSchema),
+    /// Fixed-length array with a schema for each position.
+    #[serde(serialize_with = "serialize_tuple_schema")]
+    Tuple(TupleSchema),
     /// Array schema.
     #[serde(serialize_with = "serialize_array_schema")]
     Array(ArraySchema),
@@ -62,6 +67,17 @@ fn serialize_object_schema<S: serde::Serializer>(
 
 fn serialize_array_schema<S: serde::Serializer>(
     schema: &ArraySchema,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    TypedSchema {
+        kind: "array",
+        schema,
+    }
+    .serialize(serializer)
+}
+
+fn serialize_tuple_schema<S: serde::Serializer>(
+    schema: &TupleSchema,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     TypedSchema {
@@ -165,6 +181,53 @@ impl Schema {
     pub fn any_of(schemas: Vec<Schema>) -> Self {
         Schema::AnyOf(AnyOfSchema { any_of: schemas })
     }
+
+    /// Require all component schemas to match.
+    pub fn all_of(schemas: Vec<Schema>) -> Self {
+        Schema::AllOf(AllOfSchema { all_of: schemas })
+    }
+
+    /// Describe an ordered tuple, rejecting missing or additional elements.
+    pub fn tuple(items: Vec<Schema>) -> Self {
+        let len = items.len();
+        Schema::Tuple(TupleSchema {
+            prefix_items: items,
+            min_items: len,
+            max_items: len,
+        })
+    }
+
+    /// Add the literal discriminator used by an internally tagged Serde enum.
+    ///
+    /// Merge direct object schemas so `additionalProperties` applies to the
+    /// payload fields and tag together. Other schema forms retain their own
+    /// constraints through `allOf`.
+    #[must_use]
+    pub fn with_discriminator(self, tag: &str, variant: &str) -> Self {
+        let literal = Self::string_enum(vec![variant.to_string()]);
+        match self {
+            Schema::Object(mut object) => {
+                object.properties.insert(tag.to_string(), literal);
+                if !object.required.iter().any(|name| name == tag) {
+                    object.required.push(tag.to_string());
+                }
+                Schema::Object(object)
+            }
+            Schema::Primitive(primitive) if matches!(primitive.schema_type, SchemaType::Null) => {
+                Self::object(
+                    HashMap::from([(tag.to_string(), literal)]),
+                    vec![tag.to_string()],
+                )
+            }
+            schema => Self::all_of(vec![
+                schema,
+                Self::object(
+                    HashMap::from([(tag.to_string(), literal)]),
+                    vec![tag.to_string()],
+                ),
+            ]),
+        }
+    }
 }
 
 /// Schema reference.
@@ -212,6 +275,20 @@ pub struct ArraySchema {
     pub max_items: Option<usize>,
 }
 
+/// Positional array validation using the OpenAPI 3.1 `prefixItems` keyword.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TupleSchema {
+    /// Schema for each position, in wire order.
+    #[serde(rename = "prefixItems")]
+    pub prefix_items: Vec<Schema>,
+    /// Required number of elements.
+    #[serde(rename = "minItems")]
+    pub min_items: usize,
+    /// Maximum number of elements.
+    #[serde(rename = "maxItems")]
+    pub max_items: usize,
+}
+
 /// Enum schema with allowed values.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnumSchema {
@@ -237,6 +314,14 @@ pub struct AnyOfSchema {
     /// Alternatives; a value must match at least one.
     #[serde(rename = "anyOf")]
     pub any_of: Vec<Schema>,
+}
+
+/// Intersection of schema constraints.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AllOfSchema {
+    /// Constraints that must all be satisfied.
+    #[serde(rename = "allOf")]
+    pub all_of: Vec<Schema>,
 }
 
 /// Primitive type schema.

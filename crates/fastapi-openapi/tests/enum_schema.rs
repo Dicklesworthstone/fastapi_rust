@@ -32,3 +32,32 @@ fn oneof_schema_serializes() {
     assert!(json.contains(r"#/components/schemas/Int"), "{json}");
     assert!(json.contains(r"#/components/schemas/Text"), "{json}");
 }
+
+#[test]
+fn tuple_schema_retains_positions_and_length_after_round_trip() {
+    let schema = Schema::tuple(vec![Schema::integer(None), Schema::string()]);
+    let json = serde_json::to_value(schema).unwrap();
+    assert_eq!(json["type"], "array");
+    assert_eq!(json["prefixItems"][0]["type"], "integer");
+    assert_eq!(json["prefixItems"][1]["type"], "string");
+    assert_eq!(json["minItems"], 2);
+    assert_eq!(json["maxItems"], 2);
+    let decoded: Schema = serde_json::from_value(json.clone()).unwrap();
+    assert!(matches!(&decoded, Schema::Tuple(_)));
+    assert_eq!(serde_json::to_value(decoded).unwrap(), json);
+}
+
+#[test]
+fn tagged_reference_preserves_payload_and_discriminator_constraints() {
+    let schema = Schema::reference("Payload").with_discriminator("kind", "record");
+    let json = serde_json::to_value(schema).unwrap();
+    assert_eq!(json["allOf"][0]["$ref"], "#/components/schemas/Payload");
+    assert_eq!(
+        json["allOf"][1]["properties"]["kind"]["enum"],
+        serde_json::json!(["record"])
+    );
+    assert_eq!(json["allOf"][1]["required"], serde_json::json!(["kind"]));
+    let decoded: Schema = serde_json::from_value(json.clone()).unwrap();
+    assert!(matches!(&decoded, Schema::AllOf(_)));
+    assert_eq!(serde_json::to_value(decoded).unwrap(), json);
+}

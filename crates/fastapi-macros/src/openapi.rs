@@ -8,6 +8,11 @@
 //! - Primitive types: String, &str, i8-i64, u8-u64, f32, f64, bool
 //! - Collections: `Vec<T>`, `Option<T>`, `HashMap<K, V>`
 //! - Custom structs (with nested schema generation)
+//! - Serde enums: external, internal, adjacent, and untagged representations,
+//!   including symmetric renames, skipped fields/variants, and ordered tuples.
+//!
+//! Enum options requiring separate input/output schemas or custom codecs are
+//! rejected with a diagnostic instead of generating an incorrect wire schema.
 //!
 //! # Attributes
 //!
@@ -22,8 +27,8 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::ext::IdentExt;
 use syn::{
-    Attribute, Data, DeriveInput, Expr, ExprLit, Fields, GenericArgument, Lit, Meta, MetaNameValue,
-    PathArguments, Type, parse_macro_input,
+    Attribute, Data, DataEnum, DeriveInput, Expr, ExprLit, Fields, GenericArgument, Lit, Meta,
+    MetaNameValue, PathArguments, Type, parse_macro_input,
 };
 
 /// Schema attributes parsed from `#[schema(...)]`.
@@ -36,11 +41,22 @@ struct SchemaAttrs {
     skip: bool,
 }
 
+/// Serde enum representation options, validated together before expansion.
+#[derive(Default)]
+struct SerdeEnumTagging {
+    tag: Option<String>,
+    content: Option<String>,
+    untagged: bool,
+}
+
 /// Symmetric serde field naming and defaults shared by input/output schemas.
 #[derive(Default)]
 struct SerdeSchemaAttrs {
     rename: Option<String>,
     rename_all: Option<String>,
+    rename_all_fields: Option<String>,
+    tagging: SerdeEnumTagging,
+    deny_unknown_fields: bool,
     default: bool,
     skip: bool,
 }
@@ -61,6 +77,10 @@ impl SerdeSchemaAttrs {
                 match item {
                     Meta::Path(path) if path.is_ident("default") => result.default = true,
                     Meta::Path(path) if path.is_ident("skip") => result.skip = true,
+                    Meta::Path(path) if path.is_ident("untagged") => result.tagging.untagged = true,
+                    Meta::Path(path) if path.is_ident("deny_unknown_fields") => {
+                        result.deny_unknown_fields = true;
+                    }
                     Meta::NameValue(value) if value.path.is_ident("default") => {
                         result.default = true;
                     }
@@ -74,6 +94,12 @@ impl SerdeSchemaAttrs {
                                 result.rename = Some(name.value());
                             } else if value.path.is_ident("rename_all") {
                                 result.rename_all = Some(name.value());
+                            } else if value.path.is_ident("rename_all_fields") {
+                                result.rename_all_fields = Some(name.value());
+                            } else if value.path.is_ident("tag") {
+                                result.tagging.tag = Some(name.value());
+                            } else if value.path.is_ident("content") {
+                                result.tagging.content = Some(name.value());
                             }
                         }
                     }
@@ -313,6 +339,364 @@ fn generate_type_schema(ty: &Type, attrs: &SchemaAttrs) -> TokenStream2 {
     }
 }
 
+/// Validate Serde options that affect an enum's JSON representation. A single
+/// schema cannot faithfully describe custom codecs or different input/output
+/// field names; require an explicit implementation for those cases.
+fn enum_serde_attrs(attributes: &[Attribute]) -> syn::Result<SerdeSchemaAttrs> {
+    for attribute in attributes
+        .iter()
+        .filter(|attr| attr.path().is_ident("serde"))
+    {
+        let items = attribute.parse_args_with(
+            syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+        )?;
+        for item in items {
+            let path = item.path();
+            let unsupported = [
+                "alias",
+                "flatten",
+                "other",
+                "skip_serializing",
+                "skip_deserializing",
+                "skip_serializing_if",
+                "serialize_with",
+                "deserialize_with",
+                "with",
+                "from",
+                "try_from",
+                "into",
+                "transparent",
+                "field_identifier",
+                "variant_identifier",
+            ]
+            .iter()
+            .any(|name| path.is_ident(name));
+            let directional = matches!(&item, Meta::List(_))
+                && ["rename", "rename_all", "rename_all_fields"]
+                    .iter()
+                    .any(|name| path.is_ident(name));
+            if unsupported || directional {
+                return Err(syn::Error::new_spanned(
+                    &item,
+                    "JsonSchema cannot infer this Serde representation for an enum; implement JsonSchema explicitly",
+                ));
+            }
+            if let Meta::NameValue(value) = &item
+                && (path.is_ident("rename_all") || path.is_ident("rename_all_fields"))
+                && let Expr::Lit(ExprLit {
+                    lit: Lit::Str(rule),
+                    ..
+                }) = &value.value
+                && !matches!(
+                    rule.value().as_str(),
+                    "lowercase"
+                        | "UPPERCASE"
+                        | "PascalCase"
+                        | "camelCase"
+                        | "snake_case"
+                        | "SCREAMING_SNAKE_CASE"
+                        | "kebab-case"
+                        | "SCREAMING-KEBAB-CASE"
+                )
+            {
+                return Err(syn::Error::new_spanned(
+                    rule,
+                    "unsupported Serde rename rule",
+                ));
+            }
+        }
+    }
+    Ok(SerdeSchemaAttrs::from_attributes(attributes))
+}
+
+/// Enum variants start in PascalCase, unlike the snake_case field renamer.
+fn rename_variant(name: &str, rule: Option<&str>) -> String {
+    match rule {
+        Some("lowercase") => name.to_ascii_lowercase(),
+        Some("UPPERCASE") => name.to_ascii_uppercase(),
+        Some("camelCase") => {
+            let mut chars = name.chars();
+            chars.next().map_or_else(String::new, |first| {
+                format!("{}{}", first.to_ascii_lowercase(), chars.as_str())
+            })
+        }
+        Some(
+            rule @ ("snake_case" | "SCREAMING_SNAKE_CASE" | "kebab-case" | "SCREAMING-KEBAB-CASE"),
+        ) => {
+            let separator = if rule.contains("KEBAB") || rule == "kebab-case" {
+                '-'
+            } else {
+                '_'
+            };
+            let uppercase = rule.starts_with("SCREAMING");
+            let mut renamed = String::new();
+            for (index, ch) in name.chars().enumerate() {
+                if index > 0 && ch.is_uppercase() {
+                    renamed.push(separator);
+                }
+                renamed.push(if uppercase {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                });
+            }
+            renamed
+        }
+        _ => name.to_string(),
+    }
+}
+
+fn enum_named_payload(
+    fields: &syn::FieldsNamed,
+    rename_all: Option<&str>,
+    deny_unknown_fields: bool,
+    tag: Option<&str>,
+) -> syn::Result<TokenStream2> {
+    let mut insertions = Vec::new();
+    let mut required = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for field in &fields.named {
+        let attrs = SchemaAttrs::from_attributes(&field.attrs);
+        let serde = enum_serde_attrs(&field.attrs)?;
+        if attrs.skip || serde.skip {
+            continue;
+        }
+        let ident = field.ident.as_ref().expect("named field");
+        let rust_name = ident.unraw().to_string();
+        let name = serde.rename.unwrap_or_else(|| {
+            rename_all.map_or_else(
+                || rust_name.clone(),
+                |rule| crate::response_model::apply_rename_all(rule, &rust_name),
+            )
+        });
+        if tag == Some(name.as_str()) {
+            return Err(syn::Error::new_spanned(
+                field,
+                "enum field conflicts with the internal Serde tag",
+            ));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(syn::Error::new_spanned(
+                field,
+                "duplicate serialized field name in enum variant",
+            ));
+        }
+        let schema = generate_type_schema(&field.ty, &attrs);
+        insertions.push(quote! { properties.insert(#name.to_string(), #schema); });
+        if unwrap_option_type(&field.ty).is_none() && !serde.default {
+            required.push(name);
+        }
+    }
+    let additional = if deny_unknown_fields {
+        quote! { Some(Box::new(fastapi_openapi::Schema::Boolean(false))) }
+    } else {
+        quote! { None }
+    };
+    Ok(quote! {
+        fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
+            properties: {
+                let mut properties = std::collections::HashMap::new();
+                #(#insertions)*
+                properties
+            },
+            required: vec![#(#required.to_string()),*],
+            additional_properties: #additional,
+            ..fastapi_openapi::ObjectSchema::default()
+        })
+    })
+}
+
+/// The untagged payload and whether it is represented as a unit variant.
+fn enum_payload(
+    fields: &Fields,
+    rename_all: Option<&str>,
+    deny_unknown_fields: bool,
+    tag: Option<&str>,
+) -> syn::Result<(TokenStream2, bool)> {
+    match fields {
+        Fields::Unit => Ok((
+            quote! { <() as fastapi_openapi::JsonSchema>::schema() },
+            true,
+        )),
+        Fields::Named(fields) => Ok((
+            enum_named_payload(fields, rename_all, deny_unknown_fields, tag)?,
+            false,
+        )),
+        Fields::Unnamed(fields) => {
+            let mut schemas = Vec::new();
+            for field in &fields.unnamed {
+                let attrs = SchemaAttrs::from_attributes(&field.attrs);
+                let serde = enum_serde_attrs(&field.attrs)?;
+                if !attrs.skip && !serde.skip {
+                    schemas.push(generate_type_schema(&field.ty, &attrs));
+                }
+            }
+            if fields.unnamed.len() == 1 {
+                Ok(schemas.pop().map_or_else(
+                    || {
+                        (
+                            quote! { <() as fastapi_openapi::JsonSchema>::schema() },
+                            true,
+                        )
+                    },
+                    |schema| (schema, false),
+                ))
+            } else {
+                if tag.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        fields,
+                        "internally tagged Serde enums do not support tuple variants",
+                    ));
+                }
+                Ok((
+                    quote! { fastapi_openapi::Schema::tuple(vec![#(#schemas),*]) },
+                    false,
+                ))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn generate_enum_schema(data: &DataEnum, attributes: &[Attribute]) -> syn::Result<TokenStream2> {
+    let container = enum_serde_attrs(attributes)?;
+    let tagging = &container.tagging;
+    if tagging.untagged && (tagging.tag.is_some() || tagging.content.is_some()) {
+        return Err(syn::Error::new_spanned(
+            data.enum_token,
+            "untagged cannot be combined with a Serde tag or content field",
+        ));
+    }
+    if tagging.content.is_some() && tagging.tag.is_none() {
+        return Err(syn::Error::new_spanned(
+            data.enum_token,
+            "a Serde content field requires a tag",
+        ));
+    }
+    if tagging.tag.is_some() && tagging.tag == tagging.content {
+        return Err(syn::Error::new_spanned(
+            data.enum_token,
+            "Serde tag and content fields must have different names",
+        ));
+    }
+    let internal_tag = if tagging.content.is_none() {
+        tagging.tag.as_deref()
+    } else {
+        None
+    };
+    let mut variants = Vec::new();
+    let mut simple_names = Vec::new();
+    let mut simple = tagging.tag.is_none() && !tagging.untagged;
+    let mut has_untagged = tagging.untagged;
+    let mut seen_names = std::collections::HashSet::new();
+    for variant in &data.variants {
+        let attrs = enum_serde_attrs(&variant.attrs)?;
+        if attrs.skip || SchemaAttrs::from_attributes(&variant.attrs).skip {
+            continue;
+        }
+        if has_untagged && !tagging.untagged && !attrs.tagging.untagged {
+            return Err(syn::Error::new_spanned(
+                variant,
+                "untagged variants must be ordered last",
+            ));
+        }
+        let untagged = tagging.untagged || attrs.tagging.untagged;
+        has_untagged |= untagged;
+        let name = attrs.rename.unwrap_or_else(|| {
+            rename_variant(
+                &variant.ident.unraw().to_string(),
+                container.rename_all.as_deref(),
+            )
+        });
+        if !untagged && !seen_names.insert(name.clone()) {
+            return Err(syn::Error::new_spanned(
+                variant,
+                "duplicate serialized enum variant name",
+            ));
+        }
+        let rename_fields = attrs
+            .rename_all
+            .as_deref()
+            .or(container.rename_all_fields.as_deref());
+        let (payload, unit) = enum_payload(
+            &variant.fields,
+            rename_fields,
+            container.deny_unknown_fields,
+            if untagged { None } else { internal_tag },
+        )?;
+        simple &= unit && !untagged;
+        simple_names.push(name.clone());
+        let schema = if untagged {
+            payload
+        } else if let Some(tag) = &tagging.tag {
+            if let Some(content) = &tagging.content {
+                let payload_property = (!unit).then(|| {
+                    quote! {
+                        properties.insert(#content.to_string(), #payload);
+                    }
+                });
+                let additional = if container.deny_unknown_fields {
+                    quote! { Some(Box::new(fastapi_openapi::Schema::Boolean(false))) }
+                } else {
+                    quote! { None }
+                };
+                quote! {
+                    fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
+                        properties: {
+                            let mut properties = std::collections::HashMap::new();
+                            properties.insert(#tag.to_string(), fastapi_openapi::Schema::string_enum(vec![#name.to_string()]));
+                            #payload_property
+                            properties
+                        },
+                        required: {
+                            let mut required = vec![#tag.to_string()];
+                            if !#unit { required.push(#content.to_string()); }
+                            required
+                        },
+                        additional_properties: #additional,
+                        ..fastapi_openapi::ObjectSchema::default()
+                    })
+                }
+            } else if unit {
+                let additional = if container.deny_unknown_fields {
+                    quote! { Some(Box::new(fastapi_openapi::Schema::Boolean(false))) }
+                } else {
+                    quote! { None }
+                };
+                quote! {
+                    fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
+                        additional_properties: #additional,
+                        ..fastapi_openapi::ObjectSchema::default()
+                    }).with_discriminator(#tag, #name)
+                }
+            } else {
+                quote! { (#payload).with_discriminator(#tag, #name) }
+            }
+        } else if unit {
+            quote! { fastapi_openapi::Schema::string_enum(vec![#name.to_string()]) }
+        } else {
+            quote! {
+                fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
+                    properties: std::collections::HashMap::from([(#name.to_string(), #payload)]),
+                    required: vec![#name.to_string()],
+                    additional_properties: Some(Box::new(fastapi_openapi::Schema::Boolean(false))),
+                    ..fastapi_openapi::ObjectSchema::default()
+                })
+            }
+        };
+        variants.push(schema);
+    }
+    if variants.is_empty() {
+        Ok(quote! { fastapi_openapi::Schema::Boolean(false) })
+    } else if simple {
+        Ok(quote! { fastapi_openapi::Schema::string_enum(vec![#(#simple_names.to_string()),*]) })
+    } else if has_untagged {
+        Ok(quote! { fastapi_openapi::Schema::any_of(vec![#(#variants),*]) })
+    } else {
+        Ok(quote! { fastapi_openapi::Schema::one_of(vec![#(#variants),*]) })
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -371,177 +755,14 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
             Fields::Unit => Vec::new(),
         },
         Data::Enum(data) => {
-            // Check if all variants are unit variants (simple string enum)
-            let is_simple_enum = data.variants.iter().all(|v| v.fields.is_empty());
-
-            if is_simple_enum {
-                // Simple string enum: use "enum" keyword in schema
-                let variant_names: Vec<String> =
-                    data.variants.iter().map(|v| v.ident.to_string()).collect();
-
-                let expanded = quote! {
-                    impl fastapi_openapi::JsonSchema for #name {
-                        fn schema() -> fastapi_openapi::Schema {
-                            fastapi_openapi::Schema::string_enum(vec![#(#variant_names.to_string()),*])
-                        }
-
-                        fn schema_name() -> Option<&'static str> {
-                            Some(#name_str)
-                        }
-                    }
-                };
-                return TokenStream::from(expanded);
-            }
-
-            // Complex enum with data: use oneOf with discriminator
-            let variant_schemas: Vec<TokenStream2> = data
-                .variants
-                .iter()
-                .map(|v| {
-                    let variant_name = v.ident.to_string();
-                    let variant_attrs = SchemaAttrs::from_attributes(&v.attrs);
-                    let variant_description = variant_attrs
-                        .description
-                        .as_ref()
-                        .map_or_else(|| quote! { None }, |d| quote! { Some(#d.to_string()) });
-
-                    match &v.fields {
-                        Fields::Unit => {
-                            // Unit variant: just a const value
-                            quote! {
-                                fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
-                                    title: Some(#variant_name.to_string()),
-                                    description: #variant_description,
-                                    properties: {
-                                        let mut props = std::collections::HashMap::new();
-                                        props.insert("type".to_string(),
-                                            fastapi_openapi::Schema::Primitive(fastapi_openapi::PrimitiveSchema {
-                                                schema_type: fastapi_openapi::SchemaType::String,
-                                                format: None,
-                                                nullable: false,
-                                            }));
-                                        props
-                                    },
-                                    required: vec!["type".to_string()],
-                                    additional_properties: None,
-                                })
-                            }
-                        }
-                        Fields::Named(fields) => {
-                            // Struct variant: object with properties
-                            let field_insertions: Vec<TokenStream2> = fields.named.iter()
-                                .filter_map(|f| {
-                                    let field_name = f.ident.as_ref()?.to_string();
-                                    let field_attrs = SchemaAttrs::from_attributes(&f.attrs);
-                                    if field_attrs.skip {
-                                        return None;
-                                    }
-                                    let schema_code = generate_type_schema(&f.ty, &field_attrs);
-                                    Some(quote! {
-                                        props.insert(#field_name.to_string(), #schema_code);
-                                    })
-                                })
-                                .collect();
-
-                            let required: Vec<String> = fields.named.iter()
-                                .filter_map(|f| {
-                                    let field_name = f.ident.as_ref()?.to_string();
-                                    if unwrap_option_type(&f.ty).is_some() {
-                                        None
-                                    } else {
-                                        Some(field_name)
-                                    }
-                                })
-                                .collect();
-
-                            quote! {
-                                fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
-                                    title: Some(#variant_name.to_string()),
-                                    description: #variant_description,
-                                    properties: {
-                                        let mut props = std::collections::HashMap::new();
-                                        props.insert("type".to_string(),
-                                            fastapi_openapi::Schema::Primitive(fastapi_openapi::PrimitiveSchema {
-                                                schema_type: fastapi_openapi::SchemaType::String,
-                                                format: None,
-                                                nullable: false,
-                                            }));
-                                        #(#field_insertions)*
-                                        props
-                                    },
-                                    required: {
-                                        let mut req = vec!["type".to_string()];
-                                        req.extend(vec![#(#required.to_string()),*]);
-                                        req
-                                    },
-                                    additional_properties: None,
-                                })
-                            }
-                        }
-                        Fields::Unnamed(fields) => {
-                            // Tuple variant: if single field, use that type; else use array
-                            if fields.unnamed.len() == 1 {
-                                let ty = &fields.unnamed.first().unwrap().ty;
-                                let inner_schema = generate_type_schema(ty, &SchemaAttrs::default());
-                                quote! {
-                                    fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
-                                        title: Some(#variant_name.to_string()),
-                                        description: #variant_description,
-                                        properties: {
-                                            let mut props = std::collections::HashMap::new();
-                                            props.insert("type".to_string(),
-                                                fastapi_openapi::Schema::Primitive(fastapi_openapi::PrimitiveSchema {
-                                                    schema_type: fastapi_openapi::SchemaType::String,
-                                                    format: None,
-                                                    nullable: false,
-                                                }));
-                                            props.insert("data".to_string(), #inner_schema);
-                                            props
-                                        },
-                                        required: vec!["type".to_string(), "data".to_string()],
-                                        additional_properties: None,
-                                    })
-                                }
-                            } else {
-                                // Multiple fields - use prefixItems (JSON Schema tuple validation)
-                                let field_count = fields.unnamed.len();
-                                let field_schemas: Vec<TokenStream2> = fields.unnamed.iter()
-                                    .map(|f| generate_type_schema(&f.ty, &SchemaAttrs::default()))
-                                    .collect();
-                                quote! {
-                                    fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
-                                        title: Some(#variant_name.to_string()),
-                                        description: #variant_description,
-                                        properties: {
-                                            let mut props = std::collections::HashMap::new();
-                                            props.insert("type".to_string(),
-                                                fastapi_openapi::Schema::Primitive(fastapi_openapi::PrimitiveSchema {
-                                                    schema_type: fastapi_openapi::SchemaType::String,
-                                                    format: None,
-                                                    nullable: false,
-                                                }));
-                                            props.insert("data".to_string(),
-                                                fastapi_openapi::Schema::Array(fastapi_openapi::ArraySchema {
-                                                    items: Box::new(fastapi_openapi::Schema::one_of(vec![#(#field_schemas),*])),
-                                                    min_items: Some(#field_count),
-                                                    max_items: Some(#field_count),
-                                                }));
-                                            props
-                                        },
-                                        required: vec!["type".to_string(), "data".to_string()],
-                                        additional_properties: None,
-                                    })
-                                }
-                            }
-                        }
-                    }
-                })
-                .collect();
-
+            let schema = match generate_enum_schema(data, &input.attrs) {
+                Ok(schema) => schema,
+                Err(error) => return error.to_compile_error().into(),
+            };
             let expanded = quote! {
                 impl fastapi_openapi::JsonSchema for #name {
                     fn schema() -> fastapi_openapi::Schema {
-                        fastapi_openapi::Schema::one_of(vec![#(#variant_schemas),*])
+                        #schema
                     }
 
                     fn schema_name() -> Option<&'static str> {
@@ -602,4 +823,73 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
     };
 
     TokenStream::from(expanded)
+}
+
+#[cfg(test)]
+mod enum_tests {
+    use super::*;
+
+    fn error_for(source: &str) -> String {
+        let input: DeriveInput = syn::parse_str(source).unwrap();
+        let Data::Enum(data) = input.data else {
+            panic!("enum fixture required");
+        };
+        generate_enum_schema(&data, &input.attrs)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn rejects_conflicting_enum_tag_configuration() {
+        assert!(error_for(r#"#[serde(content = "data")] enum E { A }"#).contains("requires a tag"));
+        assert!(
+            error_for(r#"#[serde(tag = "kind", content = "kind")] enum E { A }"#)
+                .contains("different names")
+        );
+        assert!(
+            error_for(r#"#[serde(untagged, tag = "kind")] enum E { A }"#)
+                .contains("cannot be combined")
+        );
+    }
+
+    #[test]
+    fn rejects_internal_tuple_and_tag_field_conflict() {
+        assert!(
+            error_for(r#"#[serde(tag = "kind")] enum E { A(u32, String) }"#)
+                .contains("do not support tuple")
+        );
+        assert!(
+            error_for(r#"#[serde(tag = "kind")] enum E { A { kind: String } }"#)
+                .contains("conflicts with")
+        );
+        assert!(
+            error_for(
+                r#"#[serde(tag = "kind")] enum E { A { #[serde(rename = "kind")] field: String } }"#
+            )
+            .contains("conflicts with")
+        );
+    }
+
+    #[test]
+    fn rejects_ambiguous_names_and_nonterminal_untagged_variants() {
+        assert!(
+            error_for(r#"enum E { #[serde(rename = "same")] A, #[serde(rename = "same")] B }"#)
+                .contains("duplicate serialized")
+        );
+        assert!(
+            error_for(r#"enum E { #[serde(untagged)] A(String), B }"#).contains("ordered last")
+        );
+    }
+
+    #[test]
+    fn rejects_uninferable_custom_or_directional_representations() {
+        for source in [
+            r#"enum E { #[serde(rename(serialize = "out", deserialize = "in"))] A }"#,
+            r#"enum E { A { #[serde(flatten)] field: String } }"#,
+            r#"enum E { A { #[serde(with = "codec")] field: String } }"#,
+            r#"enum E { #[serde(skip_serializing)] A }"#,
+        ] {
+            assert!(error_for(source).contains("implement JsonSchema explicitly"));
+        }
+    }
 }

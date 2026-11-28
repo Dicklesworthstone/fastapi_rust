@@ -38,8 +38,8 @@ mod schema;
 mod spec;
 
 pub use schema::{
-    AnyOfSchema, ArraySchema, EnumSchema, JsonSchema, ObjectSchema, OneOfSchema, PrimitiveSchema,
-    RefSchema, Schema, SchemaType,
+    AllOfSchema, AnyOfSchema, ArraySchema, EnumSchema, JsonSchema, ObjectSchema, OneOfSchema,
+    PrimitiveSchema, RefSchema, Schema, SchemaType, TupleSchema,
 };
 pub use spec::{
     ApiKeyLocation, Components, Example, HasParamMeta, Info, MediaType, OAuthFlows,

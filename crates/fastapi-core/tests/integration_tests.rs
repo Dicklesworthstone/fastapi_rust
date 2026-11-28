@@ -332,3 +332,205 @@ fn test_integration_test_reset_hooks() {
     // Verify reset hook was called
     assert!(RESET_CALLED.load(Ordering::SeqCst));
 }
+
+mod serde_enum_schemas {
+    use fastapi_core::{App, Json, OpenApiConfig, TestClient};
+    use fastapi_macros::{JsonSchema, post};
+    use fastapi_openapi::JsonSchema as _;
+    use serde::{Deserialize, Serialize};
+    use serde_json::{Value, json};
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "snake_case", rename_all_fields = "camelCase")]
+    enum ExternalMessage {
+        NoContent,
+        #[serde(rename = "message")]
+        Text(String),
+        Pair(u32, String),
+        Record {
+            user_id: u32,
+            #[serde(default)]
+            count: u32,
+            #[serde(skip)]
+            internal: bool,
+        },
+        #[serde(skip)]
+        Hidden,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+    struct EnumPayload {
+        id: u32,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "kind", rename_all = "kebab-case")]
+    enum InternalMessage {
+        NoContent,
+        Record { id: u32 },
+        Wrapped(EnumPayload),
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "kind", content = "payload", rename_all = "camelCase")]
+    enum AdjacentMessage {
+        NoContent,
+        Text(String),
+        Pair(u32, String),
+        Record { id: u32 },
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+    #[serde(untagged)]
+    enum UntaggedMessage {
+        Number(u32),
+        Any(Value),
+        Pair(u32, String),
+        Empty,
+    }
+
+    #[post("/enum-message")]
+    async fn echo_enum(Json(message): Json<ExternalMessage>) -> Json<ExternalMessage> {
+        Json(message)
+    }
+
+    fn round_trip<T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug>(
+        value: T,
+        expected: &Value,
+    ) {
+        assert_eq!(&serde_json::to_value(&value).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<T>(expected.clone()).unwrap(),
+            value
+        );
+    }
+
+    #[test]
+    fn serde_enum_schema_external_matches_requests_and_served_document() {
+        let client = TestClient::new(
+            App::builder()
+                .openapi(OpenApiConfig::new())
+                .route_entry(echo_enum_route())
+                .build(),
+        );
+        let examples = [
+            json!("no_content"),
+            json!({"message": "hello"}),
+            json!({"pair": [7, "seven"]}),
+            json!({"record": {"userId": 7, "count": 0}}),
+        ];
+        for expected in &examples {
+            let response = client.post("/enum-message").json(expected).send();
+            assert_eq!(response.status_code(), 200);
+            assert_eq!(response.json::<Value>().unwrap(), *expected);
+        }
+        assert_eq!(
+            client
+                .post("/enum-message")
+                .json(&json!({"Hidden": null}))
+                .send()
+                .status_code(),
+            422,
+        );
+        let document = client.get("/openapi.json").send().json::<Value>().unwrap();
+        let schema = &document["components"]["schemas"]["ExternalMessage"];
+        assert_eq!(schema["oneOf"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            schema["oneOf"][0],
+            json!({"type": "string", "enum": ["no_content"]})
+        );
+        assert_eq!(schema["oneOf"][1]["required"], json!(["message"]));
+        assert_eq!(
+            schema["oneOf"][1]["properties"]["message"]["type"],
+            "string"
+        );
+        let tuple = &schema["oneOf"][2]["properties"]["pair"];
+        assert_eq!(tuple["prefixItems"][0]["type"], "integer");
+        assert_eq!(tuple["prefixItems"][1]["type"], "string");
+        assert_eq!(tuple["minItems"], 2);
+        assert_eq!(tuple["maxItems"], 2);
+        let record = &schema["oneOf"][3]["properties"]["record"];
+        assert_eq!(record["required"], json!(["userId"]));
+        assert_eq!(record["properties"]["userId"]["type"], "integer");
+        assert!(record["properties"].get("internal").is_none());
+        assert_eq!(
+            document["paths"]["/enum-message"]["post"]["requestBody"]["content"]["application/json"]
+                ["schema"]["$ref"],
+            "#/components/schemas/ExternalMessage",
+        );
+    }
+
+    #[test]
+    fn serde_enum_schema_internal_uses_literal_tag_and_flattened_payload() {
+        round_trip(InternalMessage::NoContent, &json!({"kind": "no-content"}));
+        round_trip(
+            InternalMessage::Record { id: 7 },
+            &json!({"kind": "record", "id": 7}),
+        );
+        round_trip(
+            InternalMessage::Wrapped(EnumPayload { id: 8 }),
+            &json!({"kind": "wrapped", "id": 8}),
+        );
+        let schema = serde_json::to_value(InternalMessage::schema()).unwrap();
+        assert_eq!(
+            schema["oneOf"][0]["properties"]["kind"]["enum"],
+            json!(["no-content"])
+        );
+        assert_eq!(
+            schema["oneOf"][1]["properties"]["kind"]["enum"],
+            json!(["record"])
+        );
+        assert_eq!(schema["oneOf"][1]["properties"]["id"]["type"], "integer");
+        assert_eq!(
+            schema["oneOf"][2]["properties"]["kind"]["enum"],
+            json!(["wrapped"])
+        );
+        assert_eq!(schema["oneOf"][2]["properties"]["id"]["type"], "integer");
+        assert!(schema["oneOf"][2]["properties"].get("data").is_none());
+    }
+
+    #[test]
+    fn serde_enum_schema_adjacent_keeps_configured_tag_and_content() {
+        round_trip(AdjacentMessage::NoContent, &json!({"kind": "noContent"}));
+        round_trip(
+            AdjacentMessage::Text("hello".into()),
+            &json!({"kind": "text", "payload": "hello"}),
+        );
+        round_trip(
+            AdjacentMessage::Pair(7, "seven".into()),
+            &json!({"kind": "pair", "payload": [7, "seven"]}),
+        );
+        round_trip(
+            AdjacentMessage::Record { id: 7 },
+            &json!({"kind": "record", "payload": {"id": 7}}),
+        );
+        let schema = serde_json::to_value(AdjacentMessage::schema()).unwrap();
+        assert_eq!(schema["oneOf"][0]["required"], json!(["kind"]));
+        assert!(schema["oneOf"][0]["properties"].get("payload").is_none());
+        assert_eq!(schema["oneOf"][1]["required"], json!(["kind", "payload"]));
+        assert_eq!(
+            schema["oneOf"][1]["properties"]["kind"]["enum"],
+            json!(["text"])
+        );
+        assert_eq!(
+            schema["oneOf"][1]["properties"]["payload"]["type"],
+            "string"
+        );
+        assert_eq!(
+            schema["oneOf"][2]["properties"]["payload"]["prefixItems"][1]["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn serde_enum_schema_untagged_allows_overlapping_variants() {
+        round_trip(UntaggedMessage::Number(7), &json!(7));
+        assert!(serde_json::from_value::<UntaggedMessage>(json!(7)).is_ok());
+        let schema = serde_json::to_value(UntaggedMessage::schema()).unwrap();
+        assert!(schema.get("oneOf").is_none());
+        assert_eq!(schema["anyOf"][0]["type"], "integer");
+        assert_eq!(schema["anyOf"][1], true);
+        assert_eq!(schema["anyOf"][2]["prefixItems"][0]["type"], "integer");
+        assert_eq!(schema["anyOf"][3]["type"], "null");
+    }
+}
