@@ -702,17 +702,18 @@ fn schema_impl(input: &DeriveInput, body: TokenStream2) -> TokenStream {
     let name_str = name.to_string();
     let mut generics = input.generics.clone();
     for param in generics.type_params_mut() {
-        param.bounds.push(syn::parse_quote!(fastapi_openapi::JsonSchema));
+        param
+            .bounds
+            .push(syn::parse_quote!(fastapi_openapi::JsonSchema));
     }
     // A single component named Page would conflate Page<User> and Page<u64>.
     // Inline each concrete instantiation in the enclosing operation or model.
-    let component_name = if generics.type_params().next().is_some()
-        || generics.const_params().next().is_some()
-    {
-        quote! { None }
-    } else {
-        quote! { Some(#name_str) }
-    };
+    let component_name =
+        if generics.type_params().next().is_some() || generics.const_params().next().is_some() {
+            quote! { None }
+        } else {
+            quote! { Some(#name_str) }
+        };
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     quote! {
         impl #impl_generics fastapi_openapi::JsonSchema for #name #ty_generics #where_clause {
@@ -818,17 +819,20 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
     } else {
         quote! { None }
     };
-    schema_impl(&input, quote! {
-        let mut properties = std::collections::HashMap::new();
-        #(#property_insertions)*
-        fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
-            title: #title,
-            description: #description,
-            properties,
-            required: vec![#(#required_fields.to_string()),*],
-            additional_properties: #additional,
-        })
-    })
+    schema_impl(
+        &input,
+        quote! {
+            let mut properties = std::collections::HashMap::new();
+            #(#property_insertions)*
+            fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
+                title: #title,
+                description: #description,
+                properties,
+                required: vec![#(#required_fields.to_string()),*],
+                additional_properties: #additional,
+            })
+        },
+    )
 }
 
 #[cfg(test)]

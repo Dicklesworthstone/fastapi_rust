@@ -548,9 +548,56 @@ impl<T: JsonSchema> JsonSchema for Vec<T> {
     }
 }
 
+impl<T: JsonSchema, const N: usize> JsonSchema for [T; N] {
+    fn schema() -> Schema {
+        Schema::Array(ArraySchema {
+            items: Box::new(T::schema()),
+            min_items: Some(N),
+            max_items: Some(N),
+        })
+    }
+}
+
+// Serde implements tuple serialization for arities 1 through 16.
+macro_rules! tuple_schemas {
+    () => {};
+    ($first:ident $(, $rest:ident)*) => {
+        impl<$first: JsonSchema $(, $rest: JsonSchema)*> JsonSchema for ($first, $($rest,)*) {
+            fn schema() -> Schema {
+                Schema::tuple(vec![$first::schema(), $($rest::schema()),*])
+            }
+        }
+        tuple_schemas!($($rest),*);
+    };
+}
+
+tuple_schemas!(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_arrays_and_tuples_describe_their_serialized_positions() {
+        type Sample = ([i32; 2], bool, String);
+        let value: Sample = ([3, 5], true, "ok".into());
+        let actual = serde_json::to_value(value).unwrap();
+        assert_eq!(actual, serde_json::json!([[3, 5], true, "ok"]));
+        let schema = serde_json::to_value(Sample::schema()).unwrap();
+        assert_eq!(schema["minItems"], 3);
+        assert_eq!(schema["maxItems"], 3);
+        let samples = &schema["prefixItems"][0];
+        assert_eq!(samples["minItems"], 2);
+        assert_eq!(samples["maxItems"], 2);
+        assert_eq!(samples["items"]["type"], "integer");
+        assert_eq!(schema["prefixItems"][1]["type"], "boolean");
+        assert_eq!(schema["prefixItems"][2]["type"], "string");
+        let singleton = serde_json::to_value(<(String,)>::schema()).unwrap();
+        assert_eq!(singleton["prefixItems"][0]["type"], "string");
+        assert_eq!(singleton["maxItems"], 1);
+        let empty = serde_json::to_value(<[String; 0]>::schema()).unwrap();
+        assert_eq!(empty["maxItems"], 0);
+    }
 
     #[test]
     fn bounded_array_uses_json_schema_keywords_and_round_trips() {
