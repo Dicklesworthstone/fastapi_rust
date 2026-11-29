@@ -118,9 +118,23 @@ fn head_and_bodyless_statuses_end_at_headers_on_http1_and_http2() {
 
 #[test]
 fn all_dispatch_modes_enforce_handler_deadlines_on_http1_and_http2() {
-    for mode in 0..3 {
+    // The transport and application limits are independent ceilings. Exercise
+    // both orderings through concrete App and erased Handler entry points;
+    // closure handlers retain the server's timeout.
+    for (mode, app_timeout_ms, server_timeout_ms) in [
+        (0, 30_000, 300),
+        (1, 30_000, 300),
+        (2, 30_000, 300),
+        (0, 300, 30_000),
+        (1, 300, 30_000),
+    ] {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (server, addr, server_thread) = spawn_deadline_server(mode, Arc::clone(&events));
+        let (server, addr, server_thread) = spawn_deadline_server(
+            mode,
+            Arc::clone(&events),
+            app_timeout_ms,
+            server_timeout_ms,
+        );
         let mut stream = TcpStream::connect(addr).expect("connect H2");
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -259,9 +273,11 @@ fn deadline_test_response(
 fn spawn_deadline_server(
     mode: u8,
     events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    app_timeout_ms: u64,
+    server_timeout_ms: u64,
 ) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
-    let config =
-        ServerConfig::new("127.0.0.1:0").with_request_timeout(asupersync::Time::from_millis(300));
+    let config = ServerConfig::new("127.0.0.1:0")
+        .with_request_timeout(asupersync::Time::from_millis(server_timeout_ms));
     let server = Arc::new(TcpServer::new(config));
     let thread_server = Arc::clone(&server);
     let (addr_tx, addr_rx) = mpsc::channel();
@@ -285,6 +301,9 @@ fn spawn_deadline_server(
                 let slow_events = Arc::clone(&events);
                 let app = Arc::new(
                     App::builder()
+                        .config(
+                            fastapi_core::AppConfig::new().request_timeout_ms(app_timeout_ms),
+                        )
                         .get("/stuck", move |ctx: &RequestContext, req: &mut Request| {
                             deadline_test_response(ctx, req, Arc::clone(&slow_events))
                         })
@@ -296,7 +315,13 @@ fn spawn_deadline_server(
                 if mode == 0 {
                     let _ = thread_server.serve_on_app(&cx, listener, app).await;
                 } else {
-                    let _ = thread_server.serve_on_handler(&cx, listener, app).await;
+                    // Keep App policy through both Arc and a middleware layer.
+                    let layered = fastapi_core::middleware::Layer::new(
+                        fastapi_core::middleware::NoopMiddleware,
+                    )
+                    .wrap(app);
+                    let handler: Arc<dyn fastapi_core::Handler> = Arc::new(layered);
+                    let _ = thread_server.serve_on_handler(&cx, listener, handler).await;
                 }
             }
         });

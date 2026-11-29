@@ -90,6 +90,22 @@ fn request_deadline_at(now: Time, request_timeout: Time) -> Time {
     Time::from_nanos(now.as_nanos().saturating_add(request_timeout.as_nanos()))
 }
 
+/// Apply both transport and handler policy without overflowing either conversion.
+fn request_deadline_for_handler(
+    now: Time,
+    server_timeout: Time,
+    handler_timeout_ms: Option<u64>,
+) -> Time {
+    let timeout = handler_timeout_ms.map_or(server_timeout, |millis| {
+        Time::from_nanos(
+            server_timeout
+                .as_nanos()
+                .min(millis.saturating_mul(1_000_000)),
+        )
+    });
+    request_deadline_at(now, timeout)
+}
+
 /// Computes an absolute request deadline from a configured timeout duration.
 ///
 /// `ServerConfig::request_timeout` stores a timeout magnitude as `Time`. Apply
@@ -3193,7 +3209,11 @@ impl TcpServer {
             let request_id = self.request_counter.fetch_add(1, Ordering::Relaxed);
 
             // Per-request budget for HTTP requests.
-            let deadline = request_deadline_at(cx.now(), self.config.request_timeout);
+            let deadline = request_deadline_for_handler(
+                cx.now(),
+                self.config.request_timeout,
+                Some(app.config().request_timeout_ms),
+            );
             let request_budget = Budget::new().with_deadline(deadline);
             let request_cx = request_cx_from_parent(cx, request_budget);
             let overrides = app.dependency_overrides();
@@ -3721,7 +3741,11 @@ impl TcpServer {
                     }
 
                     let request_id = self.request_counter.fetch_add(1, Ordering::Relaxed);
-                    let deadline = request_deadline_at(cx.now(), self.config.request_timeout);
+                    let deadline = request_deadline_for_handler(
+                        cx.now(),
+                        self.config.request_timeout,
+                        Some(app.config().request_timeout_ms),
+                    );
                     let request_budget = Budget::new().with_deadline(deadline);
                     let request_cx = request_cx_from_parent(cx, request_budget);
                     let overrides = app.dependency_overrides();
@@ -4285,7 +4309,11 @@ impl TcpServer {
                     }
 
                     let request_id = self.request_counter.fetch_add(1, Ordering::Relaxed);
-                    let deadline = request_deadline_at(cx.now(), self.config.request_timeout);
+                    let deadline = request_deadline_for_handler(
+                        cx.now(),
+                        self.config.request_timeout,
+                        handler.request_timeout_ms(),
+                    );
                     let request_budget = Budget::new().with_deadline(deadline);
                     let request_cx = request_cx_from_parent(cx, request_budget);
 
@@ -4488,7 +4516,11 @@ impl TcpServer {
 
             // Create request context
             let request_id = self.request_counter.fetch_add(1, Ordering::Relaxed);
-            let deadline = request_deadline_at(cx.now(), self.config.request_timeout);
+            let deadline = request_deadline_for_handler(
+                cx.now(),
+                self.config.request_timeout,
+                handler.request_timeout_ms(),
+            );
             let request_budget = Budget::new().with_deadline(deadline);
             let request_cx = request_cx_from_parent(cx, request_budget);
             let ctx = RequestContext::with_overrides_and_body_limit(
@@ -5545,6 +5577,40 @@ mod tests {
         assert!(!config.tcp_nodelay);
         assert_eq!(config.allowed_hosts.len(), 2);
         assert!(config.trust_x_forwarded_host);
+    }
+
+    #[test]
+    fn handler_deadlines_apply_both_limits_without_overflow() {
+        let now = Time::from_secs(10);
+        let server_timeout = Time::from_secs(30);
+        assert_eq!(
+            request_deadline_for_handler(now, server_timeout, None),
+            Time::from_secs(40),
+        );
+        assert_eq!(
+            request_deadline_for_handler(now, server_timeout, Some(5_000)),
+            Time::from_secs(15),
+        );
+        assert_eq!(
+            request_deadline_for_handler(now, server_timeout, Some(60_000)),
+            Time::from_secs(40),
+        );
+        assert_eq!(
+            request_deadline_for_handler(now, server_timeout, Some(u64::MAX)),
+            Time::from_secs(40),
+        );
+        assert_eq!(
+            request_deadline_for_handler(now, server_timeout, Some(0)),
+            now,
+        );
+        assert_eq!(
+            request_deadline_for_handler(
+                Time::from_nanos(u64::MAX - 1),
+                server_timeout,
+                Some(300),
+            ),
+            Time::from_nanos(u64::MAX),
+        );
     }
 
     #[test]

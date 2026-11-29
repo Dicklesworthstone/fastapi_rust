@@ -220,6 +220,15 @@ pub trait Handler: Send + Sync {
     fn max_body_size(&self) -> Option<usize> {
         None
     }
+
+    /// Handler-specific timeout in milliseconds, or `None` for the server limit.
+    ///
+    /// HTTP servers use the shorter of this limit and their configured request
+    /// timeout. The deadline covers the handler and middleware, not response
+    /// streaming, background tasks, or dependency cleanup.
+    fn request_timeout_ms(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Implement Handler for async functions.
@@ -260,6 +269,10 @@ impl<H: Handler + ?Sized> Handler for Arc<H> {
 
     fn max_body_size(&self) -> Option<usize> {
         (**self).max_body_size()
+    }
+
+    fn request_timeout_ms(&self) -> Option<u64> {
+        (**self).request_timeout_ms()
     }
 }
 
@@ -457,6 +470,18 @@ impl<M: Middleware, H: Handler> Handler for Layered<M, H> {
                 }
             }
         })
+    }
+
+    fn dependency_overrides(&self) -> Option<Arc<DependencyOverrides>> {
+        self.inner.dependency_overrides()
+    }
+
+    fn max_body_size(&self) -> Option<usize> {
+        self.inner.max_body_size()
+    }
+
+    fn request_timeout_ms(&self) -> Option<u64> {
+        self.inner.request_timeout_ms()
     }
 }
 
@@ -10088,6 +10113,29 @@ mod tests {
             header_value(&response, "X-Layer"),
             Some("wrapped".to_string())
         );
+    }
+
+    #[test]
+    fn layered_handler_preserves_request_configuration() {
+        let app = Arc::new(
+            crate::app::App::builder()
+                .config(
+                    crate::app::AppConfig::new()
+                        .max_body_size(37)
+                        .request_timeout_ms(125),
+                )
+                .build(),
+        );
+        let overrides = app.as_ref().dependency_overrides();
+        let layered = Layer::new(NoopMiddleware).wrap(Arc::clone(&app));
+        let handler: Arc<dyn Handler> = Arc::new(layered);
+
+        assert_eq!(handler.max_body_size(), Some(37));
+        assert_eq!(handler.request_timeout_ms(), Some(125));
+        assert!(Arc::ptr_eq(
+            &handler.dependency_overrides().expect("application overrides"),
+            &overrides,
+        ));
     }
 
     #[test]

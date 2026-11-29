@@ -1088,7 +1088,11 @@ pub struct AppConfig {
     /// also rejects oversized buffered bodies and known stream lengths before
     /// calling a route. Unknown-length streams are bounded when extracted.
     pub max_body_size: usize,
-    /// Default request timeout in milliseconds.
+    /// Maximum time for the handler and middleware, in milliseconds.
+    ///
+    /// The HTTP server enforces the shorter of this value and its own request
+    /// timeout. Response streaming, background tasks, and dependency cleanup
+    /// run outside this deadline.
     pub request_timeout_ms: u64,
 }
 
@@ -1175,7 +1179,11 @@ impl AppConfig {
         self
     }
 
-    /// Sets the default request timeout in milliseconds.
+    /// Sets the maximum handler and middleware time in milliseconds.
+    ///
+    /// The HTTP server enforces the shorter of this value and its own request
+    /// timeout. Response streaming, background tasks, and dependency cleanup
+    /// run outside this deadline.
     #[must_use]
     pub fn request_timeout_ms(mut self, timeout: u64) -> Self {
         self.request_timeout_ms = timeout;
@@ -2537,6 +2545,10 @@ impl Handler for App {
 
     fn max_body_size(&self) -> Option<usize> {
         Some(self.config.max_body_size)
+    }
+
+    fn request_timeout_ms(&self) -> Option<u64> {
+        Some(self.config.request_timeout_ms)
     }
 }
 
