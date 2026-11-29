@@ -10133,7 +10133,9 @@ mod tests {
         assert_eq!(handler.max_body_size(), Some(37));
         assert_eq!(handler.request_timeout_ms(), Some(125));
         assert!(Arc::ptr_eq(
-            &handler.dependency_overrides().expect("application overrides"),
+            &handler
+                .dependency_overrides()
+                .expect("application overrides"),
             &overrides,
         ));
     }

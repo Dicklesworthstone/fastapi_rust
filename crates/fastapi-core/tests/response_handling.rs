@@ -278,7 +278,11 @@ mod validated_model_routes {
             (f64::NEG_INFINITY, None, StatusCode::INTERNAL_SERVER_ERROR),
             (1.0, Some(f64::NAN), StatusCode::INTERNAL_SERVER_ERROR),
             (1.0, Some(f64::INFINITY), StatusCode::INTERNAL_SERVER_ERROR),
-            (1.0, Some(f64::NEG_INFINITY), StatusCode::INTERNAL_SERVER_ERROR),
+            (
+                1.0,
+                Some(f64::NEG_INFINITY),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
         ] {
             let client = TestClient::new(
                 App::builder()

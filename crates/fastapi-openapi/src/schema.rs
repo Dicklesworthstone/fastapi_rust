@@ -135,6 +135,73 @@ impl Schema {
         })
     }
 
+    /// Inline Serde-flattened object fields into this object schema.
+    ///
+    /// Properties, their requiredness, and a single map's additional-properties
+    /// schema are preserved. Inner field references remain references. Defaults
+    /// on the outer flattened field do not change the inner required properties.
+    ///
+    /// # Panics
+    ///
+    /// Panics for non-object schemas, duplicate wire names, closed objects,
+    /// adding fields to an existing catch-all schema, or multiple flattened
+    /// fields when one has a catch-all map. Serde's map
+    /// consumption order makes the latter representation ambiguous without
+    /// additional type information; implement `JsonSchema` explicitly instead.
+    /// These checks run while constructing the schema, before serving it.
+    #[must_use]
+    pub fn with_flattened_fields(mut self, fields: Vec<Self>) -> Self {
+        let Self::Object(parent) = &mut self else {
+            panic!("flattened fields require an object parent schema");
+        };
+        assert!(
+            !matches!(
+                parent.additional_properties.as_deref(),
+                Some(Self::Boolean(false))
+            ),
+            "Serde flatten cannot be combined with deny_unknown_fields"
+        );
+        assert!(
+            fields.is_empty() || parent.additional_properties.is_none(),
+            "adding flattened fields to a parent with additional properties requires an explicit JsonSchema implementation"
+        );
+        let field_count = fields.len();
+        for field in fields {
+            let Self::Object(field) = field else {
+                panic!(
+                    "flattened fields must have object or map schemas; implement JsonSchema explicitly"
+                );
+            };
+            assert!(
+                !matches!(
+                    field.additional_properties.as_deref(),
+                    Some(Self::Boolean(false))
+                ),
+                "Serde flatten cannot be combined with deny_unknown_fields"
+            );
+            assert!(
+                field_count == 1 || field.additional_properties.is_none(),
+                "multiple flattened fields with a catch-all map require an explicit JsonSchema implementation"
+            );
+            for (name, schema) in field.properties {
+                assert!(
+                    !parent.properties.contains_key(&name),
+                    "duplicate flattened property {name}; implement JsonSchema explicitly"
+                );
+                parent.properties.insert(name, schema);
+            }
+            for name in field.required {
+                if !parent.required.contains(&name) {
+                    parent.required.push(name);
+                }
+            }
+            if field.additional_properties.is_some() {
+                parent.additional_properties = field.additional_properties;
+            }
+        }
+        self
+    }
+
     /// Permit null. Non-primitive schemas use a union with the null schema.
     #[must_use]
     pub fn nullable(mut self) -> Self {
@@ -861,6 +928,73 @@ tuple_schemas!(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flattened_properties_preserve_inner_references() {
+        let schema = Schema::object(
+            HashMap::from([("id".to_owned(), Schema::integer(None))]),
+            vec!["id".to_owned()],
+        )
+        .with_flattened_fields(vec![Schema::object(
+            HashMap::from([("owner".to_owned(), Schema::reference("User"))]),
+            vec!["owner".to_owned()],
+        )]);
+        let json = serde_json::to_value(schema).unwrap();
+        assert_eq!(
+            json["properties"]["owner"]["$ref"],
+            "#/components/schemas/User"
+        );
+        assert_eq!(json["required"], serde_json::json!(["id", "owner"]));
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate flattened property id")]
+    fn conflicting_flattened_names_are_rejected() {
+        let _ = Schema::object(
+            HashMap::from([("id".to_owned(), Schema::integer(None))]),
+            vec!["id".to_owned()],
+        )
+        .with_flattened_fields(vec![Schema::object(
+            HashMap::from([("id".to_owned(), Schema::string())]),
+            vec!["id".to_owned()],
+        )]);
+    }
+
+    #[test]
+    #[should_panic(expected = "object or map schemas")]
+    fn non_object_flattened_schemas_are_rejected() {
+        let _ = Schema::object(HashMap::new(), Vec::new())
+            .with_flattened_fields(vec![Schema::string()]);
+    }
+
+    #[test]
+    #[should_panic(expected = "deny_unknown_fields")]
+    fn closed_flattened_objects_are_rejected() {
+        let _ =
+            Schema::object(HashMap::new(), Vec::new()).with_flattened_fields(vec![Schema::Object(
+                ObjectSchema {
+                    additional_properties: Some(Box::new(Schema::Boolean(false))),
+                    ..ObjectSchema::default()
+                },
+            )]);
+    }
+
+    #[test]
+    #[should_panic(expected = "parent with additional properties")]
+    fn repeated_flattening_cannot_overwrite_a_catch_all_schema() {
+        let schema = Schema::object(HashMap::new(), Vec::new())
+            .with_flattened_fields(vec![HashMap::<String, String>::schema()]);
+        let _ = schema.with_flattened_fields(vec![HashMap::<String, u32>::schema()]);
+    }
+
+    #[test]
+    #[should_panic(expected = "multiple flattened fields with a catch-all map")]
+    fn ambiguous_multiple_flattened_maps_are_rejected() {
+        let _ = Schema::object(HashMap::new(), Vec::new()).with_flattened_fields(vec![
+            HashMap::<String, u32>::schema(),
+            Schema::object(HashMap::new(), Vec::new()),
+        ]);
+    }
 
     #[test]
     fn validation_keywords_round_trip_without_losing_nullable_types() {

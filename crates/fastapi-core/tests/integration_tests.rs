@@ -131,7 +131,6 @@ fn test_app_test_client_integration() {
     assert_eq!(json["name"], "Test User");
 }
 
-
 #[test]
 fn app_body_limit_applies_without_extractors_and_keeps_middleware() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -144,10 +143,13 @@ fn app_body_limit_applies_without_extractors_and_keeps_middleware() {
             .middleware(
                 fastapi_core::middleware::Cors::new().allow_origin("https://client.example"),
             )
-            .post("/upload/{id}", move |_: &RequestContext, _: &mut Request| {
-                handler_calls.fetch_add(1, Ordering::SeqCst);
-                std::future::ready(Response::ok())
-            })
+            .post(
+                "/upload/{id}",
+                move |_: &RequestContext, _: &mut Request| {
+                    handler_calls.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Response::ok())
+                },
+            )
             .build();
         let client = TestClient::new(app);
 
@@ -191,9 +193,12 @@ fn app_body_limit_rejects_known_streams_through_exception_handlers() {
     ));
     let response = futures_executor::block_on(app.handle(&ctx, &mut request));
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert!(response.headers().iter().any(|(name, value)| {
-        name == "x-body-limit" && value == b"custom"
-    }));
+    assert!(
+        response
+            .headers()
+            .iter()
+            .any(|(name, value)| { name == "x-body-limit" && value == b"custom" })
+    );
 }
 
 #[test]

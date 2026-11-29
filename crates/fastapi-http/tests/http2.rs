@@ -129,12 +129,8 @@ fn all_dispatch_modes_enforce_handler_deadlines_on_http1_and_http2() {
         (1, 300, 30_000),
     ] {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (server, addr, server_thread) = spawn_deadline_server(
-            mode,
-            Arc::clone(&events),
-            app_timeout_ms,
-            server_timeout_ms,
-        );
+        let (server, addr, server_thread) =
+            spawn_deadline_server(mode, Arc::clone(&events), app_timeout_ms, server_timeout_ms);
         let mut stream = TcpStream::connect(addr).expect("connect H2");
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -301,9 +297,7 @@ fn spawn_deadline_server(
                 let slow_events = Arc::clone(&events);
                 let app = Arc::new(
                     App::builder()
-                        .config(
-                            fastapi_core::AppConfig::new().request_timeout_ms(app_timeout_ms),
-                        )
+                        .config(fastapi_core::AppConfig::new().request_timeout_ms(app_timeout_ms))
                         .get("/stuck", move |ctx: &RequestContext, req: &mut Request| {
                             deadline_test_response(ctx, req, Arc::clone(&slow_events))
                         })

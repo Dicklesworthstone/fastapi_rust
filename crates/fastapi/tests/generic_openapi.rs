@@ -419,3 +419,298 @@ fn schema_hints_preserve_types_and_do_not_claim_untranslated_regex_semantics() {
     );
     assert!(fields["runtime_pattern"].get("pattern").is_none());
 }
+
+#[derive(Default, JsonSchema, Serialize, Deserialize, Validate)]
+#[serde(rename_all = "camelCase")]
+struct FlatIdentity {
+    #[validate(range(ge = 1))]
+    user_id: u64,
+    #[validate(length(min = 2, max = 30))]
+    display_name: String,
+    email: Option<String>,
+    #[serde(default)]
+    active: bool,
+}
+
+#[derive(Default, JsonSchema, Serialize, Deserialize, Validate)]
+struct FlatOwner {
+    label: String,
+    #[serde(flatten)]
+    #[validate(nested)]
+    identity: FlatIdentity,
+}
+
+#[derive(Default, JsonSchema, Serialize, Deserialize, Validate)]
+#[serde(default)]
+struct FlatRecord {
+    #[serde(alias = "v")]
+    #[validate(range(le = 5))]
+    version: u32,
+    #[serde(flatten, default)]
+    #[validate(nested)]
+    owner: FlatOwner,
+}
+
+#[derive(JsonSchema, Serialize, Deserialize)]
+struct FlatMap {
+    name: String,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, u32>,
+}
+
+#[derive(JsonSchema, Serialize, Deserialize)]
+struct FlatPagination {
+    total: u64,
+    cursor: Option<String>,
+}
+
+#[derive(JsonSchema, Serialize, Deserialize)]
+struct FlatPage<T> {
+    items: Vec<T>,
+    #[serde(flatten)]
+    pagination: FlatPagination,
+}
+
+#[derive(JsonSchema, Serialize, Deserialize)]
+struct CombinedFields {
+    #[serde(flatten)]
+    identity: FlatIdentity,
+    #[serde(flatten)]
+    pagination: FlatPagination,
+}
+
+#[derive(JsonSchema, Serialize, Deserialize, Validate)]
+#[serde(transparent)]
+struct TransparentDisplayName {
+    #[validate(length(min = 2, max = 20))]
+    value: String,
+}
+
+#[derive(JsonSchema, Serialize, Deserialize)]
+#[serde(transparent)]
+struct Transparent<T> {
+    value: T,
+    #[serde(skip)]
+    marker: std::marker::PhantomData<()>,
+}
+
+#[post("/flat-records")]
+async fn flat_records(_cx: &Cx, body: Valid<Json<FlatRecord>>) -> Json<FlatRecord> {
+    body.0
+}
+
+#[post("/flat-maps")]
+async fn flat_maps(_cx: &Cx, body: Json<FlatMap>) -> Json<FlatMap> {
+    body
+}
+
+#[post("/flat-count-pages")]
+async fn flat_count_pages(_cx: &Cx, body: Json<FlatPage<u32>>) -> Json<FlatPage<u32>> {
+    body
+}
+
+#[post("/flat-name-pages")]
+async fn flat_name_pages(_cx: &Cx, body: Json<FlatPage<String>>) -> Json<FlatPage<String>> {
+    body
+}
+
+#[post("/display-names")]
+async fn display_names(
+    _cx: &Cx,
+    body: Valid<Json<TransparentDisplayName>>,
+) -> Json<TransparentDisplayName> {
+    body.0
+}
+
+fn composition_client() -> TestClient<App> {
+    TestClient::new(
+        App::builder()
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .route_entry(flat_records_route())
+            .route_entry(flat_maps_route())
+            .route_entry(flat_count_pages_route())
+            .route_entry(flat_name_pages_route())
+            .route_entry(display_names_route())
+            .build(),
+    )
+}
+
+#[test]
+fn flattened_objects_publish_the_actual_wire_fields_and_keep_inner_requirements() {
+    let client = composition_client();
+    let spec: Value = client.get("/openapi.json").send().json().unwrap();
+    let operation = &spec["paths"]["/flat-records"]["post"];
+    let reference = json!({"$ref": "#/components/schemas/FlatRecord"});
+    assert_eq!(
+        operation["requestBody"]["content"]["application/json"]["schema"],
+        reference
+    );
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"],
+        reference
+    );
+    let schema = &spec["components"]["schemas"]["FlatRecord"];
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["properties"]["userId"]["type"], "integer");
+    assert_eq!(schema["properties"]["userId"]["minimum"], 1.0);
+    assert_eq!(schema["properties"]["displayName"]["type"], "string");
+    assert_eq!(schema["properties"]["displayName"]["minLength"], 2);
+    assert_eq!(schema["properties"]["version"]["maximum"], 5.0);
+    assert_eq!(schema["properties"]["label"]["type"], "string");
+    assert!(schema["properties"].get("owner").is_none());
+    assert!(schema["properties"].get("identity").is_none());
+    let required = schema["required"].as_array().unwrap();
+    for field in ["label", "userId", "displayName"] {
+        assert!(required.contains(&json!(field)));
+    }
+    for field in ["version", "email", "active"] {
+        assert!(!required.contains(&json!(field)));
+    }
+
+    let body = json!({
+        "version": 2,
+        "label": "owner",
+        "userId": 7,
+        "displayName": "Ada",
+        "email": null,
+        "active": true
+    });
+    let response = client.post("/flat-records").json(&body).send();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.json::<Value>().unwrap(), body);
+
+    // Serde applies ordinary field defaults but still deserializes the
+    // flattened field's collected keys, even with #[serde(default)] on it.
+    let defaults = client
+        .post("/flat-records")
+        .json(&json!({"label": "owner", "userId": 7, "displayName": "Ada"}))
+        .send();
+    assert_eq!(defaults.status(), StatusCode::OK);
+    let defaults: Value = defaults.json().unwrap();
+    assert_eq!(defaults["version"], 0);
+    assert_eq!(defaults["active"], false);
+    assert!(defaults["email"].is_null());
+    let aliased = client
+        .post("/flat-records")
+        .json(&json!({"v": 4, "label": "owner", "userId": 7, "displayName": "Ada"}))
+        .send();
+    assert_eq!(aliased.status(), StatusCode::OK);
+    assert_eq!(aliased.json::<Value>().unwrap()["version"], 4);
+    for invalid in [
+        json!({"label": "owner", "displayName": "Ada"}),
+        json!({"label": "owner", "userId": "invalid", "displayName": "Ada"}),
+        json!({"owner": {"label": "owner", "identity": {"userId": 7, "displayName": "Ada"}}}),
+        json!({"version": 6, "label": "owner", "userId": 7, "displayName": "Ada"}),
+        json!({"label": "owner", "userId": 0, "displayName": "Ada"}),
+        json!({"label": "owner", "userId": 7, "displayName": "A"}),
+    ] {
+        assert_eq!(
+            client.post("/flat-records").json(&invalid).send().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+}
+
+#[test]
+fn flattened_map_uses_additional_properties_and_enforces_value_types() {
+    let client = composition_client();
+    let spec: Value = client.get("/openapi.json").send().json().unwrap();
+    let schema = &spec["components"]["schemas"]["FlatMap"];
+    assert_eq!(schema["additionalProperties"]["type"], "integer");
+    assert_eq!(schema["required"], json!(["name"]));
+    assert!(schema["properties"].get("extra").is_none());
+    for body in [
+        json!({"name": "counters"}),
+        json!({"name": "counters", "accepted": 3, "rejected": 1}),
+    ] {
+        let response = client.post("/flat-maps").json(&body).send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().unwrap(), body);
+    }
+    assert_eq!(
+        client
+            .post("/flat-maps")
+            .json(&json!({"name": "counters", "accepted": "invalid"}))
+            .send()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
+#[test]
+fn generic_flattened_pages_keep_separate_item_schemas() {
+    let client = composition_client();
+    let spec: Value = client.get("/openapi.json").send().json().unwrap();
+    for (path, kind, items) in [
+        ("/flat-count-pages", "integer", json!([1, 2])),
+        ("/flat-name-pages", "string", json!(["a", "b"])),
+    ] {
+        let operation = &spec["paths"][path]["post"];
+        let schema = &operation["requestBody"]["content"]["application/json"]["schema"];
+        assert_eq!(schema["properties"]["items"]["items"]["type"], kind);
+        assert_eq!(schema["properties"]["total"]["type"], "integer");
+        assert!(schema["properties"].get("pagination").is_none());
+        assert_eq!(schema["required"], json!(["items", "total"]));
+        assert_eq!(
+            operation["responses"]["200"]["content"]["application/json"]["schema"],
+            *schema
+        );
+        let body = json!({"items": items, "total": 2, "cursor": null});
+        let response = client.post(path).json(&body).send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().unwrap(), body);
+    }
+}
+
+#[test]
+fn multiple_flattened_objects_preserve_disjoint_fields() {
+    use fastapi_openapi::JsonSchema as _;
+    let body = json!({
+        "userId": 7, "displayName": "Ada", "email": null, "active": false,
+        "total": 3, "cursor": null
+    });
+    let model: CombinedFields = serde_json::from_value(body.clone()).unwrap();
+    assert_eq!(serde_json::to_value(model).unwrap(), body);
+    let schema = serde_json::to_value(CombinedFields::schema()).unwrap();
+    assert_eq!(schema["properties"]["userId"]["type"], "integer");
+    assert_eq!(schema["properties"]["total"]["type"], "integer");
+    assert_eq!(
+        schema["required"],
+        json!(["userId", "displayName", "total"])
+    );
+    assert!(schema["properties"].get("identity").is_none());
+    assert!(schema["properties"].get("pagination").is_none());
+}
+
+#[test]
+fn transparent_named_structs_publish_and_accept_their_inner_wire_type() {
+    use fastapi_openapi::JsonSchema as _;
+    let client = composition_client();
+    let spec: Value = client.get("/openapi.json").send().json().unwrap();
+    let schema = &spec["components"]["schemas"]["TransparentDisplayName"];
+    assert_eq!(schema["type"], "string");
+    assert_eq!(schema["minLength"], 2);
+    assert_eq!(schema["maxLength"], 20);
+    let operation = &spec["paths"]["/display-names"]["post"];
+    assert_eq!(
+        operation["requestBody"]["content"]["application/json"]["schema"],
+        json!({"$ref": "#/components/schemas/TransparentDisplayName"})
+    );
+    let response = client.post("/display-names").json(&json!("Ada")).send();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.json::<Value>().unwrap(), json!("Ada"));
+    for invalid in [json!({"value": "Ada"}), json!("A")] {
+        assert_eq!(
+            client.post("/display-names").json(&invalid).send().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    let tuple: Transparent<(u32, bool)> = serde_json::from_value(json!([3, true])).unwrap();
+    assert_eq!(serde_json::to_value(tuple).unwrap(), json!([3, true]));
+    let schema = serde_json::to_value(Transparent::<(u32, bool)>::schema()).unwrap();
+    assert_eq!(schema["type"], "array");
+    assert_eq!(schema["prefixItems"][0]["type"], "integer");
+    assert_eq!(schema["prefixItems"][1]["type"], "boolean");
+    assert_eq!(schema["maxItems"], 2);
+}

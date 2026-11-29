@@ -7,7 +7,7 @@
 //!
 //! - Primitive types: String, &str, i8-i64, u8-u64, f32, f64, bool
 //! - Collections: `Vec<T>`, `Option<T>`, `HashMap<K, V>`
-//! - Custom structs (with nested schema generation)
+//! - Custom structs, flattened object/map fields, and transparent wrappers
 //! - Serde enums: external, internal, adjacent, and untagged representations,
 //!   including symmetric renames, skipped fields/variants, and ordered tuples.
 //!
@@ -55,6 +55,8 @@ struct SerdeEnumTagging {
 }
 
 /// Symmetric serde field naming and defaults shared by input/output schemas.
+// These independent Serde attributes may coexist; they are not exclusive states.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
 struct SerdeSchemaAttrs {
     rename: Option<String>,
@@ -64,6 +66,8 @@ struct SerdeSchemaAttrs {
     deny_unknown_fields: bool,
     default: bool,
     skip: bool,
+    flatten: bool,
+    transparent: bool,
 }
 
 impl SerdeSchemaAttrs {
@@ -82,6 +86,8 @@ impl SerdeSchemaAttrs {
                 match item {
                     Meta::Path(path) if path.is_ident("default") => result.default = true,
                     Meta::Path(path) if path.is_ident("skip") => result.skip = true,
+                    Meta::Path(path) if path.is_ident("flatten") => result.flatten = true,
+                    Meta::Path(path) if path.is_ident("transparent") => result.transparent = true,
                     Meta::Path(path) if path.is_ident("untagged") => result.tagging.untagged = true,
                     Meta::Path(path) if path.is_ident("deny_unknown_fields") => {
                         result.deny_unknown_fields = true;
@@ -454,10 +460,12 @@ fn generate_field_schema(
     }
 }
 
-/// Validate Serde options that affect an enum's JSON representation. A single
-/// schema cannot faithfully describe custom codecs or different input/output
-/// field names; require an explicit implementation for those cases.
-fn enum_serde_attrs(attributes: &[Attribute]) -> syn::Result<SerdeSchemaAttrs> {
+/// Validate representations whose shape must be shared by input/output schemas.
+/// Custom codecs and directional names require an explicit implementation.
+fn serde_representation_attrs(
+    attributes: &[Attribute],
+    allow_struct_composition: bool,
+) -> syn::Result<SerdeSchemaAttrs> {
     for attribute in attributes
         .iter()
         .filter(|attr| attr.path().is_ident("serde"))
@@ -468,8 +476,6 @@ fn enum_serde_attrs(attributes: &[Attribute]) -> syn::Result<SerdeSchemaAttrs> {
         for item in items {
             let path = item.path();
             let unsupported = [
-                "alias",
-                "flatten",
                 "other",
                 "skip_serializing",
                 "skip_deserializing",
@@ -480,7 +486,6 @@ fn enum_serde_attrs(attributes: &[Attribute]) -> syn::Result<SerdeSchemaAttrs> {
                 "from",
                 "try_from",
                 "into",
-                "transparent",
                 "field_identifier",
                 "variant_identifier",
             ]
@@ -490,10 +495,21 @@ fn enum_serde_attrs(attributes: &[Attribute]) -> syn::Result<SerdeSchemaAttrs> {
                 && ["rename", "rename_all", "rename_all_fields"]
                     .iter()
                     .any(|name| path.is_ident(name));
-            if unsupported || directional {
+            let incompatible_shape = if allow_struct_composition {
+                ["tag", "content", "untagged"]
+                    .iter()
+                    .any(|name| path.is_ident(name))
+            } else {
+                path.is_ident("flatten") || path.is_ident("transparent")
+            };
+            if unsupported
+                || directional
+                || incompatible_shape
+                || (!allow_struct_composition && path.is_ident("alias"))
+            {
                 return Err(syn::Error::new_spanned(
                     &item,
-                    "JsonSchema cannot infer this Serde representation for an enum; implement JsonSchema explicitly",
+                    "JsonSchema cannot infer this Serde representation; implement JsonSchema explicitly",
                 ));
             }
             if let Meta::NameValue(value) = &item
@@ -522,6 +538,138 @@ fn enum_serde_attrs(attributes: &[Attribute]) -> syn::Result<SerdeSchemaAttrs> {
         }
     }
     Ok(SerdeSchemaAttrs::from_attributes(attributes))
+}
+
+fn enum_serde_attrs(attributes: &[Attribute]) -> syn::Result<SerdeSchemaAttrs> {
+    serde_representation_attrs(attributes, false)
+}
+
+/// Compose named object fields or delegate a transparent wrapper to its value.
+/// Flattened fields retain their own required fields: Serde deserializes their
+/// collected keys directly, even when the outer field/container has a default.
+#[allow(clippy::too_many_lines)]
+fn generate_struct_representation(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    let Data::Struct(data) = &input.data else {
+        return Err(syn::Error::new_spanned(input, "expected a struct"));
+    };
+    let container = serde_representation_attrs(&input.attrs, true)?;
+    let mut fields = Vec::new();
+    for field in &data.fields {
+        let serde = SerdeSchemaAttrs::from_attributes(&field.attrs);
+        let attrs = SchemaAttrs::from_attributes(&field.attrs);
+        if !serde.skip && !attrs.skip {
+            serde_representation_attrs(&field.attrs, true)?;
+            let validation = crate::validate::parse_validation_attrs(&field.attrs)?;
+            fields.push((field, serde, attrs, validation));
+        }
+    }
+
+    if container.transparent {
+        let [(field, serde, attrs, validation)] = fields.as_slice() else {
+            return Err(syn::Error::new_spanned(
+                &data.fields,
+                "JsonSchema transparent structs require exactly one non-skipped field",
+            ));
+        };
+        if serde.flatten {
+            return Err(syn::Error::new_spanned(
+                field,
+                "JsonSchema cannot combine transparent and flatten; implement JsonSchema explicitly",
+            ));
+        }
+        return Ok(generate_field_schema(&field.ty, attrs, validation));
+    }
+
+    if !matches!(&data.fields, Fields::Named(_)) {
+        return Err(syn::Error::new_spanned(
+            &data.fields,
+            "Serde flatten requires a struct with named fields",
+        ));
+    }
+    if container.deny_unknown_fields {
+        return Err(syn::Error::new_spanned(
+            input,
+            "Serde flatten cannot be combined with deny_unknown_fields",
+        ));
+    }
+
+    let mut properties = Vec::new();
+    let mut required = Vec::new();
+    let mut flattened = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    for (field, serde, attrs, validation) in fields {
+        if serde.flatten {
+            if unwrap_option_type(&field.ty).is_some() {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "optional flattened fields need separate input/output schemas; implement JsonSchema explicitly",
+                ));
+            }
+            if attrs.nullable || attrs.format.is_some() {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "flattened fields must retain their object schema",
+                ));
+            }
+            if validation.length_min.is_some()
+                || validation.length_max.is_some()
+                || validation.range_ge.is_some()
+                || validation.range_gt.is_some()
+                || validation.range_le.is_some()
+                || validation.range_lt.is_some()
+                || validation.email
+                || validation.url
+                || validation.regex.is_some()
+            {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "schema constraints on a flattened field require an explicit JsonSchema implementation; validate its inner fields instead",
+                ));
+            }
+            flattened.push(generate_field_schema(&field.ty, &attrs, &validation));
+            continue;
+        }
+        let Some(ident) = &field.ident else {
+            return Err(syn::Error::new_spanned(
+                field,
+                "Serde flatten requires a struct with named fields",
+            ));
+        };
+        let rust_name = ident.unraw().to_string();
+        let name = serde.rename.unwrap_or_else(|| {
+            container.rename_all.as_ref().map_or_else(
+                || rust_name.clone(),
+                |rule| crate::response_model::apply_rename_all(rule, &rust_name),
+            )
+        });
+        if !names.insert(name.clone()) {
+            return Err(syn::Error::new_spanned(
+                field,
+                "duplicate serialized field name in flattened struct",
+            ));
+        }
+        let schema = generate_field_schema(&field.ty, &attrs, &validation);
+        properties.push(quote! { (#name.to_string(), #schema) });
+        if unwrap_option_type(&field.ty).is_none() && !serde.default && !container.default {
+            required.push(name);
+        }
+    }
+    let attrs = SchemaAttrs::from_attributes(&input.attrs);
+    let title = attrs.title.unwrap_or_else(|| input.ident.to_string());
+    let description = attrs.description.map_or_else(
+        || quote! { None },
+        |description| quote! { Some(#description.to_string()) },
+    );
+    Ok(quote! {
+        fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
+            title: Some(#title.to_string()),
+            description: #description,
+            properties: std::collections::HashMap::from([#(#properties),*]),
+            required: vec![#(#required.to_string()),*],
+            additional_properties: None,
+        })
+        .with_flattened_fields(vec![#(#flattened),*])
+    })
 }
 
 /// Enum variants start in PascalCase, unlike the snake_case field renamer.
@@ -860,6 +1008,21 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
         .as_ref()
         .map_or_else(|| quote! { None }, |d| quote! { Some(#d.to_string()) });
 
+    // Composition changes the wire shape, so handle it before named fields are
+    // turned into ordinary nested properties.
+    if let Data::Struct(data) = &input.data
+        && (serde_attrs.transparent
+            || data.fields.iter().any(|field| {
+                let attrs = SerdeSchemaAttrs::from_attributes(&field.attrs);
+                attrs.flatten && !attrs.skip && !SchemaAttrs::from_attributes(&field.attrs).skip
+            }))
+    {
+        return match generate_struct_representation(&input) {
+            Ok(schema) => schema_impl(&input, &schema),
+            Err(error) => error.to_compile_error().into(),
+        };
+    }
+
     // Handle struct data
     let fields = match &input.data {
         Data::Struct(data) => match &data.fields {
@@ -960,6 +1123,66 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
 #[cfg(test)]
 mod enum_tests {
     use super::*;
+
+    fn struct_error_for(source: &str) -> String {
+        let input: DeriveInput = syn::parse_str(source).unwrap();
+        generate_struct_representation(&input)
+            .expect_err("representation must not produce a misleading schema")
+            .to_string()
+    }
+
+    #[test]
+    fn rejects_ambiguous_flattened_struct_representations() {
+        assert!(
+            struct_error_for("struct S { #[serde(flatten)] inner: Option<T> }")
+                .contains("separate input/output schemas")
+        );
+        assert!(
+            struct_error_for(
+                "#[serde(deny_unknown_fields)] struct S { #[serde(flatten)] inner: T }"
+            )
+            .contains("deny_unknown_fields")
+        );
+        assert!(
+            struct_error_for(r#"struct S { #[serde(flatten, with = "codec")] inner: T }"#)
+                .contains("implement JsonSchema explicitly")
+        );
+        assert!(struct_error_for("struct S(#[serde(flatten)] T);").contains("named fields"));
+        assert!(
+            struct_error_for(
+                "struct S { #[serde(flatten)] #[validate(length(min = 1))] extra: HashMap<String, u32> }"
+            )
+            .contains("schema constraints on a flattened field")
+        );
+    }
+
+    #[test]
+    fn rejects_uninferable_sibling_fields_in_flattened_structs() {
+        for source in [
+            r#"struct S { #[serde(flatten)] inner: T, #[serde(with = "codec")] sibling: String }"#,
+            r#"struct S { #[serde(flatten)] inner: T, #[serde(rename(serialize = "out", deserialize = "in"))] sibling: String }"#,
+        ] {
+            assert!(struct_error_for(source).contains("implement JsonSchema explicitly"));
+        }
+    }
+
+    #[test]
+    fn transparent_struct_requires_one_unambiguous_wire_field() {
+        assert!(
+            struct_error_for("#[serde(transparent)] struct S { a: u32, b: String }")
+                .contains("exactly one non-skipped field")
+        );
+        assert!(
+            struct_error_for("#[serde(transparent)] struct S { #[serde(flatten)] a: T }")
+                .contains("cannot combine transparent and flatten")
+        );
+        assert!(
+            struct_error_for(
+                r#"#[serde(transparent)] struct S { #[serde(serialize_with = "codec")] a: T }"#
+            )
+            .contains("implement JsonSchema explicitly")
+        );
+    }
 
     #[test]
     fn regex_metadata_preserves_runtime_anchor_and_digit_semantics() {

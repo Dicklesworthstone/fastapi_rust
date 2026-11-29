@@ -2963,8 +2963,8 @@ mod openapi_export {
             "integer"
         );
         assert_eq!(
-            exported["paths"]["/items"]["post"]["requestBody"]["content"]
-                ["application/json"]["schema"]["$ref"],
+            exported["paths"]["/items"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+                ["$ref"],
             "#/components/schemas/Item"
         );
         assert!(exported["components"]["schemas"]["Item"].is_object());
@@ -3006,7 +3006,10 @@ mod openapi_export {
         assert_eq!(customized["info"]["description"], "Export copy");
         assert_eq!(customized["servers"][0], original["servers"][0]);
         assert_eq!(customized["servers"][1], original["servers"][1]);
-        assert_eq!(customized["servers"][2]["url"], "https://preview.example.test");
+        assert_eq!(
+            customized["servers"][2]["url"],
+            "https://preview.example.test"
+        );
         assert_eq!(customized["tags"][0], original["tags"][0]);
         assert_eq!(customized["tags"][1]["name"], "export");
         assert_eq!(

@@ -4412,11 +4412,13 @@ impl TcpServer {
 
         let mut parser = StatefulParser::new()
             .with_limits(self.config.parse_limits.clone())
-            .with_body_config(crate::body::BodyConfig::new().with_max_size(
-                handler
-                    .max_body_size()
-                    .unwrap_or(fastapi_core::DEFAULT_MAX_BODY_SIZE),
-            ));
+            .with_body_config(
+                crate::body::BodyConfig::new().with_max_size(
+                    handler
+                        .max_body_size()
+                        .unwrap_or(fastapi_core::DEFAULT_MAX_BODY_SIZE),
+                ),
+            );
         let mut read_buffer = vec![0u8; self.config.read_buffer_size];
         let mut response_writer = ResponseWriter::new();
         let mut requests_on_connection: usize = 0;
@@ -5604,11 +5606,7 @@ mod tests {
             now,
         );
         assert_eq!(
-            request_deadline_for_handler(
-                Time::from_nanos(u64::MAX - 1),
-                server_timeout,
-                Some(300),
-            ),
+            request_deadline_for_handler(Time::from_nanos(u64::MAX - 1), server_timeout, Some(300),),
             Time::from_nanos(u64::MAX),
         );
     }

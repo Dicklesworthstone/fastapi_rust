@@ -202,7 +202,10 @@ fn app_body_limit_rejects_declared_lengths_before_continue() {
                 .expect("head");
             let started = Instant::now();
             let response = read_to_end(&mut stream);
-            assert!(response.starts_with("HTTP/1.1 413 "), "{mode:?}: {response:?}");
+            assert!(
+                response.starts_with("HTTP/1.1 413 "),
+                "{mode:?}: {response:?}"
+            );
             assert!(!response.contains("100 Continue"), "{mode:?}: {response:?}");
             assert!(started.elapsed() < CLIENT_READ_TIMEOUT, "{mode:?}");
             assert!(response.to_ascii_lowercase().contains("connection: close"));
@@ -231,7 +234,10 @@ fn app_body_limit_rejects_chunked_overflow_before_chunk_data() {
                 .expect("chunk header");
             let started = Instant::now();
             let response = read_to_end(&mut stream);
-            assert!(response.starts_with("HTTP/1.1 413 "), "{mode:?}: {response:?}");
+            assert!(
+                response.starts_with("HTTP/1.1 413 "),
+                "{mode:?}: {response:?}"
+            );
             assert!(started.elapsed() < CLIENT_READ_TIMEOUT, "{mode:?}");
         }
         assert_eq!(running.calls(), 0, "{mode:?}");
@@ -265,7 +271,10 @@ fn app_body_limit_accepts_exact_and_zero_limits_with_both_framings() {
                     )
                     .expect("request");
                 let response = read_to_end(&mut stream);
-                assert!(response.starts_with("HTTP/1.1 200 "), "{mode:?}: {response:?}");
+                assert!(
+                    response.starts_with("HTTP/1.1 200 "),
+                    "{mode:?}: {response:?}"
+                );
             }
             assert_eq!(running.calls(), 2, "{mode:?}, limit={limit}");
             running.stop();
@@ -301,7 +310,10 @@ fn app_body_limit_can_raise_the_default_parser_body_cap() {
         assert_eq!(interim, b"HTTP/1.1 100 Continue\r\n\r\n", "{mode:?}");
         stream.write_all(&vec![b'x'; body_size]).expect("body");
         let response = read_to_end(&mut stream);
-        assert!(response.starts_with("HTTP/1.1 200 "), "{mode:?}: {response:?}");
+        assert!(
+            response.starts_with("HTTP/1.1 200 "),
+            "{mode:?}: {response:?}"
+        );
         assert_eq!(running.calls(), 1, "{mode:?}");
         running.stop();
     }
