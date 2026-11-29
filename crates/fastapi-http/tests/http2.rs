@@ -488,6 +488,602 @@ fn spawn_cleanup_closure(
     )
 }
 
+mod receive_limits {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn echo(request: &mut Request, calls: &AtomicUsize) -> Response {
+        calls.fetch_add(1, Ordering::SeqCst);
+        let mut body = b"ok:".to_vec();
+        body.extend_from_slice(&request.take_body().into_bytes());
+        Response::ok().body(ResponseBody::Bytes(body))
+    }
+
+    fn spawn(
+        mode: u8,
+        config: ServerConfig,
+        app_limit: usize,
+        calls: Arc<AtomicUsize>,
+    ) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
+        let server = Arc::new(TcpServer::new(config));
+        let thread_server = Arc::clone(&server);
+        let (addr_tx, addr_rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let runtime = http2_test_runtime();
+            runtime.block_on(async move {
+                let cx = runtime_cx();
+                let listener = asupersync::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                if mode == 2 {
+                    let _ = thread_server
+                        .serve_on(&cx, listener, move |_, request| {
+                            std::future::ready(echo(request, &calls))
+                        })
+                        .await;
+                } else {
+                    let app = Arc::new(
+                        App::builder()
+                            .config(fastapi_core::AppConfig::new().max_body_size(app_limit))
+                            .post("/", move |_, request| {
+                                std::future::ready(echo(request, &calls))
+                            })
+                            .build(),
+                    );
+                    if mode == 0 {
+                        let _ = thread_server.serve_on_app(&cx, listener, app).await;
+                    } else {
+                        let handler: Arc<dyn fastapi_core::Handler> = app;
+                        let _ = thread_server.serve_on_handler(&cx, listener, handler).await;
+                    }
+                }
+            });
+        });
+        let addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        (server, addr, thread)
+    }
+
+    fn stop(server: &TcpServer, addr: SocketAddr, thread: std::thread::JoinHandle<()>) {
+        server.shutdown();
+        drop(TcpStream::connect(addr));
+        thread.join().expect("receive-limits server join");
+    }
+
+    fn connect(addr: SocketAddr) -> TcpStream {
+        let stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+    }
+
+    fn handshake(addr: SocketAddr) -> TcpStream {
+        let mut stream = connect(addr);
+        stream.write_all(PREFACE).unwrap();
+        write_frame(&mut stream, 0x4, 0, 0, &[]);
+        read_settings_handshake(&mut stream);
+        write_frame(&mut stream, 0x4, 1, 0, &[]);
+        stream
+    }
+
+    fn headers(content_length: Option<usize>) -> Vec<u8> {
+        // Indexed POST, http, and /, followed by the required authority.
+        let mut block = vec![0x83, 0x86, 0x84];
+        fastapi_http::http2::hpack_encode_literal_without_indexing(
+            &mut block,
+            b":authority",
+            b"localhost",
+        );
+        if let Some(length) = content_length {
+            fastapi_http::http2::hpack_encode_literal_without_indexing(
+                &mut block,
+                b"content-length",
+                length.to_string().as_bytes(),
+            );
+        }
+        block
+    }
+
+    fn wire_frame(kind: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+        let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&length[1..]);
+        bytes.extend_from_slice(&[kind, flags]);
+        bytes.extend_from_slice(&stream_id.to_be_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    fn closed(stream: &mut TcpStream) -> Vec<u8> {
+        let mut received = Vec::new();
+        if let Err(error) = stream.read_to_end(&mut received) {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ),
+                "server must close the peer instead of waiting indefinitely: {error}"
+            );
+        }
+        received
+    }
+
+    fn assert_echo(stream: &mut TcpStream, stream_id: u32, expected: &[u8]) {
+        let block = read_header_block(stream, stream_id);
+        let decoded = fastapi_http::http2::HpackDecoder::new()
+            .decode(&block)
+            .unwrap();
+        assert!(decoded.contains(&(b":status".to_vec(), b"200".to_vec())));
+        assert_eq!(read_data_body(stream, stream_id), expected);
+    }
+
+    #[test]
+    fn host_and_pre_body_policy_refuse_headers_without_waiting_for_data() {
+        for mode in 0..3 {
+            for denied_host in [true, false] {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let validations = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::clone(&validations);
+                let config = ServerConfig::new("127.0.0.1:0")
+                    .with_request_read_timeout(Duration::from_secs(10))
+                    .with_allowed_hosts(if denied_host {
+                        ["elsewhere.example"]
+                    } else {
+                        ["localhost"]
+                    })
+                    .with_pre_body_validator(fastapi_http::FnValidator::new(
+                        "deny upload",
+                        move |request: &Request| {
+                            observed.fetch_add(1, Ordering::SeqCst);
+                            assert!(request.body().is_empty());
+                            Err(Response::with_status(fastapi_core::StatusCode::FORBIDDEN)
+                                .body(ResponseBody::Bytes(b"upload denied".to_vec())))
+                        },
+                    ));
+                let (server, addr, thread) = spawn(mode, config, 512, Arc::clone(&calls));
+                let mut stream = handshake(addr);
+                // The client deliberately withholds the declared body.
+                write_frame(&mut stream, 0x1, 0x4, 1, &headers(Some(128)));
+                let block = read_header_block(&mut stream, 1);
+                let decoded = fastapi_http::http2::HpackDecoder::new()
+                    .decode(&block)
+                    .unwrap();
+                let status = if denied_host { b"400" } else { b"403" };
+                assert!(decoded.contains(&(b":status".to_vec(), status.to_vec())));
+                assert!(!read_data_body(&mut stream, 1).is_empty());
+                closed(&mut stream);
+                assert_eq!(calls.load(Ordering::SeqCst), 0, "mode {mode}");
+                assert_eq!(
+                    validations.load(Ordering::SeqCst),
+                    usize::from(!denied_host),
+                    "Host policy must run before custom validators"
+                );
+                stop(&server, addr, thread);
+            }
+        }
+    }
+
+    #[test]
+    fn completed_body_validators_still_run_and_leave_consumed_streams_reusable() {
+        for mode in 0..3 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let validations = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&validations);
+            let config = ServerConfig::new("127.0.0.1:0").with_pre_body_validator(
+                fastapi_http::FnValidator::new("body-aware policy", move |request: &Request| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    if let fastapi_core::Body::Bytes(body) = request.body()
+                        && body.as_slice() == b"reject"
+                    {
+                        Err(
+                            Response::with_status(fastapi_core::StatusCode::UNPROCESSABLE_ENTITY)
+                                .body(ResponseBody::Bytes(b"body denied".to_vec())),
+                        )
+                    } else {
+                        Ok(())
+                    }
+                }),
+            );
+            let (server, addr, thread) = spawn(mode, config, 512, Arc::clone(&calls));
+            let mut stream = handshake(addr);
+            write_frame(&mut stream, 0x1, 0x4, 1, &headers(Some(6)));
+            write_frame(&mut stream, 0x0, 0x1, 1, b"reject");
+            let block = read_header_block(&mut stream, 1);
+            let decoded = fastapi_http::http2::HpackDecoder::new()
+                .decode(&block)
+                .unwrap();
+            assert!(decoded.contains(&(b":status".to_vec(), b"422".to_vec())));
+            assert_eq!(read_data_body(&mut stream, 1), b"body denied");
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(validations.load(Ordering::SeqCst), 2);
+
+            write_frame(&mut stream, 0x1, 0x4, 3, &headers(Some(2)));
+            write_frame(&mut stream, 0x0, 0x1, 3, b"ok");
+            assert_echo(&mut stream, 3, b"ok:ok");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(validations.load(Ordering::SeqCst), 4);
+            stream.shutdown(Shutdown::Both).unwrap();
+            stop(&server, addr, thread);
+        }
+    }
+
+    #[test]
+    fn peer_settings_do_not_change_inbound_hpack_limits_in_any_server_mode() {
+        fn with_settings(addr: SocketAddr, settings: &[(u16, u32)]) -> TcpStream {
+            let mut stream = connect(addr);
+            stream.write_all(PREFACE).unwrap();
+            let mut payload = Vec::new();
+            for (id, value) in settings {
+                payload.extend_from_slice(&id.to_be_bytes());
+                payload.extend_from_slice(&value.to_be_bytes());
+            }
+            write_frame(&mut stream, 0x4, 0, 0, &payload);
+            read_settings_handshake(&mut stream);
+            write_frame(&mut stream, 0x4, 1, 0, &[]);
+            stream
+        }
+
+        for mode in 0..3 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (server, addr, thread) = spawn(
+                mode,
+                ServerConfig::new("127.0.0.1:0"),
+                512,
+                Arc::clone(&calls),
+            );
+
+            // A peer's HEADER_TABLE_SIZE controls our response encoder, not
+            // the decoder of requests. Its zero setting cannot evict inbound
+            // entries that remain within our advertised 4096-byte table.
+            let mut stream = with_settings(addr, &[(0x1, 0)]);
+            let mut first = headers(Some(0));
+            first.extend_from_slice(&[0x40, 9]); // Incremental literal, new name.
+            first.extend_from_slice(b"x-dynamic");
+            first.push(8);
+            first.extend_from_slice(b"retained");
+            write_frame(&mut stream, 0x1, 0x5, 1, &first);
+            assert_echo(&mut stream, 1, b"ok:");
+            let mut next = headers(Some(0));
+            next.push(0xbe); // Dynamic index 62, after the 61 static entries.
+            write_frame(&mut stream, 0x1, 0x5, 3, &next);
+            assert_echo(&mut stream, 3, b"ok:");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                2,
+                "mode {mode}: inbound dynamic table"
+            );
+            stream.shutdown(Shutdown::Both).unwrap();
+            drop(stream);
+
+            // MAX_HEADER_LIST_SIZE is likewise the peer's response preference.
+            // It cannot lower our independently configured request-head limit.
+            let mut stream = with_settings(addr, &[(0x6, 0)]);
+            write_frame(&mut stream, 0x1, 0x5, 1, &headers(Some(0)));
+            assert_echo(&mut stream, 1, b"ok:");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                3,
+                "mode {mode}: peer zero list limit"
+            );
+            stream.shutdown(Shutdown::Both).unwrap();
+            drop(stream);
+
+            // Nor may a peer raise our decoded request limit. This fits in
+            // one small frame but expands beyond 64 KiB: each indexed
+            // accept-encoding entry contributes name + value + 32 bytes.
+            let mut stream = with_settings(addr, &[(0x6, u32::MAX)]);
+            let mut expanded = headers(Some(0));
+            expanded.extend_from_slice(&[0x90; 2000]);
+            write_frame(&mut stream, 0x1, 0x5, 1, &expanded);
+            closed(&mut stream);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                3,
+                "mode {mode}: oversized decoded request dispatched"
+            );
+            drop(stream);
+
+            // HPACK size updates describe the inbound encoder's table but
+            // remain bounded by OUR advertised maximum, regardless of the
+            // peer's SETTINGS_HEADER_TABLE_SIZE for responses.
+            let mut stream = with_settings(addr, &[(0x1, u32::MAX)]);
+            let mut oversized_table = vec![0x3f, 0xe2, 0x1f]; // Size update 4097.
+            oversized_table.extend_from_slice(&headers(Some(0)));
+            write_frame(&mut stream, 0x1, 0x5, 1, &oversized_table);
+            closed(&mut stream);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                3,
+                "mode {mode}: oversized HPACK table dispatched"
+            );
+            drop(stream);
+
+            stop(&server, addr, thread);
+        }
+    }
+
+    #[test]
+    fn content_length_is_reconciled_before_dispatch_in_every_server_mode() {
+        for mode in 0..3 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (server, addr, thread) = spawn(
+                mode,
+                ServerConfig::new("127.0.0.1:0"),
+                512,
+                Arc::clone(&calls),
+            );
+            let mut stream = handshake(addr);
+            for (stream_id, length) in [(1, Some(3)), (3, None), (5, Some(0))] {
+                let empty = length == Some(0);
+                write_frame(
+                    &mut stream,
+                    0x1,
+                    if empty { 0x5 } else { 0x4 },
+                    stream_id,
+                    &headers(length),
+                );
+                if !empty {
+                    write_frame(&mut stream, 0x0, 0, stream_id, b"a");
+                    write_frame(&mut stream, 0x0, 1, stream_id, b"bc");
+                }
+                assert_echo(
+                    &mut stream,
+                    stream_id,
+                    if empty { b"ok:" } else { b"ok:abc" },
+                );
+            }
+            stream.shutdown(Shutdown::Both).unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+            // A full DATA frame may overflow before END_STREAM. Both that
+            // case and final underflow must reject without calling a handler.
+            let invalid: &[(usize, bool, &[(&[u8], bool)])] = &[
+                (3, true, &[]),
+                (2, false, &[(b"abc", true)]),
+                (4, false, &[(b"abc", true)]),
+                (0, false, &[(b"a", true)]),
+                (2, false, &[(b"a", false), (b"bc", false)]),
+                (3, false, &[(b"a", false), (b"b", true)]),
+            ];
+            for &(length, end_headers, data) in invalid {
+                let mut stream = handshake(addr);
+                write_frame(
+                    &mut stream,
+                    0x1,
+                    if end_headers { 0x5 } else { 0x4 },
+                    1,
+                    &headers(Some(length)),
+                );
+                for &(chunk, end_stream) in data {
+                    write_frame(&mut stream, 0x0, u8::from(end_stream), 1, chunk);
+                }
+                closed(&mut stream);
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    3,
+                    "mode {mode}, length {length}"
+                );
+            }
+            stop(&server, addr, thread);
+        }
+    }
+
+    #[test]
+    fn declared_oversize_is_rejected_before_waiting_for_data() {
+        for (mode, app_limit, transport_limit) in [
+            (0, 3, 512),
+            (1, 3, 512),
+            (0, 512, 3),
+            (1, 512, 3),
+            (2, 512, 3),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut config =
+                ServerConfig::new("127.0.0.1:0").with_request_read_timeout(Duration::from_secs(10));
+            config.parse_limits.max_request_size = transport_limit;
+            let (server, addr, thread) = spawn(mode, config, app_limit, Arc::clone(&calls));
+            let mut stream = handshake(addr);
+            // No DATA and no END_STREAM: only declared-length admission can
+            // close this request before the much longer read deadline.
+            write_frame(&mut stream, 0x1, 0x4, 1, &headers(Some(4)));
+            closed(&mut stream);
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "mode {mode}");
+
+            let mut stream = handshake(addr);
+            write_frame(&mut stream, 0x1, 0x4, 1, &headers(None));
+            write_frame(&mut stream, 0x0, 0x1, 1, b"abcd");
+            closed(&mut stream);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "unannounced body, mode {mode}"
+            );
+            stop(&server, addr, thread);
+        }
+    }
+
+    #[test]
+    fn padded_data_counts_padding_for_flow_control_and_only_content_for_length() {
+        for mode in 0..3 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (server, addr, thread) = spawn(
+                mode,
+                ServerConfig::new("127.0.0.1:0"),
+                512,
+                Arc::clone(&calls),
+            );
+            let mut stream = handshake(addr);
+            write_frame(&mut stream, 0x1, 0x4, 1, &headers(Some(128)));
+            let mut padded = vec![0; 256];
+            padded[0] = 254;
+            padded[1] = b'x';
+            for index in 0..128 {
+                write_frame(
+                    &mut stream,
+                    0x0,
+                    if index == 127 { 0x9 } else { 0x8 },
+                    1,
+                    &padded,
+                );
+            }
+            // 128 content bytes consume 32 KiB of HTTP/2 flow-control credit.
+            for stream_id in [0, 1] {
+                let (kind, _, actual_stream, payload) = read_frame(&mut stream);
+                assert_eq!((kind, actual_stream), (0x8, stream_id));
+                assert_eq!(payload, 32_768_u32.to_be_bytes());
+            }
+            let mut expected = b"ok:".to_vec();
+            expected.extend_from_slice(&[b'x'; 128]);
+            assert_echo(&mut stream, 1, &expected);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            stream.shutdown(Shutdown::Both).unwrap();
+            stop(&server, addr, thread);
+        }
+    }
+    #[test]
+    fn receive_deadline_bounds_preface_settings_headers_and_body_stalls() {
+        for mode in 0..3 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let config = ServerConfig::new("127.0.0.1:0")
+                .with_keep_alive_timeout(Duration::from_secs(2))
+                .with_request_read_timeout(Duration::from_millis(250));
+            let (server, addr, thread) = spawn(mode, config, 512, Arc::clone(&calls));
+            for phase in [
+                "preface",
+                "settings",
+                "partial settings",
+                "frame header",
+                "headers payload",
+                "continuation",
+                "body",
+                "partial data",
+            ] {
+                let mut stream = if matches!(phase, "preface" | "settings" | "partial settings") {
+                    connect(addr)
+                } else {
+                    handshake(addr)
+                };
+                let started = Instant::now();
+                match phase {
+                    "preface" => stream.write_all(&PREFACE[..6]).unwrap(),
+                    "settings" => stream.write_all(PREFACE).unwrap(),
+                    "partial settings" => {
+                        stream.write_all(PREFACE).unwrap();
+                        let bytes = wire_frame(0x4, 0, 0, &[0, 3, 0, 0, 0, 1]);
+                        stream.write_all(&bytes[..10]).unwrap();
+                    }
+                    "frame header" | "headers payload" => {
+                        let bytes = wire_frame(0x1, 0x5, 1, &headers(Some(0)));
+                        let length = if phase == "frame header" { 4 } else { 10 };
+                        stream.write_all(&bytes[..length]).unwrap();
+                    }
+                    "continuation" => {
+                        write_frame(&mut stream, 0x1, 0x1, 1, &headers(Some(0)));
+                    }
+                    "body" | "partial data" => {
+                        write_frame(&mut stream, 0x1, 0x4, 1, &headers(Some(3)));
+                        if phase == "partial data" {
+                            let bytes = wire_frame(0x0, 0x1, 1, b"abc");
+                            stream.write_all(&bytes[..10]).unwrap();
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                closed(&mut stream);
+                assert!(
+                    started.elapsed() >= Duration::from_millis(100),
+                    "mode {mode}, {phase}: must wait for the actual read deadline"
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), 0, "mode {mode}, {phase}");
+            }
+            stop(&server, addr, thread);
+        }
+    }
+
+    #[test]
+    fn control_frames_and_partial_body_progress_do_not_renew_the_deadline() {
+        for mode in 0..3 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let config = ServerConfig::new("127.0.0.1:0")
+                .with_keep_alive_timeout(Duration::from_secs(2))
+                .with_request_read_timeout(Duration::from_millis(400));
+            let (server, addr, thread) = spawn(mode, config, 512, Arc::clone(&calls));
+            let mut stream = handshake(addr);
+            let started = Instant::now();
+            write_frame(&mut stream, 0x1, 0x4, 1, &headers(Some(2)));
+            let mut writer = stream.try_clone().unwrap();
+            let sender = std::thread::spawn(move || {
+                let ping = wire_frame(0x6, 0, 0, b"progress");
+                for index in 0..30 {
+                    let packet = if index == 3 {
+                        // Some real body progress still cannot reset the total budget.
+                        wire_frame(0x0, 0, 1, b"a")
+                    } else {
+                        ping.clone()
+                    };
+                    if writer.write_all(&packet).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            closed(&mut stream);
+            let elapsed = started.elapsed();
+            sender.join().unwrap();
+            stop(&server, addr, thread);
+            assert!(elapsed >= Duration::from_millis(200), "mode {mode}");
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "mode {mode}: continued control frames extended the 400 ms deadline to {elapsed:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn idle_time_does_not_consume_a_fresh_requests_read_budget() {
+        for mode in 0..3 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let config = ServerConfig::new("127.0.0.1:0")
+                .with_keep_alive_timeout(Duration::from_secs(2))
+                .with_request_read_timeout(Duration::from_millis(200));
+            let (server, addr, thread) = spawn(mode, config, 512, Arc::clone(&calls));
+            let mut stream = handshake(addr);
+            for stream_id in [1, 3] {
+                std::thread::sleep(Duration::from_millis(350));
+                write_frame(&mut stream, 0x1, 0x5, stream_id, &headers(Some(0)));
+                assert_echo(&mut stream, stream_id, b"ok:");
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            stream.shutdown(Shutdown::Both).unwrap();
+            stop(&server, addr, thread);
+        }
+    }
+
+    #[test]
+    fn keep_alive_bounds_idle_http2_even_without_a_request_read_limit() {
+        for mode in 0..3 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let config = ServerConfig::new("127.0.0.1:0")
+                .with_keep_alive_timeout(Duration::from_millis(250));
+            let (server, addr, thread) = spawn(mode, config, 512, Arc::clone(&calls));
+            let mut stream = handshake(addr);
+            let started = Instant::now();
+            closed(&mut stream);
+            assert!(
+                started.elapsed() >= Duration::from_millis(100),
+                "mode {mode}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            stop(&server, addr, thread);
+        }
+    }
+}
+
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 fn http2_test_runtime() -> asupersync::runtime::Runtime {
@@ -2624,4 +3220,249 @@ fn http2_app_path_rejects_non_increasing_stream_id() {
     server.shutdown();
     drop(TcpStream::connect(addr));
     server_thread.join().expect("server thread join");
+}
+
+mod request_header_admission {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Dispatch {
+        App,
+        Handler,
+        Closure,
+    }
+
+    fn admitted_response(request: &Request, calls: &AtomicUsize) -> Response {
+        calls.fetch_add(1, Ordering::SeqCst);
+        let body = ["host", "cookie", "accept", "content-length"]
+            .map(|name| {
+                let value = request.headers().get(name).unwrap_or(b"<absent>");
+                format!("{name}={}", String::from_utf8_lossy(value))
+            })
+            .join("\n");
+        Response::ok().body(ResponseBody::Bytes(body.into_bytes()))
+    }
+
+    fn spawn_admission_server(
+        mode: Dispatch,
+        calls: Arc<AtomicUsize>,
+    ) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
+        let server = Arc::new(TcpServer::new(ServerConfig::new("127.0.0.1:0")));
+        let (addr_tx, addr_rx) = mpsc::channel();
+        let server_thread = {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || {
+                let runtime = http2_test_runtime();
+                runtime.block_on(async move {
+                    let cx = runtime_cx();
+                    let listener = asupersync::net::TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind admission server");
+                    addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                    match mode {
+                        Dispatch::App | Dispatch::Handler => {
+                            let app = Arc::new(
+                                App::builder()
+                                    .get("/headers", move |_, request: &mut Request| {
+                                        let response = admitted_response(request, &calls);
+                                        async move { response }
+                                    })
+                                    .build(),
+                            );
+                            match mode {
+                                Dispatch::App => {
+                                    let _ = server.serve_on_app(&cx, listener, app).await;
+                                }
+                                Dispatch::Handler => {
+                                    let handler: Arc<dyn fastapi_core::Handler> = app;
+                                    let _ = server.serve_on_handler(&cx, listener, handler).await;
+                                }
+                                Dispatch::Closure => unreachable!(),
+                            }
+                        }
+                        Dispatch::Closure => {
+                            let _ = server
+                                .serve_on(&cx, listener, move |_, request: &mut Request| {
+                                    let response = admitted_response(request, &calls);
+                                    async move { response }
+                                })
+                                .await;
+                        }
+                    }
+                });
+            })
+        };
+        let addr = addr_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("admission server address");
+        (server, addr, server_thread)
+    }
+
+    fn request_headers() -> fastapi_http::http2::HeaderList {
+        [
+            (b":method".as_slice(), b"GET".as_slice()),
+            (b":scheme", b"http"),
+            (b":path", b"/headers"),
+            (b":authority", b"localhost"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_vec(), value.to_vec()))
+        .collect()
+    }
+
+    fn connect_h2(addr: SocketAddr) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).expect("connect admission server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(PREFACE).unwrap();
+        write_frame(&mut stream, 0x4, 0, 0, &[]);
+        read_settings_handshake(&mut stream);
+        write_frame(&mut stream, 0x4, 1, 0, &[]);
+        stream
+    }
+
+    fn send_headers(stream: &mut TcpStream, id: u32, headers: &fastapi_http::http2::HeaderList) {
+        let mut block = Vec::new();
+        for (name, value) in headers {
+            fastapi_http::http2::hpack_encode_literal_without_indexing(&mut block, name, value);
+        }
+        write_frame(stream, 0x1, 0x5, id, &block);
+    }
+
+    #[test]
+    fn malformed_heads_never_dispatch_in_any_server_mode() {
+        let mut cases = Vec::new();
+        let mut headers = request_headers();
+        headers.remove(1);
+        cases.push(("missing scheme", headers));
+        let mut headers = request_headers();
+        headers.push((b":scheme".to_vec(), b"https".to_vec()));
+        cases.push(("duplicate scheme", headers));
+        for (name, value, label) in [
+            (
+                b"x-Upper".as_slice(),
+                b"value".as_slice(),
+                "uppercase field",
+            ),
+            (b"connection", b"keep-alive", "connection field"),
+            (
+                b"x-field",
+                b"value\r\ninjected: true",
+                "injected field value",
+            ),
+            (b"te", b"gzip", "invalid TE"),
+            (b"host", b"attacker.example", "conflicting authority"),
+            (b"content-length", b"0, 1", "conflicting lengths"),
+            (b"content-length", b"+0", "signed length"),
+        ] {
+            let mut headers = request_headers();
+            headers.push((name.to_vec(), value.to_vec()));
+            cases.push((label, headers));
+        }
+        let mut headers = request_headers();
+        headers[3].1 = b"user@localhost".to_vec();
+        cases.push(("userinfo authority", headers));
+        cases.push((
+            "unsupported CONNECT",
+            vec![
+                (b":method".to_vec(), b"CONNECT".to_vec()),
+                (b":authority".to_vec(), b"localhost:443".to_vec()),
+            ],
+        ));
+
+        for mode in [Dispatch::App, Dispatch::Handler, Dispatch::Closure] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (server, addr, server_thread) = spawn_admission_server(mode, Arc::clone(&calls));
+            for (label, headers) in &cases {
+                let mut stream = connect_h2(addr);
+                send_headers(&mut stream, 1, headers);
+                assert_connection_closed(&mut stream);
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    0,
+                    "{mode:?}: {label} reached application"
+                );
+            }
+
+            // Rejecting malformed clients must not stop healthy connections.
+            let mut stream = connect_h2(addr);
+            send_headers(&mut stream, 1, &request_headers());
+            let block = read_header_block(&mut stream, 1);
+            let fields = fastapi_http::http2::HpackDecoder::new()
+                .decode(&block)
+                .unwrap();
+            assert!(
+                fields.contains(&(b":status".to_vec(), b"200".to_vec())),
+                "{mode:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&read_data_body(&mut stream, 1)).contains("host=localhost")
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            stream.shutdown(Shutdown::Both).unwrap();
+            server.shutdown();
+            drop(TcpStream::connect(addr));
+            server_thread.join().expect("admission server join");
+        }
+    }
+
+    #[test]
+    fn valid_repeated_fields_reach_all_dispatch_modes_without_data_loss() {
+        for mode in [Dispatch::App, Dispatch::Handler, Dispatch::Closure] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (server, addr, server_thread) = spawn_admission_server(mode, Arc::clone(&calls));
+            let mut stream = connect_h2(addr);
+            for (id, authority, host, expected_host) in [
+                (1, Some("LOCALHOST:80"), "localhost", "LOCALHOST:80"),
+                (3, None, "localhost", "localhost"),
+                (5, Some("[::1]:80"), "[0:0:0:0:0:0:0:1]", "[::1]:80"),
+            ] {
+                let mut headers = request_headers();
+                if let Some(authority) = authority {
+                    headers[3].1 = authority.as_bytes().to_vec();
+                } else {
+                    headers.pop();
+                }
+                for (name, value) in [
+                    ("host", host),
+                    ("cookie", "session=first"),
+                    ("accept", "application/json"),
+                    ("cookie", "csrf=second"),
+                    ("accept", "text/plain"),
+                    ("content-length", "000, 0"),
+                    ("content-length", "0"),
+                    ("te", "Trailers"),
+                ] {
+                    headers.push((name.as_bytes().to_vec(), value.as_bytes().to_vec()));
+                }
+                send_headers(&mut stream, id, &headers);
+                let block = read_header_block(&mut stream, id);
+                let fields = fastapi_http::http2::HpackDecoder::new()
+                    .decode(&block)
+                    .unwrap();
+                assert!(
+                    fields.contains(&(b":status".to_vec(), b"200".to_vec())),
+                    "{mode:?}"
+                );
+                let body = read_data_body(&mut stream, id);
+                assert_eq!(
+                    String::from_utf8_lossy(&body),
+                    format!(
+                        "host={expected_host}\ncookie=session=first; csrf=second\naccept=application/json, text/plain\ncontent-length=0"
+                    ),
+                    "{mode:?}"
+                );
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            stream.shutdown(Shutdown::Both).unwrap();
+            server.shutdown();
+            drop(TcpStream::connect(addr));
+            server_thread.join().expect("admission server join");
+        }
+    }
 }

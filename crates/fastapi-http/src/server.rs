@@ -234,18 +234,20 @@ pub struct ServerConfig {
     /// Keep-alive timeout (time to wait for next request on a connection).
     /// Set to 0 to disable keep-alive timeout.
     pub keep_alive_timeout: Duration,
-    /// The longest an HTTP/1.1 request may take to arrive, from its first
+    /// The longest a request may take to arrive, from its first
     /// byte to its last. The keep-alive timeout bounds each read, so without
     /// this a client sending a byte just inside it can hold a connection for
     /// as long as its request is allowed to be large. A request still
-    /// incomplete at the deadline gets 408 and the connection closes. Idle
+    /// incomplete at the deadline closes the connection (with 408 for HTTP/1.1).
+    /// HTTP/2 uses one deadline across HEADERS, CONTINUATION, and DATA;
+    /// control frames cannot extend it. Idle
     /// time between requests does not count. Set to 0 to disable (the
     /// default).
     pub request_read_timeout: Duration,
     /// Whether a connection that opens with the HTTP/2 prior-knowledge
-    /// preface (h2c) is served as HTTP/2 (the default). The HTTP/2 path
-    /// reads frames with no keep-alive timeout or `request_read_timeout`,
-    /// and runs Host and pre-body validation only after the whole body. A
+    /// preface (h2c) is served as HTTP/2 (the default). Both protocols honor
+    /// keep-alive and request-read limits, and admit Host and pre-body
+    /// validation before awaiting a request body. A
     /// server whose clients never use h2c can turn it off: the preface is
     /// then parsed as HTTP/1.1, and its `PRI` method gets 501 Not
     /// Implemented and a close.
@@ -747,9 +749,17 @@ enum RequestReadWait {
 /// than what remains of [`ServerConfig::request_read_timeout`]. A zero
 /// duration turns either limit off.
 fn request_read_wait(config: &ServerConfig, request_started: Option<u64>) -> RequestReadWait {
+    request_read_wait_at(config, request_started, current_time())
+}
+
+fn request_read_wait_at(
+    config: &ServerConfig,
+    request_started: Option<u64>,
+    now: Time,
+) -> RequestReadWait {
     let remaining = match request_started {
         Some(started) if !config.request_read_timeout.is_zero() => {
-            let elapsed = Duration::from_nanos(current_time().as_nanos().saturating_sub(started));
+            let elapsed = Duration::from_nanos(now.as_nanos().saturating_sub(started));
             match config.request_read_timeout.checked_sub(elapsed) {
                 Some(remaining) if !remaining.is_zero() => Some(remaining),
                 _ => return RequestReadWait::Expired,
@@ -826,6 +836,110 @@ fn is_read_timeout(error: &ServerError) -> bool {
         ServerError::KeepAliveTimeout => true,
         ServerError::Io(error) => error.kind() == io::ErrorKind::TimedOut,
         _ => false,
+    }
+}
+
+/// Bound all I/O needed to receive an HTTP/2 request, including control replies.
+/// The same start time is retained until END_STREAM, so neither additional
+/// frames nor a blocked ACK/WINDOW_UPDATE can renew a finite request deadline.
+async fn h2_receive_io<T, E>(
+    config: &ServerConfig,
+    request_started: Option<u64>,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, ServerError>
+where
+    E: Into<ServerError>,
+{
+    let now = current_time();
+    let (limit, deadline_bound) = match request_read_wait_at(config, request_started, now) {
+        RequestReadWait::Expired => return Err(h2_receive_timeout(true)),
+        RequestReadWait::Wait {
+            limit,
+            deadline_bound,
+        } => (limit, deadline_bound),
+    };
+    match limit {
+        Some(wait) => match timeout_at(now + wait, future).await {
+            Ok(result) => result.map_err(Into::into),
+            Err(_) => Err(h2_receive_timeout(deadline_bound)),
+        },
+        None => future.await.map_err(Into::into),
+    }
+}
+
+fn h2_receive_timeout(deadline_bound: bool) -> ServerError {
+    if deadline_bound {
+        ServerError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "HTTP/2 request read deadline exceeded",
+        ))
+    } else {
+        ServerError::KeepAliveTimeout
+    }
+}
+
+/// Wait idle for the first byte, then bound the complete frame and all later
+/// frames in the same request with an absolute first-byte deadline.
+async fn read_h2_frame(
+    framed: &mut http2::FramedH2,
+    max_frame_size: u32,
+    config: &ServerConfig,
+    request_started: &mut Option<u64>,
+) -> Result<http2::Frame, ServerError> {
+    if request_started.is_none() {
+        h2_receive_io(config, None, framed.wait_for_data()).await?;
+        *request_started = Some(current_time().as_nanos());
+    }
+    h2_receive_io(config, *request_started, framed.read_frame(max_frame_size)).await
+}
+
+fn check_h2_body_length(
+    content_length: Option<usize>,
+    received: usize,
+    limit: usize,
+    end_stream: bool,
+) -> Result<(), http2::Http2Error> {
+    if received > limit || content_length.is_some_and(|length| length > limit) {
+        return Err(http2::Http2Error::Protocol(
+            "request body exceeds configured limit",
+        ));
+    }
+    if let Some(length) = content_length {
+        if received > length {
+            return Err(http2::Http2Error::Protocol(
+                "request body exceeds content-length",
+            ));
+        }
+        if end_stream && received != length {
+            return Err(http2::Http2Error::Protocol(
+                "request body is shorter than content-length",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn append_h2_body(
+    body: &mut Vec<u8>,
+    data: &[u8],
+    content_length: Option<usize>,
+    limit: usize,
+    end_stream: bool,
+) -> Result<(), http2::Http2Error> {
+    let received = body
+        .len()
+        .checked_add(data.len())
+        .ok_or(http2::Http2Error::Protocol("request body length overflow"))?;
+    check_h2_body_length(content_length, received, limit, end_stream)?;
+    body.extend_from_slice(data);
+    Ok(())
+}
+
+/// Refuse invalid Host policy or pre-body validation before waiting for DATA.
+fn h2_head_refusal(request: &mut Request, config: &ServerConfig) -> Option<Response> {
+    match admit_host_header(request, config) {
+        Ok(()) => config.pre_body_validators.validate_all(request).err(),
+        Err(error) => Some(error.response()),
     }
 }
 
@@ -1010,7 +1124,16 @@ where
 {
     let (proto, mut buffered, sniff_started) = sniff_protocol(&mut stream, config).await?;
     if proto == SniffedProtocol::Http2PriorKnowledge && config.http2_prior_knowledge {
-        return process_connection_http2(cx, request_counter, stream, config, state, handler).await;
+        return process_connection_http2(
+            cx,
+            request_counter,
+            stream,
+            config,
+            sniff_started,
+            state,
+            handler,
+        )
+        .await;
     }
 
     let mut parser = StatefulParser::new().with_limits(config.parse_limits.clone());
@@ -1256,6 +1379,7 @@ async fn process_connection_http2<H, Fut>(
     request_counter: &AtomicU64,
     stream: TcpStream,
     config: &ServerConfig,
+    preface_started: Option<u64>,
     state: Option<&ConnectionState>,
     handler: H,
 ) -> Result<(), ServerError>
@@ -1272,7 +1396,14 @@ where
     let mut peer_max_frame_size: u32 = 16 * 1024;
     let mut flow_control = http2::H2FlowControl::new();
 
-    let first = framed.read_frame(recv_max_frame_size).await?;
+    let mut handshake_started = preface_started;
+    let first = read_h2_frame(
+        &mut framed,
+        recv_max_frame_size,
+        config,
+        &mut handshake_started,
+    )
+    .await?;
     if first.header.frame_type() != http2::FrameType::Settings
         || first.header.stream_id != 0
         || (first.header.flags & FLAG_ACK) != 0
@@ -1285,12 +1416,18 @@ where
         &first.payload,
     )?;
 
-    framed
-        .write_frame(http2::FrameType::Settings, 0, 0, SERVER_SETTINGS_PAYLOAD)
-        .await?;
-    framed
-        .write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[])
-        .await?;
+    h2_receive_io(
+        config,
+        handshake_started,
+        framed.write_frame(http2::FrameType::Settings, 0, 0, SERVER_SETTINGS_PAYLOAD),
+    )
+    .await?;
+    h2_receive_io(
+        config,
+        handshake_started,
+        framed.write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[]),
+    )
+    .await?;
 
     let default_body_limit = config.parse_limits.max_request_size;
     let mut last_stream_id: u32 = 0;
@@ -1301,7 +1438,14 @@ where
             return Ok(());
         }
 
-        let frame = framed.read_frame(recv_max_frame_size).await?;
+        let mut request_started = None;
+        let frame = read_h2_frame(
+            &mut framed,
+            recv_max_frame_size,
+            config,
+            &mut request_started,
+        )
+        .await?;
         match frame.header.frame_type() {
             http2::FrameType::Settings => {
                 let is_ack = validate_settings_frame(
@@ -1317,18 +1461,24 @@ where
                     Some(&mut flow_control),
                     &frame.payload,
                 )?;
-                framed
-                    .write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[])
-                    .await?;
+                h2_receive_io(
+                    config,
+                    request_started,
+                    framed.write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[]),
+                )
+                .await?;
             }
             http2::FrameType::Ping => {
                 if frame.header.stream_id != 0 || frame.payload.len() != 8 {
                     return Err(http2::Http2Error::Protocol("invalid PING frame").into());
                 }
                 if (frame.header.flags & FLAG_ACK) == 0 {
-                    framed
-                        .write_frame(http2::FrameType::Ping, FLAG_ACK, 0, &frame.payload)
-                        .await?;
+                    h2_receive_io(
+                        config,
+                        request_started,
+                        framed.write_frame(http2::FrameType::Ping, FLAG_ACK, 0, &frame.payload),
+                    )
+                    .await?;
                 }
             }
             http2::FrameType::Goaway => {
@@ -1365,7 +1515,13 @@ where
 
                 if (frame.header.flags & FLAG_END_HEADERS) == 0 {
                     loop {
-                        let cont = framed.read_frame(recv_max_frame_size).await?;
+                        let cont = read_h2_frame(
+                            &mut framed,
+                            recv_max_frame_size,
+                            config,
+                            &mut request_started,
+                        )
+                        .await?;
                         if cont.header.frame_type() != http2::FrameType::Continuation
                             || cont.header.stream_id != stream_id
                         {
@@ -1390,15 +1546,43 @@ where
                 let headers = hpack
                     .decode(&header_block)
                     .map_err(http2::Http2Error::from)?;
-                let mut request = request_from_h2_headers(headers)?;
+                let H2RequestHead {
+                    mut request,
+                    content_length,
+                } = request_from_h2_headers(headers)?;
                 let request_method = request.method();
+                check_h2_body_length(content_length, 0, default_body_limit, end_stream)?;
+
+                if let Some(response) = h2_head_refusal(&mut request, config) {
+                    // The body is unread. Bound the refusal write and close the
+                    // connection instead of interpreting DATA as a new request.
+                    return h2_receive_io(
+                        config,
+                        request_started,
+                        process_connection_http2_write_response(
+                            &mut framed,
+                            WireResponse::new(request_method, response),
+                            stream_id,
+                            peer_max_frame_size,
+                            recv_max_frame_size,
+                            Some(&mut flow_control),
+                        ),
+                    )
+                    .await;
+                }
 
                 if !end_stream {
                     let mut body = Vec::new();
                     let mut stream_reset = false;
                     let mut stream_received: u32 = 0;
                     loop {
-                        let f = framed.read_frame(recv_max_frame_size).await?;
+                        let f = read_h2_frame(
+                            &mut framed,
+                            recv_max_frame_size,
+                            config,
+                            &mut request_started,
+                        )
+                        .await?;
                         match f.header.frame_type() {
                             http2::FrameType::Data if f.header.stream_id == 0 => {
                                 return Err(http2::Http2Error::Protocol(
@@ -1409,25 +1593,35 @@ where
                             http2::FrameType::Data if f.header.stream_id == stream_id => {
                                 let (data, data_end_stream) =
                                     extract_data_payload(f.header.flags, &f.payload)?;
-                                if body.len().saturating_add(data.len()) > default_body_limit {
-                                    return Err(http2::Http2Error::Protocol(
-                                        "request body exceeds configured limit",
-                                    )
-                                    .into());
-                                }
-                                body.extend_from_slice(data);
+                                append_h2_body(
+                                    &mut body,
+                                    data,
+                                    content_length,
+                                    default_body_limit,
+                                    data_end_stream,
+                                )?;
 
                                 // Flow control: track received data and send
                                 // WINDOW_UPDATEs to prevent sender stalling.
-                                let data_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+                                // Padding counts toward flow control, but not Content-Length.
+                                let data_len = f.header.length;
                                 stream_received += data_len;
                                 let conn_inc = flow_control.data_received_connection(data_len);
                                 let stream_inc = flow_control.stream_window_update(stream_received);
                                 if stream_inc > 0 {
                                     stream_received = 0;
                                 }
-                                send_window_updates(&mut framed, conn_inc, stream_id, stream_inc)
-                                    .await?;
+                                h2_receive_io(
+                                    config,
+                                    request_started,
+                                    send_window_updates(
+                                        &mut framed,
+                                        conn_inc,
+                                        stream_id,
+                                        stream_inc,
+                                    ),
+                                )
+                                .await?;
 
                                 if data_end_stream {
                                     break;
@@ -1482,14 +1676,17 @@ where
                                         .into());
                                     }
                                     if (f.header.flags & FLAG_ACK) == 0 {
-                                        framed
-                                            .write_frame(
+                                        h2_receive_io(
+                                            config,
+                                            request_started,
+                                            framed.write_frame(
                                                 http2::FrameType::Ping,
                                                 FLAG_ACK,
                                                 0,
                                                 &f.payload,
-                                            )
-                                            .await?;
+                                            ),
+                                        )
+                                        .await?;
                                     }
                                 }
                                 if f.header.frame_type() == http2::FrameType::Settings {
@@ -1504,14 +1701,17 @@ where
                                             Some(&mut flow_control),
                                             &f.payload,
                                         )?;
-                                        framed
-                                            .write_frame(
+                                        h2_receive_io(
+                                            config,
+                                            request_started,
+                                            framed.write_frame(
                                                 http2::FrameType::Settings,
                                                 FLAG_ACK,
                                                 0,
                                                 &[],
-                                            )
-                                            .await?;
+                                            ),
+                                        )
+                                        .await?;
                                     }
                                 }
                             }
@@ -1535,21 +1735,10 @@ where
                 let request_cx = request_cx_from_parent(cx, request_budget);
                 let ctx = RequestContext::new(request_cx, request_id).with_deadline(deadline);
 
-                if let Err(err) = admit_host_header(&mut request, config) {
-                    let response = err.response();
-                    process_connection_http2_write_response(
-                        &mut framed,
-                        WireResponse::new(request_method, response),
-                        stream_id,
-                        peer_max_frame_size,
-                        recv_max_frame_size,
-                        Some(&mut flow_control),
-                    )
-                    .await?;
-                    continue;
-                }
-
-                if let Err(response) = config.pre_body_validators.validate_all(&request) {
+                // Preserve the completed-body validator pass, as on HTTP/1.1.
+                if !end_stream
+                    && let Err(response) = config.pre_body_validators.validate_all(&request)
+                {
                     process_connection_http2_write_response(
                         &mut framed,
                         WireResponse::new(request_method, response),
@@ -3207,7 +3396,7 @@ impl TcpServer {
 
         if proto == SniffedProtocol::Http2PriorKnowledge && self.config.http2_prior_knowledge {
             return self
-                .handle_connection_app_http2(cx, stream, peer_addr, app)
+                .handle_connection_app_http2(cx, stream, peer_addr, sniff_started, app)
                 .await;
         }
 
@@ -3541,6 +3730,7 @@ impl TcpServer {
         cx: &Cx,
         stream: TcpStream,
         _peer_addr: SocketAddr,
+        preface_started: Option<u64>,
         app: &App,
     ) -> Result<(), ServerError> {
         const FLAG_END_STREAM: u8 = 0x1;
@@ -3553,7 +3743,14 @@ impl TcpServer {
         let mut peer_max_frame_size: u32 = 16 * 1024;
         let mut flow_control = http2::H2FlowControl::new();
 
-        let first = framed.read_frame(recv_max_frame_size).await?;
+        let mut handshake_started = preface_started;
+        let first = read_h2_frame(
+            &mut framed,
+            recv_max_frame_size,
+            &self.config,
+            &mut handshake_started,
+        )
+        .await?;
         self.record_bytes_in((http2::FrameHeader::LEN + first.payload.len()) as u64);
 
         if first.header.frame_type() != http2::FrameType::Settings
@@ -3572,14 +3769,20 @@ impl TcpServer {
         )?;
 
         // Send server SETTINGS (empty for now) and ACK the client's SETTINGS.
-        framed
-            .write_frame(http2::FrameType::Settings, 0, 0, SERVER_SETTINGS_PAYLOAD)
-            .await?;
+        h2_receive_io(
+            &self.config,
+            handshake_started,
+            framed.write_frame(http2::FrameType::Settings, 0, 0, SERVER_SETTINGS_PAYLOAD),
+        )
+        .await?;
         self.record_bytes_out(http2::FrameHeader::LEN as u64);
 
-        framed
-            .write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[])
-            .await?;
+        h2_receive_io(
+            &self.config,
+            handshake_started,
+            framed.write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[]),
+        )
+        .await?;
         self.record_bytes_out(http2::FrameHeader::LEN as u64);
         let mut last_stream_id: u32 = 0;
 
@@ -3589,7 +3792,14 @@ impl TcpServer {
                 return Ok(());
             }
 
-            let frame = framed.read_frame(recv_max_frame_size).await?;
+            let mut request_started = None;
+            let frame = read_h2_frame(
+                &mut framed,
+                recv_max_frame_size,
+                &self.config,
+                &mut request_started,
+            )
+            .await?;
             self.record_bytes_in((http2::FrameHeader::LEN + frame.payload.len()) as u64);
 
             match frame.header.frame_type() {
@@ -3609,9 +3819,12 @@ impl TcpServer {
                         &frame.payload,
                     )?;
                     // ACK peer SETTINGS.
-                    framed
-                        .write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[])
-                        .await?;
+                    h2_receive_io(
+                        &self.config,
+                        request_started,
+                        framed.write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[]),
+                    )
+                    .await?;
                     self.record_bytes_out(http2::FrameHeader::LEN as u64);
                 }
                 http2::FrameType::Ping => {
@@ -3620,9 +3833,12 @@ impl TcpServer {
                         return Err(http2::Http2Error::Protocol("invalid PING frame").into());
                     }
                     if (frame.header.flags & FLAG_ACK) == 0 {
-                        framed
-                            .write_frame(http2::FrameType::Ping, FLAG_ACK, 0, &frame.payload)
-                            .await?;
+                        h2_receive_io(
+                            &self.config,
+                            request_started,
+                            framed.write_frame(http2::FrameType::Ping, FLAG_ACK, 0, &frame.payload),
+                        )
+                        .await?;
                         self.record_bytes_out((http2::FrameHeader::LEN + 8) as u64);
                     }
                 }
@@ -3662,7 +3878,13 @@ impl TcpServer {
                     // CONTINUATION frames until END_HEADERS.
                     if (frame.header.flags & FLAG_END_HEADERS) == 0 {
                         loop {
-                            let cont = framed.read_frame(recv_max_frame_size).await?;
+                            let cont = read_h2_frame(
+                                &mut framed,
+                                recv_max_frame_size,
+                                &self.config,
+                                &mut request_started,
+                            )
+                            .await?;
                             self.record_bytes_in(
                                 (http2::FrameHeader::LEN + cont.payload.len()) as u64,
                             );
@@ -3690,18 +3912,47 @@ impl TcpServer {
                     let headers = hpack
                         .decode(&header_block)
                         .map_err(http2::Http2Error::from)?;
-                    let mut request = request_from_h2_headers(headers)?;
+                    let H2RequestHead {
+                        mut request,
+                        content_length,
+                    } = request_from_h2_headers(headers)?;
                     let request_method = request.method();
                     request.set_version(fastapi_core::HttpVersion::Http2);
+                    let body_limit = app
+                        .config()
+                        .max_body_size
+                        .min(self.config.parse_limits.max_request_size);
+                    check_h2_body_length(content_length, 0, body_limit, end_stream)?;
 
                     // If there is a body, read DATA frames until END_STREAM.
+                    if let Some(response) = h2_head_refusal(&mut request, &self.config) {
+                        return h2_receive_io(
+                            &self.config,
+                            request_started,
+                            self.write_h2_response(
+                                &mut framed,
+                                WireResponse::new(request_method, response),
+                                stream_id,
+                                peer_max_frame_size,
+                                recv_max_frame_size,
+                                Some(&mut flow_control),
+                            ),
+                        )
+                        .await;
+                    }
+
                     if !end_stream {
-                        let max = app.config().max_body_size;
                         let mut body = Vec::new();
                         let mut stream_reset = false;
                         let mut stream_received: u32 = 0;
                         loop {
-                            let f = framed.read_frame(recv_max_frame_size).await?;
+                            let f = read_h2_frame(
+                                &mut framed,
+                                recv_max_frame_size,
+                                &self.config,
+                                &mut request_started,
+                            )
+                            .await?;
                             self.record_bytes_in(
                                 (http2::FrameHeader::LEN + f.payload.len()) as u64,
                             );
@@ -3715,17 +3966,18 @@ impl TcpServer {
                                 http2::FrameType::Data if f.header.stream_id == stream_id => {
                                     let (data, data_end_stream) =
                                         extract_data_payload(f.header.flags, &f.payload)?;
-                                    if body.len().saturating_add(data.len()) > max {
-                                        return Err(http2::Http2Error::Protocol(
-                                            "request body exceeds configured max_body_size",
-                                        )
-                                        .into());
-                                    }
-                                    body.extend_from_slice(data);
+                                    append_h2_body(
+                                        &mut body,
+                                        data,
+                                        content_length,
+                                        body_limit,
+                                        data_end_stream,
+                                    )?;
 
                                     // Flow control: track received data and send
                                     // WINDOW_UPDATEs to prevent sender stalling.
-                                    let data_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+                                    // Padding counts toward flow control, not Content-Length.
+                                    let data_len = f.header.length;
                                     stream_received += data_len;
                                     let conn_inc = flow_control.data_received_connection(data_len);
                                     let stream_inc =
@@ -3733,11 +3985,15 @@ impl TcpServer {
                                     if stream_inc > 0 {
                                         stream_received = 0;
                                     }
-                                    send_window_updates(
-                                        &mut framed,
-                                        conn_inc,
-                                        stream_id,
-                                        stream_inc,
+                                    h2_receive_io(
+                                        &self.config,
+                                        request_started,
+                                        send_window_updates(
+                                            &mut framed,
+                                            conn_inc,
+                                            stream_id,
+                                            stream_inc,
+                                        ),
                                     )
                                     .await?;
 
@@ -3794,14 +4050,17 @@ impl TcpServer {
                                             .into());
                                         }
                                         if (f.header.flags & FLAG_ACK) == 0 {
-                                            framed
-                                                .write_frame(
+                                            h2_receive_io(
+                                                &self.config,
+                                                request_started,
+                                                framed.write_frame(
                                                     http2::FrameType::Ping,
                                                     FLAG_ACK,
                                                     0,
                                                     &f.payload,
-                                                )
-                                                .await?;
+                                                ),
+                                            )
+                                            .await?;
                                             self.record_bytes_out(
                                                 (http2::FrameHeader::LEN + 8) as u64,
                                             );
@@ -3819,14 +4078,17 @@ impl TcpServer {
                                                 Some(&mut flow_control),
                                                 &f.payload,
                                             )?;
-                                            framed
-                                                .write_frame(
+                                            h2_receive_io(
+                                                &self.config,
+                                                request_started,
+                                                framed.write_frame(
                                                     http2::FrameType::Settings,
                                                     FLAG_ACK,
                                                     0,
                                                     &[],
-                                                )
-                                                .await?;
+                                                ),
+                                            )
+                                            .await?;
                                             self.record_bytes_out(http2::FrameHeader::LEN as u64);
                                         }
                                     }
@@ -3863,22 +4125,11 @@ impl TcpServer {
                     .with_deadline(deadline);
                     self.retain_app_request(&ctx);
 
-                    if let Err(err) = admit_host_header(&mut request, &self.config) {
-                        ctx.trace(&format!("Rejecting HTTP/2 request: {}", err.detail));
-                        let response = err.response();
-                        self.write_h2_response(
-                            &mut framed,
-                            WireResponse::new(request_method, response),
-                            stream_id,
-                            peer_max_frame_size,
-                            recv_max_frame_size,
-                            Some(&mut flow_control),
-                        )
-                        .await?;
-                        continue;
-                    }
-
-                    if let Err(response) = self.config.pre_body_validators.validate_all(&request) {
+                    // Preserve the completed-body validator pass, as on HTTP/1.1.
+                    if !end_stream
+                        && let Err(response) =
+                            self.config.pre_body_validators.validate_all(&request)
+                    {
                         self.write_h2_response(
                             &mut framed,
                             WireResponse::new(request_method, response),
@@ -4109,6 +4360,7 @@ impl TcpServer {
         &self,
         cx: &Cx,
         stream: TcpStream,
+        preface_started: Option<u64>,
         handler: &dyn fastapi_core::Handler,
     ) -> Result<(), ServerError> {
         const FLAG_END_HEADERS: u8 = 0x4;
@@ -4120,7 +4372,14 @@ impl TcpServer {
         let mut peer_max_frame_size: u32 = 16 * 1024;
         let mut flow_control = http2::H2FlowControl::new();
 
-        let first = framed.read_frame(recv_max_frame_size).await?;
+        let mut handshake_started = preface_started;
+        let first = read_h2_frame(
+            &mut framed,
+            recv_max_frame_size,
+            &self.config,
+            &mut handshake_started,
+        )
+        .await?;
         self.record_bytes_in((http2::FrameHeader::LEN + first.payload.len()) as u64);
 
         if first.header.frame_type() != http2::FrameType::Settings
@@ -4138,14 +4397,20 @@ impl TcpServer {
             &first.payload,
         )?;
 
-        framed
-            .write_frame(http2::FrameType::Settings, 0, 0, SERVER_SETTINGS_PAYLOAD)
-            .await?;
+        h2_receive_io(
+            &self.config,
+            handshake_started,
+            framed.write_frame(http2::FrameType::Settings, 0, 0, SERVER_SETTINGS_PAYLOAD),
+        )
+        .await?;
         self.record_bytes_out(http2::FrameHeader::LEN as u64);
 
-        framed
-            .write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[])
-            .await?;
+        h2_receive_io(
+            &self.config,
+            handshake_started,
+            framed.write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[]),
+        )
+        .await?;
         self.record_bytes_out(http2::FrameHeader::LEN as u64);
 
         let server_limit = self.config.parse_limits.max_request_size;
@@ -4161,7 +4426,14 @@ impl TcpServer {
                 return Ok(());
             }
 
-            let frame = framed.read_frame(recv_max_frame_size).await?;
+            let mut request_started = None;
+            let frame = read_h2_frame(
+                &mut framed,
+                recv_max_frame_size,
+                &self.config,
+                &mut request_started,
+            )
+            .await?;
             self.record_bytes_in((http2::FrameHeader::LEN + frame.payload.len()) as u64);
 
             match frame.header.frame_type() {
@@ -4179,9 +4451,12 @@ impl TcpServer {
                         Some(&mut flow_control),
                         &frame.payload,
                     )?;
-                    framed
-                        .write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[])
-                        .await?;
+                    h2_receive_io(
+                        &self.config,
+                        request_started,
+                        framed.write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[]),
+                    )
+                    .await?;
                     self.record_bytes_out(http2::FrameHeader::LEN as u64);
                 }
                 http2::FrameType::Ping => {
@@ -4189,9 +4464,12 @@ impl TcpServer {
                         return Err(http2::Http2Error::Protocol("invalid PING frame").into());
                     }
                     if (frame.header.flags & FLAG_ACK) == 0 {
-                        framed
-                            .write_frame(http2::FrameType::Ping, FLAG_ACK, 0, &frame.payload)
-                            .await?;
+                        h2_receive_io(
+                            &self.config,
+                            request_started,
+                            framed.write_frame(http2::FrameType::Ping, FLAG_ACK, 0, &frame.payload),
+                        )
+                        .await?;
                         self.record_bytes_out((http2::FrameHeader::LEN + 8) as u64);
                     }
                 }
@@ -4230,7 +4508,13 @@ impl TcpServer {
 
                     if (frame.header.flags & FLAG_END_HEADERS) == 0 {
                         loop {
-                            let cont = framed.read_frame(recv_max_frame_size).await?;
+                            let cont = read_h2_frame(
+                                &mut framed,
+                                recv_max_frame_size,
+                                &self.config,
+                                &mut request_started,
+                            )
+                            .await?;
                             self.record_bytes_in(
                                 (http2::FrameHeader::LEN + cont.payload.len()) as u64,
                             );
@@ -4258,15 +4542,41 @@ impl TcpServer {
                     let headers = hpack
                         .decode(&header_block)
                         .map_err(http2::Http2Error::from)?;
-                    let mut request = request_from_h2_headers(headers)?;
+                    let H2RequestHead {
+                        mut request,
+                        content_length,
+                    } = request_from_h2_headers(headers)?;
                     let request_method = request.method();
+                    check_h2_body_length(content_length, 0, body_limit, end_stream)?;
+
+                    if let Some(response) = h2_head_refusal(&mut request, &self.config) {
+                        return h2_receive_io(
+                            &self.config,
+                            request_started,
+                            self.write_h2_response(
+                                &mut framed,
+                                WireResponse::new(request_method, response),
+                                stream_id,
+                                peer_max_frame_size,
+                                recv_max_frame_size,
+                                Some(&mut flow_control),
+                            ),
+                        )
+                        .await;
+                    }
 
                     if !end_stream {
                         let mut body = Vec::new();
                         let mut stream_reset = false;
                         let mut stream_received: u32 = 0;
                         loop {
-                            let f = framed.read_frame(recv_max_frame_size).await?;
+                            let f = read_h2_frame(
+                                &mut framed,
+                                recv_max_frame_size,
+                                &self.config,
+                                &mut request_started,
+                            )
+                            .await?;
                             self.record_bytes_in(
                                 (http2::FrameHeader::LEN + f.payload.len()) as u64,
                             );
@@ -4280,17 +4590,18 @@ impl TcpServer {
                                 http2::FrameType::Data if f.header.stream_id == stream_id => {
                                     let (data, data_end_stream) =
                                         extract_data_payload(f.header.flags, &f.payload)?;
-                                    if body.len().saturating_add(data.len()) > body_limit {
-                                        return Err(http2::Http2Error::Protocol(
-                                            "request body exceeds configured limit",
-                                        )
-                                        .into());
-                                    }
-                                    body.extend_from_slice(data);
+                                    append_h2_body(
+                                        &mut body,
+                                        data,
+                                        content_length,
+                                        body_limit,
+                                        data_end_stream,
+                                    )?;
 
                                     // Flow control: track received data and send
                                     // WINDOW_UPDATEs to prevent sender stalling.
-                                    let data_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+                                    // Padding counts toward flow control, not Content-Length.
+                                    let data_len = f.header.length;
                                     stream_received += data_len;
                                     let conn_inc = flow_control.data_received_connection(data_len);
                                     let stream_inc =
@@ -4298,11 +4609,15 @@ impl TcpServer {
                                     if stream_inc > 0 {
                                         stream_received = 0;
                                     }
-                                    send_window_updates(
-                                        &mut framed,
-                                        conn_inc,
-                                        stream_id,
-                                        stream_inc,
+                                    h2_receive_io(
+                                        &self.config,
+                                        request_started,
+                                        send_window_updates(
+                                            &mut framed,
+                                            conn_inc,
+                                            stream_id,
+                                            stream_inc,
+                                        ),
                                     )
                                     .await?;
 
@@ -4359,14 +4674,17 @@ impl TcpServer {
                                             .into());
                                         }
                                         if (f.header.flags & FLAG_ACK) == 0 {
-                                            framed
-                                                .write_frame(
+                                            h2_receive_io(
+                                                &self.config,
+                                                request_started,
+                                                framed.write_frame(
                                                     http2::FrameType::Ping,
                                                     FLAG_ACK,
                                                     0,
                                                     &f.payload,
-                                                )
-                                                .await?;
+                                                ),
+                                            )
+                                            .await?;
                                             self.record_bytes_out(
                                                 (http2::FrameHeader::LEN + 8) as u64,
                                             );
@@ -4384,14 +4702,17 @@ impl TcpServer {
                                                 Some(&mut flow_control),
                                                 &f.payload,
                                             )?;
-                                            framed
-                                                .write_frame(
+                                            h2_receive_io(
+                                                &self.config,
+                                                request_started,
+                                                framed.write_frame(
                                                     http2::FrameType::Settings,
                                                     FLAG_ACK,
                                                     0,
                                                     &[],
-                                                )
-                                                .await?;
+                                                ),
+                                            )
+                                            .await?;
                                             self.record_bytes_out(http2::FrameHeader::LEN as u64);
                                         }
                                     }
@@ -4428,20 +4749,11 @@ impl TcpServer {
                     )
                     .with_deadline(deadline);
 
-                    if let Err(err) = admit_host_header(&mut request, &self.config) {
-                        let response = err.response();
-                        self.write_h2_response(
-                            &mut framed,
-                            WireResponse::new(request_method, response),
-                            stream_id,
-                            peer_max_frame_size,
-                            recv_max_frame_size,
-                            Some(&mut flow_control),
-                        )
-                        .await?;
-                        continue;
-                    }
-                    if let Err(response) = self.config.pre_body_validators.validate_all(&request) {
+                    // Preserve the completed-body validator pass, as on HTTP/1.1.
+                    if !end_stream
+                        && let Err(response) =
+                            self.config.pre_body_validators.validate_all(&request)
+                    {
                         self.write_h2_response(
                             &mut framed,
                             WireResponse::new(request_method, response),
@@ -4508,7 +4820,7 @@ impl TcpServer {
         }
         if proto == SniffedProtocol::Http2PriorKnowledge && self.config.http2_prior_knowledge {
             return self
-                .handle_connection_handler_http2(cx, stream, handler)
+                .handle_connection_handler_http2(cx, stream, sniff_started, handler)
                 .await;
         }
 
@@ -5035,10 +5347,7 @@ const SETTINGS_MAX_FRAME_SIZE: u16 = 0x5;
 const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 0x6;
 
 #[cfg(test)]
-fn apply_http2_settings(
-    max_frame_size: &mut u32,
-    payload: &[u8],
-) -> Result<(), http2::Http2Error> {
+fn apply_http2_settings(max_frame_size: &mut u32, payload: &[u8]) -> Result<(), http2::Http2Error> {
     apply_http2_settings_with_fc(max_frame_size, None, payload)
 }
 
@@ -5455,15 +5764,27 @@ fn extract_data_payload(flags: u8, payload: &[u8]) -> Result<(&[u8], bool), http
     Ok((&data[..data.len() - pad_len], end_stream))
 }
 
-fn request_from_h2_headers(headers: http2::HeaderList) -> Result<Request, http2::Http2Error> {
+/// A decoded request head whose framing metadata has been validated before
+/// duplicate fields are combined for the application.
+#[derive(Debug)]
+struct H2RequestHead {
+    request: Request,
+    content_length: Option<usize>,
+}
+
+fn request_from_h2_headers(headers: http2::HeaderList) -> Result<H2RequestHead, http2::Http2Error> {
     let mut method: Option<fastapi_core::Method> = None;
     let mut path: Option<String> = None;
+    let mut scheme: Option<String> = None;
     let mut authority: Option<Vec<u8>> = None;
+    let mut host: Option<Vec<u8>> = None;
+    let mut content_length = None;
     let mut saw_regular_headers = false;
 
     let mut req_headers: Vec<(String, Vec<u8>)> = Vec::new();
 
     for (name, value) in headers {
+        validate_h2_field_value(&value)?;
         if name.starts_with(b":") {
             if saw_regular_headers {
                 return Err(http2::Http2Error::Protocol(
@@ -5477,10 +5798,17 @@ fn request_from_h2_headers(headers: http2::HeaderList) -> Result<Request, http2:
                             "duplicate :method pseudo-header",
                         ));
                     }
-                    method = Some(
-                        fastapi_core::Method::from_bytes(&value)
-                            .ok_or(http2::Http2Error::Protocol("invalid :method"))?,
-                    );
+                    if value == b"CONNECT" {
+                        // The server does not implement CONNECT tunnels or
+                        // negotiate the extended CONNECT protocol. Reject a
+                        // valid CONNECT explicitly instead of requiring :path.
+                        return Err(http2::Http2Error::Protocol(
+                            "CONNECT tunneling is not supported",
+                        ));
+                    }
+                    method = Some(fastapi_core::Method::from_bytes(&value).ok_or(
+                        http2::Http2Error::Protocol("invalid or unsupported :method"),
+                    )?);
                 }
                 b":path" => {
                     if path.is_some() {
@@ -5498,20 +5826,115 @@ fn request_from_h2_headers(headers: http2::HeaderList) -> Result<Request, http2:
                     }
                     authority = Some(value);
                 }
-                b":scheme" => {}
+                b":scheme" => {
+                    if scheme.is_some() {
+                        return Err(http2::Http2Error::Protocol(
+                            "duplicate :scheme pseudo-header",
+                        ));
+                    }
+                    if !value.first().is_some_and(u8::is_ascii_alphabetic)
+                        || !value.iter().all(|byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
+                        })
+                    {
+                        return Err(http2::Http2Error::Protocol("invalid :scheme"));
+                    }
+                    // URI schemes are case-insensitive and need not be http(s).
+                    scheme = Some(String::from_utf8(value).expect("ASCII URI scheme"));
+                }
                 _ => return Err(http2::Http2Error::Protocol("unknown pseudo-header")),
             }
             continue;
         }
 
         saw_regular_headers = true;
-        let n = std::str::from_utf8(&name)
-            .map_err(|_| http2::Http2Error::Protocol("non-utf8 header name"))?;
-        req_headers.push((n.to_string(), value));
+        if name.is_empty() || !name.iter().copied().all(is_h2_field_name_byte) {
+            return Err(http2::Http2Error::Protocol("invalid HTTP/2 header name"));
+        }
+        let name = String::from_utf8(name).expect("lowercase ASCII header name");
+        if is_h2_forbidden_header_name(&name) && name != "te" {
+            return Err(http2::Http2Error::Protocol(
+                "connection-specific header is forbidden in HTTP/2",
+            ));
+        }
+        match name.as_str() {
+            "host" => {
+                if host.replace(value).is_some() {
+                    return Err(http2::Http2Error::Protocol("duplicate Host header"));
+                }
+            }
+            "content-length" => {
+                for length in value.split(|byte| *byte == b',') {
+                    let length = length.trim_ascii();
+                    if length.is_empty() || !length.iter().all(u8::is_ascii_digit) {
+                        return Err(http2::Http2Error::Protocol("invalid content-length"));
+                    }
+                    let length = length
+                        .iter()
+                        .try_fold(0usize, |total, digit| {
+                            total
+                                .checked_mul(10)?
+                                .checked_add(usize::from(digit - b'0'))
+                        })
+                        .ok_or(http2::Http2Error::Protocol("content-length overflow"))?;
+                    if content_length.is_some_and(|previous| previous != length) {
+                        return Err(http2::Http2Error::Protocol(
+                            "conflicting content-length values",
+                        ));
+                    }
+                    content_length = Some(length);
+                }
+            }
+            "te" => {
+                if !value
+                    .split(|byte| *byte == b',')
+                    .all(|coding| coding.trim_ascii().eq_ignore_ascii_case(b"trailers"))
+                {
+                    return Err(http2::Http2Error::Protocol(
+                        "HTTP/2 TE must contain only trailers",
+                    ));
+                }
+                req_headers.push((name, value));
+            }
+            _ => req_headers.push((name, value)),
+        }
     }
 
     let method = method.ok_or(http2::Http2Error::Protocol("missing :method"))?;
+    let scheme = scheme.ok_or(http2::Http2Error::Protocol("missing :scheme"))?;
     let raw_path = path.ok_or(http2::Http2Error::Protocol("missing :path"))?;
+    let is_http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+    if raw_path == "*" {
+        if method != Method::Options {
+            return Err(http2::Http2Error::Protocol(
+                "asterisk :path requires OPTIONS",
+            ));
+        }
+    } else if (!raw_path.starts_with('/') && (is_http || !raw_path.is_empty()))
+        || !valid_h2_uri_component(raw_path.as_bytes(), b"/:@?")
+    {
+        return Err(http2::Http2Error::Protocol("invalid :path"));
+    }
+
+    let authority_key = authority
+        .as_deref()
+        .map(|value| {
+            normalized_h2_authority(value, &scheme, !is_http)
+                .ok_or(http2::Http2Error::Protocol("invalid :authority"))
+        })
+        .transpose()?;
+    let host_key = host
+        .as_deref()
+        .map(|value| {
+            normalized_h2_authority(value, &scheme, false)
+                .ok_or(http2::Http2Error::Protocol("invalid Host header"))
+        })
+        .transpose()?;
+    if let (Some(authority_key), Some(host_key)) = (authority_key, host_key)
+        && authority_key != host_key
+    {
+        return Err(http2::Http2Error::Protocol("Host and :authority disagree"));
+    }
     let (path_only, query) = match raw_path.split_once('?') {
         Some((p, q)) => (p.to_string(), Some(q.to_string())),
         None => (raw_path.clone(), None),
@@ -5521,15 +5944,185 @@ fn request_from_h2_headers(headers: http2::HeaderList) -> Result<Request, http2:
     req.set_query(query);
     req.set_raw_target(raw_path);
 
-    if let Some(auth) = authority {
+    // :authority is authoritative even when an equivalent Host was supplied.
+    // Host-only requests are valid when translated from HTTP/1.x.
+    if let Some(auth) = authority.or(host) {
         req.headers_mut().insert("host", auth);
+    }
+    if let Some(length) = content_length {
+        req.headers_mut()
+            .insert("content-length", length.to_string().into_bytes());
     }
 
     for (n, v) in req_headers {
-        req.headers_mut().insert(n, v);
+        if let Some(mut combined) = req.headers_mut().remove(&n) {
+            // RFC 9113 section 8.2.3 permits splitting cookies for HPACK.
+            // Other repeated field lines retain their wire order as a list.
+            combined.extend_from_slice(if n == "cookie" { b"; " } else { b", " });
+            combined.extend_from_slice(&v);
+            req.headers_mut().insert(n, combined);
+        } else {
+            req.headers_mut().insert(n, v);
+        }
     }
 
-    Ok(req)
+    Ok(H2RequestHead {
+        request: req,
+        content_length,
+    })
+}
+
+fn is_h2_field_name_byte(byte: u8) -> bool {
+    matches!(byte,
+        b'a'..=b'z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' |
+        b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+    )
+}
+
+fn validate_h2_field_value(value: &[u8]) -> Result<(), http2::Http2Error> {
+    // RFC 9113 section 8.2.1 additionally disallows edge whitespace. Empty
+    // ordinary fields, internal HTAB, and opaque obs-text bytes remain valid.
+    if value
+        .first()
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+        || value
+            .last()
+            .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+        || value
+            .iter()
+            .any(|byte| *byte == 0x7f || (*byte < 0x20 && *byte != b'\t'))
+    {
+        return Err(http2::Http2Error::Protocol("invalid HTTP/2 header value"));
+    }
+    Ok(())
+}
+
+fn is_uri_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+}
+
+fn is_uri_sub_delim(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
+    )
+}
+
+/// Validate RFC 3986 characters without decoding path/query octets.
+fn valid_h2_uri_component(mut value: &[u8], extra: &[u8]) -> bool {
+    while let Some((&byte, rest)) = value.split_first() {
+        if byte == b'%' {
+            if rest.len() < 2 || !rest[..2].iter().all(u8::is_ascii_hexdigit) {
+                return false;
+            }
+            value = &rest[2..];
+        } else if is_uri_unreserved(byte) || is_uri_sub_delim(byte) || extra.contains(&byte) {
+            value = rest;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Normalize only for comparing Host with :authority. URI syntax is broader
+/// than DNS host policy; admission still validates the chosen authority.
+fn normalized_h2_authority(value: &[u8], scheme: &str, allow_userinfo: bool) -> Option<String> {
+    let value = std::str::from_utf8(value).ok()?;
+    let (userinfo, host_port) = match value.split_once('@') {
+        Some((userinfo, host_port)) => {
+            if !allow_userinfo || !valid_h2_uri_component(userinfo.as_bytes(), b":") {
+                return None;
+            }
+            (Some(userinfo), host_port)
+        }
+        None => (None, value),
+    };
+    let (host, port) = if let Some(literal) = host_port.strip_prefix('[') {
+        let (address, tail) = literal.split_once(']')?;
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?)
+        };
+        let address = if let Ok(ip) = address.parse::<std::net::Ipv6Addr>() {
+            ip.to_string()
+        } else {
+            let future = address
+                .strip_prefix('v')
+                .or_else(|| address.strip_prefix('V'))?;
+            let (version, address) = future.split_once('.')?;
+            if version.is_empty()
+                || !version.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || address.is_empty()
+                || !address
+                    .bytes()
+                    .all(|byte| is_uri_unreserved(byte) || is_uri_sub_delim(byte) || byte == b':')
+            {
+                return None;
+            }
+            format!(
+                "v{}.{}",
+                version.to_ascii_lowercase(),
+                address.to_ascii_lowercase()
+            )
+        };
+        (format!("[{address}]"), port)
+    } else {
+        let (host, port) = host_port
+            .split_once(':')
+            .map_or((host_port, None), |(host, port)| (host, Some(port)));
+        if !valid_h2_uri_component(host.as_bytes(), b"") {
+            return None;
+        }
+        // Normalize percent encodings of unreserved bytes as well as host case.
+        let mut normalized = String::with_capacity(host.len());
+        let mut bytes = host.as_bytes();
+        while let Some((&byte, rest)) = bytes.split_first() {
+            if byte == b'%' {
+                let hex = std::str::from_utf8(&rest[..2]).ok()?;
+                let decoded = u8::from_str_radix(hex, 16).ok()?;
+                if is_uri_unreserved(decoded) {
+                    normalized.push(char::from(decoded.to_ascii_lowercase()));
+                } else {
+                    normalized.push('%');
+                    normalized.push_str(&hex.to_ascii_uppercase());
+                }
+                bytes = &rest[2..];
+            } else {
+                normalized.push(char::from(byte.to_ascii_lowercase()));
+                bytes = rest;
+            }
+        }
+        (normalized, port)
+    };
+    if host.is_empty()
+        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+    {
+        return None;
+    }
+    let port = match port {
+        Some(port) if !port.bytes().all(|byte| byte.is_ascii_digit()) => return None,
+        Some("") | None => None,
+        Some(port) => {
+            let port = port.trim_start_matches('0');
+            let port = if port.is_empty() { "0" } else { port };
+            if (scheme.eq_ignore_ascii_case("http") && port == "80")
+                || (scheme.eq_ignore_ascii_case("https") && port == "443")
+            {
+                None
+            } else {
+                Some(port)
+            }
+        }
+    };
+    let mut normalized = userinfo.map_or_else(String::new, |userinfo| format!("{userinfo}@"));
+    normalized.push_str(&host);
+    if let Some(port) = port {
+        normalized.push(':');
+        normalized.push_str(port);
+    }
+    Some(normalized)
 }
 
 fn is_h2_forbidden_header_name(name: &str) -> bool {
@@ -5840,12 +6433,8 @@ mod tests {
         flow_control.set_initial_window_size(12_345);
         flow_control.set_peer_initial_window_size(23_456);
 
-        apply_http2_settings_with_fc(
-            &mut max_frame_size,
-            Some(&mut flow_control),
-            &payload,
-        )
-        .expect("SETTINGS_MAX_CONCURRENT_STREAMS is informational");
+        apply_http2_settings_with_fc(&mut max_frame_size, Some(&mut flow_control), &payload)
+            .expect("SETTINGS_MAX_CONCURRENT_STREAMS is informational");
 
         assert_eq!(flow_control.initial_window_size(), 12_345);
         assert_eq!(flow_control.peer_initial_window_size(), 23_456);
@@ -5859,12 +6448,8 @@ mod tests {
         let mut flow_control = http2::H2FlowControl::new();
         flow_control.set_initial_window_size(12_345);
 
-        apply_http2_settings_with_fc(
-            &mut max_frame_size,
-            Some(&mut flow_control),
-            &payload,
-        )
-        .expect("valid SETTINGS_INITIAL_WINDOW_SIZE should apply");
+        apply_http2_settings_with_fc(&mut max_frame_size, Some(&mut flow_control), &payload)
+            .expect("valid SETTINGS_INITIAL_WINDOW_SIZE should apply");
 
         assert_eq!(
             flow_control.initial_window_size(),
@@ -5880,12 +6465,9 @@ mod tests {
         let mut max_frame_size = 16_384u32;
         let mut flow_control = http2::H2FlowControl::new();
 
-        let err = apply_http2_settings_with_fc(
-            &mut max_frame_size,
-            Some(&mut flow_control),
-            &payload,
-        )
-        .expect_err("SETTINGS_INITIAL_WINDOW_SIZE above 2^31 - 1 must fail");
+        let err =
+            apply_http2_settings_with_fc(&mut max_frame_size, Some(&mut flow_control), &payload)
+                .expect_err("SETTINGS_INITIAL_WINDOW_SIZE above 2^31 - 1 must fail");
 
         assert!(
             err.to_string()
@@ -6253,6 +6835,373 @@ mod tests {
         );
     }
 
+    fn h2_request_head(method: &[u8], path: &[u8]) -> http2::HeaderList {
+        vec![
+            (b":method".to_vec(), method.to_vec()),
+            (b":scheme".to_vec(), b"http".to_vec()),
+            (b":path".to_vec(), path.to_vec()),
+            (b":authority".to_vec(), b"example.com".to_vec()),
+        ]
+    }
+
+    #[test]
+    fn h2_request_requires_unique_method_scheme_and_path() {
+        for name in [b":method".as_slice(), b":scheme", b":path"] {
+            let mut headers = h2_request_head(b"GET", b"/");
+            headers.retain(|(field, _)| field != name);
+            assert!(
+                request_from_h2_headers(headers)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("missing")
+            );
+        }
+        for index in 0..4 {
+            let mut headers = h2_request_head(b"GET", b"/");
+            headers.push(headers[index].clone());
+            assert!(
+                request_from_h2_headers(headers)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("duplicate")
+            );
+        }
+        let connect = vec![
+            (b":method".to_vec(), b"CONNECT".to_vec()),
+            (b":authority".to_vec(), b"example.com:443".to_vec()),
+        ];
+        assert!(
+            request_from_h2_headers(connect)
+                .unwrap_err()
+                .to_string()
+                .contains("CONNECT tunneling is not supported")
+        );
+    }
+
+    #[test]
+    fn h2_request_rejects_invalid_field_names_and_values() {
+        let invalid_names: &[&[u8]] = &[
+            b"",
+            b"Host",
+            b"x-UPPER",
+            b"bad name",
+            b"bad:name",
+            b"bad@name",
+            b"bad\tname",
+            b"bad\x00name",
+            b"bad\x7fname",
+            b"bad\xffname",
+        ];
+        for name in invalid_names {
+            let mut headers = h2_request_head(b"GET", b"/");
+            headers.push((name.to_vec(), b"ok".to_vec()));
+            assert!(
+                request_from_h2_headers(headers).is_err(),
+                "accepted name {name:?}"
+            );
+        }
+        let invalid_values: &[&[u8]] = &[
+            b" leading",
+            b"trailing ",
+            b"\tleading",
+            b"trailing\t",
+            b"has\x00nul",
+            b"has\rreturn",
+            b"has\nnewline",
+            b"has\x01control",
+            b"has\x7fdelete",
+        ];
+        for value in invalid_values {
+            let mut headers = h2_request_head(b"GET", b"/");
+            headers.push((b"x-field".to_vec(), value.to_vec()));
+            assert!(
+                request_from_h2_headers(headers).is_err(),
+                "accepted value {value:?}"
+            );
+        }
+
+        let mut headers = h2_request_head(b"GET", b"/");
+        headers.push((b"x!#$%&'*+-.^_`|~".to_vec(), Vec::new()));
+        headers.push((
+            b"x-field".to_vec(),
+            b"internal\twhitespace \x80\xff".to_vec(),
+        ));
+        let head = request_from_h2_headers(headers).expect("valid field bytes");
+        assert_eq!(
+            head.request.headers().get("x-field"),
+            Some(b"internal\twhitespace \x80\xff".as_slice())
+        );
+    }
+
+    #[test]
+    fn h2_request_rejects_connection_headers_but_accepts_te_trailers() {
+        for name in [
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "upgrade",
+        ] {
+            let mut headers = h2_request_head(b"GET", b"/");
+            headers.push((name.as_bytes().to_vec(), b"value".to_vec()));
+            assert!(request_from_h2_headers(headers).is_err(), "accepted {name}");
+        }
+        for value in ["", "chunked", "gzip, trailers", "trailers;q=1", "trailers,"] {
+            let mut headers = h2_request_head(b"GET", b"/");
+            headers.push((b"te".to_vec(), value.as_bytes().to_vec()));
+            assert!(
+                request_from_h2_headers(headers).is_err(),
+                "accepted TE {value}"
+            );
+        }
+        for value in ["trailers", "Trailers", "trailers,\tTRAILERS"] {
+            let mut headers = h2_request_head(b"GET", b"/");
+            headers.push((b"te".to_vec(), value.as_bytes().to_vec()));
+            assert!(
+                request_from_h2_headers(headers).is_ok(),
+                "rejected TE {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn h2_request_validates_scheme_and_origin_form_without_decoding_target() {
+        for scheme in ["", "1http", "http:", "http/", "h ttp", "h\u{e9}tp"] {
+            let mut headers = h2_request_head(b"GET", b"/");
+            headers[1].1 = scheme.as_bytes().to_vec();
+            assert!(
+                request_from_h2_headers(headers).is_err(),
+                "accepted scheme {scheme}"
+            );
+        }
+        for scheme in ["http", "HTTPS", "git+ssh", "example.v1-transport"] {
+            let mut headers = h2_request_head(b"GET", b"/");
+            headers[1].1 = scheme.as_bytes().to_vec();
+            assert!(
+                request_from_h2_headers(headers).is_ok(),
+                "rejected scheme {scheme}"
+            );
+        }
+        for path in [
+            b"".as_slice(),
+            b"relative",
+            b"http://example.com/",
+            b"*",
+            b"/path#fragment",
+            b"/a b",
+            b"/bad%",
+            b"/bad%2x",
+            b"/raw\xff",
+            b"/back\\slash",
+        ] {
+            assert!(
+                request_from_h2_headers(h2_request_head(b"GET", path)).is_err(),
+                "accepted path {path:?}"
+            );
+        }
+        let options =
+            request_from_h2_headers(h2_request_head(b"OPTIONS", b"*")).expect("asterisk OPTIONS");
+        assert_eq!(options.request.path(), "*");
+        let mut non_http = h2_request_head(b"GET", b"");
+        non_http[1].1 = b"custom".to_vec();
+        non_http.pop();
+        assert!(
+            request_from_h2_headers(non_http).is_ok(),
+            "non-HTTP schemes may have no authority or path"
+        );
+        let head = request_from_h2_headers(h2_request_head(
+            b"GET",
+            b"/a%2Fb:part@site?tag=a&tag=b&next=%2F%3F",
+        ))
+        .expect("encoded URI");
+        assert_eq!(head.request.path(), "/a%2Fb:part@site");
+        assert_eq!(head.request.query(), Some("tag=a&tag=b&next=%2F%3F"));
+        assert_eq!(
+            head.request.raw_target(),
+            Some("/a%2Fb:part@site?tag=a&tag=b&next=%2F%3F")
+        );
+    }
+
+    #[test]
+    fn h2_request_validates_authority_and_preserves_its_precedence() {
+        for authority in [
+            "",
+            "user@example.com",
+            "example.com/path",
+            "example.com?query",
+            "example.com#fragment",
+            "example.com:bad",
+            ":80",
+            "[::1",
+            "::1",
+            "[]",
+            "[127.0.0.1]",
+            "[::1]:bad",
+            "example%zz.com",
+        ] {
+            let mut headers = h2_request_head(b"GET", b"/");
+            headers[3].1 = authority.as_bytes().to_vec();
+            assert!(
+                request_from_h2_headers(headers).is_err(),
+                "accepted authority {authority}"
+            );
+        }
+        for (scheme, authority, host) in [
+            ("http", "Example.COM", "example.com:80"),
+            ("https", "Example.COM:443", "example.com"),
+            ("http", "[2001:db8::1]:80", "[2001:0db8:0:0:0:0:0:1]"),
+            ("http", "example.com:008080", "EXAMPLE.COM:8080"),
+            ("http", "%65xample.com", "example.com"),
+        ] {
+            let mut headers = h2_request_head(b"GET", b"/");
+            headers[1].1 = scheme.as_bytes().to_vec();
+            headers[3].1 = authority.as_bytes().to_vec();
+            headers.push((b"host".to_vec(), host.as_bytes().to_vec()));
+            let head = request_from_h2_headers(headers).expect("equivalent authority and Host");
+            assert_eq!(
+                head.request.headers().get("host"),
+                Some(authority.as_bytes()),
+                "Host must never overwrite :authority"
+            );
+        }
+        for host in [
+            "other.example.com",
+            "example.com:443",
+            "example.com, other.example.com",
+            "user@example.com",
+        ] {
+            let mut headers = h2_request_head(b"GET", b"/");
+            headers.push((b"host".to_vec(), host.as_bytes().to_vec()));
+            assert!(
+                request_from_h2_headers(headers).is_err(),
+                "accepted conflicting Host {host}"
+            );
+        }
+        let mut translated = h2_request_head(b"GET", b"/");
+        translated.pop();
+        translated.push((b"host".to_vec(), b"example.com".to_vec()));
+        assert!(
+            request_from_h2_headers(translated.clone()).is_ok(),
+            "translated requests may use Host alone"
+        );
+        translated.push((b"host".to_vec(), b"example.com".to_vec()));
+        assert!(
+            request_from_h2_headers(translated)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate Host")
+        );
+    }
+
+    #[test]
+    fn h2_authority_syntax_does_not_apply_dns_admission_policy() {
+        // These are valid RFC 3986 authorities. The separate server host policy
+        // can still reject hosts it cannot resolve or admit.
+        for authority in [
+            "example.com.",
+            "service_name",
+            "example.com:",
+            "example.com:0",
+            "example.com:65536",
+            "[v1.future:address]",
+        ] {
+            let mut headers = h2_request_head(b"GET", b"/");
+            headers[3].1 = authority.as_bytes().to_vec();
+            assert!(
+                request_from_h2_headers(headers).is_ok(),
+                "rejected URI syntax {authority}"
+            );
+        }
+    }
+
+    #[test]
+    fn h2_request_canonicalizes_consistent_content_lengths() {
+        for (values, expected) in [
+            (vec![], None),
+            (vec!["0"], Some(0)),
+            (vec!["0042"], Some(42)),
+            (vec!["42", "042"], Some(42)),
+            (vec!["42,\t0042", "42"], Some(42)),
+        ] {
+            let mut headers = h2_request_head(b"POST", b"/");
+            for value in values {
+                headers.push((b"content-length".to_vec(), value.as_bytes().to_vec()));
+            }
+            let head = request_from_h2_headers(headers).expect("consistent content-length");
+            assert_eq!(head.content_length, expected);
+            assert_eq!(
+                head.request
+                    .headers()
+                    .get("content-length")
+                    .map(|value| std::str::from_utf8(value).unwrap().to_string()),
+                expected.map(|length| length.to_string())
+            );
+        }
+        let mut headers = h2_request_head(b"POST", b"/");
+        headers.push((
+            b"content-length".to_vec(),
+            usize::MAX.to_string().into_bytes(),
+        ));
+        assert_eq!(
+            request_from_h2_headers(headers).unwrap().content_length,
+            Some(usize::MAX)
+        );
+    }
+
+    #[test]
+    fn h2_request_rejects_ambiguous_or_invalid_content_lengths() {
+        for value in [
+            "",
+            "-1",
+            "+1",
+            "0x10",
+            "1.0",
+            "4 2",
+            "4\t2",
+            ",42",
+            "42,",
+            "42,,42",
+            "42,43",
+            "184467440737095516160",
+        ] {
+            let mut headers = h2_request_head(b"POST", b"/");
+            headers.push((b"content-length".to_vec(), value.as_bytes().to_vec()));
+            assert!(
+                request_from_h2_headers(headers).is_err(),
+                "accepted content-length {value:?}"
+            );
+        }
+        let mut headers = h2_request_head(b"POST", b"/");
+        headers.push((b"content-length".to_vec(), b"42".to_vec()));
+        headers.push((b"content-length".to_vec(), b"43".to_vec()));
+        assert!(
+            request_from_h2_headers(headers)
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting content-length")
+        );
+    }
+
+    #[test]
+    fn h2_request_preserves_repeated_cookies_and_regular_fields_in_order() {
+        let mut headers = h2_request_head(b"GET", b"/");
+        headers.extend([
+            (b"cookie".to_vec(), b"session=first".to_vec()),
+            (b"accept".to_vec(), b"application/json".to_vec()),
+            (b"cookie".to_vec(), b"csrf=second".to_vec()),
+            (b"accept".to_vec(), b"text/plain".to_vec()),
+        ]);
+        let head = request_from_h2_headers(headers).expect("repeated fields");
+        assert_eq!(
+            head.request.headers().get("cookie"),
+            Some(b"session=first; csrf=second".as_slice())
+        );
+        assert_eq!(
+            head.request.headers().get("accept"),
+            Some(b"application/json, text/plain".as_slice())
+        );
+    }
+
     // ========================================================================
     // Host header validation tests
     // ========================================================================
@@ -6354,12 +7303,14 @@ mod tests {
 
     #[test]
     fn h2_request_preserves_encoded_target_for_redirects() {
-        let request = request_from_h2_headers(vec![
+        let head = request_from_h2_headers(vec![
             (b":method".to_vec(), b"GET".to_vec()),
+            (b":scheme".to_vec(), b"http".to_vec()),
             (b":path".to_vec(), b"/a%3Fpart?tag=a&tag=b".to_vec()),
             (b":authority".to_vec(), b"[::1]:8080".to_vec()),
         ])
         .expect("valid HTTP/2 headers");
+        let request = head.request;
         assert_eq!(request.path(), "/a%3Fpart");
         assert_eq!(request.query(), Some("tag=a&tag=b"));
         assert_eq!(request.raw_target(), Some("/a%3Fpart?tag=a&tag=b"));

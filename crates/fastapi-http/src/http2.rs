@@ -139,6 +139,17 @@ impl FramedH2 {
         }
     }
 
+    /// Wait for the first buffered byte without consuming a frame.
+    ///
+    /// The server uses this to distinguish idle connection time from the
+    /// absolute deadline for receiving a request's frames.
+    pub(crate) async fn wait_for_data(&mut self) -> Result<(), Http2Error> {
+        if self.rx.is_empty() {
+            self.read_more().await?;
+        }
+        Ok(())
+    }
+
     /// Read the next HTTP/2 frame.
     pub async fn read_frame(&mut self, max_frame_size: u32) -> Result<Frame, Http2Error> {
         let header_bytes = self.read_exact(FrameHeader::LEN).await?;
@@ -203,14 +214,19 @@ impl FramedH2 {
 
     async fn read_exact(&mut self, n: usize) -> io::Result<Vec<u8>> {
         while self.rx.len() < n {
-            let mut tmp = vec![0u8; 8192];
-            let read = read_once(&mut self.stream, &mut tmp).await?;
-            if read == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"));
-            }
-            self.rx.extend_from_slice(&tmp[..read]);
+            self.read_more().await?;
         }
         Ok(self.rx.drain(..n).collect())
+    }
+
+    async fn read_more(&mut self) -> io::Result<()> {
+        let mut tmp = vec![0u8; 8192];
+        let read = read_once(&mut self.stream, &mut tmp).await?;
+        if read == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"));
+        }
+        self.rx.extend_from_slice(&tmp[..read]);
+        Ok(())
     }
 }
 
@@ -970,10 +986,7 @@ mod tests {
         assert_eq!(decoder.decode(&[0x82]).unwrap().len(), 1);
         decoder.set_max_header_list_size(0);
         assert!(decoder.decode(&[]).unwrap().is_empty());
-        assert_eq!(
-            decoder.decode(&[0x82]),
-            Err(HpackError::HeaderListTooLarge)
-        );
+        assert_eq!(decoder.decode(&[0x82]), Err(HpackError::HeaderListTooLarge));
     }
 
     #[test]
@@ -1020,10 +1033,7 @@ mod tests {
             let mut decoder = HpackDecoder::new();
             decoder.set_max_header_list_size(36);
             block.push(0x80);
-            assert_eq!(
-                decoder.decode(&block),
-                Err(HpackError::HeaderListTooLarge)
-            );
+            assert_eq!(decoder.decode(&block), Err(HpackError::HeaderListTooLarge));
             assert!(
                 decoder.dynamic.is_empty(),
                 "an oversized incremental literal must not enter the table"
@@ -1051,8 +1061,7 @@ mod tests {
     fn hpack_huffman_expansion_obeys_the_decoded_value_budget() {
         // RFC 7541 C.4 encodes "www.example.com" in twelve Huffman bytes.
         let authority = [
-            0x01, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab,
-            0x90, 0xf4, 0xff,
+            0x01, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
         ];
         let mut decoder = HpackDecoder::new();
         decoder.set_max_header_list_size(57);
@@ -1177,10 +1186,7 @@ mod tests {
             for value in [0, 1, 127, 128, usize::MAX - 1, usize::MAX] {
                 let mut encoded = Vec::new();
                 encode_integer(&mut encoded, 0, prefix, value);
-                assert_eq!(
-                    decode_integer(&encoded, prefix),
-                    Ok((value, encoded.len()))
-                );
+                assert_eq!(decode_integer(&encoded, prefix), Ok((value, encoded.len())));
             }
         }
 
