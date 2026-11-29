@@ -252,6 +252,7 @@ pub enum HpackError {
     InvalidIndex,
     InvalidHuffman,
     DynamicTableSizeUpdateOutOfRange,
+    DynamicTableSizeUpdateAfterHeader,
     HeaderListTooLarge,
 }
 
@@ -283,6 +284,7 @@ pub struct HpackDecoder {
     dynamic: VecDeque<HeaderField>,
     dynamic_size: usize,
     dynamic_max_size: usize,
+    dynamic_size_limit: usize,
     max_header_list_size: usize,
 }
 
@@ -302,11 +304,18 @@ impl HpackDecoder {
             dynamic: VecDeque::new(),
             dynamic_size: 0,
             dynamic_max_size: 4096,
+            dynamic_size_limit: 4096,
             max_header_list_size: 64 * 1024,
         }
     }
 
+    /// Set the locally permitted dynamic table size.
+    ///
+    /// A peer's in-band size updates may shrink and regrow its table up to this
+    /// ceiling. Settings received from that peer constrain our response encoder,
+    /// not this request decoder.
     pub fn set_dynamic_table_max_size(&mut self, n: usize) {
+        self.dynamic_size_limit = n;
         self.dynamic_max_size = n;
         self.evict_to_max();
     }
@@ -317,61 +326,76 @@ impl HpackDecoder {
 
     pub fn decode(&mut self, block: &[u8]) -> Result<HeaderList, HpackError> {
         let mut out: HeaderList = Vec::new();
+        let mut remaining = self.max_header_list_size;
         let mut i = 0usize;
 
         while i < block.len() {
             let b = block[i];
 
             if (b & 0x80) != 0 {
-                // Indexed Header Field Representation (1xxxxxxx)
+                // Indexed Header Field Representation (1xxxxxxx).
+                // Check the budget before copying even an indexed value.
                 let (index, used) = decode_integer(&block[i..], 7)?;
                 i += used;
                 let (name, value) = self.get_indexed(index)?;
-                out.push((name, value));
+                remaining = remaining
+                    .checked_sub(32)
+                    .and_then(|n| n.checked_sub(name.len()))
+                    .and_then(|n| n.checked_sub(value.len()))
+                    .ok_or(HpackError::HeaderListTooLarge)?;
+                out.push((name.to_vec(), value.to_vec()));
                 continue;
             }
 
             if (b & 0xC0) == 0x40 {
-                // Literal Header Field with Incremental Indexing (01xxxxxx)
-                let (name, value, used) = self.decode_literal(&block[i..], 6)?;
+                // Literal Header Field with Incremental Indexing (01xxxxxx).
+                let budget = remaining
+                    .checked_sub(32)
+                    .ok_or(HpackError::HeaderListTooLarge)?;
+                let (name, value, used) = self.decode_literal(&block[i..], 6, budget)?;
                 i += used;
+                remaining = budget - name.len() - value.len();
                 self.insert_dynamic(name.clone(), value.clone());
                 out.push((name, value));
                 continue;
             }
 
             if (b & 0xE0) == 0x20 {
-                // Dynamic Table Size Update (001xxxxx)
+                // Dynamic Table Size Update (001xxxxx).
+                if !out.is_empty() {
+                    return Err(HpackError::DynamicTableSizeUpdateAfterHeader);
+                }
                 let (new_size, used) = decode_integer(&block[i..], 5)?;
                 i += used;
-                if new_size > self.dynamic_max_size {
+                if new_size > self.dynamic_size_limit {
                     return Err(HpackError::DynamicTableSizeUpdateOutOfRange);
                 }
-                self.set_dynamic_table_max_size(new_size);
+                self.dynamic_max_size = new_size;
+                self.evict_to_max();
                 continue;
             }
 
             // Literal Header Field without Indexing / Never Indexed.
             // 0000xxxx and 0001xxxx share the same literal payload shape.
-            let (name, value, used) = self.decode_literal(&block[i..], 4)?;
+            let budget = remaining
+                .checked_sub(32)
+                .ok_or(HpackError::HeaderListTooLarge)?;
+            let (name, value, used) = self.decode_literal(&block[i..], 4, budget)?;
             i += used;
+            remaining = budget - name.len() - value.len();
             out.push((name, value));
-        }
-
-        let total_list_bytes: usize = out.iter().map(|(n, v)| n.len() + v.len() + 32).sum();
-        if total_list_bytes > self.max_header_list_size {
-            return Err(HpackError::HeaderListTooLarge);
         }
 
         Ok(out)
     }
 
     fn decode_literal(
-        &mut self,
+        &self,
         buf: &[u8],
         name_prefix_bits: u8,
+        budget: usize,
     ) -> Result<(Vec<u8>, Vec<u8>, usize), HpackError> {
-        // Name: either indexed (prefix integer) or literal string (0 + string)
+        // Name: either indexed (prefix integer) or literal string (0 + string).
         let first = buf[0];
         let name_index_prefix_mask = (1u8 << name_prefix_bits) - 1;
         let name_index = usize::from(first & name_index_prefix_mask);
@@ -379,36 +403,38 @@ impl HpackDecoder {
         let mut used = 0usize;
         let name = if name_index == 0 {
             used += 1;
-            let (name_bytes, n_used) = decode_string(&buf[used..])?;
+            let (name_bytes, n_used) = decode_string(&buf[used..], budget)?;
             used += n_used;
             name_bytes
         } else {
             let (index, n_used) = decode_integer(buf, name_prefix_bits)?;
             used += n_used;
             let (name, _value) = self.get_indexed(index)?;
-            name
+            if name.len() > budget {
+                return Err(HpackError::HeaderListTooLarge);
+            }
+            name.to_vec()
         };
 
-        let (value, v_used) = decode_string(&buf[used..])?;
+        let (value, v_used) = decode_string(&buf[used..], budget - name.len())?;
         used += v_used;
         Ok((name, value, used))
     }
 
-    fn get_indexed(&self, index: usize) -> Result<(Vec<u8>, Vec<u8>), HpackError> {
+    fn get_indexed(&self, index: usize) -> Result<(&[u8], &[u8]), HpackError> {
         if index == 0 {
             return Err(HpackError::InvalidIndex);
         }
         let static_len = STATIC_TABLE.len();
         if index <= static_len {
-            let (n, v) = STATIC_TABLE[index - 1];
-            return Ok((n.to_vec(), v.to_vec()));
+            return Ok(STATIC_TABLE[index - 1]);
         }
         let dyn_index = index - static_len - 1;
         let field = self
             .dynamic
             .get(dyn_index)
             .ok_or(HpackError::InvalidIndex)?;
-        Ok((field.name.clone(), field.value.clone()))
+        Ok((&field.name, &field.value))
     }
 
     fn insert_dynamic(&mut self, name: Vec<u8>, value: Vec<u8>) {
@@ -443,26 +469,27 @@ fn decode_integer(buf: &[u8], prefix_bits: u8) -> Result<(usize, usize), HpackEr
     if value < prefix_max {
         return Ok((value, 1));
     }
-    let mut m = 0usize;
+    let mut m = 0u32;
     let mut idx = 1usize;
     loop {
         let b = *buf.get(idx).ok_or(HpackError::InvalidInteger)?;
         idx += 1;
+        let chunk = usize::from(b & 0x7f);
+        if m >= usize::BITS || chunk > (usize::MAX >> m) {
+            return Err(HpackError::InvalidInteger);
+        }
         value = value
-            .checked_add((usize::from(b & 0x7f)) << m)
+            .checked_add(chunk << m)
             .ok_or(HpackError::InvalidInteger)?;
         if (b & 0x80) == 0 {
             break;
         }
-        m = m.checked_add(7).ok_or(HpackError::InvalidInteger)?;
-        if m > 63 {
-            return Err(HpackError::InvalidInteger);
-        }
+        m += 7;
     }
     Ok((value, idx))
 }
 
-fn decode_string(buf: &[u8]) -> Result<(Vec<u8>, usize), HpackError> {
+fn decode_string(buf: &[u8], max_decoded: usize) -> Result<(Vec<u8>, usize), HpackError> {
     if buf.is_empty() {
         return Err(HpackError::InvalidString);
     }
@@ -472,9 +499,12 @@ fn decode_string(buf: &[u8]) -> Result<(Vec<u8>, usize), HpackError> {
     let end = start.checked_add(len).ok_or(HpackError::InvalidString)?;
     let s = buf.get(start..end).ok_or(HpackError::InvalidString)?;
     if huffman {
-        let decoded = huffman_decode(s)?;
+        let decoded = huffman_decode(s, max_decoded)?;
         Ok((decoded, end))
     } else {
+        if s.len() > max_decoded {
+            return Err(HpackError::HeaderListTooLarge);
+        }
         Ok((s.to_vec(), end))
     }
 }
@@ -662,12 +692,13 @@ fn eos_prefix_nodes() -> &'static Vec<bool> {
     })
 }
 
-fn huffman_decode(bytes: &[u8]) -> Result<Vec<u8>, HpackError> {
+fn huffman_decode(bytes: &[u8], max_decoded: usize) -> Result<Vec<u8>, HpackError> {
     let tree = huffman_tree();
     let eos_prefix = eos_prefix_nodes();
 
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Vec::with_capacity(bytes.len().min(max_decoded));
     let mut cur = 0usize;
+    let mut trailing_bits = 0u8;
 
     for &byte in bytes {
         for bit_shift in (0..8).rev() {
@@ -677,19 +708,24 @@ fn huffman_decode(bytes: &[u8]) -> Result<Vec<u8>, HpackError> {
             } else {
                 tree[cur].right.ok_or(HpackError::InvalidHuffman)?
             };
+            trailing_bits += 1;
             if let Some(sym) = tree[cur].sym {
                 if sym == 256 {
                     // EOS must not appear in the decoded stream.
                     return Err(HpackError::InvalidHuffman);
                 }
+                if out.len() == max_decoded {
+                    return Err(HpackError::HeaderListTooLarge);
+                }
                 out.push(u8::try_from(sym).map_err(|_| HpackError::InvalidHuffman)?);
                 cur = 0;
+                trailing_bits = 0;
             }
         }
     }
 
-    // Validate padding: the terminal state must be a prefix of EOS.
-    if cur != 0 && !eos_prefix.get(cur).copied().unwrap_or(false) {
+    // Padding must be at most seven bits and match the prefix of EOS.
+    if trailing_bits > 7 || (cur != 0 && !eos_prefix.get(cur).copied().unwrap_or(false)) {
         return Err(HpackError::InvalidHuffman);
     }
 
@@ -911,8 +947,270 @@ mod tests {
         //
         // EOS code = 0x3fffffff (30 bits). Provide it as 4 bytes with huffman flag.
         let buf: [u8; 5] = [0x80 | 4, 0xff, 0xff, 0xff, 0xff];
-        let res = decode_string(&buf);
+        let res = decode_string(&buf, usize::MAX);
         assert!(matches!(res, Err(HpackError::InvalidHuffman)));
+    }
+
+    #[test]
+    fn hpack_header_budget_stops_before_decoding_later_fields() {
+        // Static index 2 is ":method: GET": 7 + 3 + 32 decoded bytes.
+        let mut decoder = HpackDecoder::new();
+        decoder.set_max_header_list_size(84);
+        assert_eq!(decoder.decode(&[0x82, 0x82]).unwrap().len(), 2);
+        decoder.set_max_header_list_size(83);
+        assert_eq!(
+            decoder.decode(&[0x82, 0x82, 0x80]),
+            Err(HpackError::HeaderListTooLarge),
+            "stop at the oversized second field before the invalid third index"
+        );
+
+        // The budget is per header block, not accumulated across requests.
+        decoder.set_max_header_list_size(42);
+        assert_eq!(decoder.decode(&[0x82]).unwrap().len(), 1);
+        assert_eq!(decoder.decode(&[0x82]).unwrap().len(), 1);
+        decoder.set_max_header_list_size(0);
+        assert!(decoder.decode(&[]).unwrap().is_empty());
+        assert_eq!(
+            decoder.decode(&[0x82]),
+            Err(HpackError::HeaderListTooLarge)
+        );
+    }
+
+    #[test]
+    fn hpack_dynamic_index_cannot_expand_past_the_header_budget() {
+        let value = vec![b'a'; 96];
+        let mut literal = vec![0x40];
+        encode_string(&mut literal, b"x");
+        encode_string(&mut literal, &value);
+        let mut decoder = HpackDecoder::new();
+        assert_eq!(
+            decoder.decode(&literal).unwrap(),
+            vec![(b"x".to_vec(), value.clone())]
+        );
+
+        // Dynamic index 62 expands one wire byte into a 129-byte field.
+        decoder.set_max_header_list_size(129);
+        assert_eq!(
+            decoder.decode(&[0xbe]).unwrap(),
+            vec![(b"x".to_vec(), value)]
+        );
+        decoder.set_max_header_list_size(128);
+        assert_eq!(
+            decoder.decode(&[0xbe, 0x80]),
+            Err(HpackError::HeaderListTooLarge)
+        );
+        assert_eq!(decoder.dynamic_size, 129);
+    }
+
+    #[test]
+    fn hpack_literal_limits_apply_before_values_or_dynamic_insertion() {
+        // Literal names, indexed names, never-indexed fields, and incremental
+        // indexing all share the same decoded name/value budget.
+        for prefix in [0x00, 0x10, 0x40] {
+            let mut block = vec![prefix];
+            encode_string(&mut block, b"x");
+            encode_string(&mut block, b"abcd");
+            let mut decoder = HpackDecoder::new();
+            decoder.set_max_header_list_size(37);
+            assert_eq!(
+                decoder.decode(&block).unwrap(),
+                vec![(b"x".to_vec(), b"abcd".to_vec())]
+            );
+
+            let mut decoder = HpackDecoder::new();
+            decoder.set_max_header_list_size(36);
+            block.push(0x80);
+            assert_eq!(
+                decoder.decode(&block),
+                Err(HpackError::HeaderListTooLarge)
+            );
+            assert!(
+                decoder.dynamic.is_empty(),
+                "an oversized incremental literal must not enter the table"
+            );
+        }
+
+        let mut decoder = HpackDecoder::new();
+        decoder.set_max_header_list_size(33);
+        assert_eq!(
+            decoder.decode(&[0x00, 0x04, b'n', b'a', b'm', b'e']),
+            Err(HpackError::HeaderListTooLarge),
+            "an oversized name must fail before reading the missing value"
+        );
+        decoder.set_max_header_list_size(41);
+        for prefix in [0x01, 0x11, 0x41] {
+            assert_eq!(
+                decoder.decode(&[prefix]),
+                Err(HpackError::HeaderListTooLarge),
+                "the ten-byte indexed :authority name exceeds the nine-byte budget"
+            );
+        }
+    }
+
+    #[test]
+    fn hpack_huffman_expansion_obeys_the_decoded_value_budget() {
+        // RFC 7541 C.4 encodes "www.example.com" in twelve Huffman bytes.
+        let authority = [
+            0x01, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab,
+            0x90, 0xf4, 0xff,
+        ];
+        let mut decoder = HpackDecoder::new();
+        decoder.set_max_header_list_size(57);
+        assert_eq!(
+            decoder.decode(&authority).unwrap(),
+            vec![(b":authority".to_vec(), b"www.example.com".to_vec())]
+        );
+        decoder.set_max_header_list_size(56);
+        assert_eq!(
+            decoder.decode(&authority),
+            Err(HpackError::HeaderListTooLarge),
+            "the fifteen decoded bytes count even though only twelve were encoded"
+        );
+
+        // Eight five-bit '0' symbols fit in five zero bytes with no padding.
+        let compressed = [0x85, 0, 0, 0, 0, 0];
+        assert_eq!(
+            decode_string(&compressed, 8).unwrap(),
+            (b"00000000".to_vec(), compressed.len())
+        );
+        assert_eq!(
+            decode_string(&compressed, 7),
+            Err(HpackError::HeaderListTooLarge)
+        );
+        assert_eq!(
+            decode_string(&[4, b'a', b'b', b'c', b'd'], 3),
+            Err(HpackError::HeaderListTooLarge)
+        );
+    }
+
+    #[test]
+    fn hpack_table_can_shrink_and_regrow_only_to_the_local_ceiling() {
+        let mut decoder = HpackDecoder::new();
+        assert_eq!(
+            decoder.decode(&[0x40, 1, b'x', 1, b'a']).unwrap(),
+            vec![(b"x".to_vec(), b"a".to_vec())]
+        );
+        assert!(decoder.decode(&[0x20]).unwrap().is_empty());
+        assert_eq!(decoder.decode(&[0xbe]), Err(HpackError::InvalidIndex));
+
+        // Shrink to zero, then regrow to the original 4096-byte allowance.
+        assert_eq!(
+            decoder
+                .decode(&[0x20, 0x3f, 0xe1, 0x1f, 0x40, 1, b'x', 1, b'b'])
+                .unwrap(),
+            vec![(b"x".to_vec(), b"b".to_vec())]
+        );
+        assert_eq!(
+            decoder.decode(&[0xbe]).unwrap(),
+            vec![(b"x".to_vec(), b"b".to_vec())]
+        );
+        assert_eq!(
+            decoder.decode(&[0x3f, 0xe2, 0x1f]),
+            Err(HpackError::DynamicTableSizeUpdateOutOfRange)
+        );
+
+        decoder.set_dynamic_table_max_size(128);
+        assert!(decoder.decode(&[0x20, 0x3f, 0x61]).unwrap().is_empty());
+        assert_eq!(decoder.dynamic_max_size, 128);
+        assert_eq!(
+            decoder.decode(&[0x3f, 0x62]),
+            Err(HpackError::DynamicTableSizeUpdateOutOfRange)
+        );
+    }
+
+    #[test]
+    fn hpack_table_size_updates_are_rejected_after_a_header() {
+        for block in [
+            vec![0x82, 0x20],
+            vec![0x40, 1, b'x', 1, b'a', 0x20],
+            vec![0x00, 1, b'x', 1, b'a', 0x20],
+        ] {
+            let mut decoder = HpackDecoder::new();
+            assert_eq!(
+                decoder.decode(&block),
+                Err(HpackError::DynamicTableSizeUpdateAfterHeader)
+            );
+            assert_eq!(
+                decoder.dynamic_max_size, 4096,
+                "the rejected late update must not resize the table"
+            );
+        }
+        let mut decoder = HpackDecoder::new();
+        assert_eq!(
+            decoder.decode(&[0x20, 0x82]).unwrap(),
+            vec![(b":method".to_vec(), b"GET".to_vec())]
+        );
+        assert_eq!(
+            decoder.decode(&[0x3f, 0xe1, 0x1f, 0x82]).unwrap().len(),
+            1,
+            "a new header block can start with a size update again"
+        );
+    }
+
+    #[test]
+    fn hpack_huffman_padding_must_be_an_eos_prefix_of_at_most_seven_bits() {
+        assert!(huffman_decode(&[], usize::MAX).unwrap().is_empty());
+        assert_eq!(huffman_decode(&[0x1f], usize::MAX).unwrap(), b"a".to_vec());
+        // Five five-bit 'a' codes, followed by exactly seven EOS-prefix bits.
+        assert_eq!(
+            huffman_decode(&[0x18, 0xc6, 0x31, 0xff], usize::MAX).unwrap(),
+            b"aaaaa".to_vec()
+        );
+        for encoded in [
+            &[0xff][..],
+            &[0xff, 0xff][..],
+            &[0xff, 0xff, 0xff][..],
+            &[0x1f, 0xff][..],
+            &[0x18][..],
+        ] {
+            assert_eq!(
+                huffman_decode(encoded, usize::MAX),
+                Err(HpackError::InvalidHuffman),
+                "invalid Huffman padding: {encoded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hpack_integer_rejects_shift_and_add_overflow_without_panicking() {
+        for prefix in [1, 5, 7, 8] {
+            for value in [0, 1, 127, 128, usize::MAX - 1, usize::MAX] {
+                let mut encoded = Vec::new();
+                encode_integer(&mut encoded, 0, prefix, value);
+                assert_eq!(
+                    decode_integer(&encoded, prefix),
+                    Ok((value, encoded.len()))
+                );
+            }
+        }
+
+        let groups = (usize::BITS - 1) / 7;
+        let remaining_bits = usize::BITS - groups * 7;
+        let mut shifted_out = vec![0x7f];
+        shifted_out.extend(std::iter::repeat_n(0x80, usize::try_from(groups).unwrap()));
+        shifted_out.push(1u8 << remaining_bits);
+        assert_eq!(
+            decode_integer(&shifted_out, 7),
+            Err(HpackError::InvalidInteger),
+            "a nonzero chunk shifted beyond usize must not silently become zero"
+        );
+
+        let mut addition_overflow = Vec::new();
+        encode_integer(&mut addition_overflow, 0, 7, usize::MAX);
+        addition_overflow[1] += 1;
+        assert_eq!(
+            decode_integer(&addition_overflow, 7),
+            Err(HpackError::InvalidInteger)
+        );
+        let overlong = vec![0xff; usize::try_from(usize::BITS.div_ceil(7)).unwrap() + 2];
+        assert_eq!(
+            decode_integer(&overlong, 7),
+            Err(HpackError::InvalidInteger)
+        );
+        assert_eq!(
+            decode_integer(&[0x7f, 0x80], 7),
+            Err(HpackError::InvalidInteger)
+        );
     }
 
     #[test]

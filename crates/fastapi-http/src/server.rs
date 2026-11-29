@@ -1280,7 +1280,6 @@ where
         return Err(http2::Http2Error::Protocol("expected client SETTINGS after preface").into());
     }
     apply_http2_settings_with_fc(
-        &mut hpack,
         &mut peer_max_frame_size,
         Some(&mut flow_control),
         &first.payload,
@@ -1314,7 +1313,6 @@ where
                     continue;
                 }
                 apply_http2_settings_with_fc(
-                    &mut hpack,
                     &mut peer_max_frame_size,
                     Some(&mut flow_control),
                     &frame.payload,
@@ -1502,7 +1500,6 @@ where
                                     )?;
                                     if !is_ack {
                                         apply_http2_settings_with_fc(
-                                            &mut hpack,
                                             &mut peer_max_frame_size,
                                             Some(&mut flow_control),
                                             &f.payload,
@@ -3569,7 +3566,6 @@ impl TcpServer {
         }
 
         apply_http2_settings_with_fc(
-            &mut hpack,
             &mut peer_max_frame_size,
             Some(&mut flow_control),
             &first.payload,
@@ -3608,7 +3604,6 @@ impl TcpServer {
                         continue;
                     }
                     apply_http2_settings_with_fc(
-                        &mut hpack,
                         &mut peer_max_frame_size,
                         Some(&mut flow_control),
                         &frame.payload,
@@ -3820,7 +3815,6 @@ impl TcpServer {
                                         )?;
                                         if !is_ack {
                                             apply_http2_settings_with_fc(
-                                                &mut hpack,
                                                 &mut peer_max_frame_size,
                                                 Some(&mut flow_control),
                                                 &f.payload,
@@ -4139,7 +4133,6 @@ impl TcpServer {
         }
 
         apply_http2_settings_with_fc(
-            &mut hpack,
             &mut peer_max_frame_size,
             Some(&mut flow_control),
             &first.payload,
@@ -4182,7 +4175,6 @@ impl TcpServer {
                         continue;
                     }
                     apply_http2_settings_with_fc(
-                        &mut hpack,
                         &mut peer_max_frame_size,
                         Some(&mut flow_control),
                         &frame.payload,
@@ -4388,7 +4380,6 @@ impl TcpServer {
                                         )?;
                                         if !is_ack {
                                             apply_http2_settings_with_fc(
-                                                &mut hpack,
                                                 &mut peer_max_frame_size,
                                                 Some(&mut flow_control),
                                                 &f.payload,
@@ -5043,16 +5034,15 @@ const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x4;
 const SETTINGS_MAX_FRAME_SIZE: u16 = 0x5;
 const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 0x6;
 
+#[cfg(test)]
 fn apply_http2_settings(
-    hpack: &mut http2::HpackDecoder,
     max_frame_size: &mut u32,
     payload: &[u8],
 ) -> Result<(), http2::Http2Error> {
-    apply_http2_settings_with_fc(hpack, max_frame_size, None, payload)
+    apply_http2_settings_with_fc(max_frame_size, None, payload)
 }
 
 fn apply_http2_settings_with_fc(
-    hpack: &mut http2::HpackDecoder,
     max_frame_size: &mut u32,
     mut flow_control: Option<&mut http2::H2FlowControl>,
     payload: &[u8],
@@ -5069,9 +5059,9 @@ fn apply_http2_settings_with_fc(
         let value = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
         match id {
             SETTINGS_HEADER_TABLE_SIZE => {
-                // SETTINGS_HEADER_TABLE_SIZE — cap to prevent memory exhaustion.
-                let capped = (value as usize).min(MAX_HPACK_TABLE_SIZE);
-                hpack.set_dynamic_table_max_size(capped);
+                // Peer settings constrain our response encoder, not our request
+                // decoder. The literal-only encoder uses no dynamic table and
+                // already respects every peer limit, including zero.
             }
             SETTINGS_MAX_CONCURRENT_STREAMS => {
                 // Informational until the server supports multiplexed streams.
@@ -5110,8 +5100,8 @@ fn apply_http2_settings_with_fc(
                 // We don't implement server push, so just validate.
             }
             SETTINGS_MAX_HEADER_LIST_SIZE => {
-                // SETTINGS_MAX_HEADER_LIST_SIZE
-                hpack.set_max_header_list_size(value as usize);
+                // Advisory maximum for response headers received by the peer.
+                // It must not relax or reduce our inbound decoded-header limit.
             }
             _ => {
                 // Ignore unknown/unsupported settings (RFC 7540 §6.5.2).
@@ -5188,11 +5178,6 @@ const SERVER_SETTINGS_PAYLOAD: &[u8] = &[
     0x00, 0x03, // SETTINGS_MAX_CONCURRENT_STREAMS
     0x00, 0x00, 0x00, 0x01, // value = 1
 ];
-
-/// Maximum HPACK dynamic table size we allow from peer SETTINGS.
-/// Capped at 64 KiB to prevent gradual memory exhaustion on long-lived
-/// connections where a client sets SETTINGS_HEADER_TABLE_SIZE to 4 GB.
-const MAX_HPACK_TABLE_SIZE: usize = 64 * 1024;
 
 /// Maximum accumulated header block size across HEADERS + CONTINUATION frames.
 /// Prevents CONTINUATION bomb attacks where an attacker sends unlimited
@@ -5825,25 +5810,22 @@ mod tests {
     fn settings_enable_push_accepts_zero() {
         // SETTINGS_ENABLE_PUSH (id=0x2), value=0.
         let payload = [0x00, 0x02, 0x00, 0x00, 0x00, 0x00];
-        let mut hpack = http2::HpackDecoder::new();
         let mut max_frame_size = 16384u32;
-        assert!(apply_http2_settings(&mut hpack, &mut max_frame_size, &payload).is_ok());
+        assert!(apply_http2_settings(&mut max_frame_size, &payload).is_ok());
     }
 
     #[test]
     fn settings_enable_push_accepts_one() {
         let payload = [0x00, 0x02, 0x00, 0x00, 0x00, 0x01];
-        let mut hpack = http2::HpackDecoder::new();
         let mut max_frame_size = 16384u32;
-        assert!(apply_http2_settings(&mut hpack, &mut max_frame_size, &payload).is_ok());
+        assert!(apply_http2_settings(&mut max_frame_size, &payload).is_ok());
     }
 
     #[test]
     fn settings_enable_push_rejects_invalid_value() {
         let payload = [0x00, 0x02, 0x00, 0x00, 0x00, 0x02];
-        let mut hpack = http2::HpackDecoder::new();
         let mut max_frame_size = 16384u32;
-        let err = apply_http2_settings(&mut hpack, &mut max_frame_size, &payload).unwrap_err();
+        let err = apply_http2_settings(&mut max_frame_size, &payload).unwrap_err();
         assert!(
             err.to_string()
                 .contains("SETTINGS_ENABLE_PUSH must be 0 or 1")
@@ -5853,14 +5835,12 @@ mod tests {
     #[test]
     fn settings_max_concurrent_streams_is_informational() {
         let payload = [0x00, 0x03, 0xFF, 0xFF, 0xFF, 0xFF];
-        let mut hpack = http2::HpackDecoder::new();
         let mut max_frame_size = 16_384u32;
         let mut flow_control = http2::H2FlowControl::new();
         flow_control.set_initial_window_size(12_345);
         flow_control.set_peer_initial_window_size(23_456);
 
         apply_http2_settings_with_fc(
-            &mut hpack,
             &mut max_frame_size,
             Some(&mut flow_control),
             &payload,
@@ -5875,13 +5855,11 @@ mod tests {
     #[test]
     fn settings_initial_window_size_updates_peer_send_window_only() {
         let payload = [0x00, 0x04, 0x00, 0x01, 0x11, 0x70]; // id=4, value=70000
-        let mut hpack = http2::HpackDecoder::new();
         let mut max_frame_size = 16_384u32;
         let mut flow_control = http2::H2FlowControl::new();
         flow_control.set_initial_window_size(12_345);
 
         apply_http2_settings_with_fc(
-            &mut hpack,
             &mut max_frame_size,
             Some(&mut flow_control),
             &payload,
@@ -5899,12 +5877,10 @@ mod tests {
     #[test]
     fn settings_initial_window_size_rejects_value_above_maximum() {
         let payload = [0x00, 0x04, 0x80, 0x00, 0x00, 0x00];
-        let mut hpack = http2::HpackDecoder::new();
         let mut max_frame_size = 16_384u32;
         let mut flow_control = http2::H2FlowControl::new();
 
         let err = apply_http2_settings_with_fc(
-            &mut hpack,
             &mut max_frame_size,
             Some(&mut flow_control),
             &payload,
@@ -6087,11 +6063,6 @@ mod tests {
             ]),
             1
         );
-    }
-
-    #[test]
-    fn max_hpack_table_size_is_64k() {
-        assert_eq!(MAX_HPACK_TABLE_SIZE, 64 * 1024);
     }
 
     #[test]
