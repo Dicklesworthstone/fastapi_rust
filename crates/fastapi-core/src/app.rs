@@ -1812,25 +1812,32 @@ impl AppBuilder {
                 openapi.version = version;
             }
         }
-        if let Some(description) = self.api_description.take()
-            && let Some(openapi) = self.openapi_config.as_mut()
-        {
-            openapi.description = Some(description);
+        let mut openapi_config = self.openapi_config.take().unwrap_or_else(|| {
+            OpenApiConfig::new()
+                .title(self.config.name.clone())
+                .version(self.config.version.clone())
+                .disable()
+        });
+        if let Some(description) = self.api_description.take() {
+            openapi_config.description = Some(description);
         }
 
-        // Generate OpenAPI spec if configured
-        let (openapi_spec, openapi_path) = if let Some(ref openapi_config) = self.openapi_config {
-            if openapi_config.enabled {
-                let spec = self.generate_openapi_spec(openapi_config);
-                let spec_json =
-                    serde_json::to_string_pretty(&spec).unwrap_or_else(|_| "{}".to_string());
-                (
-                    Some(Arc::new(spec_json)),
-                    Some(openapi_config.openapi_path.clone()),
-                )
-            } else {
-                (None, None)
-            }
+        // Preserve the user routes separately from generated documentation endpoints.
+        let openapi_route_count = self.routes.len();
+        let (openapi_spec, openapi_path) = if openapi_config.enabled {
+            let spec = Self::generate_openapi_builder(
+                &self.config,
+                &self.routes,
+                &self.exception_handlers,
+                &openapi_config,
+            )
+            .build();
+            let spec_json =
+                serde_json::to_string_pretty(&spec).unwrap_or_else(|_| "{}".to_string());
+            (
+                Some(Arc::new(spec_json)),
+                Some(openapi_config.openapi_path.clone()),
+            )
         } else {
             (None, None)
         };
@@ -1953,12 +1960,19 @@ impl AppBuilder {
             startup_hooks: parking_lot::Mutex::new(self.startup_hooks),
             shutdown_hooks: parking_lot::Mutex::new(self.shutdown_hooks),
             async_shutdown_hooks: parking_lot::Mutex::new(self.async_shutdown_hooks),
+            openapi_config,
+            openapi_route_count,
             openapi_spec,
         }
     }
 
-    /// Generate an OpenAPI spec from registered routes.
-    fn generate_openapi_spec(&self, config: &OpenApiConfig) -> fastapi_openapi::OpenApi {
+    /// Populate the shared OpenAPI builder without final security validation.
+    fn generate_openapi_builder(
+        app_config: &AppConfig,
+        routes: &[RouteEntry],
+        exception_handlers: &ExceptionHandlers,
+        config: &OpenApiConfig,
+    ) -> fastapi_openapi::OpenApiBuilder {
         use fastapi_openapi::OpenApiBuilder;
 
         let mut builder = OpenApiBuilder::new(&config.title, &config.version);
@@ -1969,14 +1983,14 @@ impl AppBuilder {
         }
 
         // Add servers
-        if self.config.root_path_in_servers
-            && !self.config.root_path.is_empty()
+        if app_config.root_path_in_servers
+            && !app_config.root_path.is_empty()
             && !config
                 .servers
                 .iter()
-                .any(|(url, _)| url == &self.config.root_path)
+                .any(|(url, _)| url == &app_config.root_path)
         {
-            builder = builder.server(&self.config.root_path, None);
+            builder = builder.server(&app_config.root_path, None);
         }
         for (url, desc) in &config.servers {
             builder = builder.server(url, desc.clone());
@@ -1988,7 +2002,7 @@ impl AppBuilder {
         }
 
         // Add operations for each registered route
-        for entry in &self.routes {
+        for entry in routes {
             if !entry.include_in_schema {
                 continue;
             }
@@ -2023,11 +2037,11 @@ impl AppBuilder {
                         .entry(status.as_u16().to_string())
                         .or_insert_with(|| response.clone());
                 }
-                entry.openapi.apply(operation, &self.exception_handlers);
+                entry.openapi.apply(operation, exception_handlers);
             }
         }
 
-        builder.build()
+        builder
     }
 }
 
@@ -2065,6 +2079,10 @@ pub struct App {
     async_shutdown_hooks: parking_lot::Mutex<
         Vec<Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>>,
     >,
+    /// Effective metadata retained for explicit generation when serving is disabled.
+    openapi_config: OpenApiConfig,
+    /// Number of user routes before generated documentation endpoints were appended.
+    openapi_route_count: usize,
     /// The generated OpenAPI specification (if enabled).
     openapi_spec: Option<Arc<String>>,
 }
@@ -2169,6 +2187,25 @@ impl App {
     #[must_use]
     pub fn openapi_spec(&self) -> Option<&str> {
         self.openapi_spec.as_ref().map(|s| s.as_str())
+    }
+
+    /// Creates a builder containing the application's complete OpenAPI contract.
+    ///
+    /// Includes registered operations, schemas, security schemes, exception responses,
+    /// servers, and tags. Generated documentation endpoints are excluded. Generation
+    /// is available on demand even when serving OpenAPI documentation is disabled.
+    ///
+    /// # Panics
+    ///
+    /// Panics if routes define conflicting security schemes with the same name.
+    #[must_use]
+    pub fn openapi_builder(&self) -> fastapi_openapi::OpenApiBuilder {
+        AppBuilder::generate_openapi_builder(
+            &self.config,
+            &self.routes[..self.openapi_route_count],
+            &self.exception_handlers,
+            &self.openapi_config,
+        )
     }
 
     /// Returns the shared state container.

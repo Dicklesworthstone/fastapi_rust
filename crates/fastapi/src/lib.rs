@@ -536,7 +536,9 @@ pub trait OpenApiExt {
     /// Generate an OpenAPI specification from the application.
     ///
     /// This creates an OpenAPI 3.1 document based on the application's
-    /// configuration and registered routes.
+    /// configuration and registered routes, including their schemas and security
+    /// requirements. Documentation endpoints are excluded. The specification can
+    /// be generated even when serving OpenAPI documentation is disabled.
     ///
     /// # Example
     ///
@@ -554,6 +556,9 @@ pub trait OpenApiExt {
     fn openapi(&self) -> OpenApi;
 
     /// Generate an OpenAPI specification with custom configuration.
+    ///
+    /// The callback receives a builder populated with the application's contract.
+    /// Changes apply to this returned document without altering the served document.
     fn openapi_with<F>(&self, configure: F) -> OpenApi
     where
         F: FnOnce(OpenApiBuilder) -> OpenApiBuilder;
@@ -568,9 +573,7 @@ impl OpenApiExt for App {
     where
         F: FnOnce(OpenApiBuilder) -> OpenApiBuilder,
     {
-        let mut builder = OpenApiBuilder::new(&self.config().name, &self.config().version);
-        builder = configure(builder);
-        builder.build()
+        configure(self.openapi_builder()).build()
     }
 }
 

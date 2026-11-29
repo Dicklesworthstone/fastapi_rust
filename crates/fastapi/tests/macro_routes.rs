@@ -2914,6 +2914,184 @@ mod typed_forms {
     }
 }
 
+mod openapi_export {
+    use super::*;
+    use fastapi_rust::openapi::{Schema, SecurityScheme};
+    use fastapi_rust::{OpenApiConfig, OpenApiExt};
+    use serde_json::Value;
+
+    fn configured_app(enabled: bool) -> App {
+        let config = OpenApiConfig::new()
+            .title("Export API")
+            .version("2.3.0")
+            .description("Configured API contract")
+            .server("https://api.example.test/v2", Some("Production".to_owned()))
+            .tag("items", Some("Item operations".to_owned()));
+        let config = if enabled { config } else { config.disable() };
+        App::builder()
+            .config(
+                AppConfig::new()
+                    .name("Runtime app")
+                    .version("0.0.1")
+                    .root_path("/edge/"),
+            )
+            .openapi(config)
+            .enable_docs(fastapi_rust::core::docs::DocsConfig::default())
+            .route_entry(get_item_route())
+            .route_entry(create_item_route())
+            .route_entry(search_route())
+            .route_entry(protected_bearer_route())
+            .build()
+    }
+
+    #[test]
+    fn exported_document_matches_served_routes_models_security_and_root_path() {
+        let app = configured_app(true);
+        let exported = serde_json::to_value(app.openapi()).expect("exported document");
+        let client = TestClient::new(app);
+        let served: Value = client.get("/openapi.json").send().json().unwrap();
+        assert_eq!(exported, served);
+        assert_schema_references_resolve(&exported, &exported);
+        assert_eq!(exported["info"]["title"], "Export API");
+        assert_eq!(exported["info"]["version"], "2.3.0");
+        assert_eq!(exported["info"]["description"], "Configured API contract");
+        assert_eq!(exported["servers"][0]["url"], "/edge");
+        assert_eq!(exported["servers"][1]["url"], "https://api.example.test/v2");
+        assert_eq!(exported["tags"][0]["name"], "items");
+        assert_eq!(
+            exported["paths"]["/items/{id}"]["get"]["parameters"][0]["schema"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            exported["paths"]["/items"]["post"]["requestBody"]["content"]
+                ["application/json"]["schema"]["$ref"],
+            "#/components/schemas/Item"
+        );
+        assert!(exported["components"]["schemas"]["Item"].is_object());
+        assert_eq!(
+            exported["paths"]["/protected/bearer"]["get"]["security"],
+            serde_json::json!([{"BearerToken": []}])
+        );
+        assert_eq!(
+            exported["components"]["securitySchemes"]["BearerToken"]["scheme"],
+            "bearer"
+        );
+        for path in ["/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"] {
+            assert!(exported["paths"].get(path).is_none(), "{path}");
+            assert_eq!(client.get(path).send().status(), StatusCode::OK, "{path}");
+        }
+    }
+
+    #[test]
+    fn customizing_an_export_retains_the_contract_and_leaves_serving_unchanged() {
+        let app = configured_app(true);
+        let original = serde_json::to_value(app.openapi()).unwrap();
+        let customized = serde_json::to_value(app.openapi_with(|builder| {
+            builder
+                .description("Export copy")
+                .server("https://preview.example.test", None)
+                .tag("export", None)
+                .schema("ExportOnly", Schema::string())
+        }))
+        .unwrap();
+        assert_eq!(customized["paths"], original["paths"]);
+        assert_eq!(
+            customized["components"]["securitySchemes"],
+            original["components"]["securitySchemes"]
+        );
+        assert_eq!(
+            customized["components"]["schemas"]["Item"],
+            original["components"]["schemas"]["Item"]
+        );
+        assert_eq!(customized["info"]["description"], "Export copy");
+        assert_eq!(customized["servers"][0], original["servers"][0]);
+        assert_eq!(customized["servers"][1], original["servers"][1]);
+        assert_eq!(customized["servers"][2]["url"], "https://preview.example.test");
+        assert_eq!(customized["tags"][0], original["tags"][0]);
+        assert_eq!(customized["tags"][1]["name"], "export");
+        assert_eq!(
+            customized["components"]["schemas"]["ExportOnly"]["type"],
+            "string"
+        );
+        let served: Value = TestClient::new(app)
+            .get("/openapi.json")
+            .send()
+            .json()
+            .unwrap();
+        assert_eq!(served, original);
+    }
+
+    #[test]
+    fn disabled_serving_preserves_the_same_explicit_export_configuration() {
+        let enabled = serde_json::to_value(configured_app(true).openapi()).unwrap();
+        let app = configured_app(false);
+        assert!(app.openapi_spec().is_none());
+        let disabled = serde_json::to_value(app.openapi()).unwrap();
+        assert_eq!(disabled, enabled);
+        let client = TestClient::new(app);
+        for path in ["/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"] {
+            assert_eq!(
+                client.get(path).send().status(),
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        assert_eq!(client.get("/items/7").send().status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn exporting_without_docs_retains_app_metadata_and_builder_description() {
+        let app = App::builder()
+            .config(AppConfig::new().name("Offline API").version("3.1.0"))
+            .description("Generated without documentation routes")
+            .route_entry(get_item_route())
+            .build();
+        assert!(app.openapi_spec().is_none());
+        let document = app.openapi();
+        assert_eq!(document.info.title, "Offline API");
+        assert_eq!(document.info.version, "3.1.0");
+        assert_eq!(
+            document.info.description.as_deref(),
+            Some("Generated without documentation routes")
+        );
+        assert!(document.paths.contains_key("/items/{id}"));
+        assert_eq!(
+            TestClient::new(app).get("/openapi.json").send().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn disabled_apps_defer_security_validation_until_export_customization_finishes() {
+        for explicit_config in [false, true] {
+            let route = fastapi_rust::core::RouteEntry::from_route(
+                Route::new(Method::Get, "/manual-export").security_scheme("Manual"),
+                |_, _| Box::pin(std::future::ready(Response::ok())),
+            );
+            let builder = App::builder().route_entry(route);
+            let app = if explicit_config {
+                builder.openapi(OpenApiConfig::new().disable())
+            } else {
+                builder
+            }
+            .build();
+            assert!(app.openapi_spec().is_none());
+            let document = serde_json::to_value(app.openapi_with(|builder| {
+                builder.security_scheme("Manual", SecurityScheme::bearer())
+            }))
+            .unwrap();
+            assert_eq!(
+                document["paths"]["/manual-export"]["get"]["security"],
+                serde_json::json!([{"Manual": []}])
+            );
+            assert_eq!(
+                document["components"]["securitySchemes"]["Manual"]["scheme"],
+                "bearer"
+            );
+        }
+    }
+}
+
 mod response_media {
     use super::*;
     use fastapi_rust::core::{Binary, Html, NoContent};

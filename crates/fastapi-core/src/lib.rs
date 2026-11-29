@@ -81,7 +81,7 @@ pub use dependency::{
     FromDependencyWithCleanup, NoCache,
 };
 pub use digest::{DigestAlgorithm, DigestAuth, DigestAuthError, DigestAuthErrorKind, DigestQop};
-pub use error::{HttpError, LocItem, ValidationError, ValidationErrors};
+pub use error::{HttpError, LocItem, ResponseValidationError, ValidationError, ValidationErrors};
 pub use extract::{
     Accept, ApiKey, ApiKeyConfig, ApiKeyError, ApiKeyErrorKind, ApiKeyLocation, AppState,
     Authorization, BasicAuth, BasicAuthError, BasicAuthErrorKind, BearerToken, BearerTokenError,
