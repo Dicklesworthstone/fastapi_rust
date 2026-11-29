@@ -646,7 +646,9 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     });
 
     let return_ty = get_return_type(fn_output);
-    let return_type_call = return_ty.as_ref().map(|ty| quote! { .return_type::<#ty>() });
+    let return_type_call = return_ty
+        .as_ref()
+        .map(|ty| quote! { .return_type::<#ty>() });
     let mut typed_response_calls: Vec<proc_macro2::TokenStream> = attrs
         .responses
         .iter()
@@ -658,13 +660,18 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         })
         .collect();
     if return_ty.is_some()
-        && !attrs.responses.iter().any(|response| response.status == 200)
+        && !attrs
+            .responses
+            .iter()
+            .any(|response| response.status == 200)
         && let ReturnType::Type(_, return_ty) = fn_output
     {
         let success_ty = generic_types(return_ty, "Result")
             .and_then(|types| types.first().copied())
             .unwrap_or(return_ty);
-        if let Some(info) = extract_json_info(success_ty) {
+        if let Some(info) = extract_json_info(success_ty)
+            .or_else(|| extract_model_info(success_ty, "ValidatedResponse", "application/json"))
+        {
             let ty = info.ty;
             typed_response_calls
                 .push(quote! { .response_schema::<#ty>(200, "Successful response") });

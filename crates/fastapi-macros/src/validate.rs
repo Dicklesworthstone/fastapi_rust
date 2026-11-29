@@ -28,25 +28,25 @@ use syn::{
 /// Validation constraint parsed from attributes.
 #[derive(Default)]
 #[allow(clippy::struct_excessive_bools)]
-struct FieldValidation {
+pub(crate) struct FieldValidation {
     /// Minimum string length.
-    length_min: Option<usize>,
+    pub(crate) length_min: Option<usize>,
     /// Maximum string length.
-    length_max: Option<usize>,
+    pub(crate) length_max: Option<usize>,
     /// Numeric range: >= bound.
-    range_ge: Option<f64>,
+    pub(crate) range_ge: Option<f64>,
     /// Numeric range: > bound.
-    range_gt: Option<f64>,
+    pub(crate) range_gt: Option<f64>,
     /// Numeric range: <= bound.
-    range_le: Option<f64>,
+    pub(crate) range_le: Option<f64>,
     /// Numeric range: < bound.
-    range_lt: Option<f64>,
+    pub(crate) range_lt: Option<f64>,
     /// Email format validation.
-    email: bool,
+    pub(crate) email: bool,
     /// URL format validation.
-    url: bool,
+    pub(crate) url: bool,
     /// Regex pattern.
-    regex: Option<String>,
+    pub(crate) regex: Option<String>,
     /// Phone format validation.
     phone: bool,
     /// Value must contain substring.
@@ -66,6 +66,39 @@ struct FieldValidation {
 pub fn derive_validate_impl(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let name = &input.ident;
+
+    let mut generics = input.generics.clone();
+    if let Data::Struct(data) = &input.data {
+        for field in &data.fields {
+            let validation = match parse_validation_attrs(&field.attrs) {
+                Ok(validation) => validation,
+                Err(error) => return error.to_compile_error().into(),
+            };
+            let ty = extract_option_inner(&field.ty).1.unwrap_or(&field.ty);
+            if validation.nested
+                && input
+                    .generics
+                    .type_params()
+                    .any(|parameter| type_mentions(ty, &parameter.ident.to_string()))
+                && !type_mentions(ty, &name.to_string())
+                && !type_mentions(ty, "Self")
+            {
+                generics
+                    .make_where_clause()
+                    .predicates
+                    .push(syn::parse_quote!(#ty: fastapi_core::validation::Validate));
+            }
+            if validation.length_min.is_some() || validation.length_max.is_some() {
+                generics
+                    .make_where_clause()
+                    .predicates
+                    .push(syn::parse_quote!(
+                        #ty: fastapi_core::validation::ValidationLength + serde::Serialize
+                    ));
+            }
+        }
+    }
+    let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
 
     let validations = match &input.data {
         Data::Struct(data) => match generate_struct_validations(
@@ -88,7 +121,7 @@ pub fn derive_validate_impl(input: TokenStream) -> TokenStream {
     };
 
     let expanded = quote! {
-        impl fastapi_core::validation::Validate for #name {
+        impl #impl_generics fastapi_core::validation::Validate for #name #type_generics #where_clause {
             /// Validate this value against all field constraints.
             ///
             /// # Errors
@@ -109,7 +142,7 @@ pub fn derive_validate_impl(input: TokenStream) -> TokenStream {
             }
         }
 
-        impl #name {
+        impl #impl_generics #name #type_generics #where_clause {
             /// Validate this value against all field constraints.
             ///
             /// This is a convenience inherent wrapper so callers do not need to import
@@ -223,7 +256,7 @@ fn generate_struct_validations(
     Ok(quote! { #(#validations)* })
 }
 
-fn parse_validation_attrs(attrs: &[Attribute]) -> Result<FieldValidation, syn::Error> {
+pub(crate) fn parse_validation_attrs(attrs: &[Attribute]) -> Result<FieldValidation, syn::Error> {
     let mut validation = FieldValidation::default();
 
     for attr in attrs {
@@ -260,6 +293,12 @@ fn parse_validation_attrs(attrs: &[Attribute]) -> Result<FieldValidation, syn::E
                 meta.parse_nested_meta(|nested| {
                     let expr: Expr = nested.value()?.parse()?;
                     let val = parse_number_expr_to_f64(&expr)?;
+                    if !val.is_finite() {
+                        return Err(syn::Error::new_spanned(
+                            expr,
+                            "range bounds must be finite numbers",
+                        ));
+                    }
 
                     if nested.path.is_ident("ge") || nested.path.is_ident("min") {
                         validation.range_ge = Some(val);
@@ -276,7 +315,11 @@ fn parse_validation_attrs(attrs: &[Attribute]) -> Result<FieldValidation, syn::E
                 })?;
             } else if meta.path.is_ident("regex") || meta.path.is_ident("pattern") {
                 let value: syn::LitStr = meta.value()?.parse()?;
-                validation.regex = Some(value.value());
+                let pattern = value.value();
+                regex::Regex::new(&pattern).map_err(|error| {
+                    syn::Error::new(value.span(), format!("invalid validation regex: {error}"))
+                })?;
+                validation.regex = Some(pattern);
             } else if meta.path.is_ident("contains") {
                 let value: syn::LitStr = meta.value()?.parse()?;
                 validation.contains = Some(value.value());
@@ -313,138 +356,103 @@ fn generate_field_validation(
     let mut checks = Vec::new();
 
     // Check if this is an Option<T> type - extract inner type for validation
-    let (is_optional, _inner_type) = extract_option_inner(field_type);
+    let (is_optional, _) = extract_option_inner(field_type);
 
-    // Length validation (for String types)
-    if let Some(min) = validation.length_min {
-        let check = if is_optional {
+    // Resolve character versus collection length from the actual field type,
+    // including aliases, and count at most once even when both bounds exist.
+    if validation.length_min.is_some() || validation.length_max.is_some() {
+        let minimum = validation.length_min.map(|min| {
             quote! {
-                if let Some(ref val) = self.#member {
-                    if val.len() < #min {
-                        errors.push(ValidationError::string_too_short(#loc, #min)
-                            .with_input(serde_json::json!(val)));
-                    }
-                }
-            }
-        } else {
-            quote! {
-                if self.#member.len() < #min {
+                if length < #min {
                     errors.push(ValidationError::string_too_short(#loc, #min)
-                        .with_input(serde_json::json!(&self.#member)));
+                        .with_input(serde_json::json!(val)));
                 }
             }
-        };
-        checks.push(check);
-    }
-
-    if let Some(max) = validation.length_max {
-        let check = if is_optional {
+        });
+        let maximum = validation.length_max.map(|max| {
             quote! {
-                if let Some(ref val) = self.#member {
-                    if val.len() > #max {
-                        errors.push(ValidationError::string_too_long(#loc, #max)
-                            .with_input(serde_json::json!(val)));
-                    }
-                }
-            }
-        } else {
-            quote! {
-                if self.#member.len() > #max {
+                if length > #max {
                     errors.push(ValidationError::string_too_long(#loc, #max)
-                        .with_input(serde_json::json!(&self.#member)));
+                        .with_input(serde_json::json!(val)));
                 }
             }
+        });
+        let bounds = quote! {
+            let length = fastapi_core::validation::ValidationLength::validation_len(val);
+            #minimum
+            #maximum
         };
-        checks.push(check);
+        checks.push(if is_optional {
+            quote! {
+                if let Some(ref val) = self.#member {
+                    #bounds
+                }
+            }
+        } else {
+            quote! {{
+                let val = &self.#member;
+                #bounds
+            }}
+        });
     }
 
-    // Range validation (for numeric types)
-    #[allow(clippy::cast_precision_loss)]
+    // Check each numeric field once. Non-finite floats are not JSON numbers;
+    // ordinary comparisons alone would let NaN pass every bound.
+    let mut range_checks = Vec::new();
     if let Some(ge) = validation.range_ge {
-        let check = if is_optional {
-            quote! {
-                if let Some(ref val) = self.#member {
-                    if (*val as f64) < #ge {
-                        errors.push(ValidationError::greater_than_equal(#loc, #ge)
-                            .with_input(serde_json::json!(val)));
-                    }
-                }
+        range_checks.push(quote! {
+            if numeric < #ge {
+                errors.push(ValidationError::greater_than_equal(#loc, #ge)
+                    .with_input(serde_json::json!(val)));
             }
-        } else {
-            quote! {
-                if (self.#member as f64) < #ge {
-                    errors.push(ValidationError::greater_than_equal(#loc, #ge)
-                        .with_input(serde_json::json!(self.#member)));
-                }
-            }
-        };
-        checks.push(check);
+        });
     }
-
-    #[allow(clippy::cast_precision_loss)]
     if let Some(gt) = validation.range_gt {
-        let check = if is_optional {
-            quote! {
-                if let Some(ref val) = self.#member {
-                    if (*val as f64) <= #gt {
-                        errors.push(ValidationError::value_error(#loc, format!("Input should be greater than {}", #gt))
-                            .with_input(serde_json::json!(val)));
-                    }
-                }
+        range_checks.push(quote! {
+            if numeric <= #gt {
+                errors.push(ValidationError::value_error(#loc, format!("Input should be greater than {}", #gt))
+                    .with_input(serde_json::json!(val)));
             }
-        } else {
-            quote! {
-                if (self.#member as f64) <= #gt {
-                    errors.push(ValidationError::value_error(#loc, format!("Input should be greater than {}", #gt))
-                        .with_input(serde_json::json!(self.#member)));
-                }
-            }
-        };
-        checks.push(check);
+        });
     }
-
-    #[allow(clippy::cast_precision_loss)]
     if let Some(le) = validation.range_le {
-        let check = if is_optional {
-            quote! {
-                if let Some(ref val) = self.#member {
-                    if (*val as f64) > #le {
-                        errors.push(ValidationError::less_than_equal(#loc, #le)
-                            .with_input(serde_json::json!(val)));
-                    }
-                }
+        range_checks.push(quote! {
+            if numeric > #le {
+                errors.push(ValidationError::less_than_equal(#loc, #le)
+                    .with_input(serde_json::json!(val)));
             }
-        } else {
-            quote! {
-                if (self.#member as f64) > #le {
-                    errors.push(ValidationError::less_than_equal(#loc, #le)
-                        .with_input(serde_json::json!(self.#member)));
-                }
-            }
-        };
-        checks.push(check);
+        });
     }
-
-    #[allow(clippy::cast_precision_loss)]
     if let Some(lt) = validation.range_lt {
-        let check = if is_optional {
+        range_checks.push(quote! {
+            if numeric >= #lt {
+                errors.push(ValidationError::value_error(#loc, format!("Input should be less than {}", #lt))
+                    .with_input(serde_json::json!(val)));
+            }
+        });
+    }
+    if !range_checks.is_empty() {
+        let range_validation = quote! {
+            let numeric = *val as f64;
+            if !numeric.is_finite() {
+                errors.push(ValidationError::value_error(#loc, "Input should be a finite number")
+                    .with_input(serde_json::json!(val)));
+            } else {
+                #(#range_checks)*
+            }
+        };
+        checks.push(if is_optional {
             quote! {
                 if let Some(ref val) = self.#member {
-                    if (*val as f64) >= #lt {
-                        errors.push(ValidationError::value_error(#loc, format!("Input should be less than {}", #lt))
-                            .with_input(serde_json::json!(val)));
-                    }
+                    #range_validation
                 }
             }
         } else {
-            quote! {
-                if (self.#member as f64) >= #lt {
-                    errors.push(ValidationError::value_error(#loc, format!("Input should be less than {}", #lt))
-                        .with_input(serde_json::json!(self.#member)));
-                }
-            }
-        };
-        checks.push(check);
+            quote! {{
+                let val = &self.#member;
+                #range_validation
+            }}
+        });
     }
 
     // Email validation
@@ -668,6 +676,29 @@ fn generate_field_validation(
 
     quote! {
         #(#checks)*
+    }
+}
+
+/// Find generic parameters and recursive model references in nested field types.
+/// Recursive fields use the implementation being derived instead of a cyclic
+/// `where Self: Validate` requirement.
+fn type_mentions(ty: &Type, name: &str) -> bool {
+    match ty {
+        Type::Reference(reference) => type_mentions(&reference.elem, name),
+        Type::Paren(parenthesized) => type_mentions(&parenthesized.elem, name),
+        Type::Group(group) => type_mentions(&group.elem, name),
+        Type::Array(array) => type_mentions(&array.elem, name),
+        Type::Slice(slice) => type_mentions(&slice.elem, name),
+        Type::Tuple(tuple) => tuple.elems.iter().any(|ty| type_mentions(ty, name)),
+        Type::Path(path) => path.path.segments.iter().any(|segment| {
+            segment.ident == name || match &segment.arguments {
+                syn::PathArguments::AngleBracketed(arguments) => arguments.args.iter().any(
+                    |arg| matches!(arg, syn::GenericArgument::Type(ty) if type_mentions(ty, name)),
+                ),
+                _ => false,
+            }
+        }),
+        _ => false,
     }
 }
 

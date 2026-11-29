@@ -46,6 +46,124 @@ pub trait Validate {
     fn validate(&self) -> Result<(), Box<ValidationErrors>>;
 }
 
+/// The length used by `#[validate(length(...))]` constraints.
+///
+/// Strings count Unicode scalar values, matching JSON Schema `minLength` and
+/// `maxLength`. Collections count entries. A trait keeps aliases and generic
+/// model fields consistent with their concrete types.
+pub trait ValidationLength {
+    /// Return the number of characters or collection entries.
+    fn validation_len(&self) -> usize;
+}
+
+impl ValidationLength for str {
+    fn validation_len(&self) -> usize {
+        self.chars().count()
+    }
+}
+
+impl ValidationLength for String {
+    fn validation_len(&self) -> usize {
+        self.as_str().validation_len()
+    }
+}
+
+impl<T: ValidationLength + ?Sized> ValidationLength for &T {
+    fn validation_len(&self) -> usize {
+        (**self).validation_len()
+    }
+}
+
+impl<T: ValidationLength + ?Sized> ValidationLength for &mut T {
+    fn validation_len(&self) -> usize {
+        (**self).validation_len()
+    }
+}
+
+impl<T: ValidationLength + ?Sized> ValidationLength for Box<T> {
+    fn validation_len(&self) -> usize {
+        (**self).validation_len()
+    }
+}
+
+impl<T: ValidationLength + ?Sized> ValidationLength for std::sync::Arc<T> {
+    fn validation_len(&self) -> usize {
+        (**self).validation_len()
+    }
+}
+
+impl<T: ValidationLength + ?Sized> ValidationLength for std::rc::Rc<T> {
+    fn validation_len(&self) -> usize {
+        (**self).validation_len()
+    }
+}
+
+impl<T: ValidationLength + ToOwned + ?Sized> ValidationLength for std::borrow::Cow<'_, T> {
+    fn validation_len(&self) -> usize {
+        self.as_ref().validation_len()
+    }
+}
+
+impl<T> ValidationLength for [T] {
+    fn validation_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T, const N: usize> ValidationLength for [T; N] {
+    fn validation_len(&self) -> usize {
+        N
+    }
+}
+
+impl<T> ValidationLength for Vec<T> {
+    fn validation_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T> ValidationLength for std::collections::VecDeque<T> {
+    fn validation_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T> ValidationLength for std::collections::LinkedList<T> {
+    fn validation_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T> ValidationLength for std::collections::BinaryHeap<T> {
+    fn validation_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T> ValidationLength for std::collections::BTreeSet<T> {
+    fn validation_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<K, V> ValidationLength for std::collections::BTreeMap<K, V> {
+    fn validation_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T, S> ValidationLength for std::collections::HashSet<T, S> {
+    fn validation_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<K, V, S> ValidationLength for std::collections::HashMap<K, V, S> {
+    fn validation_len(&self) -> usize {
+        self.len()
+    }
+}
+
 /// Validate every element, retaining its position in each error location.
 impl<T: Validate> Validate for [T] {
     fn validate(&self) -> Result<(), Box<ValidationErrors>> {

@@ -850,6 +850,8 @@ impl<T> ResponseProduces<T> for T {}
 // Json<T> produces T schema (in addition to producing Json<T>)
 impl<T: serde::Serialize + 'static> ResponseProduces<T> for crate::extract::Json<T> {}
 
+impl<T: ResponseModel> ResponseProduces<T> for ValidatedResponse<T> {}
+
 // =============================================================================
 // Specialized Response Types
 // =============================================================================
@@ -1815,15 +1817,17 @@ fn apply_aliases(
 /// This allows custom validation logic to be applied before serialization.
 /// Types implementing this trait can verify that the response data is valid
 /// according to the declared response model.
+///
+/// Serializable types implementing [`crate::validation::Validate`] receive an
+/// implementation automatically. Use `#[derive(Validate)]` to reuse the same
+/// constraints for request and response models. A model without `Validate` can
+/// implement this trait directly to provide response-specific validation.
 pub trait ResponseModel: Serialize {
     /// Validate the response model before serialization.
     ///
     /// Returns Ok(()) if valid, or a validation error if invalid.
     #[allow(clippy::result_large_err)] // Error provides detailed validation context
-    fn validate(&self) -> Result<(), crate::error::ResponseValidationError> {
-        // Default implementation: no validation
-        Ok(())
-    }
+    fn validate(&self) -> Result<(), crate::error::ResponseValidationError>;
 
     /// Get the model name for error messages.
     fn model_name() -> &'static str {
@@ -1831,8 +1835,26 @@ pub trait ResponseModel: Serialize {
     }
 }
 
-// Blanket implementation for all Serialize types
-impl<T: Serialize> ResponseModel for T {}
+impl<T: Serialize + crate::validation::Validate> ResponseModel for T {
+    #[allow(clippy::result_large_err)] // Matches the ResponseModel contract.
+    fn validate(&self) -> Result<(), crate::error::ResponseValidationError> {
+        crate::validation::Validate::validate(self).map_err(|errors| {
+            let mut errors = errors.errors;
+            for error in &mut errors {
+                match error.loc.first().and_then(crate::error::LocItem::as_str) {
+                    Some("body") => error.loc[0] = crate::error::LocItem::field("response"),
+                    Some("response") => {}
+                    _ => error
+                        .loc
+                        .insert(0, crate::error::LocItem::field("response")),
+                }
+            }
+            crate::error::ResponseValidationError::new()
+                .with_summary(format!("Invalid response model {}", Self::model_name()))
+                .with_errors(errors)
+        })
+    }
+}
 
 /// A validated response with its configuration.
 ///
@@ -1843,10 +1865,12 @@ impl<T: Serialize> ResponseModel for T {}
 ///
 /// ```
 /// use fastapi_core::{ValidatedResponse, ResponseModelConfig};
+/// use fastapi_macros::Validate;
 /// use serde::Serialize;
 ///
-/// #[derive(Serialize)]
+/// #[derive(Serialize, Validate)]
 /// struct User {
+///     #[validate(range(min = 1))]
 ///     id: i64,
 ///     name: String,
 ///     email: String,
@@ -1865,6 +1889,10 @@ impl<T: Serialize> ResponseModel for T {}
 ///     .with_config(ResponseModelConfig::new()
 ///         .exclude(["password_hash"].into_iter().map(String::from).collect()));
 /// ```
+///
+/// Validation runs before serialization and field filtering. Invalid models
+/// produce a generic 500 response; an application's registered
+/// [`crate::error::ResponseValidationError`] handler can inspect the details.
 #[derive(Debug)]
 pub struct ValidatedResponse<T> {
     /// The response value.
@@ -1891,43 +1919,43 @@ impl<T> ValidatedResponse<T> {
     }
 }
 
-impl<T: Serialize + ResponseModel> IntoResponse for ValidatedResponse<T> {
-    fn into_response(self) -> Response {
-        // First validate the response model
-        if let Err(error) = self.value.validate() {
-            return error.into_response();
-        }
+impl<T: ResponseModel> ValidatedResponse<T> {
+    fn try_into_response(self) -> Result<Response, Box<crate::error::ResponseValidationError>> {
+        ResponseModel::validate(&self.value).map_err(Box::new)?;
 
-        // Serialize to JSON
-        let json_value = match serde_json::to_value(&self.value) {
-            Ok(v) => v,
-            Err(e) => {
-                // Serialization failed - return 500
-                let error =
-                    crate::error::ResponseValidationError::serialization_failed(e.to_string());
-                return error.into_response();
-            }
+        let serialization_error = |error: serde_json::Error| {
+            Box::new(crate::error::ResponseValidationError::serialization_failed(
+                error.to_string(),
+            ))
         };
+        let json_value = serde_json::to_value(&self.value).map_err(serialization_error)?;
+        let filtered = self.config.filter_json(json_value).map_err(Box::new)?;
+        let bytes = serde_json::to_vec(&filtered).map_err(serialization_error)?;
 
-        // Apply filtering
-        let filtered = match self.config.filter_json(json_value) {
-            Ok(v) => v,
-            Err(e) => return e.into_response(),
-        };
-
-        // Serialize the filtered value
-        let bytes = match serde_json::to_vec(&filtered) {
-            Ok(b) => b,
-            Err(e) => {
-                let error =
-                    crate::error::ResponseValidationError::serialization_failed(e.to_string());
-                return error.into_response();
-            }
-        };
-
-        Response::ok()
+        Ok(Response::ok()
             .header("content-type", b"application/json".to_vec())
-            .body(ResponseBody::Bytes(bytes))
+            .body(ResponseBody::Bytes(bytes)))
+    }
+}
+
+impl<T: ResponseModel> IntoResponse for ValidatedResponse<T> {
+    fn openapi_success_response() -> Option<(StatusCode, fastapi_openapi::Response)> {
+        Some(documented_body("application/json", None))
+    }
+
+    fn into_response(self) -> Response {
+        self.try_into_response()
+            .unwrap_or_else(|error| (*error).into_response())
+    }
+
+    fn into_response_with_context(
+        self,
+        ctx: &crate::context::RequestContext,
+        req: &crate::request::Request,
+    ) -> Response {
+        self.try_into_response().unwrap_or_else(|error| {
+            crate::app::resolve_exception_or_into_response(ctx, req, *error)
+        })
     }
 }
 
@@ -1935,10 +1963,7 @@ impl<T: Serialize + ResponseModel> IntoResponse for ValidatedResponse<T> {
 ///
 /// This is a convenience wrapper that excludes specified fields from the response.
 #[must_use]
-pub fn exclude_fields<T: Serialize + ResponseModel>(
-    value: T,
-    fields: &[&str],
-) -> ValidatedResponse<T> {
+pub fn exclude_fields<T: ResponseModel>(value: T, fields: &[&str]) -> ValidatedResponse<T> {
     ValidatedResponse::new(value).with_config(
         ResponseModelConfig::new().exclude(fields.iter().map(|s| (*s).to_string()).collect()),
     )
@@ -1948,10 +1973,7 @@ pub fn exclude_fields<T: Serialize + ResponseModel>(
 ///
 /// This is a convenience wrapper that only includes specified fields in the response.
 #[must_use]
-pub fn include_fields<T: Serialize + ResponseModel>(
-    value: T,
-    fields: &[&str],
-) -> ValidatedResponse<T> {
+pub fn include_fields<T: ResponseModel>(value: T, fields: &[&str]) -> ValidatedResponse<T> {
     ValidatedResponse::new(value).with_config(
         ResponseModelConfig::new().include(fields.iter().map(|s| (*s).to_string()).collect()),
     )
@@ -2325,6 +2347,7 @@ impl fmt::Display for LinkHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate as fastapi_core;
     use crate::error::HttpError;
 
     #[test]
@@ -3214,8 +3237,9 @@ mod tests {
 
     #[test]
     fn validated_response_serializes_struct() {
-        #[derive(Serialize)]
+        #[derive(Serialize, fastapi_macros::Validate)]
         struct User {
+            #[validate(range(min = 1))]
             id: i64,
             name: String,
         }
@@ -3239,8 +3263,9 @@ mod tests {
 
     #[test]
     fn validated_response_excludes_fields() {
-        #[derive(Serialize)]
+        #[derive(Serialize, fastapi_macros::Validate)]
         struct User {
+            #[validate(range(min = 1))]
             id: i64,
             name: String,
             password: String,
@@ -3273,8 +3298,9 @@ mod tests {
 
     #[test]
     fn validated_response_includes_fields() {
-        #[derive(Serialize)]
+        #[derive(Serialize, fastapi_macros::Validate)]
         struct User {
+            #[validate(range(min = 1))]
             id: i64,
             name: String,
             email: String,
@@ -3310,8 +3336,9 @@ mod tests {
 
     #[test]
     fn validated_response_exclude_none_values() {
-        #[derive(Serialize)]
+        #[derive(Serialize, fastapi_macros::Validate)]
         struct User {
+            #[validate(range(min = 1))]
             id: i64,
             name: String,
             nickname: Option<String>,
@@ -3341,8 +3368,9 @@ mod tests {
 
     #[test]
     fn validated_response_content_type_is_json() {
-        #[derive(Serialize)]
+        #[derive(Serialize, fastapi_macros::Validate)]
         struct Data {
+            #[validate(range(min = 1))]
             value: i32,
         }
 
@@ -3363,8 +3391,9 @@ mod tests {
 
     #[test]
     fn exclude_fields_helper() {
-        #[derive(Serialize)]
+        #[derive(Serialize, fastapi_macros::Validate)]
         struct User {
+            #[validate(range(min = 1))]
             id: i64,
             name: String,
             password: String,
@@ -3390,8 +3419,9 @@ mod tests {
 
     #[test]
     fn include_fields_helper() {
-        #[derive(Serialize)]
+        #[derive(Serialize, fastapi_macros::Validate)]
         struct User {
+            #[validate(range(min = 1))]
             id: i64,
             name: String,
             email: String,

@@ -20,6 +20,43 @@ use fastapi_rust::testing::TestClient;
 use fastapi_rust::{PathParams, ResponseBody};
 use std::sync::{Arc, Mutex};
 
+#[derive(Serialize, Validate, JsonSchema)]
+struct ValidatedOutput {
+    #[validate(range(min = 1))]
+    count: u32,
+}
+
+#[get("/validated-output/{count}")]
+async fn validated_output(_cx: &Cx, Path(count): Path<u32>) -> ValidatedResponse<ValidatedOutput> {
+    ValidatedResponse::new(ValidatedOutput { count })
+}
+
+#[test]
+fn facade_routes_validate_response_models_and_publish_their_schema() {
+    let client = TestClient::new(
+        App::builder()
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .route_entry(validated_output_route())
+            .build(),
+    );
+    let valid = client.get("/validated-output/2").send();
+    assert_eq!(valid.status(), StatusCode::OK);
+    assert_eq!(
+        valid.json::<serde_json::Value>().unwrap(),
+        serde_json::json!({"count": 2})
+    );
+    assert_eq!(
+        client.get("/validated-output/0").send().status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let spec: serde_json::Value = client.get("/openapi.json").send().json().unwrap();
+    assert_eq!(
+        spec["paths"]["/validated-output/{count}"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/ValidatedOutput"
+    );
+}
+
 #[derive(Clone)]
 struct CleanupEvents(Arc<Mutex<Vec<&'static str>>>);
 
@@ -2537,7 +2574,11 @@ mod validated_extractors {
     #[test]
     fn validated_batches_report_all_invalid_indices_through_the_route() {
         use serde_json::{Value, json};
-        let client = TestClient::new(App::builder().route_entry(validated_batches_route()).build());
+        let client = TestClient::new(
+            App::builder()
+                .route_entry(validated_batches_route())
+                .build(),
+        );
         let send = |payload: Value| client.post("/validated-batches").json(&payload).send();
         assert_eq!(send(json!([])).json::<usize>().unwrap(), 0);
         assert_eq!(
@@ -2936,8 +2977,14 @@ mod response_media {
             }
         }
         assert_eq!(client.get("/opaque-return").send().text(), "ready");
-        assert_eq!(client.post("/empty").send().status(), StatusCode::NO_CONTENT);
-        assert_eq!(client.delete("/erase").send().status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            client.post("/empty").send().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            client.delete("/erase").send().status(),
+            StatusCode::NO_CONTENT
+        );
         for (path, method) in [("/empty", "post"), ("/erase", "delete")] {
             let responses = &paths[path][method]["responses"];
             assert!(responses.get("200").is_none());

@@ -44,6 +44,375 @@ use fastapi_core::{
 
 use serde::{Deserialize, Serialize};
 
+#[allow(clippy::unused_async)] // Exercise the public async handler signatures.
+mod validated_model_routes {
+    use super::*;
+    use fastapi_core::{
+        App, Cx, HttpError, LocItem, OpenApiConfig, ResponseModel, ResponseValidationError,
+    };
+    use fastapi_macros::{JsonSchema, Validate, get};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Serialize, Validate, JsonSchema)]
+    struct InventoryItem {
+        #[validate(range(min = 1))]
+        quantity: i32,
+        #[validate(length(min = 2, max = 3))]
+        name: String,
+        secret: String,
+    }
+
+    #[derive(Serialize, Validate, JsonSchema)]
+    struct Envelope<T> {
+        #[validate(nested)]
+        items: Vec<T>,
+    }
+
+    fn item(quantity: i32) -> InventoryItem {
+        InventoryItem {
+            quantity,
+            name: "é😀".into(),
+            secret: "private-internal-value".into(),
+        }
+    }
+
+    #[get("/validated", response(200, InventoryItem))]
+    async fn validated(_cx: &Cx) -> ValidatedResponse<InventoryItem> {
+        ValidatedResponse::new(item(1))
+    }
+
+    #[get("/invalid")]
+    async fn invalid(_cx: &Cx) -> ValidatedResponse<Envelope<InventoryItem>> {
+        ValidatedResponse::new(Envelope {
+            items: vec![item(0)],
+        })
+    }
+
+    #[get("/validated-result")]
+    async fn validated_result(_cx: &Cx) -> Result<ValidatedResponse<InventoryItem>, HttpError> {
+        Ok(ValidatedResponse::new(item(2)))
+    }
+
+    #[test]
+    fn validated_routes_publish_models_and_reject_invalid_output() {
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(validated_route())
+            .route_entry(invalid_route())
+            .route_entry(validated_result_route())
+            .get("/filtered-invalid", |_, _| async {
+                ValidatedResponse::new(item(0)).with_config(
+                    ResponseModelConfig::new().include(["name".into()].into_iter().collect()),
+                )
+            })
+            .build();
+        let client = TestClient::new(app);
+
+        for path in ["/validated", "/validated-result"] {
+            let response = client.get(path).send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.content_type(), Some("application/json"));
+            assert_eq!(response.json::<Value>().unwrap()["name"], "é😀");
+        }
+        for path in ["/invalid", "/filtered-invalid"] {
+            let response = client.get(path).send();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                response.json::<Value>().unwrap(),
+                json!({
+                    "error": "internal_server_error", "detail": "Internal Server Error"
+                })
+            );
+            assert!(!response.text().contains("private-internal-value"));
+            assert!(!response.text().contains("quantity"));
+        }
+
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        for path in ["/validated", "/validated-result"] {
+            assert_eq!(
+                spec["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+                    ["$ref"],
+                "#/components/schemas/InventoryItem"
+            );
+        }
+        let envelope = &spec["paths"]["/invalid"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"];
+        assert_eq!(envelope["properties"]["items"]["type"], "array");
+        assert_eq!(
+            envelope["properties"]["items"]["items"]["properties"]["quantity"]["type"],
+            "integer"
+        );
+    }
+
+    #[test]
+    fn response_validation_uses_registered_handlers_and_nested_locations() {
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&errors);
+        let app = App::builder()
+            .exception_handler::<ResponseValidationError, _>(move |_, error| {
+                captured.lock().unwrap().push(error);
+                Response::with_status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body_text("output rejected")
+            })
+            .route_entry(invalid_route())
+            .get("/result-invalid", |_, _| async {
+                Ok::<_, HttpError>(ValidatedResponse::new(item(0)))
+            })
+            .build();
+        let client = TestClient::new(app);
+        for path in ["/invalid", "/result-invalid"] {
+            assert_eq!(client.get(path).send().text(), "output rejected");
+        }
+        let errors = errors.lock().unwrap();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(
+            errors[0].errors[0].loc,
+            vec![
+                LocItem::field("response"),
+                LocItem::field("items"),
+                LocItem::index(0),
+                LocItem::field("quantity")
+            ]
+        );
+        assert_eq!(
+            errors[1].errors[0].loc,
+            vec![LocItem::field("response"), LocItem::field("quantity")]
+        );
+        assert_eq!(errors[0].errors[0].input, Some(json!(0)));
+    }
+
+    #[derive(Serialize)]
+    struct ResponseOnlyModel {
+        start: i32,
+        end: i32,
+    }
+
+    impl ResponseModel for ResponseOnlyModel {
+        #[allow(clippy::result_large_err)] // Matches the ResponseModel contract.
+        fn validate(&self) -> Result<(), ResponseValidationError> {
+            if self.start <= self.end {
+                Ok(())
+            } else {
+                Err(ResponseValidationError::model_validation_failed(
+                    "start exceeds end",
+                ))
+            }
+        }
+    }
+
+    #[test]
+    fn models_can_define_response_specific_validation() {
+        let client = TestClient::new(
+            App::builder()
+                .get("/valid", |_, _| async {
+                    ValidatedResponse::new(ResponseOnlyModel { start: 1, end: 2 })
+                })
+                .get("/invalid", |_, _| async {
+                    ValidatedResponse::new(ResponseOnlyModel { start: 2, end: 1 })
+                })
+                .build(),
+        );
+        assert_eq!(
+            client.get("/valid").send().json::<Value>().unwrap(),
+            json!({"start": 1, "end": 2})
+        );
+        assert_eq!(
+            client.get("/invalid").send().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[derive(Validate)]
+    struct FailingSerialization;
+
+    impl Serialize for FailingSerialization {
+        fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("private serialization failure"))
+        }
+    }
+
+    #[test]
+    fn serialization_and_filtering_errors_reach_response_exception_handler() {
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&errors);
+        let client = TestClient::new(
+            App::builder()
+                .exception_handler::<ResponseValidationError, _>(move |_, error| {
+                    captured.lock().unwrap().push(error);
+                    Response::with_status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body_text("output rejected")
+                })
+                .get("/serialization", |_, _| async {
+                    ValidatedResponse::new(FailingSerialization)
+                })
+                .get("/filtering", |_, _| async {
+                    ValidatedResponse::new(item(1))
+                        .with_config(ResponseModelConfig::new().exclude_unset(true))
+                })
+                .build(),
+        );
+        for path in ["/serialization", "/filtering"] {
+            assert_eq!(client.get(path).send().text(), "output rejected");
+        }
+        let errors = errors.lock().unwrap();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0].errors[0].error_type, "serialization_error");
+        assert!(errors[1].to_log_string().contains("exclude_unset"));
+    }
+
+    #[test]
+    fn ranged_responses_reject_nonfinite_numbers_before_serialization() {
+        #[derive(Serialize, Validate)]
+        struct Measurement {
+            #[validate(range(min = 0))]
+            value: f64,
+            #[validate(range(max = 10))]
+            optional: Option<f64>,
+        }
+
+        for (value, optional, expected) in [
+            (0.0, Some(10.0), StatusCode::OK),
+            (f64::NAN, None, StatusCode::INTERNAL_SERVER_ERROR),
+            (f64::INFINITY, None, StatusCode::INTERNAL_SERVER_ERROR),
+            (f64::NEG_INFINITY, None, StatusCode::INTERNAL_SERVER_ERROR),
+            (1.0, Some(f64::NAN), StatusCode::INTERNAL_SERVER_ERROR),
+            (1.0, Some(f64::INFINITY), StatusCode::INTERNAL_SERVER_ERROR),
+            (1.0, Some(f64::NEG_INFINITY), StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let client = TestClient::new(
+                App::builder()
+                    .get("/measurement", move |_, _| async move {
+                        ValidatedResponse::new(Measurement { value, optional })
+                    })
+                    .build(),
+            );
+            let response = client.get("/measurement").send();
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::OK {
+                assert_eq!(
+                    response.json::<Value>().unwrap(),
+                    json!({"value": 0.0, "optional": 10.0})
+                );
+            } else {
+                assert_eq!(
+                    response.json::<Value>().unwrap()["detail"],
+                    "Internal Server Error"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generic_validation_preserves_lifetimes_bounds_and_character_lengths() {
+        #[derive(Clone, Validate)]
+        struct Quantity(#[validate(range(min = 1))] i32);
+
+        #[derive(Validate)]
+        struct Generic<'a, T, const N: usize>
+        where
+            T: Clone,
+        {
+            #[validate(length(min = 2, max = 3))]
+            label: &'a str,
+            #[validate(length(min = 2, max = 3))]
+            optional_label: Option<String>,
+            #[validate(length(min = 2, max = 3))]
+            values: Vec<u32>,
+            #[validate(nested)]
+            value: T,
+            marker: [u8; N],
+        }
+
+        let mut model = Generic {
+            label: "é😀",
+            optional_label: Some("é😀".into()),
+            values: vec![1, 2],
+            value: Quantity(1),
+            marker: [0; 2],
+        };
+        assert_eq!(model.marker.len(), 2);
+        assert!(model.validate().is_ok());
+        model.label = "é";
+        assert_eq!(
+            model.validate().unwrap_err().errors[0].loc,
+            vec![LocItem::field("body"), LocItem::field("label")]
+        );
+        model.label = "é😀";
+        model.optional_label = Some("é😀ab".into());
+        assert_eq!(
+            model.validate().unwrap_err().errors[0].loc,
+            vec![LocItem::field("body"), LocItem::field("optional_label")]
+        );
+        model.optional_label = None;
+        model.value = Quantity(0);
+        assert_eq!(
+            model.validate().unwrap_err().errors[0].loc,
+            vec![
+                LocItem::field("body"),
+                LocItem::field("value"),
+                LocItem::index(0)
+            ]
+        );
+    }
+
+    #[test]
+    fn validation_length_handles_aliases_generics_and_recursive_models() {
+        type Name = String;
+
+        #[derive(Validate)]
+        struct NameModel {
+            #[validate(length(min = 2, max = 3))]
+            name: Name,
+        }
+
+        #[derive(Validate)]
+        struct LengthModel<T> {
+            #[validate(length(min = 2, max = 3))]
+            value: T,
+        }
+
+        #[derive(Validate)]
+        struct Node<T> {
+            #[validate(nested)]
+            value: T,
+            #[validate(nested)]
+            child: Option<Box<Node<T>>>,
+        }
+
+        assert!(
+            NameModel {
+                name: "é😀".into()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(NameModel { name: "é".into() }.validate().is_err());
+        assert!(LengthModel { value: "é😀" }.validate().is_ok());
+        assert!(LengthModel { value: "é" }.validate().is_err());
+        assert!(LengthModel { value: vec![1, 2] }.validate().is_ok());
+        assert!(LengthModel { value: vec![1] }.validate().is_err());
+        let tree = Node {
+            value: NameModel {
+                name: "é😀".into()
+            },
+            child: Some(Box::new(Node {
+                value: NameModel { name: "é".into() },
+                child: None,
+            })),
+        };
+        assert_eq!(
+            tree.validate().unwrap_err().errors[0].loc,
+            vec![
+                LocItem::field("body"),
+                LocItem::field("child"),
+                LocItem::field("value"),
+                LocItem::field("name")
+            ]
+        );
+    }
+}
+
 // =============================================================================
 // Test Helpers
 // =============================================================================
@@ -437,8 +806,9 @@ mod response_model_validation {
 
     #[test]
     fn validated_response_applies_config() {
-        #[derive(Serialize)]
+        #[derive(Serialize, fastapi_macros::Validate)]
         struct User {
+            #[validate(range(min = 1))]
             id: i64,
             name: String,
             password_hash: String,
@@ -475,8 +845,9 @@ mod response_model_validation {
 
     #[test]
     fn exclude_fields_helper_works() {
-        #[derive(Serialize)]
+        #[derive(Serialize, fastapi_macros::Validate)]
         struct Record {
+            #[validate(length(min = 1))]
             public_id: String,
             internal_id: i64,
             data: String,
@@ -503,8 +874,9 @@ mod response_model_validation {
 
     #[test]
     fn include_fields_helper_works() {
-        #[derive(Serialize)]
+        #[derive(Serialize, fastapi_macros::Validate)]
         struct Profile {
+            #[validate(range(min = 1))]
             id: i64,
             username: String,
             email: String,
