@@ -193,7 +193,7 @@ fn spawn_configured_app(
                     listener,
                     Arc::clone(&app),
                 ));
-                if let Some(drop_accept) = drop_accept {
+                if let Some(mut drop_accept) = drop_accept {
                     let mut cancelled = Box::pin(drop_accept.wait());
                     std::future::poll_fn(|task| {
                         assert!(serving.as_mut().poll(task).is_pending());
@@ -357,7 +357,7 @@ fn dropping_accept_during_cleanup_rejects_queued_keep_alive_request() {
         .get("/first", move |ctx: &RequestContext, _: &mut Request| {
             let cleanup_started_tx = cleanup_started_tx.clone();
             let cleanup_finished_tx = cleanup_finished_tx.clone();
-            let release = handler_release.subscribe();
+            let mut release = handler_release.subscribe();
             ctx.cleanup_stack().push(Box::new(move || {
                 Box::pin(async move {
                     cleanup_started_tx.send(()).expect("cleanup started");

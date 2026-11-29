@@ -253,10 +253,9 @@ pub struct ServerConfig {
     /// Maximum requests per connection (0 = unlimited).
     pub max_requests_per_connection: usize,
     /// Grace period for in-flight connections on shutdown.
-    /// Concurrent App serving force-closes remaining connections after this
+    /// Concurrent serving force-closes remaining connections after this
     /// interval, then gives request finalization up to one additional interval
     /// before joining every task. App shutdown hooks run after those joins.
-    /// The low-level generic concurrent server only waits for the first interval.
     pub drain_timeout: Duration,
     /// Pre-body validation hooks (run after parsing headers but before any body is read).
     ///
@@ -422,7 +421,7 @@ impl ServerConfig {
 
     /// Sets the drain timeout.
     ///
-    /// Concurrent App serving gives requests this long to finish, then closes
+    /// Concurrent serving gives requests this long to finish, then closes
     /// overdue connections and allows one additional interval for cleanup.
     /// All connection tasks are joined before App shutdown hooks run.
     #[must_use]
@@ -985,7 +984,7 @@ impl From<http2::Http2Error> for ServerError {
 pub async fn process_connection<H, Fut>(
     cx: &Cx,
     request_counter: &AtomicU64,
-    mut stream: TcpStream,
+    stream: TcpStream,
     _peer_addr: SocketAddr,
     config: &ServerConfig,
     handler: H,
@@ -994,9 +993,24 @@ where
     H: Fn(RequestContext, &mut Request) -> Fut,
     Fut: Future<Output = Response>,
 {
+    process_connection_owned(cx, request_counter, stream, config, None, handler).await
+}
+
+async fn process_connection_owned<H, Fut>(
+    cx: &Cx,
+    request_counter: &AtomicU64,
+    mut stream: TcpStream,
+    config: &ServerConfig,
+    state: Option<&ConnectionState>,
+    handler: H,
+) -> Result<(), ServerError>
+where
+    H: Fn(RequestContext, &mut Request) -> Fut,
+    Fut: Future<Output = Response>,
+{
     let (proto, mut buffered, sniff_started) = sniff_protocol(&mut stream, config).await?;
     if proto == SniffedProtocol::Http2PriorKnowledge && config.http2_prior_knowledge {
-        return process_connection_http2(cx, request_counter, stream, config, handler).await;
+        return process_connection_http2(cx, request_counter, stream, config, state, handler).await;
     }
 
     let mut parser = StatefulParser::new().with_limits(config.parse_limits.clone());
@@ -1009,7 +1023,7 @@ where
 
     loop {
         // Check for cancellation
-        if cx.is_cancel_requested() {
+        if cx.is_cancel_requested() || state.is_some_and(ConnectionState::is_draining) {
             return Ok(());
         }
 
@@ -1162,6 +1176,9 @@ where
         // is delivered; the request Cx must NOT be cancel-marked here because
         // it shares cancel state with this connection's Cx, and the 504 still
         // has to be written on this connection.
+        if let Some(state) = state {
+            state.retain_request(&ctx);
+        }
         let mut response = match timeout_at(deadline, handler(ctx.clone(), &mut request)).await {
             Ok(response) => response,
             Err(_elapsed) => {
@@ -1172,6 +1189,7 @@ where
             }
         };
 
+        server_will_keep_alive &= !state.is_some_and(ConnectionState::is_draining);
         response = if server_will_keep_alive {
             response.header("connection", b"keep-alive".to_vec())
         } else {
@@ -1182,7 +1200,7 @@ where
         let written = write_response(&mut stream, response_write)
             .await
             .map_err(ServerError::Io);
-        finish_request(&ctx, &mut request, written).await?;
+        finish_owned_request(state, &ctx, &mut request, written).await?;
 
         if !server_will_keep_alive {
             return Ok(());
@@ -1210,11 +1228,35 @@ async fn finish_request(
     written
 }
 
+/// Retain an in-progress finalizer across forced connection cancellation so its
+/// drained cleanup callbacks are never lost or started a second time.
+async fn finish_owned_request(
+    state: Option<&ConnectionState>,
+    ctx: &RequestContext,
+    request: &mut Request,
+    written: Result<(), ServerError>,
+) -> Result<(), ServerError> {
+    if let Some(state) = state {
+        state.finalizing.store(true, Ordering::Release);
+    }
+    let result = finish_request(ctx, request, written).await;
+    if let Some(state) = state {
+        state
+            .request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        state.finalizing.store(false, Ordering::Release);
+    }
+    result
+}
+
 async fn process_connection_http2<H, Fut>(
     cx: &Cx,
     request_counter: &AtomicU64,
     stream: TcpStream,
     config: &ServerConfig,
+    state: Option<&ConnectionState>,
     handler: H,
 ) -> Result<(), ServerError>
 where
@@ -1255,7 +1297,7 @@ where
     let mut last_stream_id: u32 = 0;
 
     loop {
-        if cx.is_cancel_requested() {
+        if cx.is_cancel_requested() || state.is_some_and(ConnectionState::is_draining) {
             let _ = send_goaway(&mut framed, last_stream_id, h2_error_code::NO_ERROR).await;
             return Ok(());
         }
@@ -1527,6 +1569,9 @@ where
                 // handler explicitly, dropping it before sending a timeout.
                 // The complete request body is already consumed, so only this
                 // stream times out and the connection remains reusable.
+                if let Some(state) = state {
+                    state.retain_request(&ctx);
+                }
                 let response = match timeout_at(deadline, handler(ctx.clone(), &mut request)).await
                 {
                     Ok(response) => response,
@@ -1541,7 +1586,7 @@ where
                     Some(&mut flow_control),
                 )
                 .await;
-                finish_request(&ctx, &mut request, written).await?;
+                finish_owned_request(state, &ctx, &mut request, written).await?;
             }
             http2::FrameType::WindowUpdate => {
                 validate_window_update_payload(&frame.payload)?;
@@ -1828,10 +1873,10 @@ pub struct TcpServer {
     draining: Arc<AtomicBool>,
     /// Handles to spawned connection tasks for graceful shutdown.
     connection_handles: Mutex<Vec<JoinHandle<()>>>,
-    /// Forces owned App connection tasks to stop after their graceful drain budget.
-    app_connection_abort: Arc<AppConnectionAbort>,
+    /// Forces owned connection tasks to stop after their graceful drain budget.
+    connection_abort: Arc<ConnectionAbort>,
     /// The current request retained by an owned App connection task for finalization.
-    app_connection_state: Option<Arc<AppConnectionState>>,
+    connection_state: Option<Arc<ConnectionState>>,
     /// Shutdown controller for coordinated graceful shutdown.
     shutdown_controller: Arc<ShutdownController>,
     /// Connection pool metrics counters.
@@ -1839,22 +1884,44 @@ pub struct TcpServer {
 }
 
 #[derive(Default)]
-struct AppConnectionState {
+struct ConnectionState {
     request: Mutex<Option<RequestContext>>,
     finalizing: AtomicBool,
     abort: ShutdownController,
+    draining: Arc<AtomicBool>,
+}
+
+impl ConnectionState {
+    fn new(draining: Arc<AtomicBool>) -> Self {
+        Self {
+            draining,
+            ..Self::default()
+        }
+    }
+
+    fn retain_request(&self, ctx: &RequestContext) {
+        *self
+            .request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ctx.clone());
+        self.finalizing.store(false, Ordering::Release);
+    }
+
+    fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
 }
 
 /// Each connection owns its shutdown waiter so completed tasks do not leave
 /// wakers registered in a server-wide controller until the server stops.
 #[derive(Default)]
-struct AppConnectionAbort {
+struct ConnectionAbort {
     shutdown: AtomicBool,
-    connections: Mutex<Vec<Weak<AppConnectionState>>>,
+    connections: Mutex<Vec<Weak<ConnectionState>>>,
 }
 
-impl AppConnectionAbort {
-    fn register(&self, state: &Arc<AppConnectionState>) {
+impl ConnectionAbort {
+    fn register(&self, state: &Arc<ConnectionState>) {
         let mut connections = self
             .connections
             .lock()
@@ -1882,12 +1949,12 @@ impl AppConnectionAbort {
 }
 
 /// Cancelling the accept future must also stop the connection tasks it owns.
-struct AppConnectionAbortGuard {
-    abort: Arc<AppConnectionAbort>,
+struct ConnectionAbortGuard {
+    abort: Arc<ConnectionAbort>,
     draining: Arc<AtomicBool>,
 }
 
-impl Drop for AppConnectionAbortGuard {
+impl Drop for ConnectionAbortGuard {
     fn drop(&mut self) {
         self.draining.store(true, Ordering::Release);
         self.abort.shutdown();
@@ -1897,10 +1964,10 @@ impl Drop for AppConnectionAbortGuard {
 /// A forced connection close drops I/O and handler futures before finalizing
 /// their retained request. Cleanup gets a separate bounded grace period;
 /// callbacks that do not complete within it are dropped with the connection.
-async fn run_app_connection_task<F>(
+async fn run_connection_task<F>(
     cx: &Cx,
-    state: &AppConnectionState,
-    abort: ShutdownReceiver,
+    state: &ConnectionState,
+    mut abort: ShutdownReceiver,
     cleanup_budget: Duration,
     connection: F,
 ) -> Result<(), ServerError>
@@ -1923,7 +1990,13 @@ where
     if outcome.is_none() && state.finalizing.load(Ordering::Acquire) {
         outcome = timeout_at(cleanup_deadline, connection.as_mut()).await.ok();
     }
-    drop(connection);
+    // User-owned handler or body futures can panic in Drop as well as poll.
+    // Retained resources must still be finalized before the task reports it.
+    if let Err(payload) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(connection)))
+    {
+        outcome = Some(Err(payload));
+    }
 
     let request = state
         .request
@@ -1988,8 +2061,8 @@ impl TcpServer {
             connection_counter: Arc::new(AtomicU64::new(0)),
             draining: Arc::new(AtomicBool::new(false)),
             connection_handles: Mutex::new(Vec::new()),
-            app_connection_abort: Arc::new(AppConnectionAbort::default()),
-            app_connection_state: None,
+            connection_abort: Arc::new(ConnectionAbort::default()),
+            connection_state: None,
             shutdown_controller: Arc::new(ShutdownController::new()),
             metrics_counters: Arc::new(MetricsCounters::new()),
         }
@@ -2002,8 +2075,8 @@ impl TcpServer {
             connection_counter: Arc::clone(&self.connection_counter),
             draining: Arc::clone(&self.draining),
             connection_handles: Mutex::new(Vec::new()),
-            app_connection_abort: Arc::clone(&self.app_connection_abort),
-            app_connection_state: None,
+            connection_abort: Arc::clone(&self.connection_abort),
+            connection_state: None,
             shutdown_controller: Arc::clone(&self.shutdown_controller),
             metrics_counters: Arc::clone(&self.metrics_counters),
         }
@@ -2592,8 +2665,8 @@ impl TcpServer {
     ) -> Result<(), ServerError> {
         let runtime_handle = Runtime::current_handle()
             .expect("serve_app_concurrent must be called inside an asupersync runtime");
-        let _owned_connections = AppConnectionAbortGuard {
-            abort: Arc::clone(&self.app_connection_abort),
+        let _owned_connections = ConnectionAbortGuard {
+            abort: Arc::clone(&self.connection_abort),
             draining: Arc::clone(&self.draining),
         };
         let accept_poll_interval = Duration::from_millis(50);
@@ -2604,7 +2677,7 @@ impl TcpServer {
             if cx.is_cancel_requested() || self.is_draining() {
                 cx.trace("Server shutting down, draining app connections");
                 self.start_drain();
-                self.drain_app_connection_tasks(cx).await;
+                self.drain_owned_connection_tasks(cx).await;
                 return Ok(());
             }
 
@@ -2617,7 +2690,7 @@ impl TcpServer {
                         cx.trace(&format!("Accept error: {e}"));
                         if is_fatal_accept_error(&e) {
                             self.start_drain();
-                            self.drain_app_connection_tasks(cx).await;
+                            self.drain_owned_connection_tasks(cx).await;
                             return Err(ServerError::Io(e));
                         }
                         continue;
@@ -2762,7 +2835,8 @@ impl TcpServer {
     ///
     /// Each accepted connection is spawned as an independent task on the current
     /// asupersync runtime via [`RuntimeHandle`]. Task handles are tracked internally
-    /// so they can be drained during graceful shutdown.
+    /// through graceful draining, forced close, and bounded request cleanup. All
+    /// connection tasks are joined before returning, including after fatal accept errors.
     ///
     /// # Arguments
     ///
@@ -2803,8 +2877,29 @@ impl TcpServer {
         H: Fn(RequestContext, &mut Request) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Response> + Send + 'static,
     {
+        self.accept_loop_concurrent_with(cx, |task| listener.poll_accept(task), handler)
+            .await
+    }
+
+    /// Keep task ownership independent of the listener's source of accept errors.
+    /// Tests can inject a terminal accept error while real connection tasks run.
+    async fn accept_loop_concurrent_with<H, Fut, A>(
+        &self,
+        cx: &Cx,
+        mut accept: A,
+        handler: Arc<H>,
+    ) -> Result<(), ServerError>
+    where
+        H: Fn(RequestContext, &mut Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response> + Send + 'static,
+        A: FnMut(&mut std::task::Context<'_>) -> Poll<io::Result<(TcpStream, SocketAddr)>>,
+    {
         let runtime_handle = Runtime::current_handle()
             .expect("serve_concurrent must be called inside an asupersync runtime");
+        let _owned_connections = ConnectionAbortGuard {
+            abort: Arc::clone(&self.connection_abort),
+            draining: Arc::clone(&self.draining),
+        };
         let accept_poll_interval = Duration::from_millis(50);
 
         loop {
@@ -2813,13 +2908,14 @@ impl TcpServer {
             // Check for cancellation or drain
             if cx.is_cancel_requested() || self.is_draining() {
                 cx.trace("Server shutting down, draining connections");
-                self.drain_connection_tasks(cx).await;
+                self.start_drain();
+                self.drain_owned_connection_tasks(cx).await;
                 return Ok(());
             }
 
             // Poll accept periodically so shutdown is observed promptly even
             // when the listener is otherwise idle.
-            let accept_future = Box::pin(listener.accept());
+            let accept_future = std::future::poll_fn(&mut accept);
             let (mut stream, peer_addr) =
                 match timeout(current_time(), accept_poll_interval, accept_future).await {
                     Ok(Ok(conn)) => conn,
@@ -2829,6 +2925,8 @@ impl TcpServer {
                     Ok(Err(e)) => {
                         cx.trace(&format!("Accept error: {e}"));
                         if is_fatal_accept_error(&e) {
+                            self.start_drain();
+                            self.drain_owned_connection_tasks(cx).await;
                             return Err(ServerError::Io(e));
                         }
                         continue;
@@ -2879,9 +2977,10 @@ impl TcpServer {
             ) {
                 Ok(handle) => {
                     // Store handle for draining
-                    if let Ok(mut handles) = self.connection_handles.lock() {
-                        handles.push(handle);
-                    }
+                    self.connection_handles
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(handle);
                     // Periodically clean up completed handles
                     self.cleanup_completed_handles(cx).await;
                 }
@@ -2913,18 +3012,24 @@ impl TcpServer {
         let request_counter = Arc::clone(&self.request_counter);
         let connection_counter = Arc::clone(&self.connection_counter);
         let connection_slot = ConnectionSlotGuard::new(connection_counter);
+        let state = Arc::new(ConnectionState::new(Arc::clone(&self.draining)));
+        self.connection_abort.register(&state);
+        let abort = state.abort.subscribe();
+        let cleanup_budget = self.config.drain_timeout;
 
         handle.try_spawn(async move {
             let _connection_slot = connection_slot;
-            let result = process_connection(
+            let connection = process_connection_owned(
                 &connection_cx,
                 &request_counter,
                 stream,
-                peer_addr,
                 &config,
+                Some(&state),
                 |ctx, req| handler(ctx, req),
-            )
-            .await;
+            );
+            let result =
+                run_connection_task(&connection_cx, &state, abort, cleanup_budget, connection)
+                    .await;
 
             if let Err(e) = result {
                 // Current default: print to stderr. A structured sink can be wired via fastapi-core::logging.
@@ -2942,9 +3047,9 @@ impl TcpServer {
         app: Arc<App>,
     ) -> Result<JoinHandle<()>, SpawnError> {
         let mut server = self.clone_for_connection_task();
-        let state = Arc::new(AppConnectionState::default());
-        server.app_connection_state = Some(Arc::clone(&state));
-        self.app_connection_abort.register(&state);
+        let state = Arc::new(ConnectionState::new(Arc::clone(&self.draining)));
+        server.connection_state = Some(Arc::clone(&state));
+        self.connection_abort.register(&state);
         let abort = state.abort.subscribe();
         let cleanup_budget = self.config.drain_timeout;
         let connection_cx = cx.clone();
@@ -2956,7 +3061,7 @@ impl TcpServer {
             let connection =
                 server.handle_connection_app(&connection_cx, stream, peer_addr, app.as_ref());
             let result =
-                run_app_connection_task(&connection_cx, &state, abort, cleanup_budget, connection)
+                run_connection_task(&connection_cx, &state, abort, cleanup_budget, connection)
                     .await;
 
             if let Err(e) = result {
@@ -3032,11 +3137,11 @@ impl TcpServer {
         ));
     }
 
-    /// App serving owns its tasks through force-close and bounded finalization;
-    /// shutdown hooks may run only after every connection task has retired.
-    async fn drain_app_connection_tasks(&self, cx: &Cx) {
+    /// Concurrent serving owns tasks through force-close and bounded finalization;
+    /// shutdown completes only after every connection task has retired.
+    async fn drain_owned_connection_tasks(&self, cx: &Cx) {
         self.drain_connection_tasks(cx).await;
-        self.app_connection_abort.shutdown();
+        self.connection_abort.shutdown();
         let handles = std::mem::take(
             &mut *self
                 .connection_handles
@@ -3054,12 +3159,8 @@ impl TcpServer {
     }
 
     fn retain_app_request(&self, ctx: &RequestContext) {
-        if let Some(state) = &self.app_connection_state {
-            *state
-                .request
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ctx.clone());
-            state.finalizing.store(false, Ordering::Release);
+        if let Some(state) = &self.connection_state {
+            state.retain_request(ctx);
         }
     }
 
@@ -3069,19 +3170,7 @@ impl TcpServer {
         request: &mut Request,
         written: Result<(), ServerError>,
     ) -> Result<(), ServerError> {
-        if let Some(state) = &self.app_connection_state {
-            state.finalizing.store(true, Ordering::Release);
-        }
-        let result = finish_request(ctx, request, written).await;
-        if let Some(state) = &self.app_connection_state {
-            state
-                .request
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            state.finalizing.store(false, Ordering::Release);
-        }
-        result
+        finish_owned_request(self.connection_state.as_deref(), ctx, request, written).await
     }
 
     async fn handle_connection_app(
@@ -7553,4 +7642,531 @@ pub async fn serve(app: App, addr: impl Into<String>) -> Result<(), ServeError> 
 /// ```
 pub async fn serve_with_config(app: App, config: ServerConfig) -> Result<(), ServeError> {
     app.serve_with_config(config).await
+}
+
+#[cfg(test)]
+mod concurrent_shutdown_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+
+    type Events = Arc<Mutex<Vec<&'static str>>>;
+
+    struct DropEvent {
+        events: Events,
+        label: &'static str,
+    }
+
+    impl Drop for DropEvent {
+        fn drop(&mut self) {
+            self.events.lock().expect("events").push(self.label);
+        }
+    }
+
+    struct Completion {
+        result: Result<(), io::ErrorKind>,
+        connections: u64,
+        handles: usize,
+    }
+
+    struct RunningServer {
+        server: Arc<TcpServer>,
+        addr: SocketAddr,
+        finished: mpsc::Receiver<Completion>,
+        release_runtime: ShutdownController,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RunningServer {
+        fn connect(&self) -> std::net::TcpStream {
+            self.connect_with_headers("")
+        }
+
+        fn connect_with_headers(&self, headers: &str) -> std::net::TcpStream {
+            let mut client = std::net::TcpStream::connect(self.addr).expect("connect");
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("read timeout");
+            write!(
+                client,
+                "GET / HTTP/1.1\r\nHost: {}\r\n{headers}\r\n",
+                self.addr
+            )
+            .expect("request");
+            client
+        }
+
+        fn wait_for_return(&self) -> Result<(), io::ErrorKind> {
+            let completed = self
+                .finished
+                .recv_timeout(Duration::from_secs(3))
+                .expect("serving must finish within its drain and cleanup budgets");
+            assert_eq!(
+                completed.connections, 0,
+                "serving returned with an active connection"
+            );
+            assert_eq!(
+                completed.handles, 0,
+                "serving returned without joining every owned connection task"
+            );
+            completed.result
+        }
+
+        fn join(mut self) {
+            self.release_runtime.shutdown();
+            self.thread
+                .take()
+                .expect("server thread")
+                .join()
+                .expect("join");
+        }
+    }
+
+    impl Drop for RunningServer {
+        fn drop(&mut self) {
+            self.server.shutdown();
+            self.release_runtime.shutdown();
+        }
+    }
+
+    fn spawn_server<H, Fut>(
+        grace: Duration,
+        handler: H,
+        events: Events,
+        accept_failure: Option<Arc<AtomicBool>>,
+    ) -> RunningServer
+    where
+        H: Fn(RequestContext, &mut Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response> + Send + 'static,
+    {
+        let server = Arc::new(TcpServer::new(
+            ServerConfig::new("127.0.0.1:0").with_drain_timeout(grace),
+        ));
+        let thread_server = Arc::clone(&server);
+        let (address_tx, address_rx) = mpsc::channel();
+        let (finished_tx, finished) = mpsc::channel();
+        let release_runtime = ShutdownController::new();
+        let mut hold_runtime = release_runtime.subscribe();
+        let thread = std::thread::spawn(move || {
+            let reactor = asupersync::runtime::reactor::create_reactor().expect("reactor");
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .with_reactor(reactor)
+                .build()
+                .expect("runtime");
+            runtime.block_on(async move {
+                let cx = Cx::current().expect("runtime context");
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                address_tx
+                    .send(listener.local_addr().expect("address"))
+                    .expect("send address");
+                let handler = Arc::new(handler);
+                let result = if let Some(accept_failure) = accept_failure {
+                    thread_server
+                        .accept_loop_concurrent_with(
+                            &cx,
+                            |task| {
+                                if accept_failure.load(Ordering::Acquire) {
+                                    Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::NotConnected,
+                                        "injected fatal accept error",
+                                    )))
+                                } else {
+                                    listener.poll_accept(task)
+                                }
+                            },
+                            handler,
+                        )
+                        .await
+                } else {
+                    thread_server
+                        .accept_loop_concurrent(&cx, listener, handler)
+                        .await
+                };
+                let result = match result {
+                    Ok(()) => Ok(()),
+                    Err(ServerError::Io(error)) => Err(error.kind()),
+                    Err(error) => panic!("unexpected server error: {error}"),
+                };
+                // Observe task ownership before runtime destruction could close
+                // abandoned sockets or drop unjoined task futures for us.
+                let completed = Completion {
+                    result,
+                    connections: thread_server.current_connections(),
+                    handles: thread_server
+                        .connection_handles
+                        .lock()
+                        .expect("handles")
+                        .len(),
+                };
+                events.lock().expect("events").push("server returned");
+                finished_tx.send(completed).expect("completion signal");
+                hold_runtime.wait().await;
+            });
+        });
+        RunningServer {
+            server,
+            addr: address_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("address"),
+            finished,
+            release_runtime,
+            thread: Some(thread),
+        }
+    }
+
+    fn read_closed(client: &mut std::net::TcpStream) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        match client.read_to_end(&mut bytes) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+            Err(error) => panic!("connection must close before serving returns: {error}"),
+        }
+        bytes
+    }
+
+    fn register_cleanup(ctx: &RequestContext, events: Events) {
+        ctx.cleanup_stack().push(Box::new(move || {
+            Box::pin(async move {
+                events.lock().expect("events").push("cleanup");
+            })
+        }));
+    }
+
+    #[test]
+    fn shutdown_drops_pending_handler_before_cleanup_and_joins() {
+        let events = Events::default();
+        let handler_events = Arc::clone(&events);
+        let (started_tx, started_rx) = mpsc::channel();
+        let fixture = spawn_server(
+            Duration::from_millis(80),
+            move |ctx, _| {
+                register_cleanup(&ctx, Arc::clone(&handler_events));
+                let probe = DropEvent {
+                    events: Arc::clone(&handler_events),
+                    label: "handler dropped",
+                };
+                let started_tx = started_tx.clone();
+                async move {
+                    let _probe = probe;
+                    started_tx.send(()).expect("handler signal");
+                    std::future::pending::<Response>().await
+                }
+            },
+            Arc::clone(&events),
+            None,
+        );
+        let mut client = fixture.connect();
+        started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("handler started");
+        fixture.server.shutdown();
+        fixture.wait_for_return().expect("shutdown");
+        assert!(read_closed(&mut client).is_empty());
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["handler dropped", "cleanup", "server returned"]
+        );
+        fixture.join();
+    }
+
+    struct PanickingDropEvent(Events);
+
+    impl Drop for PanickingDropEvent {
+        fn drop(&mut self) {
+            self.0.lock().expect("events").push("handler drop panicked");
+            panic!("intentional handler future destructor panic");
+        }
+    }
+
+    #[test]
+    fn shutdown_finalizes_after_handler_drop_panics_and_joins() {
+        let events = Events::default();
+        let handler_events = Arc::clone(&events);
+        let (started_tx, started_rx) = mpsc::channel();
+        let fixture = spawn_server(
+            Duration::from_millis(80),
+            move |ctx, _| {
+                register_cleanup(&ctx, Arc::clone(&handler_events));
+                let probe = PanickingDropEvent(Arc::clone(&handler_events));
+                let started_tx = started_tx.clone();
+                async move {
+                    let _probe = probe;
+                    started_tx.send(()).expect("handler signal");
+                    std::future::pending::<Response>().await
+                }
+            },
+            Arc::clone(&events),
+            None,
+        );
+        let mut client = fixture.connect();
+        started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("handler started");
+        fixture.server.shutdown();
+        fixture
+            .wait_for_return()
+            .expect("shutdown catches task panic");
+        assert!(read_closed(&mut client).is_empty());
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["handler drop panicked", "cleanup", "server returned"]
+        );
+        fixture.join();
+    }
+
+    struct PendingBody {
+        _probe: DropEvent,
+        started: Option<mpsc::Sender<()>>,
+    }
+
+    impl Stream for PendingBody {
+        type Item = Vec<u8>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            if let Some(started) = self.started.take() {
+                started.send(()).expect("body signal");
+            }
+            Poll::Pending
+        }
+    }
+
+    #[test]
+    fn shutdown_drops_stalled_response_before_cleanup_and_skips_background() {
+        let events = Events::default();
+        let handler_events = Arc::clone(&events);
+        let (started_tx, started_rx) = mpsc::channel();
+        let fixture = spawn_server(
+            Duration::from_millis(80),
+            move |ctx, request| {
+                register_cleanup(&ctx, Arc::clone(&handler_events));
+                let background_events = Arc::clone(&handler_events);
+                let tasks = fastapi_core::BackgroundTasks::new();
+                tasks.add(move || background_events.lock().expect("events").push("background"));
+                request.insert_extension(tasks);
+                let body = PendingBody {
+                    _probe: DropEvent {
+                        events: Arc::clone(&handler_events),
+                        label: "body dropped",
+                    },
+                    started: Some(started_tx.clone()),
+                };
+                async move { Response::ok().body(fastapi_core::ResponseBody::stream(body)) }
+            },
+            Arc::clone(&events),
+            None,
+        );
+        let mut client = fixture.connect();
+        started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("body pending");
+        fixture.server.shutdown();
+        fixture.wait_for_return().expect("shutdown");
+        let response = read_closed(&mut client);
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        assert!(
+            !response.ends_with(b"0\r\n\r\n"),
+            "abandoned stream cannot complete"
+        );
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["body dropped", "cleanup", "server returned"]
+        );
+        fixture.join();
+    }
+
+    #[test]
+    fn shutdown_closes_idle_keep_alive_and_releases_its_slot() {
+        let events = Events::default();
+        let handler_events = Arc::clone(&events);
+        let fixture = spawn_server(
+            Duration::from_millis(80),
+            move |ctx, _| {
+                register_cleanup(&ctx, Arc::clone(&handler_events));
+                async { Response::ok().body(fastapi_core::ResponseBody::Bytes(b"ok".to_vec())) }
+            },
+            Arc::clone(&events),
+            None,
+        );
+        let mut client = fixture.connect();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            client.read_exact(&mut byte).expect("response headers");
+            head.push(byte[0]);
+        }
+        let mut body = [0; 2];
+        client.read_exact(&mut body).expect("response body");
+        assert_eq!(&body, b"ok");
+        assert!(
+            String::from_utf8(head)
+                .expect("headers")
+                .contains("connection: keep-alive")
+        );
+        fixture.server.shutdown();
+        fixture.wait_for_return().expect("shutdown");
+        assert!(read_closed(&mut client).is_empty());
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["cleanup", "server returned"]
+        );
+        fixture.join();
+    }
+
+    #[test]
+    fn shutdown_preserves_in_grace_response_background_and_cleanup() {
+        let events = Events::default();
+        let handler_events = Arc::clone(&events);
+        let (started_tx, started_rx) = mpsc::channel();
+        let release_handler = ShutdownController::new();
+        let release_rx = release_handler.subscribe();
+        let fixture = spawn_server(
+            Duration::from_secs(1),
+            move |ctx, request| {
+                register_cleanup(&ctx, Arc::clone(&handler_events));
+                let background_events = Arc::clone(&handler_events);
+                let tasks = fastapi_core::BackgroundTasks::new();
+                tasks.add(move || background_events.lock().expect("events").push("background"));
+                request.insert_extension(tasks);
+                let events = Arc::clone(&handler_events);
+                let mut release_rx = release_rx.clone();
+                let started_tx = started_tx.clone();
+                async move {
+                    started_tx.send(()).expect("handler signal");
+                    release_rx.wait().await;
+                    events.lock().expect("events").push("handler finished");
+                    Response::ok().body(fastapi_core::ResponseBody::Bytes(b"complete".to_vec()))
+                }
+            },
+            Arc::clone(&events),
+            None,
+        );
+        let mut client = fixture.connect_with_headers("Connection: close\r\n");
+        started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("handler started");
+        fixture.server.shutdown();
+        release_handler.shutdown();
+        let response = read_closed(&mut client);
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        assert!(response.ends_with(b"complete"));
+        fixture.wait_for_return().expect("shutdown");
+        assert_eq!(
+            *events.lock().expect("events"),
+            [
+                "handler finished",
+                "background",
+                "cleanup",
+                "server returned"
+            ]
+        );
+        fixture.join();
+    }
+
+    #[test]
+    fn shutdown_bounds_new_and_already_running_hung_cleanup() {
+        for cleanup_in_progress in [false, true] {
+            let events = Events::default();
+            let handler_events = Arc::clone(&events);
+            let (started_tx, started_rx) = mpsc::channel();
+            let fixture = spawn_server(
+                Duration::from_millis(80),
+                move |ctx, _| {
+                    let cleanup_events = Arc::clone(&handler_events);
+                    let cleanup_started = started_tx.clone();
+                    ctx.cleanup_stack().push(Box::new(move || {
+                        Box::pin(async move {
+                            let _probe = DropEvent {
+                                events: Arc::clone(&cleanup_events),
+                                label: "cleanup dropped",
+                            };
+                            cleanup_events
+                                .lock()
+                                .expect("events")
+                                .push("cleanup started");
+                            if cleanup_in_progress {
+                                cleanup_started.send(()).expect("cleanup signal");
+                            }
+                            std::future::pending::<()>().await;
+                        })
+                    }));
+                    let events = Arc::clone(&handler_events);
+                    let started_tx = started_tx.clone();
+                    async move {
+                        if cleanup_in_progress {
+                            Response::ok()
+                        } else {
+                            let _probe = DropEvent {
+                                events,
+                                label: "handler dropped",
+                            };
+                            started_tx.send(()).expect("handler signal");
+                            std::future::pending::<Response>().await
+                        }
+                    }
+                },
+                Arc::clone(&events),
+                None,
+            );
+            let mut client = fixture.connect();
+            started_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("request pending");
+            fixture.server.shutdown();
+            fixture.wait_for_return().expect("bounded shutdown");
+            let _ = read_closed(&mut client);
+            let expected = if cleanup_in_progress {
+                vec!["cleanup started", "cleanup dropped", "server returned"]
+            } else {
+                vec![
+                    "handler dropped",
+                    "cleanup started",
+                    "cleanup dropped",
+                    "server returned",
+                ]
+            };
+            assert_eq!(*events.lock().expect("events"), expected);
+            fixture.join();
+        }
+    }
+
+    #[test]
+    fn fatal_accept_error_finalizes_active_connection_and_joins_before_returning() {
+        let events = Events::default();
+        let handler_events = Arc::clone(&events);
+        let accept_failure = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = mpsc::channel();
+        let fixture = spawn_server(
+            Duration::from_millis(80),
+            move |ctx, _| {
+                register_cleanup(&ctx, Arc::clone(&handler_events));
+                let probe = DropEvent {
+                    events: Arc::clone(&handler_events),
+                    label: "handler dropped",
+                };
+                let started_tx = started_tx.clone();
+                async move {
+                    let _probe = probe;
+                    started_tx.send(()).expect("handler signal");
+                    std::future::pending::<Response>().await
+                }
+            },
+            Arc::clone(&events),
+            Some(Arc::clone(&accept_failure)),
+        );
+        let mut client = fixture.connect();
+        started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("handler started");
+        accept_failure.store(true, Ordering::Release);
+        assert_eq!(fixture.wait_for_return(), Err(io::ErrorKind::NotConnected));
+        assert!(read_closed(&mut client).is_empty());
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["handler dropped", "cleanup", "server returned"]
+        );
+        fixture.join();
+    }
 }
