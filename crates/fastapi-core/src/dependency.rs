@@ -793,17 +793,25 @@ where
         // Check cancellation before resolving dependency (overrides or normal)
         let _ = ctx.checkpoint();
 
-        // Check overrides first (testing support)
-        if let Some(result) = ctx.dependency_overrides().resolve::<T>(ctx, req).await {
-            return result.map(Depends::new);
-        }
-
         let scope = C::SCOPE.unwrap_or(DependencyScope::Request);
         let use_cache = C::USE_CACHE && scope == DependencyScope::Request;
+        let mut override_resolver = ctx.dependency_overrides().resolver::<T>();
 
-        // Check cache - if already resolved, no cycle possible
-        if use_cache && let Some(cached) = ctx.dependency_cache().get::<T>() {
-            return Ok(Depends::new(cached));
+        // Cache the selected provider, not just its result type. Overrides keep
+        // priority over normal cached values, and replacing a registered
+        // resolver must not reuse the previous override's cached value.
+        if use_cache {
+            let cached = match override_resolver.as_ref() {
+                Some(resolver) => ctx
+                    .dependency_cache()
+                    .get::<CachedOverride<T>>()
+                    .filter(|cached| Arc::ptr_eq(&cached.resolver, resolver))
+                    .map(|cached| cached.value),
+                None => ctx.dependency_cache().get::<T>(),
+            };
+            if let Some(cached) = cached {
+                return Ok(Depends::new(cached));
+            }
         }
 
         // Check for circular dependency before attempting resolution
@@ -827,11 +835,30 @@ where
 
         // Resolve the dependency
         let _ = ctx.checkpoint();
-        let value = T::from_dependency(ctx, req).await?;
+        let override_result = match override_resolver.as_ref() {
+            Some(resolver) => {
+                DependencyOverrides::resolve_registered::<T>(resolver, ctx, req).await
+            }
+            None => None,
+        };
+        let value = match override_result {
+            Some(result) => result?,
+            None => {
+                override_resolver = None;
+                T::from_dependency(ctx, req).await?
+            }
+        };
 
         // Cache if needed (guard will pop stack when dropped)
         if use_cache {
-            ctx.dependency_cache().insert::<T>(value.clone());
+            if let Some(resolver) = override_resolver {
+                ctx.dependency_cache().insert(CachedOverride {
+                    resolver,
+                    value: value.clone(),
+                });
+            } else {
+                ctx.dependency_cache().insert::<T>(value.clone());
+            }
         }
 
         Ok(Depends::new(value))
@@ -906,7 +933,20 @@ type OverrideBox = Box<dyn Any + Send + Sync>;
 type OverrideFuture = Pin<Box<dyn Future<Output = Result<OverrideBox, OverrideBox>> + Send>>;
 type OverrideFn = Arc<dyn Fn(&RequestContext, &mut Request) -> OverrideFuture + Send + Sync>;
 
+// A distinct cache key keeps the normal provider's value available if an
+// override is cleared. Retaining the resolver also gives each registration a
+// stable identity, including across concurrent registry replacements.
+#[derive(Clone)]
+struct CachedOverride<T> {
+    resolver: OverrideFn,
+    value: T,
+}
+
 /// Dependency override registry (primarily for testing).
+///
+/// When resolved through [`Depends`], overrides obey the same request caching,
+/// cycle detection, and scope rules as the original dependency. Replacing an
+/// override selects a new provider; clearing it restores the original provider.
 pub struct DependencyOverrides {
     inner: RwLock<HashMap<TypeId, OverrideFn>>,
 }
@@ -958,6 +998,10 @@ impl DependencyOverrides {
         guard.clear();
     }
 
+    fn resolver<T: 'static>(&self) -> Option<OverrideFn> {
+        self.inner.read().get(&TypeId::of::<T>()).cloned()
+    }
+
     /// Resolve an override if one exists for `T`.
     ///
     /// # Type Safety
@@ -975,12 +1019,15 @@ impl DependencyOverrides {
     where
         T: FromDependency,
     {
-        let override_fn = {
-            let guard = self.inner.read();
-            guard.get(&TypeId::of::<T>()).cloned()
-        };
+        let override_fn = self.resolver::<T>()?;
+        Self::resolve_registered::<T>(&override_fn, ctx, req).await
+    }
 
-        let override_fn = override_fn?;
+    async fn resolve_registered<T: FromDependency>(
+        override_fn: &OverrideFn,
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Option<Result<T, T::Error>> {
         match override_fn(ctx, req).await {
             Ok(value) => match value.downcast::<T>() {
                 Ok(value) => Some(Ok(*value)),
@@ -2013,6 +2060,191 @@ mod tests {
                     .expect("repeated resolve should work");
             assert_eq!(dep.value, 7);
         }
+    }
+
+    #[test]
+    fn override_resolution_caches_by_request_and_registered_provider() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let overrides = Arc::new(DependencyOverrides::new());
+        let resolver_calls = Arc::clone(&calls);
+        overrides.insert::<OverrideDep, _, _>(move |_ctx, _req| {
+            let value = resolver_calls.fetch_add(1, Ordering::SeqCst) + 10;
+            async move { Ok(OverrideDep { value }) }
+        });
+        let ctx = test_context(Some(Arc::clone(&overrides)));
+        ctx.dependency_cache().insert(OverrideDep { value: 999 });
+        let mut req = empty_request();
+
+        for _ in 0..2 {
+            let dep =
+                futures_executor::block_on(Depends::<OverrideDep>::from_request(&ctx, &mut req))
+                    .unwrap();
+            assert_eq!(dep.value, 10);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        for expected in [11, 12] {
+            let dep = futures_executor::block_on(Depends::<OverrideDep, NoCache>::from_request(
+                &ctx, &mut req,
+            ))
+            .unwrap();
+            assert_eq!(dep.value, expected);
+        }
+        let cached =
+            futures_executor::block_on(Depends::<OverrideDep>::from_request(&ctx, &mut req))
+                .unwrap();
+        assert_eq!(
+            cached.value, 10,
+            "uncached calls must not replace the cached value"
+        );
+
+        let next_ctx = test_context(Some(Arc::clone(&overrides)));
+        let next = futures_executor::block_on(Depends::<OverrideDep>::from_request(
+            &next_ctx, &mut req,
+        ))
+        .unwrap();
+        assert_eq!(
+            next.value, 13,
+            "the next request must resolve independently"
+        );
+
+        overrides.insert_value(OverrideDep { value: 42 });
+        let replaced =
+            futures_executor::block_on(Depends::<OverrideDep>::from_request(&ctx, &mut req))
+                .unwrap();
+        assert_eq!(
+            replaced.value, 42,
+            "a replaced provider must invalidate its old value"
+        );
+        overrides.clear();
+        let original =
+            futures_executor::block_on(Depends::<OverrideDep>::from_request(&ctx, &mut req))
+                .unwrap();
+        assert_eq!(
+            original.value, 999,
+            "overrides must not contaminate the real provider cache"
+        );
+        assert!(ctx.resolution_stack().is_empty());
+    }
+
+    #[test]
+    fn override_resolution_detects_recursive_providers_and_unwinds_the_stack() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let overrides = Arc::new(DependencyOverrides::new());
+        let resolver_calls = Arc::clone(&calls);
+        overrides.insert::<OverrideDep, _, _>(move |ctx, _req| {
+            let ctx = ctx.clone();
+            let attempt = resolver_calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                // Bound the pre-fix failure: never let a missing cycle check
+                // recurse until it overflows the process stack.
+                if attempt >= 4 {
+                    return Err(HttpError::internal().with_detail("undetected override cycle"));
+                }
+                let mut req = empty_request();
+                let nested = Box::pin(Depends::<OverrideDep>::from_request(&ctx, &mut req)).await?;
+                Ok(nested.into_inner())
+            }
+        });
+        let ctx = test_context(Some(overrides));
+        let mut req = empty_request();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            futures_executor::block_on(Depends::<OverrideDep>::from_request(&ctx, &mut req))
+        }));
+        let panic =
+            outcome.expect_err("recursive overrides must produce the normal cycle diagnostic");
+        assert!(panic.downcast_ref::<String>().is_some_and(|message| {
+            message.contains("Circular dependency detected") && message.contains("OverrideDep")
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(ctx.resolution_stack().is_empty());
+    }
+
+    #[test]
+    fn override_resolution_enforces_scope_before_running_the_provider() {
+        #[derive(Clone)]
+        struct RequestParent;
+
+        impl FromDependency for RequestParent {
+            type Error = HttpError;
+
+            async fn from_dependency(
+                ctx: &RequestContext,
+                req: &mut Request,
+            ) -> Result<Self, Self::Error> {
+                let _ = Depends::<OverrideDep, NoCache>::from_request(ctx, req).await?;
+                Ok(Self)
+            }
+        }
+
+        let called = Arc::new(AtomicBool::new(false));
+        let overrides = Arc::new(DependencyOverrides::new());
+        let resolver_called = Arc::clone(&called);
+        overrides.insert::<OverrideDep, _, _>(move |_ctx, _req| {
+            resolver_called.store(true, Ordering::SeqCst);
+            async { Ok(OverrideDep { value: 42 }) }
+        });
+        let ctx = test_context(Some(overrides));
+        let mut req = empty_request();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = futures_executor::block_on(Depends::<RequestParent>::from_request(
+                &ctx, &mut req,
+            ));
+        }));
+        let panic =
+            outcome.expect_err("an override must not bypass request/function scope rules");
+        assert!(
+            panic
+                .downcast_ref::<String>()
+                .is_some_and(|message| { message.contains("Dependency scope violation") })
+        );
+        assert!(!called.load(Ordering::SeqCst));
+        assert!(ctx.resolution_stack().is_empty());
+    }
+
+    #[test]
+    fn override_resolution_cleans_up_pending_and_failed_attempts() {
+        let overrides = Arc::new(DependencyOverrides::new());
+        overrides.insert::<OverrideDep, _, _>(|_ctx, _req| std::future::pending());
+        let ctx = test_context(Some(Arc::clone(&overrides)));
+        let mut req = empty_request();
+        let mut future = Box::pin(Depends::<OverrideDep>::from_request(&ctx, &mut req));
+        let mut task_ctx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(future.as_mut().poll(&mut task_ctx).is_pending());
+        assert_eq!(ctx.resolution_stack().depth(), 1);
+        drop(future);
+        assert!(ctx.resolution_stack().is_empty());
+        assert!(ctx.dependency_cache().is_empty());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver_calls = Arc::clone(&calls);
+        overrides.insert::<OverrideDep, _, _>(move |_ctx, _req| {
+            let attempt = resolver_calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    Err(HttpError::bad_request())
+                } else {
+                    Ok(OverrideDep { value: 42 })
+                }
+            }
+        });
+        let error =
+            futures_executor::block_on(Depends::<OverrideDep>::from_request(&ctx, &mut req))
+                .unwrap_err();
+        assert_eq!(error.status.as_u16(), 400);
+        assert!(ctx.resolution_stack().is_empty());
+        for _ in 0..2 {
+            let value =
+                futures_executor::block_on(Depends::<OverrideDep>::from_request(&ctx, &mut req))
+                    .unwrap();
+            assert_eq!(value.value, 42);
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "only successful resolutions are cached"
+        );
+        assert!(ctx.resolution_stack().is_empty());
     }
 
     #[test]
