@@ -262,7 +262,9 @@ fn parse_path_segments(path: &str) -> Vec<PathSegment> {
         .map(|s| {
             if s.starts_with('{') && s.ends_with('}') {
                 let inner = &s[1..s.len() - 1];
-                let (name, converter) = if let Some(pos) = inner.find(':') {
+                let (name, converter) = if let Some(name) = inner.strip_prefix('*') {
+                    (name.to_string(), Converter::Path)
+                } else if let Some(pos) = inner.find(':') {
                     let conv = Converter::parse(&inner[pos + 1..]);
                     (inner[..pos].to_string(), conv)
                 } else {
@@ -561,13 +563,71 @@ pub fn format_allow_header(methods: &[Method]) -> String {
 // - Include query parameters
 // - Respect root_path for proxied apps
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Validate a URL path prefix once, at application/registry construction time.
+/// A root path is an external path prefix, never an origin or query string.
+pub(crate) fn normalize_root_path(root_path: &str) -> String {
+    assert!(
+        root_path.is_empty() || (root_path.starts_with('/') && !root_path.starts_with("//")),
+        "root_path must be empty or an absolute URL path starting with a single '/'"
+    );
+    let bytes = root_path.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'%' {
+            assert!(
+                bytes.get(index + 1).is_some_and(u8::is_ascii_hexdigit)
+                    && bytes.get(index + 2).is_some_and(u8::is_ascii_hexdigit),
+                "root_path contains an invalid percent escape"
+            );
+            index += 3;
+            continue;
+        }
+        assert!(
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'/' | b'-'
+                        | b'.'
+                        | b'_'
+                        | b'~'
+                        | b'!'
+                        | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                        | b':'
+                        | b'@'
+                ),
+            "root_path must be a URL path with reserved characters percent-encoded"
+        );
+        index += 1;
+    }
+    for segment in root_path.split('/') {
+        let decoded_dots = segment.replace("%2e", ".").replace("%2E", ".");
+        assert!(
+            decoded_dots != "." && decoded_dots != "..",
+            "root_path must not contain dot segments"
+        );
+    }
+    root_path.trim_end_matches('/').to_owned()
+}
 
 /// Error that can occur during URL generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UrlError {
     /// The route name was not found in the registry.
     RouteNotFound { name: String },
+    /// More than one path is registered with this operation ID.
+    AmbiguousRoute { name: String },
     /// A required path parameter was missing.
     MissingParam { name: String, param: String },
     /// A path parameter value was invalid for its converter type.
@@ -583,6 +643,9 @@ impl std::fmt::Display for UrlError {
         match self {
             Self::RouteNotFound { name } => {
                 write!(f, "route '{}' not found", name)
+            }
+            Self::AmbiguousRoute { name } => {
+                write!(f, "route '{}' identifies more than one path", name)
             }
             Self::MissingParam { name, param } => {
                 write!(f, "route '{}' requires parameter '{}'", name, param)
@@ -623,6 +686,8 @@ impl std::error::Error for UrlError {}
 pub struct UrlRegistry {
     /// Map from route name to route pattern.
     routes: HashMap<String, RoutePattern>,
+    /// Duplicate names with different paths must never silently select a URL.
+    ambiguous_names: HashSet<String>,
     /// Root path prefix for reverse proxy support.
     root_path: String,
 }
@@ -633,6 +698,7 @@ impl UrlRegistry {
     pub fn new() -> Self {
         Self {
             routes: HashMap::new(),
+            ambiguous_names: HashSet::new(),
             root_path: String::new(),
         }
     }
@@ -652,24 +718,16 @@ impl UrlRegistry {
     /// ```
     #[must_use]
     pub fn with_root_path(root_path: impl Into<String>) -> Self {
-        let mut path = root_path.into();
-        // Normalize: ensure no trailing slash
-        while path.ends_with('/') {
-            path.pop();
-        }
         Self {
             routes: HashMap::new(),
-            root_path: path,
+            ambiguous_names: HashSet::new(),
+            root_path: normalize_root_path(&root_path.into()),
         }
     }
 
     /// Set the root path prefix.
     pub fn set_root_path(&mut self, root_path: impl Into<String>) {
-        let mut path = root_path.into();
-        while path.ends_with('/') {
-            path.pop();
-        }
-        self.root_path = path;
+        self.root_path = normalize_root_path(&root_path.into());
     }
 
     /// Get the current root path.
@@ -686,6 +744,12 @@ impl UrlRegistry {
     /// * `pattern` - The route pattern (e.g., "/users/{id}")
     pub fn register(&mut self, name: impl Into<String>, pattern: &str) {
         let name = name.into();
+        if let Some(existing) = self.routes.get(&name) {
+            if existing.pattern != pattern {
+                self.ambiguous_names.insert(name);
+            }
+            return;
+        }
         let parsed = RoutePattern::parse(pattern);
         self.routes.insert(name, parsed);
     }
@@ -733,6 +797,11 @@ impl UrlRegistry {
         params: &[(&str, &str)],
         query: &[(&str, &str)],
     ) -> Result<String, UrlError> {
+        if self.ambiguous_names.contains(name) {
+            return Err(UrlError::AmbiguousRoute {
+                name: name.to_owned(),
+            });
+        }
         let pattern = self
             .routes
             .get(name)
@@ -777,7 +846,12 @@ impl UrlRegistry {
 
                     // URL-encode the value (except for path converter which allows slashes)
                     if info.converter == Converter::Path {
-                        path.push_str(value);
+                        for (index, segment) in value.split('/').enumerate() {
+                            if index > 0 {
+                                path.push('/');
+                            }
+                            path.push_str(&url_encode_path_segment(segment));
+                        }
                     } else {
                         path.push_str(&url_encode_path_segment(value));
                     }
@@ -788,6 +862,9 @@ impl UrlRegistry {
         // Handle empty path (root route) - must have at least "/"
         // If no segments but has root_path, still need trailing "/"
         if path.is_empty() || (!has_segments && !self.root_path.is_empty()) {
+            path.push('/');
+        }
+        if pattern.pattern.ends_with('/') && !path.ends_with('/') {
             path.push('/');
         }
 
@@ -1423,6 +1500,31 @@ mod tests {
         registry.set_root_path("/api");
         let url2 = registry.url_for("home", &[], &[]).unwrap();
         assert_eq!(url2, "/api/");
+    }
+
+    #[test]
+    fn reverse_routes_preserve_trailing_slashes_and_encode_catch_all_segments() {
+        let mut registry = UrlRegistry::with_root_path("/proxy/");
+        registry.register("collection", "/items/");
+        registry.register("wildcard", "/files/{*path}");
+        registry.register("converter", "/other/{path:path}");
+        assert_eq!(
+            registry.url_for("collection", &[], &[]).unwrap(),
+            "/proxy/items/"
+        );
+        for (name, prefix) in [("wildcard", "files"), ("converter", "other")] {
+            assert_eq!(
+                registry
+                    .url_for(name, &[("path", "a b/c?#%.txt")], &[])
+                    .unwrap(),
+                format!("/proxy/{prefix}/a%20b/c%3F%23%25.txt")
+            );
+            assert!(
+                registry
+                    .url_for(name, &[("path", "../private")], &[])
+                    .is_err()
+            );
+        }
     }
 
     // ========================================================================

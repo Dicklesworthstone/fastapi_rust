@@ -183,6 +183,17 @@ impl RequestContext {
         self
     }
 
+    /// Removes the HTTP request deadline after a successful protocol upgrade.
+    ///
+    /// A WebSocket session may outlive its handshake timeout. Preserve its request
+    /// identity, dependency cache, overrides, and cleanup stack when transitioning
+    /// to that session instead of constructing an unrelated context.
+    #[must_use]
+    pub fn without_deadline(mut self) -> Self {
+        self.deadline = None;
+        self
+    }
+
     /// Returns the absolute server deadline for this request, if one applies.
     #[must_use]
     pub fn deadline(&self) -> Option<Time> {

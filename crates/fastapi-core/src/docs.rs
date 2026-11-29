@@ -182,6 +182,12 @@ pub fn swagger_ui_html(config: &DocsConfig, openapi_url: &str) -> String {
         .as_ref()
         .map_or_else(String::new, |o| format!("ui.initOAuth({});", o));
 
+    let openapi_url = script_string(openapi_url);
+    let oauth2_redirect = config.docs_path.as_ref().map_or_else(String::new, |path| {
+        let callback = script_string(&format!("{}/oauth2-redirect", path.trim_end_matches('/')));
+        format!("oauth2RedirectUrl: window.location.origin + {callback},")
+    });
+
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -199,7 +205,8 @@ pub fn swagger_ui_html(config: &DocsConfig, openapi_url: &str) -> String {
     <script>
         window.onload = function() {{
             const ui = SwaggerUIBundle(Object.assign({{
-                url: "{openapi_url}",
+                url: {openapi_url},
+                {oauth2_redirect}
                 dom_id: '#swagger-ui',
                 deepLinking: true,
                 presets: [
@@ -220,7 +227,8 @@ pub fn swagger_ui_html(config: &DocsConfig, openapi_url: &str) -> String {
         title = title,
         favicon = favicon,
         swagger_cdn = swagger_cdn,
-        openapi_url = html_escape(openapi_url),
+        openapi_url = openapi_url,
+        oauth2_redirect = oauth2_redirect,
         ui_parameters = ui_parameters,
         init_oauth = init_oauth,
     )
@@ -392,6 +400,18 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#x27;")
 }
 
+/// A JSON string embedded in a script element must also escape HTML delimiters.
+/// HTML entities are not decoded inside scripts and would corrupt URL values.
+fn script_string(value: &str) -> String {
+    serde_json::to_string(value)
+        .expect("serializing a string cannot fail")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,6 +491,19 @@ mod tests {
         let html = swagger_ui_html(&config, "/openapi.json");
 
         assert!(html.contains(r#"ui.initOAuth({"clientId": "my-app"});"#));
+    }
+
+    #[test]
+    fn swagger_urls_preserve_url_characters_without_script_injection() {
+        let config = DocsConfig::new().docs_path(Some("/proxy/docs".to_owned()));
+        let html = swagger_ui_html(&config, "/schema?one=1&two=2");
+        assert!(html.contains(r#"url: "/schema?one=1\u0026two=2""#));
+        assert!(html.contains(
+            r#"oauth2RedirectUrl: window.location.origin + "/proxy/docs/oauth2-redirect""#
+        ));
+        let injected = swagger_ui_html(&config, "\"</script><script>bad()</script>");
+        assert!(!injected.contains("<script>bad()"));
+        assert!(injected.contains(r#"\u003c/script\u003e"#));
     }
 
     #[test]

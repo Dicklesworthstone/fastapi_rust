@@ -745,6 +745,11 @@ pub struct WebSocketRouteEntry {
     handler: Arc<BoxWebSocketHandler>,
 }
 
+/// The exact route that reached the terminal handshake handler through middleware.
+/// Keep it on the original request so middleware path edits cannot reroute an
+/// already-authorized upgrade, and a short-circuit cannot admit a session.
+struct AdmittedWebSocketRoute(WebSocketRouteEntry);
+
 impl WebSocketRouteEntry {
     /// Create a new websocket route entry.
     pub fn new<H, Fut>(path: impl Into<String>, handler: H) -> Self
@@ -1068,7 +1073,8 @@ pub struct AppConfig {
     pub debug: bool,
     /// Root path for proxied deployments (FastAPI's `root_path`).
     ///
-    /// When set, URL generation and redirects should be prefixed with this path.
+    /// This external prefix is used for URL generation, docs, and OpenAPI servers.
+    /// The proxy must strip it before forwarding; registered route paths stay local.
     pub root_path: String,
     /// Whether to include the `root_path` in OpenAPI `servers` entries.
     pub root_path_in_servers: bool,
@@ -1089,7 +1095,7 @@ impl Default for AppConfig {
             version: String::from("0.1.0"),
             debug: false,
             root_path: String::new(),
-            root_path_in_servers: false,
+            root_path_in_servers: true,
             trailing_slash_mode: crate::routing::TrailingSlashMode::Strict,
             debug_config: crate::error::DebugConfig::default(),
             max_body_size: 1024 * 1024, // 1MB
@@ -1133,12 +1139,7 @@ impl AppConfig {
     /// root paths from producing broken redirects or URL generation.
     #[must_use]
     pub fn root_path(mut self, root_path: impl Into<String>) -> Self {
-        let mut rp = root_path.into();
-        // Strip trailing slashes (consistent with UrlRegistry::with_root_path)
-        while rp.ends_with('/') {
-            rp.pop();
-        }
-        self.root_path = rp;
+        self.root_path = crate::routing::normalize_root_path(&root_path.into());
         self
     }
 
@@ -1782,6 +1783,8 @@ impl AppBuilder {
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn build(mut self) -> App {
+        // AppConfig fields are public, so validate direct construction as well as setters.
+        self.config.root_path = crate::routing::normalize_root_path(&self.config.root_path);
         // Builder-level API metadata (`title`/`version`/`description`) is
         // authoritative regardless of call order: it wins over both a later
         // `.config(AppConfig)` and the OpenApiConfig's own fields.
@@ -1842,11 +1845,18 @@ impl AppBuilder {
         // Add interactive docs endpoints (Swagger UI / ReDoc) if configured and OpenAPI is enabled.
         //
         // These are appended after OpenAPI generation so they do not appear in the OpenAPI spec.
-        if let (Some(openapi_url), Some(docs_config)) = (openapi_path.clone(), self.docs_config) {
+        if let (Some(openapi_url), Some(mut docs_config)) = (openapi_path.clone(), self.docs_config)
+        {
+            let docs_path = docs_config.docs_path.clone();
+            let redoc_path = docs_config.redoc_path.clone();
+            // Render public URLs while keeping the routes local to this application.
+            docs_config.docs_path = docs_path
+                .as_ref()
+                .map(|path| format!("{}{path}", self.config.root_path));
             let docs_config = Arc::new(docs_config);
-            let openapi_url = Arc::new(openapi_url);
+            let openapi_url = Arc::new(format!("{}{openapi_url}", self.config.root_path));
 
-            if let Some(docs_path) = docs_config.docs_path.clone() {
+            if let Some(docs_path) = docs_path {
                 let cfg = Arc::clone(&docs_config);
                 let url = Arc::clone(&openapi_url);
                 self.routes.push(RouteEntry::new(
@@ -1875,7 +1885,7 @@ impl AppBuilder {
                 ));
             }
 
-            if let Some(redoc_path) = docs_config.redoc_path.clone() {
+            if let Some(redoc_path) = redoc_path {
                 let cfg = Arc::clone(&docs_config);
                 let url = Arc::clone(&openapi_url);
                 self.routes.push(RouteEntry::new(
@@ -1897,11 +1907,13 @@ impl AppBuilder {
 
         // Build the trie-based router from registered routes
         let mut router = Router::new();
+        let mut url_registry = crate::routing::UrlRegistry::with_root_path(&self.config.root_path);
         for entry in &self.routes {
             let route = entry
                 .route_meta()
                 .cloned()
                 .unwrap_or_else(|| Route::new(entry.method, &entry.path));
+            url_registry.register(&route.operation_id, &entry.path);
             router
                 .add(route)
                 .expect("route conflict during App::build()");
@@ -1921,6 +1933,7 @@ impl AppBuilder {
             ws_routes: self.ws_routes,
             router,
             ws_router,
+            url_registry: Arc::new(url_registry),
             middleware: middleware_stack,
             state: Arc::new(self.state),
             exception_handlers: Arc::new(self.exception_handlers),
@@ -1944,6 +1957,15 @@ impl AppBuilder {
         }
 
         // Add servers
+        if self.config.root_path_in_servers
+            && !self.config.root_path.is_empty()
+            && !config
+                .servers
+                .iter()
+                .any(|(url, _)| url == &self.config.root_path)
+        {
+            builder = builder.server(&self.config.root_path, None);
+        }
         for (url, desc) in &config.servers {
             builder = builder.server(url, desc.clone());
         }
@@ -1972,17 +1994,10 @@ impl AppBuilder {
             for (name, scheme) in &entry.openapi.security_schemes {
                 builder = builder.security_scheme(name, scheme.clone());
             }
-            let fallback = entry.route_meta().is_none().then(|| {
-                Route::new(entry.method, &entry.path).operation_id(format!(
-                    "{}_{}",
-                    entry.method.as_str().to_lowercase(),
-                    entry
-                        .path
-                        .replace('/', "_")
-                        .replace(['{', '}'], "")
-                        .trim_matches('_')
-                ))
-            });
+            let fallback = entry
+                .route_meta()
+                .is_none()
+                .then(|| Route::new(entry.method, &entry.path));
             if let Some(route) = entry.route_meta().or(fallback.as_ref())
                 && let Some(operation) = builder.add_route(route)
             {
@@ -2028,6 +2043,7 @@ pub struct App {
     ws_routes: Vec<WebSocketRouteEntry>,
     router: Router,
     ws_router: Router,
+    url_registry: Arc<crate::routing::UrlRegistry>,
     middleware: MiddlewareStack,
     state: Arc<StateContainer>,
     exception_handlers: Arc<ExceptionHandlers>,
@@ -2046,6 +2062,29 @@ impl App {
     #[must_use]
     pub fn builder() -> AppBuilder {
         AppBuilder::new()
+    }
+
+    /// Generate an external URL path using a route's OpenAPI operation ID.
+    ///
+    /// Applies this application's `root_path` and percent-encodes parameters.
+    /// Macro routes may set `operation_id`; fluent routes use the ID generated
+    /// by [`fastapi_router::Route::new`]. No host or proxy header is trusted here.
+    pub fn url_for(
+        &self,
+        operation_id: &str,
+        params: &[(&str, &str)],
+        query: &[(&str, &str)],
+    ) -> Result<String, crate::routing::UrlError> {
+        self.url_registry.url_for(operation_id, params, query)
+    }
+
+    /// Install application services before either HTTP or WebSocket middleware.
+    pub(crate) fn prepare_request(&self, req: &mut Request) {
+        req.insert_extension(crate::extract::AppState::from_container(Arc::clone(
+            &self.state,
+        )));
+        req.insert_extension(Arc::clone(&self.exception_handlers));
+        req.insert_extension(Arc::clone(&self.url_registry));
     }
 
     /// Create an in-process test client for this app.
@@ -2199,10 +2238,7 @@ impl App {
     /// automatically. Finalizing here would release dependencies before streamed
     /// bodies and background tasks finish using them.
     pub async fn handle(&self, ctx: &RequestContext, req: &mut Request) -> Response {
-        req.insert_extension(crate::extract::AppState::from_container(Arc::clone(
-            &self.state,
-        )));
-        req.insert_extension(Arc::clone(&self.exception_handlers));
+        self.prepare_request(req);
         // Use the trie-based router for efficient matching with path parameter extraction
         let handler = match self.router.lookup(req.path(), req.method()) {
             RouteLookup::Match(route_match) => {
@@ -2260,30 +2296,31 @@ impl App {
         self.middleware.execute(&handler, ctx, req).await
     }
 
-    /// Handles an incoming websocket upgrade request after the handshake has been accepted.
+    /// Runs application middleware before accepting a WebSocket handshake.
     ///
-    /// The HTTP server is responsible for validating the upgrade headers and writing the 101
-    /// response. This function only performs path matching and calls the websocket handler.
-    pub async fn handle_websocket(
+    /// The transport validates the upgrade headers and supplies the computed
+    /// `Sec-WebSocket-Accept` value. Application state and matched path parameters
+    /// are available to middleware, just as for HTTP routes. The terminal handler
+    /// returns 101, and all applicable `after` hooks run before it is written. A
+    /// middleware rejection must be sent as an ordinary HTTP response.
+    ///
+    /// Only a final 101 from an admitted route permits [`Self::handle_websocket`].
+    /// Keep the same request and context for both phases so dependencies acquired
+    /// during admission remain alive until the session has completed.
+    pub async fn handle_websocket_upgrade(
         &self,
         ctx: &RequestContext,
         req: &mut Request,
-        ws: crate::websocket::WebSocket,
-    ) -> Result<(), crate::websocket::WebSocketError> {
-        req.insert_extension(crate::extract::AppState::from_container(Arc::clone(
-            &self.state,
-        )));
-        match self.ws_router.lookup(req.path(), Method::Get) {
+        accept: &str,
+    ) -> Response {
+        self.prepare_request(req);
+        let _ = req.take_extension::<AdmittedWebSocketRoute>();
+        let handler = match self.ws_router.lookup(req.path(), req.method()) {
             RouteLookup::Match(route_match) => {
                 let entry = self
                     .ws_routes
                     .iter()
                     .find(|e| e.path == route_match.route.path);
-                let Some(entry) = entry else {
-                    return Err(crate::websocket::WebSocketError::Protocol(
-                        "websocket route missing handler",
-                    ));
-                };
 
                 if !route_match.params.is_empty() {
                     let path_params = crate::extract::PathParams::from_pairs(
@@ -2296,10 +2333,49 @@ impl App {
                     req.insert_extension(path_params);
                 }
 
-                entry.call(ctx, req, ws).await
+                match entry {
+                    Some(entry) => RouteHandler::WebSocketUpgrade { entry, accept },
+                    None => RouteHandler::RoutingResponse {
+                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                        allow: None,
+                    },
+                }
             }
-            _ => Err(crate::websocket::WebSocketError::Protocol(
-                "no websocket route matched",
+            RouteLookup::MethodNotAllowed { allowed } => RouteHandler::RoutingResponse {
+                status: StatusCode::METHOD_NOT_ALLOWED,
+                allow: Some(allowed.header_value()),
+            },
+            RouteLookup::NotFound => RouteHandler::RoutingResponse {
+                status: StatusCode::NOT_FOUND,
+                allow: None,
+            },
+        };
+        let response = self.middleware.execute(&handler, ctx, req).await;
+        if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            let _ = req.take_extension::<AdmittedWebSocketRoute>();
+        } else if req.get_extension::<AdmittedWebSocketRoute>().is_none() {
+            // A middleware-generated 101 must not bypass the remaining admission
+            // chain or cause the transport to upgrade without a selected handler.
+            return Response::with_status(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        response
+    }
+
+    /// Runs the WebSocket route admitted by [`Self::handle_websocket_upgrade`].
+    ///
+    /// The HTTP server calls this only after writing the accepted 101 response.
+    /// Middleware has already run around the handshake; it is not repeated for
+    /// the session. The caller finalizes the original request after completion.
+    pub async fn handle_websocket(
+        &self,
+        ctx: &RequestContext,
+        req: &mut Request,
+        ws: crate::websocket::WebSocket,
+    ) -> Result<(), crate::websocket::WebSocketError> {
+        match req.take_extension::<AdmittedWebSocketRoute>() {
+            Some(AdmittedWebSocketRoute(entry)) => entry.call(ctx, req, ws).await,
+            None => Err(crate::websocket::WebSocketError::Protocol(
+                "websocket handshake was not admitted",
             )),
         }
     }
@@ -2447,6 +2523,10 @@ impl Handler for App {
 /// Terminal dispatch so middleware can wrap both routes and routing responses.
 enum RouteHandler<'a> {
     Matched(&'a RouteEntry),
+    WebSocketUpgrade {
+        entry: &'a WebSocketRouteEntry,
+        accept: &'a str,
+    },
     RoutingResponse {
         status: StatusCode,
         allow: Option<String>,
@@ -2463,6 +2543,14 @@ impl<'a> Handler for RouteHandler<'a> {
             Self::Matched(entry) => {
                 let handler = entry.handler.clone();
                 Box::pin(async move { handler(ctx, req).await })
+            }
+            Self::WebSocketUpgrade { entry, accept } => {
+                req.insert_extension(AdmittedWebSocketRoute((*entry).clone()));
+                let response = Response::with_status(StatusCode::SWITCHING_PROTOCOLS)
+                    .header("upgrade", b"websocket".to_vec())
+                    .header("connection", b"Upgrade".to_vec())
+                    .header("sec-websocket-accept", accept.as_bytes().to_vec());
+                Box::pin(std::future::ready(response))
             }
             Self::RoutingResponse { status, allow } => {
                 let mut response = Response::with_status(*status);
@@ -2514,7 +2602,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        metadata.apply(&mut operation);
+        metadata.apply(&mut operation, &ExceptionHandlers::new());
         assert_eq!(operation.security.len(), 2);
         assert_eq!(
             operation.security[0],
@@ -2543,7 +2631,7 @@ mod tests {
             security: vec![HashMap::from([("ApiKey".to_owned(), Vec::new())])],
             ..Default::default()
         };
-        metadata.apply(&mut operation);
+        metadata.apply(&mut operation, &ExceptionHandlers::new());
         assert_eq!(
             operation.security,
             [HashMap::from([("ApiKey".to_owned(), Vec::new())])]
@@ -3577,5 +3665,184 @@ mod tests {
         // Empty root_path stays empty
         let config = AppConfig::new().root_path("");
         assert_eq!(config.root_path, "");
+    }
+
+    #[test]
+    fn proxy_root_path_reaches_docs_and_openapi_without_changing_routes() {
+        let app = App::builder()
+            .config(AppConfig::new().root_path("/gateway/v1/"))
+            .get("/items", test_handler)
+            .enable_docs(
+                crate::docs::DocsConfig::new()
+                    .docs_path(Some("/api-docs".to_owned()))
+                    .redoc_path(Some("/reference".to_owned()))
+                    .openapi_path("/schema.json"),
+            )
+            .build();
+        let ctx = test_context();
+        let mut request = Request::new(Method::Get, "/api-docs");
+        let response = futures_executor::block_on(app.handle(&ctx, &mut request));
+        assert_eq!(response.status(), StatusCode::OK);
+        let ResponseBody::Bytes(body) = response.body_ref() else {
+            panic!("expected docs HTML");
+        };
+        let html = std::str::from_utf8(body).unwrap();
+        assert!(html.contains("url: \"/gateway/v1/schema.json\""));
+        assert!(html.contains(
+            "oauth2RedirectUrl: window.location.origin + \"/gateway/v1/api-docs/oauth2-redirect\""
+        ));
+        assert_eq!(request.root_path(), "/gateway/v1");
+
+        let mut request = Request::new(Method::Get, "/reference");
+        let response = futures_executor::block_on(app.handle(&ctx, &mut request));
+        let ResponseBody::Bytes(body) = response.body_ref() else {
+            panic!("expected ReDoc HTML");
+        };
+        assert!(
+            std::str::from_utf8(body)
+                .unwrap()
+                .contains("spec-url=\"/gateway/v1/schema.json\"")
+        );
+
+        let mut request = Request::new(Method::Get, "/schema.json");
+        let response = futures_executor::block_on(app.handle(&ctx, &mut request));
+        let ResponseBody::Bytes(body) = response.body_ref() else {
+            panic!("expected OpenAPI JSON");
+        };
+        let spec: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(spec["servers"][0]["url"], "/gateway/v1");
+        assert!(spec["paths"].get("/items").is_some());
+        assert!(spec["paths"].get("/gateway/v1/items").is_none());
+        assert_eq!(
+            futures_executor::block_on(app.handle(
+                &ctx,
+                &mut Request::new(Method::Get, "/api-docs/oauth2-redirect")
+            ))
+            .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn proxy_server_entry_preserves_explicit_servers_and_respects_opt_out() {
+        for include_root in [true, false] {
+            let app = App::builder()
+                .config(
+                    AppConfig::new()
+                        .root_path("/api")
+                        .root_path_in_servers(include_root),
+                )
+                .openapi(OpenApiConfig::new().server("https://example.com", None))
+                .build();
+            let spec: serde_json::Value =
+                serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+            let servers = spec["servers"].as_array().unwrap();
+            assert_eq!(servers.len(), if include_root { 2 } else { 1 });
+            assert_eq!(servers.last().unwrap()["url"], "https://example.com");
+            if include_root {
+                assert_eq!(servers[0]["url"], "/api");
+            }
+        }
+        let app = App::builder()
+            .config(AppConfig::new().root_path("/api"))
+            .openapi(OpenApiConfig::new().server("/api", Some("Explicit".to_owned())))
+            .build();
+        let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+        assert_eq!(spec["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(spec["servers"][0]["description"], "Explicit");
+    }
+
+    #[test]
+    fn app_and_request_reverse_routes_work_with_docs_disabled() {
+        let route = Route::new(Method::Get, "/files/{*path}").operation_id("download");
+        let app = App::builder()
+            .config(AppConfig::new().root_path("/api"))
+            .route_entry(RouteEntry::from_route(route, |_ctx, req| {
+                let url = req
+                    .url_for("download", &[("path", "reports/a?#b.txt")], &[])
+                    .unwrap();
+                assert_eq!(req.root_path(), "/api");
+                std::future::ready(Response::ok().body_text(url))
+            }))
+            .build();
+        assert!(app.openapi_spec().is_none());
+        assert_eq!(
+            app.url_for("download", &[("path", "reports/a?#b.txt")], &[("q", "a b")])
+                .unwrap(),
+            "/api/files/reports/a%3F%23b.txt?q=a%20b"
+        );
+        let ctx = test_context();
+        let response = futures_executor::block_on(
+            app.handle(&ctx, &mut Request::new(Method::Get, "/files/report.txt")),
+        );
+        let ResponseBody::Bytes(body) = response.body_ref() else {
+            panic!("expected generated URL");
+        };
+        assert_eq!(body, b"/api/files/reports/a%3F%23b.txt");
+        assert!(app.url_for("missing", &[], &[]).is_err());
+        assert!(app.url_for("download", &[], &[]).is_err());
+    }
+
+    #[test]
+    fn invalid_root_paths_are_rejected_even_via_public_config_fields() {
+        for root_path in [
+            "relative",
+            "//evil.example",
+            "/api?query",
+            "/api#fragment",
+            "/api\\path",
+            "/api\n",
+            "/a/../b",
+            "/a/%2e%2E/b",
+            "/bad%2",
+            "/bad%GG",
+        ] {
+            let config = AppConfig {
+                root_path: root_path.to_owned(),
+                ..AppConfig::default()
+            };
+            assert!(std::panic::catch_unwind(|| App::builder().config(config).build()).is_err());
+        }
+    }
+
+    #[test]
+    fn ambiguous_reverse_route_names_do_not_break_request_routing() {
+        let app = App::builder()
+            .route_entry(RouteEntry::from_route(
+                Route::new(Method::Get, "/one").operation_id("shared"),
+                test_handler,
+            ))
+            .route_entry(RouteEntry::from_route(
+                Route::new(Method::Get, "/two").operation_id("shared"),
+                health_handler,
+            ))
+            .build();
+        assert!(matches!(
+            app.url_for("shared", &[], &[]),
+            Err(crate::routing::UrlError::AmbiguousRoute { .. })
+        ));
+        let ctx = test_context();
+        for path in ["/one", "/two"] {
+            assert_eq!(
+                futures_executor::block_on(app.handle(&ctx, &mut Request::new(Method::Get, path)))
+                    .status(),
+                StatusCode::OK
+            );
+        }
+    }
+
+    #[test]
+    fn fluent_route_ids_are_shared_by_openapi_and_reverse_routing() {
+        let app = App::builder()
+            .config(AppConfig::new().root_path("/proxy"))
+            .get("/Foo-Bar", test_handler)
+            .get("/", health_handler)
+            .openapi(OpenApiConfig::new())
+            .build();
+        let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+        for path in ["/Foo-Bar", "/"] {
+            let id = spec["paths"][path]["get"]["operationId"].as_str().unwrap();
+            assert_eq!(app.url_for(id, &[], &[]).unwrap(), format!("/proxy{path}"));
+        }
     }
 }

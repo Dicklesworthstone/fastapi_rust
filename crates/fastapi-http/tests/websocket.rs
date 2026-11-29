@@ -1,13 +1,14 @@
 use asupersync::runtime::RuntimeBuilder;
+use fastapi_core::middleware::{BoxFuture, ControlFlow, Middleware};
 use fastapi_core::{
-    App, Request, RequestContext, Response, ResponseBody, ShutdownController, ShutdownReceiver,
-    WebSocket, WebSocketError,
+    App, FromRequest, IntoResponse, Request, RequestContext, Response, ResponseBody,
+    ShutdownController, ShutdownReceiver, StatusCode, WebSocket, WebSocketError,
 };
 use fastapi_http::{AppServeExt, ServerConfig, TcpServer};
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -155,9 +156,19 @@ fn spawn_draining_app(
     drain_timeout: Duration,
     drop_accept: Option<ShutdownReceiver>,
 ) -> DrainingApp {
-    let server = Arc::new(TcpServer::new(
+    spawn_configured_app(
+        app,
         ServerConfig::new("127.0.0.1:0").with_drain_timeout(drain_timeout),
-    ));
+        drop_accept,
+    )
+}
+
+fn spawn_configured_app(
+    app: App,
+    config: ServerConfig,
+    drop_accept: Option<ShutdownReceiver>,
+) -> DrainingApp {
+    let server = Arc::new(TcpServer::new(config));
     let (addr_tx, addr_rx) = mpsc::channel();
     let (finished_tx, finished) = mpsc::channel();
     let thread_server = Arc::clone(&server);
@@ -485,6 +496,452 @@ fn websocket_completion_releases_resources_from_its_configured_state() {
         drop(TcpStream::connect(addr));
         server_thread.join().expect("WebSocket server join");
     }
+}
+
+#[derive(Clone)]
+struct HandshakeState {
+    events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    released: Arc<AtomicBool>,
+    cleanup: mpsc::Sender<()>,
+}
+
+impl HandshakeState {
+    fn record(&self, event: &'static str) {
+        self.events.lock().expect("handshake events").push(event);
+    }
+}
+
+#[derive(Clone)]
+struct HandshakeIdentity(u64);
+
+struct HandshakeAuthentication;
+
+impl Middleware for HandshakeAuthentication {
+    fn before<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        req: &'a mut Request,
+    ) -> BoxFuture<'a, ControlFlow> {
+        Box::pin(async move {
+            let fastapi_core::State(state) =
+                fastapi_core::State::<HandshakeState>::from_request(ctx, req)
+                    .await
+                    .expect("application state available before upgrade");
+            let fastapi_core::Path(room) = fastapi_core::Path::<String>::from_request(ctx, req)
+                .await
+                .expect("matched WebSocket path available to admission");
+            assert_eq!(room, "lobby");
+            assert!(ctx.deadline().is_some());
+            state.record("auth before");
+            ctx.dependency_cache()
+                .insert(HandshakeIdentity(ctx.request_id()));
+            req.insert_extension(HandshakeIdentity(ctx.request_id()));
+            let cleanup_state = state.clone();
+            ctx.cleanup_stack().push(Box::new(move || {
+                Box::pin(async move {
+                    assert!(!cleanup_state.released.swap(true, Ordering::SeqCst));
+                    cleanup_state.record("cleanup");
+                    cleanup_state.cleanup.send(()).expect("cleanup signal");
+                })
+            }));
+            let tasks = fastapi_core::BackgroundTasks::from_request(ctx, req)
+                .await
+                .expect("background tasks");
+            tasks.add(move || {
+                assert!(!state.released.load(Ordering::SeqCst));
+                state.record("background");
+            });
+            match fastapi_core::BearerToken::from_request(ctx, req).await {
+                Ok(_) => ControlFlow::Continue,
+                Err(error) => ControlFlow::Break(error.into_response()),
+            }
+        })
+    }
+
+    fn after<'a>(
+        &'a self,
+        _ctx: &'a RequestContext,
+        req: &'a Request,
+        response: Response,
+    ) -> BoxFuture<'a, Response> {
+        let state = req
+            .get_extension::<fastapi_core::AppState>()
+            .expect("state survives admission")
+            .get::<HandshakeState>()
+            .expect("configured handshake state");
+        state.record("auth after");
+        Box::pin(std::future::ready(
+            response.header("x-auth-after", b"yes".to_vec()),
+        ))
+    }
+}
+
+struct HandshakeTrace {
+    before: &'static str,
+    after: &'static str,
+    state: HandshakeState,
+}
+
+impl Middleware for HandshakeTrace {
+    fn before<'a>(
+        &'a self,
+        _ctx: &'a RequestContext,
+        _req: &'a mut Request,
+    ) -> BoxFuture<'a, ControlFlow> {
+        self.state.record(self.before);
+        Box::pin(std::future::ready(ControlFlow::Continue))
+    }
+
+    fn after<'a>(
+        &'a self,
+        _ctx: &'a RequestContext,
+        _req: &'a Request,
+        response: Response,
+    ) -> BoxFuture<'a, Response> {
+        self.state.record(self.after);
+        Box::pin(std::future::ready(response))
+    }
+}
+
+#[test]
+fn websocket_handshake_middleware_gates_upgrade_and_preserves_request_resources() {
+    for authorized in [false, true] {
+        let (cleanup_tx, cleanup_rx) = mpsc::channel();
+        let state = HandshakeState {
+            events: Arc::default(),
+            released: Arc::new(AtomicBool::new(false)),
+            cleanup: cleanup_tx,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let app = App::builder()
+            .state(state.clone())
+            .middleware(HandshakeTrace {
+                before: "outer before",
+                after: "outer after",
+                state: state.clone(),
+            })
+            .middleware(HandshakeAuthentication)
+            .middleware(HandshakeTrace {
+                before: "inner before",
+                after: "inner after",
+                state: state.clone(),
+            })
+            .websocket(
+                "/ws/{room}",
+                move |ctx: &RequestContext, req: &mut Request, mut ws: WebSocket| {
+                    handler_calls.fetch_add(1, Ordering::SeqCst);
+                    assert!(
+                        ctx.deadline().is_none(),
+                        "session outlives handshake timeout"
+                    );
+                    assert_eq!(
+                        ctx.dependency_cache()
+                            .get::<HandshakeIdentity>()
+                            .expect("admission dependency cache survives upgrade")
+                            .0,
+                        ctx.request_id()
+                    );
+                    assert_eq!(
+                        req.get_extension::<HandshakeIdentity>()
+                            .expect("original request extensions survive upgrade")
+                            .0,
+                        ctx.request_id()
+                    );
+                    let state = req
+                        .get_extension::<fastapi_core::AppState>()
+                        .expect("WebSocket state")
+                        .get::<HandshakeState>()
+                        .expect("configured state")
+                        .clone();
+                    assert!(!state.released.load(Ordering::SeqCst));
+                    state.record("handler");
+                    async move {
+                        let text = ws.read_text().await?;
+                        assert!(!state.released.load(Ordering::SeqCst));
+                        ws.send_text(&text).await?;
+                        state.record("session completed");
+                        Ok::<(), WebSocketError>(())
+                    }
+                },
+            )
+            .build();
+        let fixture = spawn_draining_app(app, Duration::from_secs(2), None);
+        let mut stream = TcpStream::connect(fixture.addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        let auth = if authorized {
+            "Authorization: Bearer example-token\r\n"
+        } else {
+            ""
+        };
+        write!(
+            stream,
+            "GET /ws/lobby HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{auth}\r\n",
+            fixture.addr
+        )
+        .expect("handshake");
+        let head =
+            String::from_utf8(read_until_double_crlf(&mut stream, 16384)).expect("HTTP response");
+        assert!(head.to_ascii_lowercase().contains("x-auth-after: yes"));
+        if authorized {
+            assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+            assert!(head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+            stream
+                .write_all(&ws_masked_frame(0x1, b"admitted", [1, 2, 3, 4]))
+                .expect("send WebSocket message");
+            assert_eq!(
+                ws_read_unmasked_frame(&mut stream),
+                (0x1, b"admitted".to_vec())
+            );
+        } else {
+            assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+            let headers = head.to_ascii_lowercase();
+            assert!(headers.contains("www-authenticate: bearer"));
+            assert!(headers.contains("connection: close"));
+            assert!(!headers.contains("sec-websocket-accept"));
+        }
+        cleanup_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("request resources finalized");
+        assert_eq!(calls.load(Ordering::SeqCst), usize::from(authorized));
+        let expected: &[&str] = if authorized {
+            &[
+                "outer before",
+                "auth before",
+                "inner before",
+                "inner after",
+                "auth after",
+                "outer after",
+                "handler",
+                "session completed",
+                "background",
+                "cleanup",
+            ]
+        } else {
+            &[
+                "outer before",
+                "auth before",
+                "auth after",
+                "outer after",
+                "background",
+                "cleanup",
+            ]
+        };
+        assert_eq!(state.events.lock().expect("events").as_slice(), expected);
+        assert!(cleanup_rx.try_recv().is_err(), "cleanup runs exactly once");
+        drop(stream);
+        fixture.server.shutdown();
+        fixture.join();
+    }
+}
+
+struct RejectHandshake {
+    short_circuit: bool,
+}
+
+impl Middleware for RejectHandshake {
+    fn before<'a>(
+        &'a self,
+        _ctx: &'a RequestContext,
+        _req: &'a mut Request,
+    ) -> BoxFuture<'a, ControlFlow> {
+        let flow = if self.short_circuit {
+            ControlFlow::Break(Response::with_status(StatusCode::SWITCHING_PROTOCOLS))
+        } else {
+            ControlFlow::Continue
+        };
+        Box::pin(std::future::ready(flow))
+    }
+
+    fn after<'a>(
+        &'a self,
+        _ctx: &'a RequestContext,
+        _req: &'a Request,
+        response: Response,
+    ) -> BoxFuture<'a, Response> {
+        Box::pin(std::future::ready(if self.short_circuit {
+            response
+        } else {
+            Response::with_status(StatusCode::FORBIDDEN).body(ResponseBody::Bytes(
+                b"handshake denied by after hook".to_vec(),
+            ))
+        }))
+    }
+}
+
+#[test]
+fn websocket_after_denial_and_synthetic_switch_do_not_invoke_handler() {
+    for short_circuit in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let app = App::builder()
+            .middleware(RejectHandshake { short_circuit })
+            .websocket("/ws", move |_, _, _| {
+                handler_calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Ok(()))
+            })
+            .build();
+        let fixture = spawn_draining_app(app, Duration::from_secs(2), None);
+        let mut stream = TcpStream::connect(fixture.addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        write!(
+            stream,
+            "GET /ws HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            fixture.addr
+        )
+        .expect("handshake");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("HTTP rejection");
+        let status = if short_circuit { 500 } else { 403 };
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+        assert!(!response.contains("101 Switching Protocols"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        fixture.server.shutdown();
+        fixture.join();
+    }
+}
+
+struct RewriteHandshakeHeaders;
+
+impl Middleware for RewriteHandshakeHeaders {
+    fn after<'a>(
+        &'a self,
+        _ctx: &'a RequestContext,
+        _req: &'a Request,
+        response: Response,
+    ) -> BoxFuture<'a, Response> {
+        Box::pin(std::future::ready(
+            response
+                .remove_header("upgrade")
+                .remove_header("sec-websocket-accept")
+                .header("Upgrade", b"wrong-protocol".to_vec())
+                .header("Connection", b"close".to_vec())
+                .header("SEC-WEBSOCKET-ACCEPT", b"wrong-accept-key".to_vec())
+                .header("x-after", b"preserved".to_vec())
+                .set_cookie(fastapi_core::SetCookie::new("session", "accepted")),
+        ))
+    }
+}
+
+#[test]
+fn websocket_upgrade_keeps_after_headers_without_corrupting_protocol_headers() {
+    let app = App::builder()
+        .middleware(RewriteHandshakeHeaders)
+        .websocket("/ws", |_, _, mut ws: WebSocket| async move {
+            let text = ws.read_text().await?;
+            ws.send_text(&text).await
+        })
+        .build();
+    let fixture = spawn_draining_app(app, Duration::from_secs(2), None);
+    let mut stream = TcpStream::connect(fixture.addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("timeout");
+    write!(
+        stream,
+        "GET /ws HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        fixture.addr
+    )
+    .expect("handshake");
+    let head =
+        String::from_utf8(read_until_double_crlf(&mut stream, 16384)).expect("HTTP response");
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    let header_values = |name: &str| {
+        head.lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(header_values("upgrade"), ["websocket"]);
+    assert_eq!(header_values("connection"), ["Upgrade"]);
+    assert_eq!(
+        header_values("sec-websocket-accept"),
+        ["s3pPLMBiTxaQ9kYGzzhZRbK+xOo="]
+    );
+    assert_eq!(header_values("x-after"), ["preserved"]);
+    assert!(header_values("set-cookie")[0].starts_with("session=accepted"));
+    stream
+        .write_all(&ws_masked_frame(0x1, b"valid upgrade", [1, 2, 3, 4]))
+        .expect("message");
+    assert_eq!(
+        ws_read_unmasked_frame(&mut stream),
+        (0x1, b"valid upgrade".to_vec())
+    );
+    drop(stream);
+    fixture.server.shutdown();
+    fixture.join();
+}
+
+struct PendingHandshake(mpsc::Sender<()>);
+
+impl Middleware for PendingHandshake {
+    fn before<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        _req: &'a mut Request,
+    ) -> BoxFuture<'a, ControlFlow> {
+        let cleanup = self.0.clone();
+        ctx.cleanup_stack().push(Box::new(move || {
+            Box::pin(async move { cleanup.send(()).expect("cleanup signal") })
+        }));
+        Box::pin(std::future::pending())
+    }
+}
+
+#[test]
+fn websocket_pending_admission_times_out_and_cleans_resources() {
+    let (cleanup_tx, cleanup_rx) = mpsc::channel();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler_calls = Arc::clone(&calls);
+    let app = App::builder()
+        .middleware(PendingHandshake(cleanup_tx))
+        .websocket("/ws", move |_, _, _| {
+            handler_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(()))
+        })
+        .build();
+    let fixture = spawn_configured_app(
+        app,
+        ServerConfig::new("127.0.0.1:0")
+            .with_request_timeout(asupersync::Time::from_millis(100))
+            .with_drain_timeout(Duration::from_secs(2)),
+        None,
+    );
+    let mut stream = TcpStream::connect(fixture.addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("timeout");
+    write!(
+        stream,
+        "GET /ws HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        fixture.addr
+    )
+    .expect("handshake");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("HTTP timeout response");
+    assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+    assert!(response.to_ascii_lowercase().contains("connection: close"));
+    assert!(!response.contains("101 Switching Protocols"));
+    cleanup_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("timed-out admission cleaned up");
+    assert!(cleanup_rx.try_recv().is_err(), "cleanup runs exactly once");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    fixture.server.shutdown();
+    fixture.join();
 }
 
 fn read_until_double_crlf(stream: &mut TcpStream, limit: usize) -> Vec<u8> {

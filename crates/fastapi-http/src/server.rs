@@ -3276,27 +3276,51 @@ impl TcpServer {
                     return Ok(());
                 }
 
-                let response = Response::with_status(StatusCode::SWITCHING_PROTOCOLS)
-                    .header("upgrade", b"websocket".to_vec())
-                    .header("connection", b"Upgrade".to_vec())
-                    .header("sec-websocket-accept", accept.into_bytes());
+                // Authentication, rate limits, and other application middleware
+                // must decide whether to admit the HTTP handshake before 101 is
+                // written. Keep their resources on this request for the session.
+                let response = match timeout_at(
+                    deadline,
+                    app.handle_websocket_upgrade(&ctx, &mut request, &accept),
+                )
+                .await
+                {
+                    Ok(response) => response,
+                    Err(_elapsed) => request_timeout_response(),
+                };
+                let accepted = response.status() == StatusCode::SWITCHING_PROTOCOLS;
+                let response = if accepted {
+                    // Protocol fields belong to the transport. Preserve cookies
+                    // and custom middleware headers while emitting one valid handshake.
+                    response
+                        .remove_header("upgrade")
+                        .remove_header("connection")
+                        .remove_header("sec-websocket-accept")
+                        .header("upgrade", b"websocket".to_vec())
+                        .header("connection", b"Upgrade".to_vec())
+                        .header("sec-websocket-accept", accept.into_bytes())
+                } else {
+                    response
+                        .remove_header("connection")
+                        .header("connection", b"close".to_vec())
+                };
                 let response_write = response_writer.write_for_method(request_method, response);
                 if let ResponseWrite::Full(ref bytes) = response_write {
                     self.record_bytes_out(bytes.len() as u64);
                 }
-                write_response(&mut stream, response_write).await?;
+                let written = write_response(&mut stream, response_write)
+                    .await
+                    .map_err(ServerError::Io);
+                if !accepted || written.is_err() {
+                    return self.finish_app_request(&ctx, &mut request, written).await;
+                }
 
                 // Hand off any already-read bytes to the websocket layer.
                 let buffered = parser.take_buffered();
 
-                // WebSocket connections are long-lived; do not inherit the per-request deadline.
-                let ws_root_cx = request_cx_from_parent(cx, Budget::new());
-                let ws_ctx = RequestContext::with_overrides_and_body_limit(
-                    ws_root_cx,
-                    request_id,
-                    app.dependency_overrides(),
-                    app.config().max_body_size,
-                );
+                // The deadline bounded admission, not the long-lived session.
+                // Preserve middleware's dependency cache and cleanup callbacks.
+                let ws_ctx = ctx.without_deadline();
                 self.retain_app_request(&ws_ctx);
 
                 let ws = fastapi_core::WebSocket::new(stream, buffered);
@@ -4263,10 +4287,7 @@ impl TcpServer {
                         .unwrap_or_else(|| Arc::new(fastapi_core::DependencyOverrides::new()));
 
                     let ctx = RequestContext::with_overrides_and_body_limit(
-                        request_cx,
-                        request_id,
-                        overrides,
-                        body_limit,
+                        request_cx, request_id, overrides, body_limit,
                     )
                     .with_deadline(deadline);
 

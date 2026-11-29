@@ -486,6 +486,32 @@ impl Request {
         &self.path
     }
 
+    /// External path prefix configured by the application serving this request.
+    ///
+    /// The routing path remains local; this value comes from application
+    /// configuration, never from untrusted forwarding headers.
+    #[must_use]
+    pub fn root_path(&self) -> &str {
+        self.get_extension::<std::sync::Arc<crate::routing::UrlRegistry>>()
+            .map_or("", |registry| registry.root_path())
+    }
+
+    /// Generate an external URL path for a registered operation in this app.
+    ///
+    /// Available to middleware and handlers, including apps with docs disabled.
+    pub fn url_for(
+        &self,
+        operation_id: &str,
+        params: &[(&str, &str)],
+        query: &[(&str, &str)],
+    ) -> Result<String, crate::routing::UrlError> {
+        self.get_extension::<std::sync::Arc<crate::routing::UrlRegistry>>()
+            .ok_or_else(|| crate::routing::UrlError::RouteNotFound {
+                name: operation_id.to_owned(),
+            })?
+            .url_for(operation_id, params, query)
+    }
+
     /// Get the query string.
     #[must_use]
     pub fn query(&self) -> Option<&str> {
