@@ -3087,7 +3087,14 @@ impl TcpServer {
                 .await;
         }
 
-        let mut parser = StatefulParser::new().with_limits(self.config.parse_limits.clone());
+        // Enforce the application limit while parsing, before buffering a body
+        // or sending 100 Continue. The transport's total request limit remains
+        // independent and also accounts for headers and chunk framing.
+        let mut parser = StatefulParser::new()
+            .with_limits(self.config.parse_limits.clone())
+            .with_body_config(
+                crate::body::BodyConfig::new().with_max_size(app.config().max_body_size),
+            );
         let mut read_buffer = vec![0u8; self.config.read_buffer_size];
         let mut response_writer = ResponseWriter::new();
         let mut requests_on_connection: usize = 0;
@@ -4375,7 +4382,13 @@ impl TcpServer {
                 .await;
         }
 
-        let mut parser = StatefulParser::new().with_limits(self.config.parse_limits.clone());
+        let mut parser = StatefulParser::new()
+            .with_limits(self.config.parse_limits.clone())
+            .with_body_config(crate::body::BodyConfig::new().with_max_size(
+                handler
+                    .max_body_size()
+                    .unwrap_or(fastapi_core::DEFAULT_MAX_BODY_SIZE),
+            ));
         let mut read_buffer = vec![0u8; self.config.read_buffer_size];
         let mut response_writer = ResponseWriter::new();
         let mut requests_on_connection: usize = 0;

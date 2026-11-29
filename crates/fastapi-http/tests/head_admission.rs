@@ -86,6 +86,10 @@ fn ok_response() -> Response {
 }
 
 fn spawn(mode: Mode, config: ServerConfig) -> Running {
+    spawn_with_body_limit(mode, config, 4096)
+}
+
+fn spawn_with_body_limit(mode: Mode, config: ServerConfig, body_limit: usize) -> Running {
     let calls = Arc::new(AtomicUsize::new(0));
     let server = Arc::new(TcpServer::new(config));
     let (addr_tx, addr_rx) = mpsc::channel();
@@ -107,7 +111,7 @@ fn spawn(mode: Mode, config: ServerConfig) -> Running {
                 .expect("send address");
             let app_calls = Arc::clone(&thread_calls);
             let app = App::builder()
-                .config(fastapi_core::AppConfig::new().max_body_size(4096))
+                .config(fastapi_core::AppConfig::new().max_body_size(body_limit))
                 .get("/body-limit", |ctx: &RequestContext, _: &mut Request| {
                     std::future::ready(Response::ok().body(ResponseBody::Bytes(
                         ctx.max_body_size().to_string().into_bytes(),
@@ -178,6 +182,128 @@ fn app_body_limit_reaches_handlers_served_over_tcp() {
             "{mode:?}: {response:?}"
         );
         assert!(response.ends_with("4096"), "{mode:?}: {response:?}");
+    }
+}
+
+#[test]
+fn app_body_limit_rejects_declared_lengths_before_continue() {
+    for mode in [Mode::App, Mode::AppConcurrent, Mode::Handler] {
+        let running = spawn_with_body_limit(mode, ServerConfig::new("127.0.0.1:0"), 4);
+        for expect in ["", "Expect: 100-continue\r\n"] {
+            let mut stream = connect(running.addr);
+            stream
+                .write_all(
+                    format!(
+                        "POST /upload HTTP/1.1\r\nHost: localhost\r\n\
+                         Content-Length: 5\r\n{expect}\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .expect("head");
+            let started = Instant::now();
+            let response = read_to_end(&mut stream);
+            assert!(response.starts_with("HTTP/1.1 413 "), "{mode:?}: {response:?}");
+            assert!(!response.contains("100 Continue"), "{mode:?}: {response:?}");
+            assert!(started.elapsed() < CLIENT_READ_TIMEOUT, "{mode:?}");
+            assert!(response.to_ascii_lowercase().contains("connection: close"));
+        }
+        assert_eq!(running.calls(), 0, "{mode:?}");
+        running.stop();
+    }
+}
+
+#[test]
+fn app_body_limit_rejects_chunked_overflow_before_chunk_data() {
+    for mode in [Mode::App, Mode::AppConcurrent, Mode::Handler] {
+        let running = spawn_with_body_limit(mode, ServerConfig::new("127.0.0.1:0"), 4);
+        // Refuse both an oversized first chunk and a later chunk whose declared
+        // length takes the decoded total past the cap. Neither sends its data.
+        for chunks in ["5\r\n", "2\r\nab\r\n3\r\n"] {
+            let mut stream = connect(running.addr);
+            stream
+                .write_all(
+                    format!(
+                        "POST /upload HTTP/1.1\r\nHost: localhost\r\n\
+                         Transfer-Encoding: chunked\r\n\r\n{chunks}"
+                    )
+                    .as_bytes(),
+                )
+                .expect("chunk header");
+            let started = Instant::now();
+            let response = read_to_end(&mut stream);
+            assert!(response.starts_with("HTTP/1.1 413 "), "{mode:?}: {response:?}");
+            assert!(started.elapsed() < CLIENT_READ_TIMEOUT, "{mode:?}");
+        }
+        assert_eq!(running.calls(), 0, "{mode:?}");
+        running.stop();
+    }
+}
+
+#[test]
+fn app_body_limit_accepts_exact_and_zero_limits_with_both_framings() {
+    for mode in [Mode::App, Mode::AppConcurrent, Mode::Handler] {
+        for limit in [0, 4] {
+            let running = spawn_with_body_limit(mode, ServerConfig::new("127.0.0.1:0"), limit);
+            let body = "x".repeat(limit);
+            let chunked = if limit == 0 {
+                "0\r\n\r\n".to_owned()
+            } else {
+                "2\r\nxx\r\n2\r\nxx\r\n0\r\n\r\n".to_owned()
+            };
+            for (framing, payload) in [
+                (format!("Content-Length: {limit}"), body),
+                ("Transfer-Encoding: chunked".to_owned(), chunked),
+            ] {
+                let mut stream = connect(running.addr);
+                stream
+                    .write_all(
+                        format!(
+                            "POST /upload HTTP/1.1\r\nHost: localhost\r\n\
+                             Connection: close\r\n{framing}\r\n\r\n{payload}"
+                        )
+                        .as_bytes(),
+                    )
+                    .expect("request");
+                let response = read_to_end(&mut stream);
+                assert!(response.starts_with("HTTP/1.1 200 "), "{mode:?}: {response:?}");
+            }
+            assert_eq!(running.calls(), 2, "{mode:?}, limit={limit}");
+            running.stop();
+        }
+    }
+}
+
+#[test]
+fn app_body_limit_can_raise_the_default_parser_body_cap() {
+    let body_size = 1024 * 1024 + 1;
+    for mode in [Mode::App, Mode::AppConcurrent, Mode::Handler] {
+        let limits = ParseLimits {
+            max_request_size: body_size + 1024,
+            ..ParseLimits::default()
+        };
+        let config = ServerConfig::new("127.0.0.1:0").with_parse_limits(limits);
+        let running = spawn_with_body_limit(mode, config, body_size);
+        let mut stream = connect(running.addr);
+        stream
+            .set_write_timeout(Some(CLIENT_READ_TIMEOUT))
+            .expect("write timeout");
+        stream
+            .write_all(
+                format!(
+                    "POST /upload HTTP/1.1\r\nHost: localhost\r\n\
+                     Content-Length: {body_size}\r\nExpect: 100-continue\r\n\
+                     Connection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("head");
+        let interim = read_until(&mut stream, head_complete);
+        assert_eq!(interim, b"HTTP/1.1 100 Continue\r\n\r\n", "{mode:?}");
+        stream.write_all(&vec![b'x'; body_size]).expect("body");
+        let response = read_to_end(&mut stream);
+        assert!(response.starts_with("HTTP/1.1 200 "), "{mode:?}: {response:?}");
+        assert_eq!(running.calls(), 1, "{mode:?}");
+        running.stop();
     }
 }
 

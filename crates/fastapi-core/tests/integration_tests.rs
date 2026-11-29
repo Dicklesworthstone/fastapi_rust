@@ -131,6 +131,71 @@ fn test_app_test_client_integration() {
     assert_eq!(json["name"], "Test User");
 }
 
+
+#[test]
+fn app_body_limit_applies_without_extractors_and_keeps_middleware() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for limit in [0, 4] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let app = App::builder()
+            .config(fastapi_core::AppConfig::new().max_body_size(limit))
+            .middleware(
+                fastapi_core::middleware::Cors::new().allow_origin("https://client.example"),
+            )
+            .post("/upload/{id}", move |_: &RequestContext, _: &mut Request| {
+                handler_calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Response::ok())
+            })
+            .build();
+        let client = TestClient::new(app);
+
+        for (size, status) in [(limit, 200), (limit + 1, 413)] {
+            let response = client
+                .post("/upload/7")
+                .header_str("origin", "https://client.example")
+                .body(vec![b'x'; size])
+                .send();
+            assert_eq!(response.status_code(), status, "limit={limit}, size={size}");
+            assert_eq!(
+                response.header_str("access-control-allow-origin"),
+                Some("https://client.example"),
+            );
+            if status == 413 {
+                let error: serde_json::Value = response.json().unwrap();
+                assert!(error["detail"].as_str().unwrap().contains("body too large"));
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn app_body_limit_rejects_known_streams_through_exception_handlers() {
+    let app = App::builder()
+        .config(fastapi_core::AppConfig::new().max_body_size(4))
+        .exception_handler(|_: &RequestContext, _: fastapi_core::HttpError| {
+            Response::with_status(StatusCode::PAYLOAD_TOO_LARGE)
+                .header("x-body-limit", b"custom".to_vec())
+        })
+        .post("/upload", |_: &RequestContext, _: &mut Request| {
+            std::future::ready(Response::ok())
+        })
+        .build();
+    let ctx = RequestContext::new(asupersync::Cx::for_testing(), 1);
+    let mut request = Request::new(Method::Post, "/upload");
+    request.set_body(fastapi_core::Body::streaming_with_size(
+        asupersync::stream::iter([Ok(b"12345".to_vec())]),
+        5,
+    ));
+    let response = futures_executor::block_on(app.handle(&ctx, &mut request));
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(response.headers().iter().any(|(name, value)| {
+        name == "x-body-limit" && value == b"custom"
+    }));
+}
+
 #[test]
 fn test_integration_test_with_fixtures() {
     let app = Arc::new(

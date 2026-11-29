@@ -1083,6 +1083,10 @@ pub struct AppConfig {
     /// Debug surface configuration (e.g. debug endpoints / debug auth).
     pub debug_config: crate::error::DebugConfig,
     /// Maximum request body size in bytes.
+    ///
+    /// HTTP servers enforce this while reading the body. In-process dispatch
+    /// also rejects oversized buffered bodies and known stream lengths before
+    /// calling a route. Unknown-length streams are bounded when extracted.
     pub max_body_size: usize,
     /// Default request timeout in milliseconds.
     pub request_timeout_ms: u64,
@@ -2293,6 +2297,22 @@ impl App {
                 allow: None,
             },
         };
+
+        // The transport normally enforces this before constructing the request.
+        // Apply it here too for TestClient and embedders, including routes that
+        // never extract a body. Preserve routing metadata and middleware hooks.
+        let body_size = match req.body() {
+            crate::request::Body::Empty => Some(0),
+            crate::request::Body::Bytes(bytes) => Some(bytes.len()),
+            crate::request::Body::Stream { content_length, .. } => *content_length,
+        };
+        let handler = match body_size {
+            Some(size) if size > self.config.max_body_size => RouteHandler::PayloadTooLarge {
+                size,
+                limit: self.config.max_body_size,
+            },
+            _ => handler,
+        };
         self.middleware.execute(&handler, ctx, req).await
     }
 
@@ -2523,6 +2543,10 @@ impl Handler for App {
 /// Terminal dispatch so middleware can wrap both routes and routing responses.
 enum RouteHandler<'a> {
     Matched(&'a RouteEntry),
+    PayloadTooLarge {
+        size: usize,
+        limit: usize,
+    },
     WebSocketUpgrade {
         entry: &'a WebSocketRouteEntry,
         accept: &'a str,
@@ -2543,6 +2567,13 @@ impl<'a> Handler for RouteHandler<'a> {
             Self::Matched(entry) => {
                 let handler = entry.handler.clone();
                 Box::pin(async move { handler(ctx, req).await })
+            }
+            Self::PayloadTooLarge { size, limit } => {
+                let error = crate::error::HttpError::payload_too_large().with_detail(format!(
+                    "Request body too large: {size} bytes exceeds {limit} byte limit"
+                ));
+                let response = resolve_exception_or_into_response(ctx, req, error);
+                Box::pin(std::future::ready(response))
             }
             Self::WebSocketUpgrade { entry, accept } => {
                 req.insert_extension(AdmittedWebSocketRoute((*entry).clone()));
