@@ -201,6 +201,161 @@ fn app_body_limit_rejects_known_streams_through_exception_handlers() {
     );
 }
 
+fn api_key_route(
+    path: &str,
+    request_config: Option<fastapi_core::ApiKeyConfig>,
+) -> fastapi_core::RouteEntry {
+    use fastapi_core::{ApiKey, FromRequest, IntoResponse, RouteEntry};
+
+    RouteEntry::new_boxed(Method::Get, path, move |ctx, req| {
+        if let Some(config) = &request_config {
+            req.insert_extension(config.clone());
+        }
+        Box::pin(async move {
+            match ApiKey::from_request(ctx, req).await {
+                Ok(key) => Response::ok().body_text(key.into_key()),
+                Err(error) => error.into_response(),
+            }
+        })
+    })
+}
+
+#[test]
+fn api_key_configured_sources_use_application_state_without_fallback() {
+    use fastapi_core::ApiKeyConfig;
+
+    for (config, path, header, value, expected) in [
+        (
+            ApiKeyConfig::header("X-Service-Key"),
+            "/protected",
+            "x-service-key",
+            "  header-secret  ",
+            "header-secret",
+        ),
+        (
+            ApiKeyConfig::query("access_key"),
+            "/protected?access%5Fkey=a%2Bb%3D%2F%25",
+            "x-unrelated",
+            "ignored",
+            "a+b=/%",
+        ),
+        (
+            ApiKeyConfig::cookie("session_key"),
+            "/protected",
+            "cookie",
+            "other=ignored; session_key=opaque%2F+==; tail=ignored",
+            "opaque%2F+==",
+        ),
+    ] {
+        let client = TestClient::new(
+            App::builder()
+                .state(config)
+                .route_entry(api_key_route("/protected", None))
+                .build(),
+        );
+        let response = client
+            .get(path)
+            .header_str(header, value)
+            .header_str("X-API-Key", "wrong-source-secret")
+            .send();
+        response.assert_status(StatusCode::OK);
+        assert_eq!(response.text(), expected);
+
+        let response = client
+            .get("/protected")
+            .header_str("X-API-Key", "wrong-source-secret")
+            .send();
+        response.assert_status(StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.json::<serde_json::Value>().unwrap(),
+            serde_json::json!({"detail": "Not authenticated"}),
+        );
+    }
+}
+
+#[test]
+fn api_key_request_configuration_overrides_state_for_only_that_request() {
+    use fastapi_core::ApiKeyConfig;
+
+    let client = TestClient::new(
+        App::builder()
+            .state(ApiKeyConfig::query("access_key"))
+            .route_entry(api_key_route("/protected", None))
+            .route_entry(api_key_route(
+                "/override",
+                Some(ApiKeyConfig::header("X-Route-Key")),
+            ))
+            .build(),
+    );
+    let response = client
+        .get("/override?access_key=application-secret")
+        .header_str("x-route-key", "request-secret")
+        .send();
+    response.assert_status(StatusCode::OK);
+    assert_eq!(response.text(), "request-secret");
+    client
+        .get("/override?access_key=application-secret")
+        .send()
+        .assert_status(StatusCode::UNAUTHORIZED);
+    let response = client
+        .get("/protected?access_key=application-secret")
+        .header_str("x-route-key", "request-secret")
+        .send();
+    response.assert_status(StatusCode::OK);
+    assert_eq!(response.text(), "application-secret");
+}
+
+#[test]
+fn api_key_default_header_and_empty_configured_credentials() {
+    use fastapi_core::ApiKeyConfig;
+
+    let client = TestClient::new(
+        App::builder()
+            .route_entry(api_key_route("/protected", None))
+            .build(),
+    );
+    let response = client
+        .get("/protected")
+        .header_str("x-API-key", "default-secret")
+        .send();
+    response.assert_status(StatusCode::OK);
+    assert_eq!(response.text(), "default-secret");
+    client
+        .get("/protected")
+        .header("x-api-key", vec![0xff])
+        .send()
+        .assert_status(StatusCode::UNAUTHORIZED);
+
+    for (config, path, header, value) in [
+        (ApiKeyConfig::header("X-Key"), "/protected", "x-key", "  "),
+        (
+            ApiKeyConfig::query("access_key"),
+            "/protected?access_key=",
+            "x-unrelated",
+            "ignored",
+        ),
+        (
+            ApiKeyConfig::cookie("session_key"),
+            "/protected",
+            "cookie",
+            "session_key= ; other=ignored",
+        ),
+    ] {
+        let client = TestClient::new(
+            App::builder()
+                .state(config)
+                .route_entry(api_key_route("/protected", None))
+                .build(),
+        );
+        client
+            .get(path)
+            .header_str(header, value)
+            .header_str("x-api-key", "wrong-source-secret")
+            .send()
+            .assert_status(StatusCode::UNAUTHORIZED);
+    }
+}
+
 #[test]
 fn test_integration_test_with_fixtures() {
     let app = Arc::new(

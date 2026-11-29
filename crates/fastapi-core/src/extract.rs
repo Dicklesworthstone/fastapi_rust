@@ -5558,16 +5558,19 @@ pub enum ApiKeyLocation {
 ///
 /// # Custom Configuration
 ///
-/// Use `ApiKeyConfig` to customize extraction:
+/// Store `ApiKeyConfig` in application state to customize extraction. A
+/// configuration in the request extensions takes precedence for that request.
+/// Only the configured source is consulted; a missing key does not fall back
+/// to the default header or another credential location.
 ///
 /// ```ignore
-/// // From query parameter
-/// ApiKeyConfig::query("api_key")
+/// let app = App::builder()
+///     .state(ApiKeyConfig::query("api_key"))
+///     // Register protected handlers here.
+///     .build();
 ///
-/// // From custom header
+/// // Other sources:
 /// ApiKeyConfig::header("Authorization")
-///
-/// // From cookie
 /// ApiKeyConfig::cookie("session_key")
 /// ```
 #[derive(Debug, Clone)]
@@ -5742,16 +5745,34 @@ impl FromRequest for ApiKey {
     type Error = ApiKeyError;
 
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
-        // Default: extract from X-API-Key header
-        let name = "X-API-Key";
-        let location = ApiKeyLocation::Header;
+        let (name, location) = extractor_config::<ApiKeyConfig>(req).map_or(
+            ("X-API-Key", ApiKeyLocation::Header),
+            |config| (config.name.as_str(), config.location),
+        );
 
-        let key = req
-            .headers()
-            .get("x-api-key")
-            .and_then(|v| std::str::from_utf8(v).ok())
-            .map(|s| s.trim().to_string())
-            .ok_or_else(|| ApiKeyError::missing(location, name))?;
+        let key = match location {
+            ApiKeyLocation::Header => req
+                .headers()
+                .get(name)
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .map(|value| value.trim().to_owned()),
+            ApiKeyLocation::Query => match req.get_extension::<QueryParams>() {
+                Some(params) => params.get(name).map(str::to_owned),
+                None => QueryParams::parse(req.query().unwrap_or_default())
+                    .get(name)
+                    .map(str::to_owned),
+            },
+            ApiKeyLocation::Cookie => req
+                .headers()
+                .get("cookie")
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|header| {
+                    parse_cookies(header)
+                        .find(|(cookie_name, _)| *cookie_name == name)
+                        .map(|(_, value)| value.to_owned())
+                }),
+        }
+        .ok_or_else(|| ApiKeyError::missing(location, name))?;
 
         if key.is_empty() {
             return Err(ApiKeyError::empty(location, name));
