@@ -5745,10 +5745,10 @@ impl FromRequest for ApiKey {
     type Error = ApiKeyError;
 
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
-        let (name, location) = extractor_config::<ApiKeyConfig>(req).map_or(
-            ("X-API-Key", ApiKeyLocation::Header),
-            |config| (config.name.as_str(), config.location),
-        );
+        let (name, location) = extractor_config::<ApiKeyConfig>(req)
+            .map_or(("X-API-Key", ApiKeyLocation::Header), |config| {
+                (config.name.as_str(), config.location)
+            });
 
         let key = match location {
             ApiKeyLocation::Header => req

@@ -2099,10 +2099,9 @@ mod tests {
         );
 
         let next_ctx = test_context(Some(Arc::clone(&overrides)));
-        let next = futures_executor::block_on(Depends::<OverrideDep>::from_request(
-            &next_ctx, &mut req,
-        ))
-        .unwrap();
+        let next =
+            futures_executor::block_on(Depends::<OverrideDep>::from_request(&next_ctx, &mut req))
+                .unwrap();
         assert_eq!(
             next.value, 13,
             "the next request must resolve independently"
@@ -2187,12 +2186,10 @@ mod tests {
         let ctx = test_context(Some(overrides));
         let mut req = empty_request();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = futures_executor::block_on(Depends::<RequestParent>::from_request(
-                &ctx, &mut req,
-            ));
+            let _ =
+                futures_executor::block_on(Depends::<RequestParent>::from_request(&ctx, &mut req));
         }));
-        let panic =
-            outcome.expect_err("an override must not bypass request/function scope rules");
+        let panic = outcome.expect_err("an override must not bypass request/function scope rules");
         assert!(
             panic
                 .downcast_ref::<String>()

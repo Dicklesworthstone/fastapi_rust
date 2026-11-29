@@ -1215,31 +1215,31 @@ async fn finish_request(
     request: &mut Request,
     written: Result<(), ServerError>,
 ) -> Result<(), ServerError> {
-    if written.is_ok()
-        && let Some(tasks) = App::take_background_tasks(request)
-    {
-        tasks.execute_all().await;
-    }
-    let pending = ctx.cleanup_stack().len();
-    let completed = ctx.cleanup_stack().run_cleanups().await;
-    if completed < pending {
-        ctx.trace("Dependency cleanup callback panicked; remaining callbacks were attempted");
-    }
-    written
+    finish_owned_request(None, ctx, request, written).await
 }
 
-/// Retain an in-progress finalizer across forced connection cancellation so its
-/// drained cleanup callbacks are never lost or started a second time.
+/// Retain cleanup that has already taken callbacks out of its stack. Pending
+/// background work must instead be dropped before forced resource cleanup.
 async fn finish_owned_request(
     state: Option<&ConnectionState>,
     ctx: &RequestContext,
     request: &mut Request,
     written: Result<(), ServerError>,
 ) -> Result<(), ServerError> {
+    if written.is_ok()
+        && let Some(tasks) = App::take_background_tasks(request)
+    {
+        tasks.execute_all().await;
+    }
+
     if let Some(state) = state {
         state.finalizing.store(true, Ordering::Release);
     }
-    let result = finish_request(ctx, request, written).await;
+    let pending = ctx.cleanup_stack().len();
+    let completed = ctx.cleanup_stack().run_cleanups().await;
+    if completed < pending {
+        ctx.trace("Dependency cleanup callback panicked; remaining callbacks were attempted");
+    }
     if let Some(state) = state {
         state
             .request
@@ -1248,7 +1248,7 @@ async fn finish_owned_request(
             .take();
         state.finalizing.store(false, Ordering::Release);
     }
-    result
+    written
 }
 
 async fn process_connection_http2<H, Fut>(
@@ -2864,6 +2864,28 @@ impl TcpServer {
         let handler = Arc::new(handler);
 
         self.accept_loop_concurrent(cx, listener, handler).await
+    }
+
+    /// Serves concurrent requests on a caller-supplied listener.
+    ///
+    /// This lets embedders choose the bind address, including an OS-assigned
+    /// port, while retaining the server's connection ownership and shutdown.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside of an asupersync runtime context.
+    pub async fn serve_on_concurrent<H, Fut>(
+        &self,
+        cx: &Cx,
+        listener: TcpListener,
+        handler: H,
+    ) -> Result<(), ServerError>
+    where
+        H: Fn(RequestContext, &mut Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response> + Send + 'static,
+    {
+        self.accept_loop_concurrent(cx, listener, Arc::new(handler))
+            .await
     }
 
     /// Accept loop that spawns connection handlers concurrently using `RuntimeHandle`.
