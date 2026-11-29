@@ -1335,11 +1335,7 @@ impl OpenApiBuilder {
                 RouteConverter::Str | RouteConverter::Path => Schema::string(),
                 RouteConverter::Int => Schema::integer(Some("int64")),
                 RouteConverter::Float => Schema::number(Some("double")),
-                RouteConverter::Uuid => Schema::Primitive(crate::schema::PrimitiveSchema {
-                    schema_type: crate::schema::SchemaType::String,
-                    format: Some("uuid".to_string()),
-                    nullable: false,
-                }),
+                RouteConverter::Uuid => Schema::string().with_format("uuid"),
             }
         }
 

@@ -21,6 +21,11 @@
 //! - `#[schema(format = "...")]` - Override format (e.g., "email", "date-time")
 //! - `#[schema(nullable)]` - Mark field as nullable
 //! - `#[schema(skip)]` - Skip field in schema generation
+//!
+//! `#[validate(length(...))]`, numeric ranges, and portable regular expressions
+//! are included in the generated schema. Email/URL validators add format hints;
+//! Other regex syntax is retained as `x-validation-pattern` instead of being
+//! mislabeled as an ECMAScript-compatible JSON Schema pattern.
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -190,6 +195,7 @@ struct FieldInfo {
     name: String,
     ty: Type,
     attrs: SchemaAttrs,
+    validation: crate::validate::FieldValidation,
     is_optional: bool,
 }
 
@@ -208,27 +214,15 @@ fn unwrap_option_type(ty: &Type) -> Option<&Type> {
 
 /// Generate schema code for a type.
 #[allow(clippy::too_many_lines)]
-fn generate_type_schema(ty: &Type, attrs: &SchemaAttrs) -> TokenStream2 {
+fn generate_type_schema(ty: &Type) -> TokenStream2 {
     // Check if it's Option<T>
     if let Some(inner) = unwrap_option_type(ty) {
-        let inner_schema = generate_type_schema(inner, &SchemaAttrs::default());
+        let inner_schema = generate_type_schema(inner);
         return quote! {
             {
                 let schema = #inner_schema;
                 schema.nullable()
             }
-        };
-    }
-
-    // Handle format override from attributes
-    if let Some(ref format) = attrs.format {
-        let nullable = attrs.nullable;
-        return quote! {
-            fastapi_openapi::Schema::Primitive(fastapi_openapi::PrimitiveSchema {
-                schema_type: fastapi_openapi::SchemaType::String,
-                format: Some(#format.to_string()),
-                nullable: #nullable,
-            })
         };
     }
 
@@ -288,7 +282,7 @@ fn generate_type_schema(ty: &Type, attrs: &SchemaAttrs) -> TokenStream2 {
                 if let PathArguments::AngleBracketed(args) = &segment.arguments
                     && let Some(GenericArgument::Type(inner)) = args.args.first()
                 {
-                    let inner_schema = generate_type_schema(inner, &SchemaAttrs::default());
+                    let inner_schema = generate_type_schema(inner);
                     return quote! {
                         fastapi_openapi::Schema::array(#inner_schema)
                     };
@@ -305,7 +299,7 @@ fn generate_type_schema(ty: &Type, attrs: &SchemaAttrs) -> TokenStream2 {
                     let mut args_iter = args.args.iter();
                     let _key = args_iter.next(); // Skip key type (assumed to be string)
                     if let Some(GenericArgument::Type(value_ty)) = args_iter.next() {
-                        let value_schema = generate_type_schema(value_ty, &SchemaAttrs::default());
+                        let value_schema = generate_type_schema(value_ty);
                         return quote! {
                             fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
                                 title: None,
@@ -336,6 +330,127 @@ fn generate_type_schema(ty: &Type, attrs: &SchemaAttrs) -> TokenStream2 {
     // Fallback: try to use the type's JsonSchema implementation
     quote! {
         <#ty as fastapi_openapi::JsonSchema>::schema()
+    }
+}
+
+/// Translate only the runtime's simple ASCII regex subset with identical
+/// matching semantics. Groups, flags and class set operations are not supported
+/// by the runtime matcher. `$` must mean the absolute end (including when the
+/// input ends with a newline), so use an ECMAScript negative lookahead there.
+fn portable_pattern(pattern: &str) -> Option<String> {
+    if !pattern.is_ascii()
+        || [
+            "(", ")", "|", "{", "}", "&&", "--", "~~", "[:", "[^", "+?", "*?", "??",
+        ]
+        .iter()
+        .any(|syntax| pattern.contains(syntax))
+    {
+        return None;
+    }
+    let mut output = String::with_capacity(pattern.len());
+    let mut in_class = false;
+    let mut class_start = false;
+    let mut chars = pattern.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                let (_, escaped) = chars.next()?;
+                if in_class
+                    || (escaped.is_ascii_alphanumeric() && escaped != 'd')
+                    || (escaped == '$' && chars.peek().is_none())
+                {
+                    return None;
+                }
+                if escaped == 'd' {
+                    output.push_str("[0-9]");
+                } else {
+                    output.push('\\');
+                    output.push(escaped);
+                }
+            }
+            '[' if in_class => return None,
+            '[' => {
+                in_class = true;
+                class_start = true;
+                output.push(ch);
+            }
+            ']' => {
+                if !in_class || class_start {
+                    return None;
+                }
+                in_class = false;
+                output.push(ch);
+            }
+            '.' if !in_class => return None,
+            '^' if !in_class && index != 0 => return None,
+            '$' if !in_class => {
+                if chars.peek().is_some() {
+                    return None;
+                }
+                output.push_str("(?![\\s\\S])");
+            }
+            _ => {
+                class_start = false;
+                output.push(ch);
+            }
+        }
+    }
+    Some(output)
+}
+
+/// Use the same parsed validators as Validate, keeping their schema description
+/// attached to the complete field type (including aliases and optional values).
+fn generate_field_schema(
+    ty: &Type,
+    attrs: &SchemaAttrs,
+    validation: &crate::validate::FieldValidation,
+) -> TokenStream2 {
+    fn option_tokens<T: quote::ToTokens>(value: Option<T>) -> TokenStream2 {
+        value.map_or_else(|| quote! { None }, |value| quote! { Some(#value) })
+    }
+
+    let schema = generate_type_schema(ty);
+    let minimum = option_tokens(validation.range_ge);
+    let maximum = option_tokens(validation.range_le);
+    let exclusive_minimum = option_tokens(validation.range_gt);
+    let exclusive_maximum = option_tokens(validation.range_lt);
+    let min_length = option_tokens(validation.length_min);
+    let max_length = option_tokens(validation.length_max);
+    let (pattern, validation_pattern) = validation.regex.as_ref().map_or_else(
+        || (quote! { None }, quote! { None }),
+        |pattern| {
+            portable_pattern(pattern).map_or_else(
+                || (quote! { None }, quote! { Some(#pattern.to_string()) }),
+                |portable| (quote! { Some(#portable.to_string()) }, quote! { None }),
+            )
+        },
+    );
+    let format = attrs
+        .format
+        .as_deref()
+        .or(if validation.email {
+            Some("email")
+        } else {
+            None
+        })
+        .or(if validation.url { Some("uri") } else { None })
+        .map(|format| quote! { .with_format(#format) });
+    let nullable = attrs.nullable.then(|| quote! { .nullable() });
+
+    quote! {
+        (#schema)
+            #format
+            .with_constraints(fastapi_openapi::SchemaConstraints {
+                minimum: #minimum,
+                maximum: #maximum,
+                exclusive_minimum: #exclusive_minimum,
+                exclusive_maximum: #exclusive_maximum,
+                pattern: #pattern,
+                validation_pattern: #validation_pattern,
+                ..fastapi_openapi::SchemaConstraints::default()
+            })
+            .with_length_bounds(#min_length, #max_length)
+            #nullable
     }
 }
 
@@ -481,7 +596,8 @@ fn enum_named_payload(
                 "duplicate serialized field name in enum variant",
             ));
         }
-        let schema = generate_type_schema(&field.ty, &attrs);
+        let validation = crate::validate::parse_validation_attrs(&field.attrs)?;
+        let schema = generate_field_schema(&field.ty, &attrs, &validation);
         insertions.push(quote! { properties.insert(#name.to_string(), #schema); });
         if unwrap_option_type(&field.ty).is_none() && !serde.default {
             required.push(name);
@@ -528,7 +644,8 @@ fn enum_payload(
                 let attrs = SchemaAttrs::from_attributes(&field.attrs);
                 let serde = enum_serde_attrs(&field.attrs)?;
                 if !attrs.skip && !serde.skip {
-                    schemas.push(generate_type_schema(&field.ty, &attrs));
+                    let validation = crate::validate::parse_validation_attrs(&field.attrs)?;
+                    schemas.push(generate_field_schema(&field.ty, &attrs, &validation));
                 }
             }
             if fields.unnamed.len() == 1 {
@@ -746,16 +863,19 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
     // Handle struct data
     let fields = match &input.data {
         Data::Struct(data) => match &data.fields {
-            Fields::Named(fields) => fields
-                .named
-                .iter()
-                .filter_map(|f| {
+            Fields::Named(fields) => {
+                let mut result = Vec::new();
+                for f in &fields.named {
                     let attrs = SchemaAttrs::from_attributes(&f.attrs);
                     let field_serde = SerdeSchemaAttrs::from_attributes(&f.attrs);
                     if attrs.skip || field_serde.skip {
-                        return None;
+                        continue;
                     }
-                    let field_name = f.ident.as_ref()?.unraw().to_string();
+                    let validation = match crate::validate::parse_validation_attrs(&f.attrs) {
+                        Ok(validation) => validation,
+                        Err(error) => return error.to_compile_error().into(),
+                    };
+                    let field_name = f.ident.as_ref().expect("named field").unraw().to_string();
                     let field_name = field_serde.rename.unwrap_or_else(|| {
                         serde_attrs.rename_all.as_ref().map_or_else(
                             || field_name.clone(),
@@ -765,14 +885,16 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
                     let is_optional = unwrap_option_type(&f.ty).is_some()
                         || field_serde.default
                         || serde_attrs.default;
-                    Some(FieldInfo {
+                    result.push(FieldInfo {
                         name: field_name,
                         ty: f.ty.clone(),
                         attrs,
+                        validation,
                         is_optional,
-                    })
-                })
-                .collect::<Vec<_>>(),
+                    });
+                }
+                result
+            }
             Fields::Unnamed(_) | Fields::Unit => {
                 return match enum_payload(&data.fields, None, false, None) {
                     Ok((payload, _)) => schema_impl(&input, &payload),
@@ -800,7 +922,7 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
         .iter()
         .map(|field| {
             let field_name = &field.name;
-            let schema_code = generate_type_schema(&field.ty, &field.attrs);
+            let schema_code = generate_field_schema(&field.ty, &field.attrs, &field.validation);
             quote! {
                 properties.insert(#field_name.to_string(), #schema_code);
             }
@@ -838,6 +960,62 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
 #[cfg(test)]
 mod enum_tests {
     use super::*;
+
+    #[test]
+    fn regex_metadata_preserves_runtime_anchor_and_digit_semantics() {
+        assert_eq!(
+            portable_pattern(r"^[A-Z]+$"),
+            Some(r"^[A-Z]+(?![\s\S])".to_string())
+        );
+        assert_eq!(portable_pattern(r"\d+"), Some("[0-9]+".to_string()));
+        assert_eq!(
+            portable_pattern(r"[a-z0-9_]+"),
+            Some("[a-z0-9_]+".to_string())
+        );
+        for pattern in [
+            r"(?i)name",
+            r"\p{L}+",
+            r"\w+",
+            r"(one|two)",
+            r"[^x]",
+            r"a{2,3}",
+            r"\$",
+            r"a+?",
+            r".*",
+            "[]]",
+            "[]a]",
+        ] {
+            assert!(portable_pattern(pattern).is_none(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn schema_derivation_uses_the_shared_validator_diagnostics() {
+        for (source, message) in [
+            (
+                r"struct Invalid { #[validate(range(ge = 1e999))] value: f64 }",
+                "finite",
+            ),
+            (
+                r#"struct Invalid { #[validate(regex = "[")] value: String }"#,
+                "invalid validation regex",
+            ),
+            (
+                r"struct Invalid { #[validate(range(unknown = 1))] value: u32 }",
+                "unsupported range",
+            ),
+        ] {
+            let input: DeriveInput = syn::parse_str(source).unwrap();
+            let Data::Struct(data) = input.data else {
+                panic!("struct fixture required")
+            };
+            let field = data.fields.iter().next().unwrap();
+            let error = crate::validate::parse_validation_attrs(&field.attrs)
+                .err()
+                .expect("invalid validator");
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
 
     fn error_for(source: &str) -> String {
         let input: DeriveInput = syn::parse_str(source).unwrap();

@@ -184,7 +184,157 @@ impl Schema {
 
     /// Require all component schemas to match.
     pub fn all_of(schemas: Vec<Schema>) -> Self {
-        Schema::AllOf(AllOfSchema { all_of: schemas })
+        Schema::AllOf(AllOfSchema {
+            all_of: schemas,
+            constraints: SchemaConstraints::default(),
+        })
+    }
+
+    /// Add validation constraints without replacing the underlying type or reference.
+    ///
+    /// Nullable unions retain their shape, so parameter schemas can still remove
+    /// the null branch when optionality means an absent query/header value.
+    #[must_use]
+    pub fn with_constraints(self, constraints: SchemaConstraints) -> Self {
+        if constraints.is_empty() {
+            return self;
+        }
+        match self {
+            Self::Primitive(mut primitive) => {
+                if matches!(primitive.schema_type, SchemaType::Null)
+                    || primitive.constraints.merge(&constraints)
+                {
+                    Self::Primitive(primitive)
+                } else {
+                    let nullable = std::mem::take(&mut primitive.nullable);
+                    let constrained = Self::AllOf(AllOfSchema {
+                        all_of: vec![Self::Primitive(primitive)],
+                        constraints,
+                    });
+                    if nullable {
+                        constrained.nullable()
+                    } else {
+                        constrained
+                    }
+                }
+            }
+            Self::AnyOf(union) => Self::any_of(
+                union
+                    .any_of
+                    .into_iter()
+                    .map(|schema| schema.with_constraints(constraints.clone()))
+                    .collect(),
+            ),
+            Self::OneOf(union) => Self::one_of(
+                union
+                    .one_of
+                    .into_iter()
+                    .map(|schema| schema.with_constraints(constraints.clone()))
+                    .collect(),
+            ),
+            schema => Self::AllOf(AllOfSchema {
+                all_of: vec![schema],
+                constraints,
+            }),
+        }
+    }
+
+    /// Describe a length validator in the units used by the serialized type.
+    ///
+    /// Strings count Unicode scalar values, arrays count items, and maps count
+    /// properties. References keep all applicable keywords; JSON Schema applies
+    /// each only to values of its corresponding type.
+    #[must_use]
+    pub fn with_length_bounds(self, min: Option<usize>, max: Option<usize>) -> Self {
+        if min.is_none() && max.is_none() {
+            return self;
+        }
+        match self {
+            Self::Array(mut array) => {
+                if let Some(min) = min {
+                    array.min_items = Some(array.min_items.map_or(min, |old| old.max(min)));
+                }
+                if let Some(max) = max {
+                    array.max_items = Some(array.max_items.map_or(max, |old| old.min(max)));
+                }
+                Self::Array(array)
+            }
+            Self::Tuple(mut tuple) => {
+                if let Some(min) = min {
+                    tuple.min_items = tuple.min_items.max(min);
+                }
+                if let Some(max) = max {
+                    tuple.max_items = tuple.max_items.min(max);
+                }
+                Self::Tuple(tuple)
+            }
+            Self::AnyOf(union) => Self::any_of(
+                union
+                    .any_of
+                    .into_iter()
+                    .map(|schema| schema.with_length_bounds(min, max))
+                    .collect(),
+            ),
+            Self::OneOf(union) => Self::one_of(
+                union
+                    .one_of
+                    .into_iter()
+                    .map(|schema| schema.with_length_bounds(min, max))
+                    .collect(),
+            ),
+            Self::Object(object) => Self::Object(object).with_constraints(SchemaConstraints {
+                min_properties: min,
+                max_properties: max,
+                ..SchemaConstraints::default()
+            }),
+            schema @ (Self::Primitive(_) | Self::Enum(_)) => {
+                schema.with_constraints(SchemaConstraints {
+                    min_length: min,
+                    max_length: max,
+                    ..SchemaConstraints::default()
+                })
+            }
+            schema => schema.with_constraints(SchemaConstraints {
+                min_length: min,
+                max_length: max,
+                min_items: min,
+                max_items: max,
+                min_properties: min,
+                max_properties: max,
+                ..SchemaConstraints::default()
+            }),
+        }
+    }
+
+    /// Add a format hint while retaining the actual primitive type.
+    ///
+    /// A format is documentation for consumers, not a promise that a JSON Schema
+    /// validator implements exactly the same algorithm as a runtime validator.
+    #[must_use]
+    pub fn with_format(self, format: &str) -> Self {
+        match self {
+            Self::Primitive(mut primitive) => {
+                if !matches!(primitive.schema_type, SchemaType::Null) {
+                    primitive.format = Some(format.to_string());
+                }
+                Self::Primitive(primitive)
+            }
+            Self::AnyOf(union) => Self::any_of(
+                union
+                    .any_of
+                    .into_iter()
+                    .map(|schema| schema.with_format(format))
+                    .collect(),
+            ),
+            Self::OneOf(union) => Self::one_of(
+                union
+                    .one_of
+                    .into_iter()
+                    .map(|schema| schema.with_format(format))
+                    .collect(),
+            ),
+            schema => schema,
+        }
     }
 
     /// Describe an ordered tuple, rejecting missing or additional elements.
@@ -361,6 +511,122 @@ pub struct AllOfSchema {
     /// Constraints that must all be satisfied.
     #[serde(rename = "allOf")]
     pub all_of: Vec<Schema>,
+    /// Additional validation keywords applied to the complete intersection.
+    #[serde(flatten)]
+    pub constraints: SchemaConstraints,
+}
+
+/// JSON Schema validation keywords shared by primitives and constrained references.
+///
+/// Every keyword is optional. Length keywords apply only to their corresponding
+/// JSON type, so they do not reject null in an optional field.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SchemaConstraints {
+    /// Inclusive numeric lower bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum: Option<f64>,
+    /// Inclusive numeric upper bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum: Option<f64>,
+    /// Exclusive numeric lower bound.
+    #[serde(
+        rename = "exclusiveMinimum",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exclusive_minimum: Option<f64>,
+    /// Exclusive numeric upper bound.
+    #[serde(
+        rename = "exclusiveMaximum",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exclusive_maximum: Option<f64>,
+    /// Minimum Unicode scalar values in a string.
+    #[serde(rename = "minLength", default, skip_serializing_if = "Option::is_none")]
+    pub min_length: Option<usize>,
+    /// Maximum Unicode scalar values in a string.
+    #[serde(rename = "maxLength", default, skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<usize>,
+    /// Minimum array items.
+    #[serde(rename = "minItems", default, skip_serializing_if = "Option::is_none")]
+    pub min_items: Option<usize>,
+    /// Maximum array items.
+    #[serde(rename = "maxItems", default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<usize>,
+    /// Minimum object properties.
+    #[serde(
+        rename = "minProperties",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub min_properties: Option<usize>,
+    /// Maximum object properties.
+    #[serde(
+        rename = "maxProperties",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_properties: Option<usize>,
+    /// Portable regular expression constraint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// Original validator expression when no equivalent JSON Schema pattern is emitted.
+    #[serde(
+        rename = "x-validation-pattern",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub validation_pattern: Option<String>,
+}
+
+impl SchemaConstraints {
+    fn is_empty(&self) -> bool {
+        self.minimum.is_none()
+            && self.maximum.is_none()
+            && self.exclusive_minimum.is_none()
+            && self.exclusive_maximum.is_none()
+            && self.min_length.is_none()
+            && self.max_length.is_none()
+            && self.min_items.is_none()
+            && self.max_items.is_none()
+            && self.min_properties.is_none()
+            && self.max_properties.is_none()
+            && self.pattern.is_none()
+            && self.validation_pattern.is_none()
+    }
+
+    /// Combine independent keywords in place. Conflicting keywords are retained
+    /// by the caller as an intersection instead of silently replacing a bound.
+    fn merge(&mut self, other: &Self) -> bool {
+        macro_rules! merge_fields {
+            ($($field:ident),+ $(,)?) => {
+                if $(self.$field.is_some() && other.$field.is_some()
+                    && self.$field != other.$field)||+
+                {
+                    return false;
+                }
+                $(if self.$field.is_none() {
+                    self.$field.clone_from(&other.$field);
+                })+
+            };
+        }
+        merge_fields!(
+            minimum,
+            maximum,
+            exclusive_minimum,
+            exclusive_maximum,
+            min_length,
+            max_length,
+            min_items,
+            max_items,
+            min_properties,
+            max_properties,
+            pattern,
+            validation_pattern
+        );
+        true
+    }
 }
 
 /// Primitive type schema.
@@ -375,6 +641,9 @@ pub struct PrimitiveSchema {
     /// Nullable flag (OpenAPI 3.1).
     #[serde(default, skip_serializing_if = "is_false")]
     pub nullable: bool,
+    /// Validation bounds and patterns for this value.
+    #[serde(flatten)]
+    pub constraints: SchemaConstraints,
 }
 
 impl PrimitiveSchema {
@@ -384,6 +653,7 @@ impl PrimitiveSchema {
             schema_type: SchemaType::String,
             format: None,
             nullable: false,
+            constraints: SchemaConstraints::default(),
         }
     }
 
@@ -393,6 +663,7 @@ impl PrimitiveSchema {
             schema_type: SchemaType::Integer,
             format: format.map(String::from),
             nullable: false,
+            constraints: SchemaConstraints::default(),
         }
     }
 
@@ -402,6 +673,7 @@ impl PrimitiveSchema {
             schema_type: SchemaType::Number,
             format: format.map(String::from),
             nullable: false,
+            constraints: SchemaConstraints::default(),
         }
     }
 
@@ -411,6 +683,7 @@ impl PrimitiveSchema {
             schema_type: SchemaType::Boolean,
             format: None,
             nullable: false,
+            constraints: SchemaConstraints::default(),
         }
     }
 }
@@ -451,51 +724,31 @@ pub trait JsonSchema {
 // Implement for primitive types
 impl JsonSchema for String {
     fn schema() -> Schema {
-        Schema::Primitive(PrimitiveSchema {
-            schema_type: SchemaType::String,
-            format: None,
-            nullable: false,
-        })
+        Schema::string()
     }
 }
 
 impl JsonSchema for i64 {
     fn schema() -> Schema {
-        Schema::Primitive(PrimitiveSchema {
-            schema_type: SchemaType::Integer,
-            format: Some("int64".to_string()),
-            nullable: false,
-        })
+        Schema::integer(Some("int64"))
     }
 }
 
 impl JsonSchema for i32 {
     fn schema() -> Schema {
-        Schema::Primitive(PrimitiveSchema {
-            schema_type: SchemaType::Integer,
-            format: Some("int32".to_string()),
-            nullable: false,
-        })
+        Schema::integer(Some("int32"))
     }
 }
 
 impl JsonSchema for f64 {
     fn schema() -> Schema {
-        Schema::Primitive(PrimitiveSchema {
-            schema_type: SchemaType::Number,
-            format: Some("double".to_string()),
-            nullable: false,
-        })
+        Schema::number(Some("double"))
     }
 }
 
 impl JsonSchema for bool {
     fn schema() -> Schema {
-        Schema::Primitive(PrimitiveSchema {
-            schema_type: SchemaType::Boolean,
-            format: None,
-            nullable: false,
-        })
+        Schema::boolean()
     }
 }
 
@@ -538,6 +791,7 @@ impl JsonSchema for () {
             schema_type: SchemaType::Null,
             format: None,
             nullable: false,
+            constraints: SchemaConstraints::default(),
         })
     }
 }
@@ -607,6 +861,85 @@ tuple_schemas!(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_keywords_round_trip_without_losing_nullable_types() {
+        let schema =
+            Schema::number(Some("double"))
+                .nullable()
+                .with_constraints(SchemaConstraints {
+                    minimum: Some(-2.0),
+                    exclusive_minimum: Some(-1.0),
+                    maximum: Some(2.0),
+                    exclusive_maximum: Some(1.0),
+                    ..SchemaConstraints::default()
+                });
+        let json = serde_json::to_value(schema).unwrap();
+        assert_eq!(json["anyOf"][0]["type"], "number");
+        assert_eq!(json["anyOf"][0]["minimum"], -2.0);
+        assert_eq!(json["anyOf"][0]["exclusiveMinimum"], -1.0);
+        assert_eq!(json["anyOf"][0]["maximum"], 2.0);
+        assert_eq!(json["anyOf"][0]["exclusiveMaximum"], 1.0);
+        assert_eq!(json["anyOf"][1], serde_json::json!({"type":"null"}));
+        let decoded: Schema = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), json);
+    }
+
+    #[test]
+    fn constraints_preserve_references_and_existing_bounds() {
+        let referenced =
+            Schema::reference("Score")
+                .nullable()
+                .with_constraints(SchemaConstraints {
+                    exclusive_minimum: Some(0.0),
+                    ..SchemaConstraints::default()
+                });
+        let json = serde_json::to_value(referenced).unwrap();
+        assert_eq!(
+            json["anyOf"][0]["allOf"][0]["$ref"],
+            "#/components/schemas/Score"
+        );
+        assert_eq!(json["anyOf"][0]["exclusiveMinimum"], 0.0);
+        assert_eq!(json["anyOf"][1], serde_json::json!({"type":"null"}));
+        let decoded: Schema = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), json);
+
+        let bounded = Schema::integer(None)
+            .with_constraints(SchemaConstraints {
+                minimum: Some(1.0),
+                ..SchemaConstraints::default()
+            })
+            .with_constraints(SchemaConstraints {
+                minimum: Some(2.0),
+                ..SchemaConstraints::default()
+            });
+        let json = serde_json::to_value(bounded).unwrap();
+        assert_eq!(json["allOf"][0]["minimum"], 1.0);
+        assert_eq!(json["minimum"], 2.0);
+    }
+
+    #[test]
+    fn length_bounds_preserve_collection_and_format_semantics() {
+        let array = <[String; 3]>::schema().with_length_bounds(Some(2), Some(4));
+        let json = serde_json::to_value(array).unwrap();
+        assert_eq!(json["minItems"], 3);
+        assert_eq!(json["maxItems"], 3);
+        assert!(json.get("minLength").is_none());
+
+        let object = <HashMap<String, bool>>::schema().with_length_bounds(Some(1), Some(5));
+        let json = serde_json::to_value(object).unwrap();
+        assert_eq!(json["allOf"][0]["type"], "object");
+        assert_eq!(json["minProperties"], 1);
+        assert_eq!(json["maxProperties"], 5);
+        let decoded: Schema = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), json);
+
+        let formatted = <Option<u64>>::schema().with_format("custom-integer");
+        let json = serde_json::to_value(formatted).unwrap();
+        assert_eq!(json["anyOf"][0]["type"], "integer");
+        assert_eq!(json["anyOf"][0]["format"], "custom-integer");
+        assert_eq!(json["anyOf"][1], serde_json::json!({"type":"null"}));
+    }
 
     #[test]
     fn native_arrays_and_tuples_describe_their_serialized_positions() {
