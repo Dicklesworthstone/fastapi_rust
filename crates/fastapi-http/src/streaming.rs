@@ -226,6 +226,8 @@ enum FileStreamState {
 /// ```
 pub struct FileStream {
     state: FileStreamState,
+    /// Size captured from the opened handle, before selecting any byte range.
+    file_size: u64,
     cx: Cx,
     config: StreamConfig,
 }
@@ -258,6 +260,7 @@ impl FileStream {
                 buffer,
                 remaining: file_size,
             },
+            file_size,
             cx,
             config,
         })
@@ -265,7 +268,9 @@ impl FileStream {
 
     /// Open a file for streaming with a byte range.
     ///
-    /// Useful for HTTP Range requests.
+    /// Useful for HTTP Range requests. The requested length is clamped to the
+    /// bytes available after `start` in the opened file. An empty interval or a
+    /// start at or beyond the end of the file is rejected.
     ///
     /// # Arguments
     ///
@@ -277,7 +282,8 @@ impl FileStream {
     ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be opened or seeked.
+    /// Returns an error if the file cannot be opened or seeked, or if the
+    /// requested interval is empty or starts outside the opened file.
     pub fn open_range<P: AsRef<Path>>(
         path: P,
         start: u64,
@@ -285,20 +291,34 @@ impl FileStream {
         cx: Cx,
         config: StreamConfig,
     ) -> io::Result<Self> {
-        let mut file = std::fs::File::open(path)?;
+        let mut stream = Self::open(path, cx, config)?;
+        stream.select_range(start, length)?;
+        Ok(stream)
+    }
+
+    /// Select an interval on the same handle whose metadata determined its size.
+    fn select_range(&mut self, start: u64, length: u64) -> io::Result<()> {
+        if length == 0 || start >= self.file_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file range is empty or starts beyond the available bytes",
+            ));
+        }
+        // Subtract before clamping: start + length can overflow for otherwise
+        // valid requests extending through EOF (for example, length = u64::MAX).
+        let length = length.min(self.file_size - start);
+        let FileStreamState::Active {
+            file, remaining, ..
+        } = &mut self.state
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot select a range on a finished file stream",
+            ));
+        };
         file.seek(SeekFrom::Start(start))?;
-
-        let buffer = Vec::with_capacity(config.chunk_size);
-
-        Ok(Self {
-            state: FileStreamState::Active {
-                file,
-                buffer,
-                remaining: length,
-            },
-            cx,
-            config,
-        })
+        *remaining = length;
+        Ok(())
     }
 
     /// Get the remaining bytes to be read.
@@ -483,14 +503,15 @@ pub trait StreamingResponseExt {
     /// # Arguments
     ///
     /// * `path` - Path to the file
-    /// * `range` - The validated byte range to serve
-    /// * `total_size` - Total size of the file (for Content-Range header)
+    /// * `range` - Byte range to serve; an oversized end is clamped to EOF
+    /// * `total_size` - Expected file size, checked against the opened handle
     /// * `cx` - Capability context
     /// * `content_type` - MIME type for the Content-Type header
     ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be opened or seeked.
+    /// Returns an error if the file cannot be opened or seeked, the range is
+    /// reversed or unsatisfiable, or `total_size` differs from the opened file.
     fn stream_file_range<P: AsRef<Path>>(
         path: P,
         range: crate::range::ByteRange,
@@ -503,7 +524,8 @@ pub trait StreamingResponseExt {
     ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be opened or seeked.
+    /// Returns an error if the file cannot be opened or seeked, the range is
+    /// reversed or unsatisfiable, or `total_size` differs from the opened file.
     fn stream_file_range_with_config<P: AsRef<Path>>(
         path: P,
         range: crate::range::ByteRange,
@@ -534,6 +556,7 @@ impl StreamingResponseExt for fastapi_core::Response {
         Ok(fastapi_core::Response::ok()
             .header("content-type", content_type.to_vec())
             .header("accept-ranges", b"bytes".to_vec())
+            .header("content-length", stream.file_size.to_string().into_bytes())
             .body(fastapi_core::ResponseBody::stream(stream)))
     }
 
@@ -562,16 +585,35 @@ impl StreamingResponseExt for fastapi_core::Response {
         content_type: &[u8],
         config: StreamConfig,
     ) -> io::Result<fastapi_core::Response> {
-        let stream = FileStream::open_range(path, range.start, range.len(), cx, config)?;
+        let mut stream = FileStream::open(path, cx, config)?;
+        if total_size != stream.file_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "expected file size {total_size}, opened file has {} bytes",
+                    stream.file_size
+                ),
+            ));
+        }
+        let range = crate::range::RangeSpec::FromTo {
+            start: range.start,
+            end: range.end,
+        }
+        .resolve(stream.file_size)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        stream.select_range(range.start, range.len())?;
 
         Ok(fastapi_core::Response::partial_content()
             .header("content-type", content_type.to_vec())
             .header("accept-ranges", b"bytes".to_vec())
             .header(
                 "content-range",
-                range.content_range_header(total_size).into_bytes(),
+                range.content_range_header(stream.file_size).into_bytes(),
             )
-            .header("content-length", range.len().to_string().into_bytes())
+            .header(
+                "content-length",
+                stream.remaining().to_string().into_bytes(),
+            )
             .body(fastapi_core::ResponseBody::stream(stream)))
     }
 }
@@ -583,6 +625,51 @@ mod tests {
 
     fn noop_waker() -> Waker {
         Waker::noop().clone()
+    }
+
+    fn file_fixture(name: &str, contents: &[u8]) -> std::path::PathBuf {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "fastapi-streaming-{name}-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).expect("write test file");
+        path
+    }
+
+    fn response_header<'a>(response: &'a fastapi_core::Response, name: &str) -> &'a [u8] {
+        response
+            .headers()
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .unwrap_or_else(|| panic!("missing response header: {name}"))
+            .1
+            .as_slice()
+    }
+
+    fn collect_file_response(response: fastapi_core::Response, max_chunk_size: usize) -> Vec<u8> {
+        let (_, _, body) = response.into_parts();
+        let fastapi_core::ResponseBody::Stream(mut stream) = body else {
+            panic!("expected a streaming file response");
+        };
+        let waker = noop_waker();
+        let mut ctx = Context::from_waker(&waker);
+        let mut bytes = Vec::new();
+        loop {
+            match stream.as_mut().poll_next(&mut ctx) {
+                Poll::Ready(Some(chunk)) => {
+                    assert!(!chunk.is_empty());
+                    assert!(
+                        chunk.len() <= max_chunk_size,
+                        "file chunk exceeded its bound"
+                    );
+                    bytes.extend_from_slice(&chunk);
+                }
+                Poll::Ready(None) => return bytes,
+                Poll::Pending => {}
+            }
+        }
     }
 
     #[test]
@@ -793,35 +880,187 @@ mod tests {
     }
 
     #[test]
-    fn stream_file_range_sets_content_length_header() {
+    fn stream_file_range_clamps_headers_and_body_to_opened_file() {
         use crate::range::ByteRange;
 
-        // Create a temp file
-        let temp_dir = std::env::temp_dir();
-        let test_file = temp_dir.join("test_stream_content_length.txt");
-        std::fs::write(&test_file, b"0123456789ABCDEF").unwrap();
+        let test_file = file_fixture("range-clamping", b"0123456789ABCDEF");
+        let cases: [(u64, u64, &str, &[u8]); 6] = [
+            (0, 4, "bytes 0-4/16", b"01234"),
+            (5, 9, "bytes 5-9/16", b"56789"),
+            (0, 99, "bytes 0-15/16", b"0123456789ABCDEF"),
+            (0, u64::MAX, "bytes 0-15/16", b"0123456789ABCDEF"),
+            (5, u64::MAX, "bytes 5-15/16", b"56789ABCDEF"),
+            (15, u64::MAX, "bytes 15-15/16", b"F"),
+        ];
+        for (start, end, content_range, expected) in cases {
+            let response = fastapi_core::Response::stream_file_range_with_config(
+                &test_file,
+                ByteRange::new(start, end),
+                16,
+                Cx::for_testing(),
+                b"text/plain",
+                StreamConfig::new().with_chunk_size(1024),
+            )
+            .expect("satisfiable range");
+            assert_eq!(response.status(), fastapi_core::StatusCode::PARTIAL_CONTENT);
+            assert_eq!(
+                response_header(&response, "content-range"),
+                content_range.as_bytes()
+            );
+            assert_eq!(
+                response_header(&response, "content-length"),
+                expected.len().to_string().as_bytes()
+            );
+            assert_eq!(collect_file_response(response, 1024), expected);
+        }
+        let _ = std::fs::remove_file(test_file);
+    }
 
-        let cx = Cx::for_testing();
-        let range = ByteRange::new(0, 99); // Will be clamped by file size
-        let response = fastapi_core::Response::stream_file_range(
+    #[test]
+    fn stream_file_range_rejects_invalid_intervals_and_stale_size() {
+        use crate::range::ByteRange;
+
+        let test_file = file_fixture("range-rejection", b"0123456789ABCDEF");
+        let cases = [
+            (ByteRange { start: 5, end: 4 }, 16),
+            (ByteRange::new(16, 20), 16),
+            (ByteRange::new(u64::MAX, u64::MAX), 16),
+            (ByteRange::new(0, 4), 0),
+            (ByteRange::new(0, 4), 15),
+            (ByteRange::new(0, 4), 17),
+            (ByteRange::new(0, 4), u64::MAX),
+        ];
+        for (range, total_size) in cases {
+            let error = fastapi_core::Response::stream_file_range(
+                &test_file,
+                range,
+                total_size,
+                Cx::for_testing(),
+                b"text/plain",
+            )
+            .err()
+            .expect("invalid range or stale metadata must not produce a response");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        let _ = std::fs::remove_file(test_file);
+    }
+
+    #[test]
+    fn stream_file_and_head_preserve_actual_length_including_empty_files() {
+        for contents in [b"".as_slice(), b"0123456789ABCDEF".as_slice()] {
+            let test_file = file_fixture("full-file-length", contents);
+            let response = fastapi_core::Response::stream_file(
+                &test_file,
+                Cx::for_testing(),
+                b"application/octet-stream",
+            )
+            .expect("open file");
+            assert_eq!(response.status(), fastapi_core::StatusCode::OK);
+            assert_eq!(
+                response_header(&response, "content-length"),
+                contents.len().to_string().as_bytes()
+            );
+            assert_eq!(
+                collect_file_response(response, DEFAULT_CHUNK_SIZE),
+                contents
+            );
+
+            let response = fastapi_core::Response::stream_file_with_config(
+                &test_file,
+                Cx::for_testing(),
+                b"application/octet-stream",
+                StreamConfig::new().with_chunk_size(1024),
+            )
+            .expect("open file for HEAD");
+            let mut writer = crate::response::ResponseWriter::new();
+            let crate::response::ResponseWrite::Full(head) =
+                writer.write_for_method(fastapi_core::Method::Head, response)
+            else {
+                panic!("HEAD must not poll or serialize the file stream");
+            };
+            let head = String::from_utf8(head).expect("ASCII response headers");
+            assert!(head.contains(&format!("content-length: {}\r\n", contents.len())));
+            assert!(!head.contains("transfer-encoding"));
+            assert!(head.ends_with("\r\n\r\n"));
+            let _ = std::fs::remove_file(test_file);
+        }
+    }
+
+    #[test]
+    fn file_stream_ranges_clamp_without_start_length_overflow() {
+        let test_file = file_fixture("open-range", b"0123456789ABCDEF");
+        let cases: [(u64, u64, &[u8]); 4] = [
+            (0, u64::MAX, b"0123456789ABCDEF"),
+            (5, u64::MAX, b"56789ABCDEF"),
+            (15, u64::MAX, b"F"),
+            (5, 3, b"567"),
+        ];
+        for (start, length, expected) in cases {
+            let stream = FileStream::open_range(
+                &test_file,
+                start,
+                length,
+                Cx::for_testing(),
+                StreamConfig::new().with_chunk_size(1024),
+            )
+            .expect("range clamped to available bytes");
+            assert_eq!(stream.remaining(), u64::try_from(expected.len()).unwrap());
+            let response =
+                fastapi_core::Response::ok().body(fastapi_core::ResponseBody::stream(stream));
+            assert_eq!(collect_file_response(response, 1024), expected);
+        }
+        for (start, length) in [(0, 0), (16, 1), (u64::MAX, u64::MAX)] {
+            let error = FileStream::open_range(
+                &test_file,
+                start,
+                length,
+                Cx::for_testing(),
+                StreamConfig::default(),
+            )
+            .err()
+            .expect("empty or out-of-bounds interval");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        let _ = std::fs::remove_file(test_file);
+
+        let contents: Vec<u8> = (0..4096)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        let test_file = file_fixture("bounded-range", &contents);
+        let stream = FileStream::open_range(
             &test_file,
-            range,
-            16, // Total size
-            cx,
+            1023,
+            u64::MAX,
+            Cx::for_testing(),
+            StreamConfig::new().with_chunk_size(1024),
+        )
+        .expect("large range clamped to EOF");
+        assert_eq!(stream.remaining(), 3073);
+        let response =
+            fastapi_core::Response::ok().body(fastapi_core::ResponseBody::stream(stream));
+        assert_eq!(collect_file_response(response, 1024), &contents[1023..]);
+        let _ = std::fs::remove_file(test_file);
+    }
+
+    #[test]
+    fn empty_files_have_no_satisfiable_range() {
+        let test_file = file_fixture("empty-range", b"");
+        let error =
+            FileStream::open_range(&test_file, 0, 1, Cx::for_testing(), StreamConfig::default())
+                .err()
+                .expect("an empty file cannot satisfy a byte range");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        let error = fastapi_core::Response::stream_file_range(
+            &test_file,
+            crate::range::ByteRange::new(0, u64::MAX),
+            0,
+            Cx::for_testing(),
             b"text/plain",
         )
-        .unwrap();
-
-        let content_length = response
-            .headers()
-            .iter()
-            .find(|(name, _)| name == "content-length")
-            .map(|(_, value)| String::from_utf8_lossy(value).to_string());
-
-        // Range 0-99 has length 100, but actual bytes served depend on the file
-        assert_eq!(content_length, Some("100".to_string()));
-
-        // Cleanup
+        .err()
+        .expect("an empty file must not produce a 206 response");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         let _ = std::fs::remove_file(test_file);
     }
 
