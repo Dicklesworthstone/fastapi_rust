@@ -523,24 +523,22 @@ fn generate_field_validation(
 
     // Regex pattern validation
     if let Some(ref pattern) = validation.regex {
-        let check = if is_optional {
-            quote! {
-                if let Some(ref val) = self.#member {
-                    if !fastapi_core::validation::matches_pattern(val, #pattern) {
-                        errors.push(ValidationError::pattern_mismatch(#loc, #pattern)
-                            .with_input(serde_json::json!(val)));
-                    }
-                }
-            }
-        } else {
-            quote! {
-                if !fastapi_core::validation::matches_pattern(&self.#member, #pattern) {
-                    errors.push(ValidationError::pattern_mismatch(#loc, #pattern)
-                        .with_input(serde_json::json!(&self.#member)));
-                }
+        let check = quote! {
+            static PATTERN: ::std::sync::LazyLock<fastapi_core::validation::ValidationRegex> =
+                ::std::sync::LazyLock::new(|| {
+                    fastapi_core::validation::ValidationRegex::new(#pattern)
+                        .expect("regex was checked by the Validate derive")
+                });
+            if !PATTERN.is_match(val) {
+                errors.push(ValidationError::pattern_mismatch(#loc, #pattern)
+                    .with_input(serde_json::json!(val)));
             }
         };
-        checks.push(check);
+        checks.push(if is_optional {
+            quote! { if let Some(val) = &self.#member { #check } }
+        } else {
+            quote! {{ let val = &self.#member; #check }}
+        });
     }
 
     // contains / starts_with / ends_with

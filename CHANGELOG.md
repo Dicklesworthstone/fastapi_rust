@@ -33,6 +33,11 @@ shows the same publishes in UTC (which can be one day later).
 
 ## [Unreleased]
 
+- Validation patterns now use Rust's `regex` syntax at compile time and at
+  request time. Each derive-generated field validator caches its compiled
+  pattern. For ASCII-only digits use `[0-9]` (`\d` includes Unicode decimal
+  digits). To match newlines with `.`, enable dot-all mode with `(?s)`.
+
 ## [v0.6.0] -- 2026-11-22
 
 A breaking release moving the async runtime to **asupersync 0.7**, hardening

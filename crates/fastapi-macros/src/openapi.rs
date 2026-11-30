@@ -339,10 +339,9 @@ fn generate_type_schema(ty: &Type) -> TokenStream2 {
     }
 }
 
-/// Translate only the runtime's simple ASCII regex subset with identical
-/// matching semantics. Groups, flags and class set operations are not supported
-/// by the runtime matcher. `$` must mean the absolute end (including when the
-/// input ends with a newline), so use an ECMAScript negative lookahead there.
+/// Translate the subset of Rust regex syntax with equivalent ECMAScript
+/// matching semantics. Rust character classes such as `\d` are Unicode-aware.
+/// Translate the absolute end anchor using an ECMAScript negative lookahead.
 fn portable_pattern(pattern: &str) -> Option<String> {
     if !pattern.is_ascii()
         || [
@@ -362,17 +361,13 @@ fn portable_pattern(pattern: &str) -> Option<String> {
             '\\' => {
                 let (_, escaped) = chars.next()?;
                 if in_class
-                    || (escaped.is_ascii_alphanumeric() && escaped != 'd')
+                    || escaped.is_ascii_alphanumeric()
                     || (escaped == '$' && chars.peek().is_none())
                 {
                     return None;
                 }
-                if escaped == 'd' {
-                    output.push_str("[0-9]");
-                } else {
-                    output.push('\\');
-                    output.push(escaped);
-                }
+                output.push('\\');
+                output.push(escaped);
             }
             '[' if in_class => return None,
             '[' => {
@@ -1198,7 +1193,7 @@ mod enum_tests {
             portable_pattern(r"^[A-Z]+$"),
             Some(r"^[A-Z]+(?![\s\S])".to_string())
         );
-        assert_eq!(portable_pattern(r"\d+"), Some("[0-9]+".to_string()));
+        assert_eq!(portable_pattern(r"\d+"), None);
         assert_eq!(
             portable_pattern(r"[a-z0-9_]+"),
             Some("[a-z0-9_]+".to_string())

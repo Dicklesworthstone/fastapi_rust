@@ -19,8 +19,8 @@ fastapi-openapi = { workspace = true }
 # the previous /dev/urandom-only implementation that panicked on Windows).
 getrandom = "0.4"
 
-# Optional regex support for testing assertions
-regex = { version = "1.13", optional = true }
+# Share regex semantics with compile-time validation.
+regex = "1.13"
 
 # Optional gzip backend for the compression middleware (gated on the `compression` feature).
 flate2 = { version = "1", optional = true }
@@ -31,8 +31,8 @@ default = ["testing"]
 # No executor dependency: TestClient's synchronous API runs on the
 # crate-local `testing::block_on` (GH#31).
 testing = ["asupersync/test-internals"]
-# Enable regex support in testing assertions
-regex = ["dep:regex"]
+# Expose regex-based TestResponse assertions.
+regex = []
 # Enable the gzip-based compression middleware (pulls in flate2).
 compression = ["dep:flate2"]
 

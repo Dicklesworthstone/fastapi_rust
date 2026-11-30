@@ -373,6 +373,28 @@ fn test_regex_invalid_numbers() {
     assert!(invalid.validate().is_err());
 }
 
+#[test]
+fn regex_derive_supports_the_same_patterns_as_its_compile_time_check() {
+    #[derive(Validate)]
+    struct Labels {
+        #[validate(regex = r"(?i)^(id|sku)-[0-9]{2,4}$")]
+        code: String,
+        #[validate(regex = r"^\p{Greek}+\d$")]
+        label: Option<String>,
+    }
+
+    let mut item = Labels {
+        code: "SKU-123".into(),
+        label: Some("Ω٣".into()),
+    };
+    assert!(item.validate().is_ok());
+    item.label = None;
+    assert!(item.validate().is_ok());
+    item.label = Some("A3".into());
+    item.code = "SKU-1".into();
+    assert_eq!(item.validate().unwrap_err().len(), 2);
+}
+
 #[derive(Validate)]
 struct RegexPhoneTest {
     #[validate(regex = r"^\d{3}-\d{3}-\d{4}$")]
