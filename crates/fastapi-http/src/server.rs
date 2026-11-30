@@ -8858,6 +8858,87 @@ mod concurrent_shutdown_tests {
         fixture.join();
     }
 
+    struct CleanupDropPanic(Events);
+
+    impl Future for CleanupDropPanic {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<()> {
+            self.0.lock().expect("events").push("cleanup polled");
+            Poll::Ready(())
+        }
+    }
+
+    impl Drop for CleanupDropPanic {
+        fn drop(&mut self) {
+            self.0.lock().expect("events").push("cleanup drop panicked");
+            panic!("intentional cleanup future destructor panic");
+        }
+    }
+
+    #[test]
+    fn cleanup_drop_panic_preserves_remaining_callbacks_and_connection_joins() {
+        for pending_handler in [false, true] {
+            let events = Events::default();
+            let handler_events = Arc::clone(&events);
+            let (started_tx, started_rx) = mpsc::channel();
+            let fixture = spawn_server(
+                Duration::from_millis(80),
+                move |ctx, _| {
+                    register_cleanup(&ctx, Arc::clone(&handler_events));
+                    let cleanup_events = Arc::clone(&handler_events);
+                    // The first LIFO callback completes when polled, then panics
+                    // when its future is destroyed. The remaining callback must
+                    // still run both normally and after a forced connection close.
+                    ctx.cleanup_stack()
+                        .push(Box::new(move || Box::pin(CleanupDropPanic(cleanup_events))));
+                    let probe = DropEvent {
+                        events: Arc::clone(&handler_events),
+                        label: "handler dropped",
+                    };
+                    let started_tx = started_tx.clone();
+                    async move {
+                        let _probe = probe;
+                        started_tx.send(()).expect("handler signal");
+                        if pending_handler {
+                            std::future::pending::<Response>().await
+                        } else {
+                            Response::ok()
+                        }
+                    }
+                },
+                Arc::clone(&events),
+                None,
+            );
+            let mut client = fixture.connect();
+            started_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("handler started");
+            fixture.server.shutdown();
+            fixture
+                .wait_for_return()
+                .expect("cleanup panic must not escape serving");
+            let response = read_closed(&mut client);
+            if pending_handler {
+                assert!(response.is_empty());
+            } else {
+                assert!(response.starts_with(b"HTTP/1.1 200"));
+            }
+            assert_eq!(
+                *events.lock().expect("events"),
+                [
+                    "handler dropped",
+                    "cleanup polled",
+                    "cleanup drop panicked",
+                    "cleanup",
+                    "server returned",
+                ],
+                "pending handler: {pending_handler}"
+            );
+            fixture.join();
+        }
+    }
+
     struct PendingBody {
         _probe: DropEvent,
         started: Option<mpsc::Sender<()>>,

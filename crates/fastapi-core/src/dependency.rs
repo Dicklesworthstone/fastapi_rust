@@ -161,8 +161,9 @@ impl CleanupStack {
     /// Run all cleanup functions in LIFO order.
     ///
     /// This consumes all registered cleanup functions. Each cleanup is
-    /// awaited in sequence. If a cleanup function panics (either during
-    /// creation or execution), the remaining cleanups are still attempted.
+    /// awaited in sequence. If a cleanup function panics during creation,
+    /// polling, or destruction of its future, the remaining cleanups are still
+    /// attempted. Aborting panics and cancellation of this executor are not caught.
     ///
     /// # Returns
     ///
@@ -198,14 +199,20 @@ impl CleanupStack {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         use std::task::Poll;
 
-        std::future::poll_fn(move |cx| {
+        let completed = std::future::poll_fn(|cx| {
             match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
                 Ok(Poll::Ready(())) => Poll::Ready(true),
                 Ok(Poll::Pending) => Poll::Pending,
                 Err(_) => Poll::Ready(false), // Cleanup panicked, treat as failed
             }
         })
-        .await
+        .await;
+
+        // A completed or failed cleanup future can run user code in Drop. Keep
+        // ownership outside poll_fn so that a destructor panic cannot unwind
+        // through the remaining LIFO callbacks and silently discard them.
+        let dropped = catch_unwind(AssertUnwindSafe(|| drop(future))).is_ok();
+        completed && dropped
     }
 }
 
@@ -2466,6 +2473,84 @@ mod tests {
             vec![3, 1],
             "Cleanups should continue after panic"
         );
+    }
+
+    struct FallibleCleanupFuture {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        yielded: bool,
+        panic_on_poll: bool,
+        panic_on_drop: bool,
+    }
+
+    impl Future for FallibleCleanupFuture {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+            if !self.yielded {
+                self.yielded = true;
+                self.events.lock().push("pending");
+                cx.waker().wake_by_ref();
+                return std::task::Poll::Pending;
+            }
+            self.events.lock().push("poll");
+            assert!(!self.panic_on_poll, "cleanup future poll panicked");
+            std::task::Poll::Ready(())
+        }
+    }
+
+    impl Drop for FallibleCleanupFuture {
+        fn drop(&mut self) {
+            self.events.lock().push("drop");
+            assert!(!self.panic_on_drop, "cleanup future destructor panicked");
+        }
+    }
+
+    fn check_cleanup_future_panic_isolation(panic_on_poll: bool, panic_on_drop: bool) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let stack = CleanupStack::new();
+        let oldest_events = Arc::clone(&events);
+        stack.push(Box::new(move || {
+            Box::pin(async move { oldest_events.lock().push("oldest") })
+        }));
+        let faulty_events = Arc::clone(&events);
+        stack.push(Box::new(move || {
+            Box::pin(FallibleCleanupFuture {
+                events: faulty_events,
+                yielded: false,
+                panic_on_poll,
+                panic_on_drop,
+            })
+        }));
+        let newest_events = Arc::clone(&events);
+        stack.push(Box::new(move || {
+            Box::pin(async move { newest_events.lock().push("newest") })
+        }));
+
+        let completed = futures_executor::block_on(stack.run_cleanups());
+        assert_eq!(completed, 2, "a failed poll or destructor is not a success");
+        assert_eq!(
+            *events.lock(),
+            ["newest", "pending", "poll", "drop", "oldest"],
+            "later callbacks run in LIFO order after the failed future is dropped"
+        );
+        assert!(stack.is_empty());
+        assert_eq!(futures_executor::block_on(stack.run_cleanups()), 0);
+        assert_eq!(events.lock().len(), 5, "callbacks run exactly once");
+    }
+
+    #[test]
+    fn cleanup_stack_future_poll_panic_continues() {
+        check_cleanup_future_panic_isolation(true, false);
+    }
+
+    #[test]
+    fn cleanup_stack_future_drop_panic_continues() {
+        check_cleanup_future_panic_isolation(false, true);
+    }
+
+    #[test]
+    fn cleanup_stack_future_poll_and_drop_panics_continue() {
+        check_cleanup_future_panic_isolation(true, true);
     }
 
     #[test]

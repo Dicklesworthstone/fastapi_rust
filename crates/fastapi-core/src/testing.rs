@@ -7482,6 +7482,154 @@ mod test_server_tests {
         assert_eq!(*events.lock(), ["body", "panic", "background", "cleanup"]);
     }
 
+    struct CleanupDropFailure {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        panic_on_poll: bool,
+    }
+
+    impl Future for CleanupDropFailure {
+        type Output = ();
+
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            self.events.lock().push("cleanup poll");
+            assert!(!self.panic_on_poll, "cleanup poll failed");
+            std::task::Poll::Ready(())
+        }
+    }
+
+    impl Drop for CleanupDropFailure {
+        fn drop(&mut self) {
+            self.events.lock().push("cleanup drop");
+            panic!("cleanup destructor failed");
+        }
+    }
+
+    fn cleanup_failure_app(events: Arc<Mutex<Vec<&'static str>>>, panic_on_poll: bool) -> App {
+        App::builder()
+            .get(
+                "/cleanup-failure",
+                move |ctx: &RequestContext, req: &mut Request| {
+                    let released = Arc::new(AtomicBool::new(false));
+                    let cleanup_released = Arc::clone(&released);
+                    let cleanup_events = Arc::clone(&events);
+                    ctx.cleanup_stack().push(Box::new(move || {
+                        Box::pin(async move {
+                            cleanup_released.store(true, Ordering::SeqCst);
+                            cleanup_events.lock().push("cleanup");
+                        })
+                    }));
+                    let failure_events = Arc::clone(&events);
+                    ctx.cleanup_stack().push(Box::new(move || {
+                        Box::pin(CleanupDropFailure {
+                            events: failure_events,
+                            panic_on_poll,
+                        })
+                    }));
+                    let newest_events = Arc::clone(&events);
+                    ctx.cleanup_stack().push(Box::new(move || {
+                        Box::pin(async move { newest_events.lock().push("newest") })
+                    }));
+
+                    let tasks = crate::request::BackgroundTasks::new();
+                    let background_released = Arc::clone(&released);
+                    let background_events = Arc::clone(&events);
+                    tasks.add(move || {
+                        background_events.lock().push(
+                            if background_released.load(Ordering::SeqCst) {
+                                "released-too-early"
+                            } else {
+                                "background"
+                            },
+                        );
+                    });
+                    req.insert_extension(tasks);
+
+                    let body_events = Arc::clone(&events);
+                    let chunks = asupersync::stream::iter(std::iter::once_with(move || {
+                        body_events.lock().push(if released.load(Ordering::SeqCst) {
+                            "released-too-early"
+                        } else {
+                            "body"
+                        });
+                        b"accepted".to_vec()
+                    }));
+                    std::future::ready(Response::ok().body(ResponseBody::stream(chunks)))
+                },
+            )
+            .get("/health", |_ctx: &RequestContext, _req: &mut Request| {
+                std::future::ready(Response::ok().body_text("healthy"))
+            })
+            .build()
+    }
+
+    #[test]
+    fn test_client_cleanup_drop_panic_preserves_response_and_later_cleanup() {
+        for panic_on_poll in [false, true] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let client = TestClient::new(cleanup_failure_app(Arc::clone(&events), panic_on_poll));
+            let response = client.get("/cleanup-failure").send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.text(), "accepted");
+            let expected = [
+                "body",
+                "background",
+                "newest",
+                "cleanup poll",
+                "cleanup drop",
+                "cleanup",
+            ];
+            assert_eq!(*events.lock(), expected);
+
+            let health = client.get("/health").send();
+            assert_eq!(health.status(), StatusCode::OK);
+            assert_eq!(health.text(), "healthy");
+            assert_eq!(
+                *events.lock(),
+                expected,
+                "cleanup callbacks ran exactly once"
+            );
+        }
+    }
+
+    #[test]
+    #[serial(testing_network)]
+    fn test_server_cleanup_drop_panic_preserves_response_and_later_cleanup() {
+        for panic_on_poll in [false, true] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let server = TestServer::start(cleanup_failure_app(Arc::clone(&events), panic_on_poll));
+            let response = send_request(
+                server.addr(),
+                b"GET /cleanup-failure HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+            assert!(response.starts_with("HTTP/1.1 200"));
+            assert!(response.ends_with("accepted"));
+            let expected = [
+                "body",
+                "background",
+                "newest",
+                "cleanup poll",
+                "cleanup drop",
+                "cleanup",
+            ];
+            assert_eq!(*events.lock(), expected);
+
+            let health = send_request(
+                server.addr(),
+                b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+            assert!(health.starts_with("HTTP/1.1 200"));
+            assert!(health.ends_with("healthy"));
+            assert_eq!(
+                *events.lock(),
+                expected,
+                "cleanup callbacks ran exactly once"
+            );
+        }
+    }
+
     fn streaming_cleanup_app(events: Arc<Mutex<Vec<&'static str>>>) -> App {
         App::builder()
             .get(
