@@ -1567,12 +1567,11 @@ where
     }
 }
 
-/// Retain cleanup that has already taken callbacks out of its stack. Pending
-/// background work must instead be dropped before forced resource cleanup.
-#[derive(Clone, Copy)]
+/// Whether the response finished or only its HTTP/2 stream was reset.
 enum ResponseDelivery {
     Complete,
     PeerReset,
+    SourceFailed(StreamError),
 }
 
 async fn finish_owned_request(
@@ -1581,6 +1580,9 @@ async fn finish_owned_request(
     request: &mut Request,
     written: Result<ResponseDelivery, ServerError>,
 ) -> Result<(), ServerError> {
+    if let Ok(ResponseDelivery::SourceFailed(error)) = &written {
+        ctx.trace(&format!("HTTP/2 response body failed: {error}"));
+    }
     if let Some(tasks) = App::take_background_tasks(request) {
         if matches!(written, Ok(ResponseDelivery::Complete)) {
             tasks.execute_all().await;
@@ -2126,7 +2128,7 @@ async fn write_h2_response(
                     Some(Err(error)) => {
                         // The body must release its dependencies before cleanup.
                         drop(s);
-                        return Err(reset_h2_after_stream_error(framed, stream_id, error).await);
+                        return reset_h2_after_stream_error(framed, peer, stream_id, error).await;
                     }
                     None => {
                         framed
@@ -2147,28 +2149,29 @@ async fn write_h2_response(
     }
 }
 
-/// A source failure must not be serialized as a successful END_STREAM.
-/// The request owner will finalize cleanup and close the connection on this error.
+/// A successful reset isolates a producer failure to its stream. A failed
+/// reset write is a transport error and the connection cannot be reused.
 async fn reset_h2_after_stream_error(
     framed: &mut http2::FramedH2,
+    peer: &H2PeerStreams<'_>,
     stream_id: u32,
     error: StreamError,
-) -> ServerError {
+) -> Result<ResponseDelivery, ServerError> {
     let code = if matches!(&error, StreamError::Cancelled) {
         h2_error_code::CANCEL
     } else {
         h2_error_code::INTERNAL_ERROR
     };
-    // Keep the original producer failure even if the peer has already gone away.
-    let _ = framed
+    framed
         .write_frame(
             http2::FrameType::RstStream,
             0,
             stream_id,
             &code.to_be_bytes(),
         )
-        .await;
-    ServerError::Io(error.into_io_error())
+        .await?;
+    peer.record_frame_out(4);
+    Ok(ResponseDelivery::SourceFailed(error))
 }
 
 /// Clamp `desired` bytes against the send-side flow control windows. If windows

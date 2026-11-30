@@ -893,7 +893,10 @@ mod stream_failures {
         events: Arc<Mutex<Vec<&'static str>>>,
         calls: &AtomicUsize,
     ) -> Response {
-        calls.fetch_add(1, Ordering::SeqCst);
+        if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+            events.lock().expect("events").push("next request");
+            return Response::ok().body(ResponseBody::Bytes(b"next response".to_vec()));
+        }
         let released = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicBool::new(false));
         let discarded = Arc::new(AtomicUsize::new(0));
@@ -1145,11 +1148,22 @@ mod stream_failures {
                     }
                 };
                 assert_eq!(reset, expected_code.to_be_bytes());
-                assert_connection_closed(&mut client);
+
+                write_frame(&mut client, 0x1, 0x5, 3, &request);
+                let (kind, flags, stream_id, head) = read_frame(&mut client);
+                assert_eq!((kind, flags, stream_id), (0x1, 0x4, 3));
+                let headers = fastapi_http::http2::HpackDecoder::new()
+                    .decode(&head)
+                    .expect("next response headers");
+                assert!(headers.contains(&(b":status".to_vec(), b"200".to_vec())));
+                assert_eq!(read_data_body(&mut client, 3), b"next response");
+                client.shutdown(Shutdown::Both).expect("close client");
                 stop(&server, addr, thread);
 
-                assert_eq!(calls.load(Ordering::SeqCst), 1);
-                assert_eq!(*events.lock().expect("events"), expected_events(failure));
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+                let mut expected = expected_events(failure);
+                expected.push("next request");
+                assert_eq!(*events.lock().expect("events"), expected);
             }
         }
     }
