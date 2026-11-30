@@ -1,7 +1,8 @@
 //! JSON Schema types for OpenAPI 3.1.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 /// JSON Schema representation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -9,6 +10,8 @@ use std::collections::HashMap;
 pub enum Schema {
     /// Boolean schema (true = any, false = none).
     Boolean(bool),
+    /// A self-contained schema with definitions for recursive models.
+    WithDefinitions(DefinitionsSchema),
     /// Reference to another schema.
     Ref(RefSchema),
     /// Enum schema (string values).
@@ -31,6 +34,70 @@ pub enum Schema {
     /// Object schema. Keep the all-optional object variant last when decoding.
     #[serde(serialize_with = "serialize_object_schema")]
     Object(ObjectSchema),
+}
+
+/// Definitions attached to the root of a standalone JSON Schema.
+///
+/// Local references use #/$defs/. OpenAPI generation moves these definitions
+/// into components.schemas and uses the corresponding document references.
+#[derive(Debug, Clone)]
+pub struct DefinitionsSchema {
+    /// Recursive model definitions.
+    pub definitions: HashMap<String, Schema>,
+    /// The document root. Boolean roots are represented through allOf.
+    pub schema: Box<Schema>,
+}
+
+impl Serialize for DefinitionsSchema {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+
+        // Serializing a recursive enum through derive's flatten adapter would
+        // instantiate endlessly nested FlatMapSerializer types. Materialize
+        // this document boundary using one concrete serializer instead.
+        let root = serde_json::to_value(&self.schema).map_err(S::Error::custom)?;
+        let mut root = match root {
+            serde_json::Value::Object(object) => object,
+            serde_json::Value::Bool(value) => {
+                serde_json::Map::from_iter([("allOf".into(), serde_json::json!([value]))])
+            }
+            _ => return Err(S::Error::custom("schema root must be an object or boolean")),
+        };
+        let mut definitions = match root.remove("$defs") {
+            Some(serde_json::Value::Object(definitions)) => definitions,
+            None => serde_json::Map::new(),
+            Some(_) => return Err(S::Error::custom("$defs must be an object")),
+        };
+        for (name, schema) in &self.definitions {
+            let schema = serde_json::to_value(schema).map_err(S::Error::custom)?;
+            if let Some(existing) = definitions.get(name)
+                && existing != &schema
+            {
+                return Err(S::Error::custom(format!("conflicting definition '{name}'")));
+            }
+            definitions.insert(name.clone(), schema);
+        }
+        root.insert("$defs".into(), serde_json::Value::Object(definitions));
+        serde_json::Value::Object(root).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for DefinitionsSchema {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+
+        let mut root = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let definitions = root
+            .remove("$defs")
+            .ok_or_else(|| D::Error::missing_field("$defs"))?;
+        let definitions = serde_json::from_value(definitions).map_err(D::Error::custom)?;
+        let schema =
+            serde_json::from_value(serde_json::Value::Object(root)).map_err(D::Error::custom)?;
+        Ok(Self {
+            definitions,
+            schema: Box::new(schema),
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -151,6 +218,20 @@ impl Schema {
     /// These checks run while constructing the schema, before serving it.
     #[must_use]
     pub fn with_flattened_fields(mut self, fields: Vec<Self>) -> Self {
+        if matches!(&self, Self::WithDefinitions(_))
+            || fields
+                .iter()
+                .any(|field| matches!(field, Self::WithDefinitions(_)))
+        {
+            let generator = SchemaGenerator::default();
+            let parent = generator.import_schema(self);
+            let fields = fields
+                .into_iter()
+                .map(|schema| generator.import_schema(schema))
+                .collect();
+            let schema = parent.with_flattened_fields(fields);
+            return generator.finish_document(schema);
+        }
         let Self::Object(parent) = &mut self else {
             panic!("flattened fields require an object parent schema");
         };
@@ -167,6 +248,10 @@ impl Schema {
         );
         let field_count = fields.len();
         for field in fields {
+            assert!(
+                !matches!(&field, Self::Ref(_)),
+                "recursive flattened fields require an explicit JsonSchema implementation"
+            );
             let Self::Object(field) = field else {
                 panic!(
                     "flattened fields must have object or map schemas; implement JsonSchema explicitly"
@@ -205,6 +290,10 @@ impl Schema {
     /// Permit null. Non-primitive schemas use a union with the null schema.
     #[must_use]
     pub fn nullable(mut self) -> Self {
+        if let Self::WithDefinitions(mut document) = self {
+            document.schema = Box::new((*document.schema).nullable());
+            return Self::WithDefinitions(document);
+        }
         if let Schema::Primitive(ref mut p) = self {
             p.nullable = true;
             self
@@ -216,6 +305,10 @@ impl Schema {
     /// Set title on this schema (if object).
     #[must_use]
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        if let Self::WithDefinitions(mut document) = self {
+            document.schema = Box::new((*document.schema).with_title(title));
+            return Self::WithDefinitions(document);
+        }
         if let Schema::Object(ref mut o) = self {
             o.title = Some(title.into());
         }
@@ -225,6 +318,10 @@ impl Schema {
     /// Set description on this schema (if object).
     #[must_use]
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        if let Self::WithDefinitions(mut document) = self {
+            document.schema = Box::new((*document.schema).with_description(description));
+            return Self::WithDefinitions(document);
+        }
         if let Schema::Object(ref mut o) = self {
             o.description = Some(description.into());
         }
@@ -267,6 +364,10 @@ impl Schema {
             return self;
         }
         match self {
+            Self::WithDefinitions(mut document) => {
+                document.schema = Box::new((*document.schema).with_constraints(constraints));
+                Self::WithDefinitions(document)
+            }
             Self::Primitive(mut primitive) => {
                 if matches!(primitive.schema_type, SchemaType::Null)
                     || primitive.constraints.merge(&constraints)
@@ -317,6 +418,10 @@ impl Schema {
             return self;
         }
         match self {
+            Self::WithDefinitions(mut document) => {
+                document.schema = Box::new((*document.schema).with_length_bounds(min, max));
+                Self::WithDefinitions(document)
+            }
             Self::Array(mut array) => {
                 if let Some(min) = min {
                     array.min_items = Some(array.min_items.map_or(min, |old| old.max(min)));
@@ -380,6 +485,10 @@ impl Schema {
     #[must_use]
     pub fn with_format(self, format: &str) -> Self {
         match self {
+            Self::WithDefinitions(mut document) => {
+                document.schema = Box::new((*document.schema).with_format(format));
+                Self::WithDefinitions(document)
+            }
             Self::Primitive(mut primitive) => {
                 if !matches!(primitive.schema_type, SchemaType::Null) {
                     primitive.format = Some(format.to_string());
@@ -433,6 +542,10 @@ impl Schema {
     pub fn with_discriminator(self, tag: &str, variant: &str) -> Self {
         let literal = Self::string_enum(vec![variant.to_string()]);
         match self {
+            Self::WithDefinitions(mut document) => {
+                document.schema = Box::new((*document.schema).with_discriminator(tag, variant));
+                Self::WithDefinitions(document)
+            }
             Schema::Object(mut object) => {
                 object.properties.insert(tag.to_string(), literal);
                 if !object.required.iter().any(|name| name == tag) {
@@ -781,11 +894,333 @@ pub trait JsonSchema {
     /// Generate the JSON Schema for this type.
     fn schema() -> Schema;
 
+    /// Generate this type inside a shared schema graph.
+    ///
+    /// Implementations containing other model types should use
+    /// generator.subschema::<T>() for those types. The default preserves
+    /// existing manual implementations and imports standalone definitions.
+    fn schema_with(generator: &SchemaGenerator) -> Schema {
+        generator.import_schema(Self::schema())
+    }
+
     /// Get the schema name for use in `#/components/schemas/`.
     #[must_use]
     fn schema_name() -> Option<&'static str> {
         None
     }
+}
+
+/// An explicit, cycle-aware context for one schema graph.
+///
+/// Ordinary nested models remain inline. A reference is introduced only when
+/// visiting a type that is already being expanded. Concrete Rust type names
+/// are escaped reversibly, keeping recursive generic instantiations distinct.
+/// No global or thread-local generation state is used.
+#[derive(Debug)]
+pub struct SchemaGenerator {
+    reference_prefix: &'static str,
+    state: RefCell<GenerationState>,
+}
+
+type SchemaFactory = fn(&SchemaGenerator) -> Schema;
+
+#[derive(Debug, Default)]
+struct GenerationState {
+    active: HashSet<&'static str>,
+    references: HashMap<&'static str, SchemaFactory>,
+    reference_log: Vec<&'static str>,
+    definitions: HashMap<String, Schema>,
+    definition_log: Vec<String>,
+}
+
+/// Remove visiting markers on every exit, including a custom implementation's
+/// panic. Failed subtrees cannot leave definitions referring to missing models.
+struct SchemaVisit<'a> {
+    state: &'a RefCell<GenerationState>,
+    identity: &'static str,
+    references_before: usize,
+    definitions_before: usize,
+    completed: bool,
+}
+
+impl Drop for SchemaVisit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.borrow_mut();
+        state.active.remove(self.identity);
+        if !self.completed {
+            while state.reference_log.len() > self.references_before {
+                if let Some(identity) = state.reference_log.pop() {
+                    state.references.remove(identity);
+                }
+            }
+            while state.definition_log.len() > self.definitions_before {
+                if let Some(name) = state.definition_log.pop() {
+                    state.definitions.remove(&name);
+                }
+            }
+        }
+    }
+}
+
+impl Default for SchemaGenerator {
+    fn default() -> Self {
+        Self {
+            reference_prefix: "#/$defs/",
+            state: RefCell::default(),
+        }
+    }
+}
+
+impl SchemaGenerator {
+    /// Generate a standalone schema whose local references resolve within the
+    /// returned document. Nonrecursive models do not acquire a $defs keyword.
+    #[must_use]
+    pub fn json_schema<T: JsonSchema + ?Sized>() -> Schema {
+        let generator = Self::default();
+        let schema = generator.subschema::<T>();
+        generator.finish_document(schema)
+    }
+
+    /// Generate references suitable for an OpenAPI document. Merge the result
+    /// of into_schemas() into that document's components.schemas afterwards.
+    #[must_use]
+    pub fn for_openapi() -> Self {
+        Self {
+            reference_prefix: "#/components/schemas/",
+            ..Self::default()
+        }
+    }
+
+    /// Expand a model, or reference its definition when this edge is recursive.
+    /// No internal borrow is held while invoking user-provided schema code.
+    #[must_use]
+    pub fn subschema<T: JsonSchema + ?Sized>(&self) -> Schema {
+        let identity = std::any::type_name::<T>();
+        let (references_before, definitions_before) = {
+            let mut state = self.state.borrow_mut();
+            if state.active.contains(identity) {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    state.references.entry(identity)
+                {
+                    entry.insert(Self::subschema::<T>);
+                    state.reference_log.push(identity);
+                }
+                return Schema::Ref(RefSchema {
+                    reference: format!("{}{}", self.reference_prefix, definition_name(identity)),
+                });
+            }
+            state.active.insert(identity);
+            (state.reference_log.len(), state.definition_log.len())
+        };
+        let mut visit = SchemaVisit {
+            state: &self.state,
+            identity,
+            references_before,
+            definitions_before,
+            completed: false,
+        };
+        let schema = T::schema_with(self);
+        visit.completed = true;
+        schema
+    }
+
+    /// Add an internal Serde tag while rejecting an ambiguous recursive newtype
+    /// payload. Adding a tag through allOf cannot extend a referenced object's
+    /// additionalProperties:false contract. Recursive fields inside a concrete
+    /// object remain supported.
+    #[must_use]
+    pub fn tagged_schema(&self, schema: Schema, tag: &str, variant: &str) -> Schema {
+        assert!(
+            !self.has_recursive_payload_reference(&schema),
+            "internally tagged recursive newtype payloads require an explicit JsonSchema implementation"
+        );
+        schema.with_discriminator(tag, variant)
+    }
+
+    fn has_recursive_payload_reference(&self, schema: &Schema) -> bool {
+        match schema {
+            Schema::Ref(reference) => {
+                let Some(name) = reference.reference.strip_prefix(self.reference_prefix) else {
+                    return false;
+                };
+                self.state
+                    .borrow()
+                    .references
+                    .keys()
+                    .any(|identity| definition_name(identity) == name)
+            }
+            Schema::OneOf(union) => union
+                .one_of
+                .iter()
+                .any(|schema| self.has_recursive_payload_reference(schema)),
+            Schema::AnyOf(union) => union
+                .any_of
+                .iter()
+                .any(|schema| self.has_recursive_payload_reference(schema)),
+            Schema::AllOf(intersection) => intersection
+                .all_of
+                .iter()
+                .any(|schema| self.has_recursive_payload_reference(schema)),
+            Schema::WithDefinitions(document) => {
+                self.has_recursive_payload_reference(&document.schema)
+            }
+            _ => false,
+        }
+    }
+
+    /// Consume this graph's definitions for insertion into an OpenAPI document.
+    ///
+    /// Each cycle target is expanded in a fresh context rooted at that type.
+    /// This keeps its definition independent of the route or parent that first
+    /// discovered the cycle, including mutually recursive models.
+    #[must_use]
+    pub fn into_schemas(self) -> HashMap<String, Schema> {
+        let state = self.state.into_inner();
+        let mut definitions = state.definitions;
+        let mut pending: Vec<_> = state.references.into_iter().collect();
+        let mut completed = HashSet::new();
+        while let Some((identity, generate)) = pending.pop() {
+            if !completed.insert(identity) {
+                continue;
+            }
+            let generator = Self {
+                reference_prefix: self.reference_prefix,
+                state: RefCell::default(),
+            };
+            let schema = generate(&generator);
+            let generated = generator.state.into_inner();
+            merge_definition(&mut definitions, definition_name(identity), schema);
+            for (name, definition) in generated.definitions {
+                merge_definition(&mut definitions, name, definition);
+            }
+            pending.extend(generated.references);
+        }
+        definitions
+    }
+
+    fn finish_document(self, schema: Schema) -> Schema {
+        let definitions = self.into_schemas();
+        if definitions.is_empty() {
+            schema
+        } else {
+            // Serde flatten requires an object. allOf preserves both boolean
+            // schemas while leaving a place for the definitions keyword.
+            let schema = match schema {
+                Schema::Boolean(_) => Schema::all_of(vec![schema]),
+                schema => schema,
+            };
+            Schema::WithDefinitions(DefinitionsSchema {
+                definitions,
+                schema: Box::new(schema),
+            })
+        }
+    }
+
+    fn insert_definition(&self, name: String, schema: Schema) {
+        let mut state = self.state.borrow_mut();
+        if !state.definitions.contains_key(&name) {
+            state.definition_log.push(name.clone());
+        }
+        merge_definition(&mut state.definitions, name, schema);
+    }
+
+    /// Hoist standalone definitions returned by a manual implementation. Only
+    /// local $defs references change; external and component URLs do not.
+    fn import_schema(&self, schema: Schema) -> Schema {
+        match schema {
+            Schema::WithDefinitions(document) => {
+                for (name, definition) in document.definitions {
+                    self.insert_definition(name, self.import_schema(definition));
+                }
+                self.import_schema(*document.schema)
+            }
+            Schema::Ref(mut reference) => {
+                if let Some(name) = reference.reference.strip_prefix("#/$defs/") {
+                    reference.reference = format!("{}{name}", self.reference_prefix);
+                }
+                Schema::Ref(reference)
+            }
+            Schema::Object(mut object) => {
+                object.properties = object
+                    .properties
+                    .into_iter()
+                    .map(|(name, schema)| (name, self.import_schema(schema)))
+                    .collect();
+                object.additional_properties = object
+                    .additional_properties
+                    .map(|schema| Box::new(self.import_schema(*schema)));
+                Schema::Object(object)
+            }
+            Schema::Array(mut array) => {
+                array.items = Box::new(self.import_schema(*array.items));
+                Schema::Array(array)
+            }
+            Schema::Tuple(mut tuple) => {
+                tuple.prefix_items = tuple
+                    .prefix_items
+                    .into_iter()
+                    .map(|schema| self.import_schema(schema))
+                    .collect();
+                Schema::Tuple(tuple)
+            }
+            Schema::OneOf(union) => Schema::one_of(
+                union
+                    .one_of
+                    .into_iter()
+                    .map(|schema| self.import_schema(schema))
+                    .collect(),
+            ),
+            Schema::AnyOf(union) => Schema::any_of(
+                union
+                    .any_of
+                    .into_iter()
+                    .map(|schema| self.import_schema(schema))
+                    .collect(),
+            ),
+            Schema::AllOf(mut intersection) => {
+                intersection.all_of = intersection
+                    .all_of
+                    .into_iter()
+                    .map(|schema| self.import_schema(schema))
+                    .collect();
+                Schema::AllOf(intersection)
+            }
+            schema => schema,
+        }
+    }
+}
+
+fn merge_definition(schemas: &mut HashMap<String, Schema>, name: String, schema: Schema) {
+    match schemas.entry(name) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(schema);
+        }
+        std::collections::hash_map::Entry::Occupied(entry) => {
+            assert_eq!(
+                serde_json::to_value(entry.get()).expect("schema is serializable"),
+                serde_json::to_value(schema).expect("schema is serializable"),
+                "conflicting recursive schema definition '{}'",
+                entry.key()
+            );
+        }
+    }
+}
+
+/// Escape every non-alphanumeric byte, including underscores. The result is a
+/// valid component key and a JSON Pointer segment without lossy sanitization.
+fn definition_name(identity: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut name = String::from("__fastapi_");
+    for byte in identity.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            name.push(char::from(byte));
+        } else {
+            name.push('_');
+            name.push(char::from(HEX[usize::from(byte >> 4)]));
+            name.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    name
 }
 
 // Implement for primitive types
@@ -871,8 +1306,12 @@ impl JsonSchema for serde_json::Value {
 
 impl<T: JsonSchema, S: std::hash::BuildHasher> JsonSchema for HashMap<String, T, S> {
     fn schema() -> Schema {
+        SchemaGenerator::json_schema::<Self>()
+    }
+
+    fn schema_with(generator: &SchemaGenerator) -> Schema {
         Schema::Object(ObjectSchema {
-            additional_properties: Some(Box::new(T::schema())),
+            additional_properties: Some(Box::new(generator.subschema::<T>())),
             ..ObjectSchema::default()
         })
     }
@@ -880,30 +1319,52 @@ impl<T: JsonSchema, S: std::hash::BuildHasher> JsonSchema for HashMap<String, T,
 
 impl<T: JsonSchema> JsonSchema for std::collections::BTreeMap<String, T> {
     fn schema() -> Schema {
-        <HashMap<String, T>>::schema()
+        SchemaGenerator::json_schema::<Self>()
+    }
+
+    fn schema_with(generator: &SchemaGenerator) -> Schema {
+        <HashMap<String, T>>::schema_with(generator)
     }
 }
 
 impl<T: JsonSchema> JsonSchema for Option<T> {
     fn schema() -> Schema {
-        T::schema().nullable()
+        SchemaGenerator::json_schema::<Self>()
+    }
+
+    fn schema_with(generator: &SchemaGenerator) -> Schema {
+        generator.subschema::<T>().nullable()
+    }
+}
+
+impl<T: JsonSchema + ?Sized> JsonSchema for Box<T> {
+    fn schema() -> Schema {
+        SchemaGenerator::json_schema::<Self>()
+    }
+
+    fn schema_with(generator: &SchemaGenerator) -> Schema {
+        generator.subschema::<T>()
     }
 }
 
 impl<T: JsonSchema> JsonSchema for Vec<T> {
     fn schema() -> Schema {
-        Schema::Array(ArraySchema {
-            items: Box::new(T::schema()),
-            min_items: None,
-            max_items: None,
-        })
+        SchemaGenerator::json_schema::<Self>()
+    }
+
+    fn schema_with(generator: &SchemaGenerator) -> Schema {
+        Schema::array(generator.subschema::<T>())
     }
 }
 
 impl<T: JsonSchema, const N: usize> JsonSchema for [T; N] {
     fn schema() -> Schema {
+        SchemaGenerator::json_schema::<Self>()
+    }
+
+    fn schema_with(generator: &SchemaGenerator) -> Schema {
         Schema::Array(ArraySchema {
-            items: Box::new(T::schema()),
+            items: Box::new(generator.subschema::<T>()),
             min_items: Some(N),
             max_items: Some(N),
         })
@@ -916,7 +1377,11 @@ macro_rules! tuple_schemas {
     ($first:ident $(, $rest:ident)*) => {
         impl<$first: JsonSchema $(, $rest: JsonSchema)*> JsonSchema for ($first, $($rest,)*) {
             fn schema() -> Schema {
-                Schema::tuple(vec![$first::schema(), $($rest::schema()),*])
+                SchemaGenerator::json_schema::<Self>()
+            }
+
+            fn schema_with(generator: &SchemaGenerator) -> Schema {
+                Schema::tuple(vec![generator.subschema::<$first>(), $(generator.subschema::<$rest>()),*])
             }
         }
         tuple_schemas!($($rest),*);
@@ -928,6 +1393,254 @@ tuple_schemas!(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    struct ManualNode {
+        name: String,
+        children: Vec<ManualNode>,
+    }
+
+    impl JsonSchema for ManualNode {
+        fn schema() -> Schema {
+            SchemaGenerator::json_schema::<Self>()
+        }
+
+        fn schema_with(generator: &SchemaGenerator) -> Schema {
+            Schema::object(
+                HashMap::from([
+                    ("name".into(), Schema::string()),
+                    (
+                        "children".into(),
+                        Schema::array(generator.subschema::<Self>()),
+                    ),
+                ]),
+                vec!["name".into(), "children".into()],
+            )
+        }
+    }
+
+    fn assert_local_references(document: &serde_json::Value, value: &serde_json::Value) {
+        match value {
+            serde_json::Value::Object(object) => {
+                if let Some(reference) = object.get("$ref").and_then(serde_json::Value::as_str)
+                    && let Some(pointer) = reference.strip_prefix('#')
+                {
+                    assert!(
+                        document.pointer(pointer).is_some(),
+                        "unresolved {reference}"
+                    );
+                }
+                for value in object.values() {
+                    assert_local_references(document, value);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    assert_local_references(document, value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_no_nested_definitions(value: &serde_json::Value, root: bool) {
+        match value {
+            serde_json::Value::Object(object) => {
+                assert!(
+                    root || !object.contains_key("$defs"),
+                    "nested definitions: {value}"
+                );
+                for value in object.values() {
+                    assert_no_nested_definitions(value, false);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    assert_no_nested_definitions(value, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn recursive_manual_schema_is_self_contained_and_round_trips() {
+        let schema = serde_json::to_value(ManualNode::schema()).unwrap();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["properties"]["children"]["type"], "array");
+        assert_eq!(schema["$defs"].as_object().unwrap().len(), 1);
+        assert_local_references(&schema, &schema);
+        assert_no_nested_definitions(&schema, true);
+        let decoded: Schema = serde_json::from_value(schema.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), schema);
+        assert!(
+            serde_json::to_value(String::schema())
+                .unwrap()
+                .get("$defs")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn recursive_collection_roots_keep_definitions_at_the_document_root() {
+        for schema in [
+            <Option<Vec<Box<ManualNode>>>>::schema(),
+            <HashMap<String, ManualNode>>::schema(),
+            <std::collections::BTreeMap<String, ManualNode>>::schema(),
+            <[ManualNode; 2]>::schema(),
+            <(bool, Box<ManualNode>)>::schema(),
+        ] {
+            let schema = serde_json::to_value(schema).unwrap();
+            assert_local_references(&schema, &schema);
+            assert_no_nested_definitions(&schema, true);
+            assert_eq!(schema["$defs"].as_object().unwrap().len(), 1);
+        }
+    }
+
+    struct StandaloneWrapper;
+
+    impl JsonSchema for StandaloneWrapper {
+        fn schema() -> Schema {
+            ManualNode::schema().nullable()
+        }
+    }
+
+    struct ContextOnly;
+
+    impl JsonSchema for ContextOnly {
+        fn schema() -> Schema {
+            panic!("generation must use the context-aware override");
+        }
+
+        fn schema_with(generator: &SchemaGenerator) -> Schema {
+            generator.subschema::<StandaloneWrapper>()
+        }
+    }
+
+    #[test]
+    fn custom_hooks_import_standalone_definitions_into_openapi() {
+        let generator = SchemaGenerator::for_openapi();
+        let schema = generator.subschema::<ContextOnly>();
+        let document = serde_json::json!({
+            "schema": schema,
+            "components": {"schemas": generator.into_schemas()},
+        });
+        assert_local_references(&document, &document);
+        assert_no_nested_definitions(&document, false);
+        assert_eq!(document["schema"]["anyOf"][0]["type"], "object");
+        assert_eq!(document["schema"]["anyOf"][1]["type"], "null");
+        let reference = document["schema"]["anyOf"][0]["properties"]["children"]["items"]["$ref"]
+            .as_str()
+            .unwrap();
+        assert!(reference.starts_with("#/components/schemas/"));
+    }
+
+    struct AbandonedDefinition;
+
+    impl JsonSchema for AbandonedDefinition {
+        fn schema() -> Schema {
+            Schema::WithDefinitions(DefinitionsSchema {
+                definitions: HashMap::from([("abandoned".into(), Schema::string())]),
+                schema: Box::new(Schema::Ref(RefSchema {
+                    reference: "#/$defs/abandoned".into(),
+                })),
+            })
+        }
+    }
+
+    struct PanicsAfterReferences;
+
+    impl JsonSchema for PanicsAfterReferences {
+        fn schema() -> Schema {
+            SchemaGenerator::json_schema::<Self>()
+        }
+
+        fn schema_with(generator: &SchemaGenerator) -> Schema {
+            let _ = generator.subschema::<Self>();
+            let _ = generator.subschema::<AbandonedDefinition>();
+            panic!("expected schema construction failure");
+        }
+    }
+
+    #[test]
+    fn schema_panic_rolls_back_failed_subtrees_and_preserves_completed_siblings() {
+        let generator = SchemaGenerator::for_openapi();
+        let sibling = generator.subschema::<ManualNode>();
+        for _ in 0..2 {
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    generator.subschema::<PanicsAfterReferences>()
+                }))
+                .is_err()
+            );
+        }
+        let definitions = generator.into_schemas();
+        assert_eq!(definitions.len(), 1);
+        assert!(!definitions.contains_key("abandoned"));
+        assert!(
+            !definitions.contains_key(&definition_name(
+                std::any::type_name::<PanicsAfterReferences>(),
+            ))
+        );
+        let document = serde_json::json!({
+            "schema": sibling,
+            "components": {"schemas": definitions},
+        });
+        assert_local_references(&document, &document);
+    }
+
+    #[test]
+    fn recursive_definition_names_do_not_conflate_qualified_or_generic_types() {
+        let names: HashSet<_> = [
+            "left::Node<u8>",
+            "left::Node<u16>",
+            "right::Node<u8>",
+            "left_3A_3ANode<u8>",
+            "left::Node<[u8; 2]>",
+        ]
+        .into_iter()
+        .map(definition_name)
+        .collect();
+        assert_eq!(names.len(), 5);
+        assert!(names.iter().all(|name| {
+            name.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        }));
+    }
+
+    #[test]
+    fn recursive_schema_modifiers_and_flatten_keep_definition_scope() {
+        let schema = ManualNode::schema()
+            .with_title("Tree")
+            .with_description("Nested nodes")
+            .with_format("custom")
+            .with_length_bounds(Some(1), None)
+            .with_constraints(SchemaConstraints {
+                max_properties: Some(4),
+                ..SchemaConstraints::default()
+            })
+            .nullable();
+        let schema = serde_json::to_value(schema).unwrap();
+        assert_local_references(&schema, &schema);
+        assert_no_nested_definitions(&schema, true);
+        assert_eq!(schema["anyOf"][1]["type"], "null");
+
+        let flattened = Schema::object(HashMap::new(), Vec::new())
+            .with_flattened_fields(vec![ManualNode::schema()]);
+        let flattened = serde_json::to_value(flattened).unwrap();
+        assert_eq!(flattened["properties"]["name"]["type"], "string");
+        assert_local_references(&flattened, &flattened);
+        assert_no_nested_definitions(&flattened, true);
+
+        let tagged =
+            serde_json::to_value(ManualNode::schema().with_discriminator("kind", "node")).unwrap();
+        assert_eq!(
+            tagged["properties"]["kind"]["enum"],
+            serde_json::json!(["node"])
+        );
+        assert_local_references(&tagged, &tagged);
+        assert_no_nested_definitions(&tagged, true);
+    }
 
     #[test]
     fn flattened_properties_preserve_inner_references() {

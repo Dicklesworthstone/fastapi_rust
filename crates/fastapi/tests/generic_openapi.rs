@@ -714,3 +714,318 @@ fn transparent_named_structs_publish_and_accept_their_inner_wire_type() {
     assert_eq!(schema["prefixItems"][1]["type"], "boolean");
     assert_eq!(schema["maxItems"], 2);
 }
+
+mod recursive_models {
+    use super::*;
+    use fastapi_openapi::JsonSchema as _;
+    use fastapi_rust::{OpenApiConfig, OpenApiExt};
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    struct Tree<T> {
+        value: T,
+        #[serde(default)]
+        children: Vec<Tree<T>>,
+        next: Option<Box<Tree<T>>>,
+    }
+
+    #[post("/recursive-counts")]
+    async fn counts(body: Json<Tree<u32>>) -> Json<Tree<u32>> {
+        body
+    }
+
+    #[post("/recursive-labels")]
+    async fn labels(body: Json<Tree<String>>) -> Json<Tree<String>> {
+        body
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    struct Left {
+        name: String,
+        #[serde(default)]
+        children: Vec<Left>,
+        right: Option<Box<Right>>,
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    struct Right {
+        enabled: bool,
+        left: Option<Box<Left>>,
+    }
+
+    #[post("/recursive-left")]
+    async fn left(body: Json<Left>) -> Json<Left> {
+        body
+    }
+
+    #[post("/recursive-right")]
+    async fn right(body: Json<Right>) -> Json<Right> {
+        body
+    }
+
+    fn assert_references(document: &Value, value: &Value) {
+        match value {
+            Value::Object(object) => {
+                if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
+                    let pointer = reference.strip_prefix('#').expect("local model reference");
+                    assert!(
+                        document.pointer(pointer).is_some(),
+                        "unresolved {reference}"
+                    );
+                }
+                for value in object.values() {
+                    assert_references(document, value);
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    assert_references(document, value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn recursive_generic_bodies_round_trip_and_export_distinct_resolving_schemas() {
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(counts_route())
+            .route_entry(labels_route())
+            .build();
+        let exported = serde_json::to_value(app.openapi()).unwrap();
+        let client = TestClient::new(app);
+        let served: Value = client.get("/openapi.json").send().json().unwrap();
+        assert_eq!(served, exported);
+        assert_references(&served, &served);
+        let counts = &served["paths"]["/recursive-counts"]["post"];
+        let labels = &served["paths"]["/recursive-labels"]["post"];
+        let count_schema = &counts["requestBody"]["content"]["application/json"]["schema"];
+        let label_schema = &labels["requestBody"]["content"]["application/json"]["schema"];
+        assert_eq!(count_schema["properties"]["value"]["type"], "integer");
+        assert_eq!(label_schema["properties"]["value"]["type"], "string");
+        let count_reference = count_schema["properties"]["children"]["items"]["$ref"]
+            .as_str()
+            .unwrap();
+        let label_reference = label_schema["properties"]["children"]["items"]["$ref"]
+            .as_str()
+            .unwrap();
+        assert_ne!(count_reference, label_reference);
+        assert_eq!(
+            served.pointer(&count_reference[1..]).unwrap()["properties"]["value"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            served.pointer(&label_reference[1..]).unwrap()["properties"]["value"]["type"],
+            "string"
+        );
+        assert_eq!(
+            counts["responses"]["200"]["content"]["application/json"]["schema"],
+            *count_schema
+        );
+        for (path, body) in [
+            (
+                "/recursive-counts",
+                json!({"value":1,"children":[{"value":2,"children":[],"next":null}],"next":{"value":3,"children":[],"next":null}}),
+            ),
+            (
+                "/recursive-labels",
+                json!({"value":"root","children":[{"value":"leaf","children":[],"next":null}],"next":null}),
+            ),
+        ] {
+            let response = client.post(path).json(&body).send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<Value>().unwrap(), body);
+        }
+        assert_eq!(
+            client
+                .post("/recursive-counts")
+                .json(&json!({"value":1,"children":[{"value":"invalid"}]}))
+                .send()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    fn mutual_app(reverse: bool) -> App {
+        let builder = App::builder().openapi(OpenApiConfig::new());
+        if reverse {
+            builder
+                .route_entry(right_route())
+                .route_entry(left_route())
+                .build()
+        } else {
+            builder
+                .route_entry(left_route())
+                .route_entry(right_route())
+                .build()
+        }
+    }
+
+    #[test]
+    fn mutually_recursive_definitions_are_independent_of_registration_order() {
+        let first = mutual_app(false);
+        let second = mutual_app(true);
+        let first_document = serde_json::to_value(first.openapi()).unwrap();
+        let second_document = serde_json::to_value(second.openapi()).unwrap();
+        assert_eq!(first_document, second_document);
+        assert_references(&first_document, &first_document);
+        assert_eq!(
+            first_document["components"]["schemas"]["Left"]["type"],
+            "object"
+        );
+        assert_eq!(
+            first_document["components"]["schemas"]["Right"]["type"],
+            "object"
+        );
+        let client = TestClient::new(first);
+        let body = json!({
+            "name":"parent",
+            "children":[],
+            "right":{"enabled":true,"left":{"name":"child","children":[],"right":null}}
+        });
+        let response = client.post("/recursive-left").json(&body).send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().unwrap(), body);
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    struct GenericLeft<T> {
+        value: T,
+        right: Option<Box<GenericRight<T>>>,
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    struct GenericRight<T> {
+        left: Option<Box<GenericLeft<T>>>,
+    }
+
+    #[test]
+    fn direct_recursive_and_indirect_generic_schemas_are_self_contained() {
+        let integer = serde_json::to_value(GenericLeft::<u32>::schema()).unwrap();
+        let text = serde_json::to_value(GenericLeft::<String>::schema()).unwrap();
+        assert_eq!(integer["properties"]["value"]["type"], "integer");
+        assert_eq!(text["properties"]["value"]["type"], "string");
+        let integer_names = integer["$defs"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>();
+        let text_names = text["$defs"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>();
+        assert!(integer_names.iter().all(|name| !text_names.contains(name)));
+        for document in [
+            integer,
+            text,
+            serde_json::to_value(Left::schema()).unwrap(),
+            serde_json::to_value(Right::schema()).unwrap(),
+            serde_json::to_value(<Option<Vec<Box<Tree<u32>>>>>::schema()).unwrap(),
+        ] {
+            assert!(document["$defs"].is_object());
+            assert_references(&document, &document);
+            let decoded: fastapi_openapi::Schema =
+                serde_json::from_value(document.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), document);
+        }
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Expression {
+        Literal { value: i64 },
+        Sum { items: Vec<Expression> },
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    #[serde(transparent)]
+    struct NestedLists(Vec<NestedLists>);
+
+    #[post("/recursive-expression")]
+    async fn expression(body: Json<Expression>) -> Json<Expression> {
+        body
+    }
+
+    #[post("/recursive-lists")]
+    async fn lists(body: Json<NestedLists>) -> Json<NestedLists> {
+        body
+    }
+
+    #[test]
+    fn recursive_enum_fields_and_transparent_models_match_the_wire_shape() {
+        let client = TestClient::new(
+            App::builder()
+                .openapi(OpenApiConfig::new())
+                .route_entry(expression_route())
+                .route_entry(lists_route())
+                .build(),
+        );
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        assert_references(&spec, &spec);
+        assert_eq!(
+            spec["components"]["schemas"]["NestedLists"]["type"],
+            "array"
+        );
+        assert!(spec["components"]["schemas"]["Expression"]["oneOf"].is_array());
+        for (path, body) in [
+            (
+                "/recursive-expression",
+                json!({"kind":"sum","items":[{"kind":"literal","value":7},{"kind":"sum","items":[]}]}),
+            ),
+            ("/recursive-lists", json!([[[]], []])),
+        ] {
+            let response = client.post(path).json(&body).send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<Value>().unwrap(), body);
+        }
+        assert_eq!(
+            client
+                .post("/recursive-lists")
+                .json(&json!({}))
+                .send()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    struct RecursiveFlatten {
+        #[serde(flatten)]
+        inner: Box<RecursiveFlatten>,
+    }
+
+    #[test]
+    #[should_panic(expected = "recursive flattened fields")]
+    fn recursive_flattening_is_rejected_before_publishing_a_contract() {
+        let _ = RecursiveFlatten::schema();
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    #[serde(tag = "kind")]
+    enum InternalNewtype {
+        Branch(ClosedBranch),
+        Leaf,
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ClosedBranch {
+        child: Option<Box<InternalNewtype>>,
+    }
+
+    #[test]
+    fn recursive_internal_newtype_ref_does_not_publish_a_contradictory_closed_schema() {
+        let body = json!({"child":{"kind":"Branch","child":{"kind":"Leaf"}}});
+        let decoded: ClosedBranch = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), body);
+        let error = std::panic::catch_unwind(ClosedBranch::schema)
+            .expect_err("a closed recursive reference cannot acquire a tag through allOf");
+        let message = error
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| error.downcast_ref::<&str>().copied())
+            .unwrap();
+        assert!(message.contains("internally tagged recursive newtype payloads"));
+    }
+}

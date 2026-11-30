@@ -51,10 +51,81 @@ parameter schemas because URL values are text.
 
 Explicit `:int`, `:float` and `:uuid` converter schemas remain authoritative.
 Handler-specific narrowing on those converters is not fully represented. Literal
-tuples are supported; tuple aliases, recursive/custom schema references,
-directional serde attributes and arbitrary extractor metadata remain limits.
+tuples are supported; tuple aliases, directional serde attributes and arbitrary
+extractor metadata remain limits.
 Manually created `RouteEntry` values can use `.path_schema::<T>(&["id"])` while
 retaining parameter descriptions and examples from their router metadata.
+
+## Recursive Models
+
+Derived schemas support tree models, recursive enums, mutually recursive types,
+and concrete generic instantiations. Recursive fields can use `Box<T>`,
+`Option<T>`, vectors, maps, arrays, and tuples.
+
+```rust
+use fastapi_rust::prelude::*;
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct Tree {
+    label: String,
+    children: Vec<Tree>,
+}
+
+#[post("/trees")]
+async fn echo_tree(tree: Json<Tree>) -> Json<Tree> {
+    tree
+}
+
+let app = App::builder()
+    .openapi(fastapi_rust::OpenApiConfig::new())
+    .route_entry(echo_tree_route())
+    .build();
+```
+
+A cycle introduces a reference instead of expanding the same type forever.
+Standalone `JsonSchema::schema()` output includes the referenced definitions in
+`$defs`. Route registration places them in OpenAPI `components.schemas`, so
+served and exported documents use references that resolve in the enclosing
+document. Ordinary nonrecursive nested models retain their inline schemas.
+
+Generated recursive definition keys distinguish concrete Rust types, including
+generic arguments. Existing named root components retain their model names.
+Components sharing a name must have identical schemas; conflicting definitions
+are rejected during route registration or document construction.
+
+### Manual schema implementations
+
+Custom implementations that compose other models should share the generator
+with their nested types. This also preserves recursion across a custom wrapper.
+
+```rust
+use fastapi_rust::openapi::{JsonSchema, Schema, SchemaGenerator};
+
+// Tree is the model defined above.
+struct Forest(Vec<Tree>);
+
+impl JsonSchema for Forest {
+    fn schema() -> Schema {
+        SchemaGenerator::json_schema::<Self>()
+    }
+
+    fn schema_with(generator: &SchemaGenerator) -> Schema {
+        Schema::array(generator.subschema::<Tree>())
+    }
+}
+```
+
+Use the generator when combining recursive schemas; independently generated
+standalone schemas contain references relative to their own document root.
+Existing manual implementations remain supported, and the generator imports
+their standalone definitions when they are used through route registration.
+External references remain the implementation's responsibility.
+
+Flattening a cycle and internally tagged newtype variants that require
+transforming a recursive reference can need an explicit schema implementation.
+These cases receive a diagnostic when the framework cannot preserve their wire
+representation. Directional Serde codecs and arbitrary custom serialization are
+separate from recursive type support.
 
 ## Authentication Metadata
 

@@ -327,15 +327,15 @@ fn generate_type_schema(ty: &Type) -> TokenStream2 {
             _ => {
                 // For custom types, try to call their JsonSchema implementation
                 quote! {
-                    <#ty as fastapi_openapi::JsonSchema>::schema()
+                    __fastapi_schema_generator.subschema::<#ty>()
                 }
             }
         };
     }
 
-    // Fallback: try to use the type's JsonSchema implementation
+    // Fallback: preserve the shared graph for custom and compound types.
     quote! {
-        <#ty as fastapi_openapi::JsonSchema>::schema()
+        __fastapi_schema_generator.subschema::<#ty>()
     }
 }
 
@@ -935,7 +935,7 @@ fn generate_enum_schema(data: &DataEnum, attributes: &[Attribute]) -> syn::Resul
                     }).with_discriminator(#tag, #name)
                 }
             } else {
-                quote! { (#payload).with_discriminator(#tag, #name) }
+                quote! { __fastapi_schema_generator.tagged_schema(#payload, #tag, #name) }
             }
         } else if unit {
             quote! { fastapi_openapi::Schema::string_enum(vec![#name.to_string()]) }
@@ -982,7 +982,15 @@ fn schema_impl(input: &DeriveInput, body: &TokenStream2) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     quote! {
         impl #impl_generics fastapi_openapi::JsonSchema for #name #ty_generics #where_clause {
-            fn schema() -> fastapi_openapi::Schema { #body }
+            fn schema() -> fastapi_openapi::Schema {
+                fastapi_openapi::SchemaGenerator::json_schema::<Self>()
+            }
+
+            fn schema_with(
+                __fastapi_schema_generator: &fastapi_openapi::SchemaGenerator,
+            ) -> fastapi_openapi::Schema {
+                #body
+            }
 
             fn schema_name() -> Option<&'static str> { #component_name }
         }

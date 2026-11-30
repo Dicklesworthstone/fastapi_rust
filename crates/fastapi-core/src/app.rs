@@ -259,6 +259,23 @@ struct RouteOpenApi {
     security_schemes: HashMap<String, fastapi_openapi::SecurityScheme>,
 }
 
+/// Reject incompatible component aliases instead of publishing another model's contract.
+fn insert_openapi_schema(
+    schemas: &mut HashMap<String, fastapi_openapi::Schema>,
+    name: String,
+    schema: fastapi_openapi::Schema,
+) {
+    if let Some(existing) = schemas.get(&name) {
+        assert_eq!(
+            serde_json::to_value(existing).expect("OpenAPI schema must serialize"),
+            serde_json::to_value(&schema).expect("OpenAPI schema must serialize"),
+            "conflicting OpenAPI schema component {name}"
+        );
+    } else {
+        schemas.insert(name, schema);
+    }
+}
+
 impl RouteOpenApi {
     /// URL parameters are text; absence-only schema null unions do not apply.
     fn parameter_schema(mut schema: fastapi_openapi::Schema) -> fastapi_openapi::Schema {
@@ -277,10 +294,20 @@ impl RouteOpenApi {
         schema
     }
 
+    /// Keep recursive references in the document's shared component namespace.
+    fn inline_schema<T: fastapi_openapi::JsonSchema>(&mut self) -> fastapi_openapi::Schema {
+        let generator = fastapi_openapi::SchemaGenerator::for_openapi();
+        let schema = generator.subschema::<T>();
+        for (name, definition) in generator.into_schemas() {
+            insert_openapi_schema(&mut self.schemas, name, definition);
+        }
+        schema
+    }
+
     fn schema<T: fastapi_openapi::JsonSchema>(&mut self) -> fastapi_openapi::Schema {
-        let schema = T::schema();
+        let schema = self.inline_schema::<T>();
         if let Some(name) = T::schema_name() {
-            self.schemas.entry(name.to_string()).or_insert(schema);
+            insert_openapi_schema(&mut self.schemas, name.to_string(), schema);
             fastapi_openapi::Schema::reference(name)
         } else {
             schema
@@ -599,7 +626,7 @@ impl RouteEntry {
     /// integer, float and UUID converters retain their authoritative schemas.
     #[must_use]
     pub fn path_schema<T: fastapi_openapi::JsonSchema>(mut self, names: &[&str]) -> Self {
-        let schema = RouteOpenApi::parameter_schema(T::schema());
+        let schema = RouteOpenApi::parameter_schema(self.openapi.inline_schema::<T>());
         let route = self
             .meta
             .clone()
@@ -677,7 +704,7 @@ impl RouteEntry {
     /// required parameters; required extractors retain the model's required fields.
     #[must_use]
     pub fn query_schema<T: fastapi_openapi::JsonSchema>(mut self, required: bool) -> Self {
-        if let fastapi_openapi::Schema::Object(object) = T::schema() {
+        if let fastapi_openapi::Schema::Object(object) = self.openapi.inline_schema::<T>() {
             let mut properties: Vec<_> = object.properties.into_iter().collect();
             properties.sort_by(|a, b| a.0.cmp(&b.0));
             for (name, schema) in properties {
@@ -2001,13 +2028,16 @@ impl AppBuilder {
             builder = builder.tag(name, desc.clone());
         }
 
+        // Merge definitions before publishing any ambiguous component aliases.
+        let mut schemas = HashMap::new();
+
         // Add operations for each registered route
         for entry in routes {
             if !entry.include_in_schema {
                 continue;
             }
             for (name, schema) in &entry.openapi.schemas {
-                builder.registry().register(name, schema.clone());
+                insert_openapi_schema(&mut schemas, name.clone(), schema.clone());
             }
             for metadata in &entry.openapi.security {
                 let scheme = entry
@@ -2041,6 +2071,9 @@ impl AppBuilder {
             }
         }
 
+        for (name, schema) in schemas {
+            builder.registry().register(name, schema);
+        }
         builder
     }
 }
@@ -2661,6 +2694,89 @@ mod tests {
     fn test_context() -> RequestContext {
         let cx = asupersync::Cx::for_testing();
         RequestContext::new(cx, 1)
+    }
+
+    struct ComponentAlias<const STRING: bool>;
+
+    impl<const STRING: bool> fastapi_openapi::JsonSchema for ComponentAlias<STRING> {
+        fn schema() -> fastapi_openapi::Schema {
+            if STRING {
+                fastapi_openapi::Schema::string()
+            } else {
+                fastapi_openapi::Schema::integer(None)
+            }
+        }
+
+        fn schema_name() -> Option<&'static str> {
+            Some("SharedAlias")
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "conflicting OpenAPI schema component SharedAlias")]
+    fn conflicting_component_aliases_within_a_route_are_rejected() {
+        let _ = RouteEntry::new(Method::Post, "/conflict", test_handler)
+            .request_schema::<ComponentAlias<false>>(true)
+            .response_schema::<ComponentAlias<true>>(200, "Different model");
+    }
+
+    #[test]
+    #[should_panic(expected = "conflicting OpenAPI schema component SharedAlias")]
+    fn conflicting_component_aliases_across_documented_routes_are_rejected() {
+        let _ = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(
+                RouteEntry::new(Method::Post, "/numbers", test_handler)
+                    .request_schema::<ComponentAlias<false>>(true),
+            )
+            .route_entry(
+                RouteEntry::new(Method::Post, "/strings", test_handler)
+                    .request_schema::<ComponentAlias<true>>(true),
+            )
+            .build();
+    }
+
+    #[test]
+    fn identical_components_deduplicate_and_hidden_routes_do_not_conflict() {
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(
+                RouteEntry::new(Method::Post, "/first", test_handler)
+                    .request_schema::<ComponentAlias<false>>(true),
+            )
+            .route_entry(
+                RouteEntry::new(Method::Post, "/second", test_handler)
+                    .response_schema::<ComponentAlias<false>>(200, "Same model"),
+            )
+            .route_entry(
+                RouteEntry::new(Method::Post, "/hidden", test_handler)
+                    .request_schema::<ComponentAlias<true>>(true)
+                    .include_in_schema(false),
+            )
+            .build();
+        let served: serde_json::Value =
+            serde_json::from_str(app.openapi_spec().expect("OpenAPI enabled")).unwrap();
+        let exported = serde_json::to_value(app.openapi_builder().build()).unwrap();
+        assert_eq!(served, exported);
+        assert_eq!(
+            served["components"]["schemas"]["SharedAlias"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            served["components"]["schemas"].as_object().unwrap().len(),
+            1
+        );
+        assert!(served["paths"].get("/hidden").is_none());
+        assert_eq!(
+            served["paths"]["/first"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+                ["$ref"],
+            "#/components/schemas/SharedAlias"
+        );
+        assert_eq!(
+            served["paths"]["/second"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+                ["$ref"],
+            "#/components/schemas/SharedAlias"
+        );
     }
 
     #[test]
