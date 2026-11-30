@@ -1551,7 +1551,7 @@ where
                             &mut framed,
                             WireResponse::new(request_method, response),
                             stream_id,
-                            peer_max_frame_size,
+                            &mut peer_max_frame_size,
                             recv_max_frame_size,
                             Some(&mut flow_control),
                         ),
@@ -1731,7 +1731,7 @@ where
                         &mut framed,
                         WireResponse::new(request_method, response),
                         stream_id,
-                        peer_max_frame_size,
+                        &mut peer_max_frame_size,
                         recv_max_frame_size,
                         Some(&mut flow_control),
                     )
@@ -1755,7 +1755,7 @@ where
                     &mut framed,
                     WireResponse::new(request_method, response),
                     stream_id,
-                    peer_max_frame_size,
+                    &mut peer_max_frame_size,
                     recv_max_frame_size,
                     Some(&mut flow_control),
                 )
@@ -1785,7 +1785,7 @@ async fn process_connection_http2_write_response(
     framed: &mut http2::FramedH2,
     response: WireResponse,
     stream_id: u32,
-    mut peer_max_frame_size: u32,
+    peer_max_frame_size: &mut u32,
     recv_max_frame_size: u32,
     mut flow_control: Option<&mut http2::H2FlowControl>,
 ) -> Result<(), ServerError> {
@@ -1826,7 +1826,7 @@ async fn process_connection_http2_write_response(
         http2::hpack_encode_literal_without_indexing(&mut block, n.as_bytes(), value);
     }
 
-    let max = usize::try_from(peer_max_frame_size).unwrap_or(16 * 1024);
+    let max = usize::try_from(*peer_max_frame_size).unwrap_or(16 * 1024);
     let mut headers_flags = FLAG_END_HEADERS;
     if body.is_empty() {
         headers_flags |= FLAG_END_STREAM;
@@ -1877,7 +1877,7 @@ async fn process_connection_http2_write_response(
             }
             let mut remaining = bytes.as_slice();
             while !remaining.is_empty() {
-                let max = usize::try_from(peer_max_frame_size).unwrap_or(16 * 1024);
+                let max = usize::try_from(*peer_max_frame_size).unwrap_or(16 * 1024);
                 let send_len = remaining.len().min(max);
 
                 let send_len = h2_fc_clamp_send(
@@ -1886,7 +1886,7 @@ async fn process_connection_http2_write_response(
                     &mut stream_send_window,
                     stream_id,
                     send_len,
-                    &mut peer_max_frame_size,
+                    peer_max_frame_size,
                     recv_max_frame_size,
                 )
                 .await?;
@@ -1907,7 +1907,7 @@ async fn process_connection_http2_write_response(
                     Some(Ok(chunk)) => {
                         let mut remaining = chunk.as_slice();
                         while !remaining.is_empty() {
-                            let max = usize::try_from(peer_max_frame_size).unwrap_or(16 * 1024);
+                            let max = usize::try_from(*peer_max_frame_size).unwrap_or(16 * 1024);
                             let send_len = remaining.len().min(max);
                             let send_len = h2_fc_clamp_send(
                                 framed,
@@ -1915,7 +1915,7 @@ async fn process_connection_http2_write_response(
                                 &mut stream_send_window,
                                 stream_id,
                                 send_len,
-                                &mut peer_max_frame_size,
+                                peer_max_frame_size,
                                 recv_max_frame_size,
                             )
                             .await?;
@@ -3913,7 +3913,7 @@ impl TcpServer {
                                 &mut framed,
                                 WireResponse::new(request_method, response),
                                 stream_id,
-                                peer_max_frame_size,
+                                &mut peer_max_frame_size,
                                 recv_max_frame_size,
                                 Some(&mut flow_control),
                             ),
@@ -4114,7 +4114,7 @@ impl TcpServer {
                             &mut framed,
                             WireResponse::new(request_method, response),
                             stream_id,
-                            peer_max_frame_size,
+                            &mut peer_max_frame_size,
                             recv_max_frame_size,
                             Some(&mut flow_control),
                         )
@@ -4134,7 +4134,7 @@ impl TcpServer {
                             &mut framed,
                             WireResponse::new(request_method, response),
                             stream_id,
-                            peer_max_frame_size,
+                            &mut peer_max_frame_size,
                             recv_max_frame_size,
                             Some(&mut flow_control),
                         )
@@ -4169,7 +4169,7 @@ impl TcpServer {
         framed: &mut http2::FramedH2,
         response: WireResponse,
         stream_id: u32,
-        mut peer_max_frame_size: u32,
+        peer_max_frame_size: &mut u32,
         recv_max_frame_size: u32,
         mut flow_control: Option<&mut http2::H2FlowControl>,
     ) -> Result<(), ServerError> {
@@ -4212,7 +4212,7 @@ impl TcpServer {
         }
 
         // Write HEADERS + CONTINUATION if needed.
-        let max = usize::try_from(peer_max_frame_size).unwrap_or(16 * 1024);
+        let max = usize::try_from(*peer_max_frame_size).unwrap_or(16 * 1024);
         if block.len() <= max {
             let mut flags = FLAG_END_HEADERS;
             if body.is_empty() {
@@ -4267,7 +4267,7 @@ impl TcpServer {
                 }
                 let mut remaining = bytes.as_slice();
                 while !remaining.is_empty() {
-                    let max = usize::try_from(peer_max_frame_size).unwrap_or(16 * 1024);
+                    let max = usize::try_from(*peer_max_frame_size).unwrap_or(16 * 1024);
                     let send_len = remaining.len().min(max);
                     let send_len = h2_fc_clamp_send(
                         framed,
@@ -4275,7 +4275,7 @@ impl TcpServer {
                         &mut stream_send_window,
                         stream_id,
                         send_len,
-                        &mut peer_max_frame_size,
+                        peer_max_frame_size,
                         recv_max_frame_size,
                     )
                     .await?;
@@ -4298,7 +4298,7 @@ impl TcpServer {
                         Some(Ok(chunk)) => {
                             let mut remaining = chunk.as_slice();
                             while !remaining.is_empty() {
-                                let max = usize::try_from(peer_max_frame_size).unwrap_or(16 * 1024);
+                                let max = usize::try_from(*peer_max_frame_size).unwrap_or(16 * 1024);
                                 let send_len = remaining.len().min(max);
                                 let send_len = h2_fc_clamp_send(
                                     framed,
@@ -4306,7 +4306,7 @@ impl TcpServer {
                                     &mut stream_send_window,
                                     stream_id,
                                     send_len,
-                                    &mut peer_max_frame_size,
+                                    peer_max_frame_size,
                                     recv_max_frame_size,
                                 )
                                 .await?;
@@ -4544,7 +4544,7 @@ impl TcpServer {
                                 &mut framed,
                                 WireResponse::new(request_method, response),
                                 stream_id,
-                                peer_max_frame_size,
+                                &mut peer_max_frame_size,
                                 recv_max_frame_size,
                                 Some(&mut flow_control),
                             ),
@@ -4745,7 +4745,7 @@ impl TcpServer {
                             &mut framed,
                             WireResponse::new(request_method, response),
                             stream_id,
-                            peer_max_frame_size,
+                            &mut peer_max_frame_size,
                             recv_max_frame_size,
                             Some(&mut flow_control),
                         )
@@ -4764,7 +4764,7 @@ impl TcpServer {
                             &mut framed,
                             WireResponse::new(request_method, response),
                             stream_id,
-                            peer_max_frame_size,
+                            &mut peer_max_frame_size,
                             recv_max_frame_size,
                             Some(&mut flow_control),
                         )

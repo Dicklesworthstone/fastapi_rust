@@ -3442,37 +3442,39 @@ fn http2_app_path_applies_reduced_peer_max_frame_size_during_send_wait() {
     reduce_max[2..6].copy_from_slice(&16_384u32.to_be_bytes());
     write_frame(&mut stream, 0x4, 0x0, 0, &reduce_max);
 
-    // Unblock stream send window.
-    let stream_inc = window_update_payload(60_000);
-    write_frame(&mut stream, 0x8, 0x0, 1, &stream_inc);
+    // Grant enough credit for this body and a second response on the connection.
+    write_frame(&mut stream, 0x8, 0, 0, &window_update_payload(140_000));
+    write_frame(&mut stream, 0x8, 0, 1, &window_update_payload(70_000));
 
     let mut saw_settings_ack = false;
-    let mut saw_data_after_update = false;
-    for _ in 0..32 {
-        let (ty, flags, sid, payload) = read_frame(&mut stream);
-        if ty == 0x4 && sid == 0 && (flags & 0x1) != 0 {
-            saw_settings_ack = true;
-            continue;
+    for stream_id in [1, 3] {
+        let mut received = if stream_id == 1 { first_len } else { 0 };
+        if stream_id == 3 {
+            // Only WINDOW_UPDATE follows these HEADERS. This response must
+            // inherit the frame limit acknowledged while stream 1 was stalled.
+            write_frame(&mut stream, 0x1, 0x5, stream_id, &header_block);
+            let _headers = read_header_block(&mut stream, stream_id);
+            write_frame(&mut stream, 0x8, 0, stream_id, &window_update_payload(70_000));
         }
-        if ty == 0x0 && sid == 1 {
-            saw_data_after_update = true;
-            assert!(
-                payload.len() <= 16_384,
-                "DATA frame exceeds updated peer max frame size: {}",
-                payload.len()
-            );
-            break;
+        loop {
+            let (ty, flags, sid, payload) = read_frame(&mut stream);
+            if ty == 0x4 && sid == 0 && flags & 0x1 != 0 {
+                saw_settings_ack = true;
+            }
+            if ty == 0x0 && sid == stream_id {
+                assert!(saw_settings_ack, "expected SETTINGS ACK before DATA resumed");
+                assert!(
+                    payload.len() <= 16_384,
+                    "stream {stream_id} DATA exceeds the acknowledged frame limit"
+                );
+                received += payload.len();
+                if flags & 0x1 != 0 {
+                    break;
+                }
+            }
         }
+        assert_eq!(received, 70_000, "incomplete stream {stream_id} response");
     }
-
-    assert!(
-        saw_settings_ack,
-        "expected SETTINGS ACK after lowering max frame size"
-    );
-    assert!(
-        saw_data_after_update,
-        "expected DATA frame after stream WINDOW_UPDATE"
-    );
 
     let _ = stream.shutdown(Shutdown::Both);
     server.shutdown();
