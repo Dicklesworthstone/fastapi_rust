@@ -108,15 +108,6 @@ fn request_deadline_for_handler(
     request_deadline_at(now, timeout)
 }
 
-/// Computes an absolute request deadline from a configured timeout duration.
-///
-/// `ServerConfig::request_timeout` stores a timeout magnitude as `Time`. Apply
-/// it relative to the current runtime clock; using it directly as a deadline
-/// makes every request expire once process uptime exceeds the timeout.
-fn request_deadline(request_timeout: Time) -> Time {
-    request_deadline_at(current_time(), request_timeout)
-}
-
 fn request_cx_from_parent(parent: &Cx, _budget: Budget) -> Cx {
     // asupersync 0.3.4 moved ambient constructors behind test-internals; production
     // request contexts must inherit the runtime-bound server context, and no public
@@ -1333,16 +1324,6 @@ where
     }
 }
 
-/// Finalize registered resources even if transmitting the response failed.
-/// Background work retains its successful-write policy and resource lifetime.
-async fn finish_request(
-    ctx: &RequestContext,
-    request: &mut Request,
-    written: Result<(), ServerError>,
-) -> Result<(), ServerError> {
-    finish_owned_request(None, ctx, request, written).await
-}
-
 /// Retain cleanup that has already taken callbacks out of its stack. Pending
 /// background work must instead be dropped before forced resource cleanup.
 async fn finish_owned_request(
@@ -2091,7 +2072,7 @@ pub struct TcpServer {
     /// Current number of active connections (wrapped in Arc for concurrent feature).
     connection_counter: Arc<AtomicU64>,
     /// Whether the server is draining (shutting down gracefully).
-    draining: Arc<AtomicBool>,
+    draining: Arc<ShutdownController>,
     /// Handles to spawned connection tasks for graceful shutdown.
     connection_handles: Mutex<Vec<JoinHandle<()>>>,
     /// Forces owned connection tasks to stop after their graceful drain budget.
@@ -2109,11 +2090,11 @@ struct ConnectionState {
     request: Mutex<Option<RequestContext>>,
     finalizing: AtomicBool,
     abort: ShutdownController,
-    draining: Arc<AtomicBool>,
+    draining: Arc<ShutdownController>,
 }
 
 impl ConnectionState {
-    fn new(draining: Arc<AtomicBool>) -> Self {
+    fn new(draining: Arc<ShutdownController>) -> Self {
         Self {
             draining,
             ..Self::default()
@@ -2129,7 +2110,7 @@ impl ConnectionState {
     }
 
     fn is_draining(&self) -> bool {
-        self.draining.load(Ordering::Acquire)
+        self.draining.is_shutting_down()
     }
 }
 
@@ -2172,14 +2153,30 @@ impl ConnectionAbort {
 /// Cancelling the accept future must also stop the connection tasks it owns.
 struct ConnectionAbortGuard {
     abort: Arc<ConnectionAbort>,
-    draining: Arc<AtomicBool>,
+    draining: Arc<ShutdownController>,
 }
 
 impl Drop for ConnectionAbortGuard {
     fn drop(&mut self) {
-        self.draining.store(true, Ordering::Release);
+        self.draining.shutdown();
         self.abort.shutdown();
     }
+}
+
+/// Keep the same stop waiter registered across accepts and in-flight work.
+/// An already-signaled drain wins over another ready connection.
+async fn until_stopped<S: Future, F: Future>(
+    mut stop: Pin<&mut S>,
+    operation: F,
+) -> Option<F::Output> {
+    let mut operation = std::pin::pin!(operation);
+    std::future::poll_fn(|task| {
+        if stop.as_mut().poll(task).is_ready() {
+            return Poll::Ready(None);
+        }
+        operation.as_mut().poll(task).map(Some)
+    })
+    .await
 }
 
 /// A forced connection close drops I/O and handler futures before finalizing
@@ -2206,7 +2203,7 @@ where
     .await;
     let cleanup_deadline = current_time() + cleanup_budget;
 
-    // A callback already running in finish_request must retain its future:
+    // A callback already running in finish_owned_request must retain its future:
     // its cleanup stack may have transferred callbacks into that future.
     if outcome.is_none() && state.finalizing.load(Ordering::Acquire) {
         outcome = timeout_at(cleanup_deadline, connection.as_mut()).await.ok();
@@ -2280,7 +2277,7 @@ impl TcpServer {
             config,
             request_counter: Arc::new(AtomicU64::new(0)),
             connection_counter: Arc::new(AtomicU64::new(0)),
-            draining: Arc::new(AtomicBool::new(false)),
+            draining: Arc::new(ShutdownController::new()),
             connection_handles: Mutex::new(Vec::new()),
             connection_abort: Arc::new(ConnectionAbort::default()),
             connection_state: None,
@@ -2392,7 +2389,8 @@ impl TcpServer {
         }
     }
 
-    /// Releases a connection slot.
+    /// Releases a manually acquired connection slot.
+    #[cfg(test)]
     fn release_connection(&self) {
         self.connection_counter.fetch_sub(1, Ordering::Relaxed);
     }
@@ -2400,7 +2398,7 @@ impl TcpServer {
     /// Returns true if the server is draining (shutting down gracefully).
     #[must_use]
     pub fn is_draining(&self) -> bool {
-        self.draining.load(Ordering::Acquire)
+        self.draining.is_shutting_down()
     }
 
     /// Starts the drain process for graceful shutdown.
@@ -2410,7 +2408,27 @@ impl TcpServer {
     /// - Return 503 to new connection attempts
     /// - Allow in-flight requests to complete
     pub fn start_drain(&self) {
-        self.draining.store(true, Ordering::Release);
+        self.draining.shutdown();
+    }
+
+    /// A private drain, public shutdown or parent cancellation can all wake an idle listener.
+    async fn wait_for_stop(&self, cx: &Cx) {
+        let mut drain = self.draining.subscribe();
+        let mut shutdown = self.subscribe_shutdown();
+        let mut drain = std::pin::pin!(drain.wait());
+        let mut shutdown = std::pin::pin!(shutdown.wait());
+        let mut cancel = std::pin::pin!(cx.cancelled());
+        std::future::poll_fn(|task| {
+            if drain.as_mut().poll(task).is_ready()
+                || shutdown.as_mut().poll(task).is_ready()
+                || cancel.as_mut().poll(task).is_ready()
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 
     /// Waits for all in-flight connections to drain, with a timeout.
@@ -2425,21 +2443,18 @@ impl TcpServer {
     pub async fn wait_for_drain(&self, timeout: Duration, poll_interval: Option<Duration>) -> bool {
         let start = Instant::now();
         let poll_interval = poll_interval.unwrap_or(Duration::from_millis(10));
-
         while self.current_connections() > 0 {
-            if start.elapsed() >= timeout {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
                 return false;
             }
-            // NOTE: We use blocking sleep here intentionally:
-            // 1. This is only called during graceful shutdown (not a hot path)
-            // 2. The default poll interval is 10ms (minimal CPU impact)
-            // 3. During shutdown, blocking briefly is acceptable
-            // 4. Using async sleep requires threading Time (or Cx) through this API
-            //
-            // If this becomes a bottleneck, consider:
-            // - Using asupersync::runtime::yield_now() in a tighter loop
-            // - Adding a Cx parameter to access async sleep
-            std::thread::sleep(poll_interval);
+            // Cooperate with the connection tasks that release the slots,
+            // including when both run on the same executor thread.
+            if poll_interval.is_zero() {
+                asupersync::runtime::yield_now().await;
+            } else {
+                asupersync::time::sleep(current_time(), poll_interval.min(remaining)).await;
+            }
         }
         true
     }
@@ -2507,8 +2522,8 @@ impl TcpServer {
     ///
     /// When shutdown is signaled, the server will:
     /// 1. Stop accepting new connections
-    /// 2. Wait for existing connections to complete (up to drain_timeout)
-    /// 3. Return gracefully
+    /// 2. Allow the active request to finish within the configured drain timeout
+    /// 3. Force-close remaining work and finalize retained dependencies within a second drain timeout
     ///
     /// # Example
     ///
@@ -2545,22 +2560,8 @@ impl TcpServer {
             "Server listening on {local_addr} (with graceful shutdown)"
         ));
 
-        // Run the accept loop with shutdown racing
-        let result = self
-            .accept_loop_with_shutdown(cx, listener, handler, &mut shutdown)
-            .await;
-
-        match result {
-            Ok(outcome) => {
-                if outcome.is_shutdown() {
-                    cx.trace("Shutdown signal received, draining connections");
-                    self.start_drain();
-                    self.drain_connection_tasks(cx).await;
-                }
-                Ok(outcome)
-            }
-            Err(e) => Err(e),
-        }
+        self.accept_loop_with_shutdown(cx, listener, handler, &mut shutdown)
+            .await
     }
 
     /// Accept loop that checks for shutdown signals.
@@ -2575,32 +2576,66 @@ impl TcpServer {
         H: Fn(RequestContext, &mut Request) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Response> + Send + 'static,
     {
-        let handler = Arc::new(handler);
+        let mut server_stop = std::pin::pin!(self.wait_for_stop(cx));
+        let stop = until_stopped(server_stop.as_mut(), shutdown.wait());
+        self.accept_generic_until(cx, listener, &handler, stop)
+            .await?;
+        Ok(GracefulOutcome::ShutdownSignaled)
+    }
 
+    async fn accept_generic_until<H, Fut, S>(
+        &self,
+        cx: &Cx,
+        listener: TcpListener,
+        handler: &H,
+        stop: S,
+    ) -> Result<(), ServerError>
+    where
+        H: Fn(RequestContext, &mut Request) -> Fut + Send + Sync,
+        Fut: Future<Output = Response> + Send,
+        S: Future,
+    {
+        self.accept_inline_until(cx, listener, stop, |state, stream, _| async move {
+            process_connection_owned(
+                cx,
+                &self.request_counter,
+                stream,
+                &self.config,
+                Some(&state),
+                handler,
+            )
+            .await
+        })
+        .await
+    }
+
+    async fn accept_inline_until<S, H, Fut>(
+        &self,
+        cx: &Cx,
+        listener: TcpListener,
+        stop: S,
+        handle: H,
+    ) -> Result<(), ServerError>
+    where
+        S: Future,
+        H: Fn(Arc<ConnectionState>, TcpStream, SocketAddr) -> Fut,
+        Fut: Future<Output = Result<(), ServerError>>,
+    {
+        let mut stop = std::pin::pin!(stop);
         loop {
-            // Check for shutdown or cancellation first
-            if shutdown.is_shutting_down() {
-                return Ok(GracefulOutcome::ShutdownSignaled);
-            }
-            if cx.is_cancel_requested() || self.is_draining() {
-                return Ok(GracefulOutcome::ShutdownSignaled);
-            }
-
-            // Accept a connection
-            let (mut stream, peer_addr) = match listener.accept().await {
-                Ok(conn) => conn,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    continue;
-                }
-                Err(e) => {
-                    cx.trace(&format!("Accept error: {e}"));
-                    if is_fatal_accept_error(&e) {
-                        self.drain_connection_tasks(cx).await;
-                        return Err(ServerError::Io(e));
+            let (mut stream, peer_addr) =
+                match until_stopped(stop.as_mut(), listener.accept()).await {
+                    None => break,
+                    Some(Ok(conn)) => conn,
+                    Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Some(Err(e)) => {
+                        cx.trace(&format!("Accept error: {e}"));
+                        if is_fatal_accept_error(&e) {
+                            return Err(ServerError::Io(e));
+                        }
+                        continue;
                     }
-                    continue;
-                }
-            };
+                };
 
             // Check connection limit before processing
             if !self.try_acquire_connection() {
@@ -2616,7 +2651,12 @@ impl TcpServer {
                     ));
                 let mut writer = crate::response::ResponseWriter::new();
                 let response_bytes = writer.write(response);
-                let _ = write_response(&mut stream, response_bytes).await;
+                if until_stopped(stop.as_mut(), write_response(&mut stream, response_bytes))
+                    .await
+                    .is_none()
+                {
+                    break;
+                }
                 continue;
             }
 
@@ -2635,22 +2675,54 @@ impl TcpServer {
                 }
             ));
 
-            let request_id = self.next_request_id();
-            let request_budget =
-                Budget::new().with_deadline(request_deadline(self.config.request_timeout));
-            let request_cx = request_cx_from_parent(cx, request_budget);
-            let ctx = RequestContext::new(request_cx, request_id);
-
-            // Handle connection inline (single-threaded mode)
-            let result = self
-                .handle_connection(&ctx, stream, peer_addr, &*handler)
-                .await;
-
-            self.release_connection();
-
+            let _slot = ConnectionSlotGuard::new(Arc::clone(&self.connection_counter));
+            let state = Arc::new(ConnectionState::new(Arc::clone(&self.draining)));
+            let connection = handle(Arc::clone(&state), stream, peer_addr);
+            let mut owned = std::pin::pin!(run_connection_task(
+                cx,
+                &state,
+                state.abort.subscribe(),
+                self.config.drain_timeout,
+                connection
+            ));
+            let result = match until_stopped(stop.as_mut(), owned.as_mut()).await {
+                Some(result) => result,
+                None => {
+                    self.start_drain();
+                    // Allow the current response to finish, then force-close
+                    // and finalize resources with the separate cleanup budget.
+                    let result =
+                        match timeout(current_time(), self.config.drain_timeout, owned.as_mut())
+                            .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => {
+                                state.abort.shutdown();
+                                owned.await
+                            }
+                        };
+                    if let Err(e) = result {
+                        cx.trace(&format!(
+                            "Connection error during drain from {peer_addr}: {e}"
+                        ));
+                    }
+                    break;
+                }
+            };
             if let Err(e) = result {
                 cx.trace(&format!("Connection error from {peer_addr}: {e}"));
             }
+        }
+        self.start_drain();
+        Ok(())
+    }
+
+    fn inline_stop_result(cx: &Cx) -> Result<(), ServerError> {
+        // Plain serve methods historically distinguish parent cancellation from a drain.
+        if cx.is_cancel_requested() {
+            Ok(())
+        } else {
+            Err(ServerError::Shutdown)
         }
     }
 
@@ -2813,69 +2885,19 @@ impl TcpServer {
         listener: TcpListener,
         app: Arc<App>,
     ) -> Result<(), ServerError> {
-        loop {
-            if cx.is_cancel_requested() {
-                cx.trace("Server shutdown requested");
-                return Ok(());
-            }
-            if self.is_draining() {
-                cx.trace("Server draining, stopping accept loop");
-                return Err(ServerError::Shutdown);
-            }
-
-            let (mut stream, peer_addr) = match listener.accept().await {
-                Ok(conn) => conn,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(e) => {
-                    cx.trace(&format!("Accept error: {e}"));
-                    if is_fatal_accept_error(&e) {
-                        return Err(ServerError::Io(e));
-                    }
-                    continue;
-                }
-            };
-
-            if !self.try_acquire_connection() {
-                cx.trace(&format!(
-                    "Connection limit reached ({}), rejecting {peer_addr}",
-                    self.config.max_connections
-                ));
-
-                let response = Response::with_status(StatusCode::SERVICE_UNAVAILABLE)
-                    .header("connection", b"close".to_vec())
-                    .body(fastapi_core::ResponseBody::Bytes(
-                        b"503 Service Unavailable: connection limit reached".to_vec(),
-                    ));
-                let mut writer = crate::response::ResponseWriter::new();
-                let response_bytes = writer.write(response);
-                let _ = write_response(&mut stream, response_bytes).await;
-                continue;
-            }
-
-            if self.config.tcp_nodelay {
-                let _ = stream.set_nodelay(true);
-            }
-
-            cx.trace(&format!(
-                "Accepted connection from {peer_addr} ({}/{})",
-                self.current_connections(),
-                if self.config.max_connections == 0 {
-                    "∞".to_string()
-                } else {
-                    self.config.max_connections.to_string()
-                }
-            ));
-
-            let result = self
-                .handle_connection_app(cx, stream, peer_addr, app.as_ref())
-                .await;
-
-            self.release_connection();
-
-            if let Err(e) = result {
-                cx.trace(&format!("Connection error from {peer_addr}: {e}"));
-            }
-        }
+        let app = app.as_ref();
+        self.accept_inline_until(
+            cx,
+            listener,
+            self.wait_for_stop(cx),
+            |state, stream, peer| {
+                let mut server = self.clone_for_connection_task();
+                server.connection_state = Some(state);
+                async move { server.handle_connection_app(cx, stream, peer, app).await }
+            },
+        )
+        .await?;
+        Self::inline_stop_result(cx)
     }
 
     async fn accept_loop_app_concurrent(
@@ -2886,89 +2908,14 @@ impl TcpServer {
     ) -> Result<(), ServerError> {
         let runtime_handle = Runtime::current_handle()
             .expect("serve_app_concurrent must be called inside an asupersync runtime");
-        let _owned_connections = ConnectionAbortGuard {
-            abort: Arc::clone(&self.connection_abort),
-            draining: Arc::clone(&self.draining),
-        };
-        let accept_poll_interval = Duration::from_millis(50);
-
-        loop {
-            self.cleanup_completed_handles(cx).await;
-
-            if cx.is_cancel_requested() || self.is_draining() {
-                cx.trace("Server shutting down, draining app connections");
-                self.start_drain();
-                self.drain_owned_connection_tasks(cx).await;
-                return Ok(());
-            }
-
-            let accept_future = Box::pin(listener.accept());
-            let (mut stream, peer_addr) =
-                match timeout(current_time(), accept_poll_interval, accept_future).await {
-                    Ok(Ok(conn)) => conn,
-                    Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    Ok(Err(e)) => {
-                        cx.trace(&format!("Accept error: {e}"));
-                        if is_fatal_accept_error(&e) {
-                            self.start_drain();
-                            self.drain_owned_connection_tasks(cx).await;
-                            return Err(ServerError::Io(e));
-                        }
-                        continue;
-                    }
-                    Err(_elapsed) => continue,
-                };
-
-            if !self.try_acquire_connection() {
-                cx.trace(&format!(
-                    "Connection limit reached ({}), rejecting {peer_addr}",
-                    self.config.max_connections
-                ));
-
-                let response = Response::with_status(StatusCode::SERVICE_UNAVAILABLE)
-                    .header("connection", b"close".to_vec())
-                    .body(fastapi_core::ResponseBody::Bytes(
-                        b"503 Service Unavailable: connection limit reached".to_vec(),
-                    ));
-                let mut writer = crate::response::ResponseWriter::new();
-                let response_bytes = writer.write(response);
-                let _ = write_response(&mut stream, response_bytes).await;
-                continue;
-            }
-
-            if self.config.tcp_nodelay {
-                let _ = stream.set_nodelay(true);
-            }
-
-            cx.trace(&format!(
-                "Accepted connection from {peer_addr} ({}/{})",
-                self.current_connections(),
-                if self.config.max_connections == 0 {
-                    "∞".to_string()
-                } else {
-                    self.config.max_connections.to_string()
-                }
-            ));
-
-            match self.spawn_connection_app_task(
-                &runtime_handle,
-                cx,
-                stream,
-                peer_addr,
-                Arc::clone(&app),
-            ) {
-                Ok(handle) => {
-                    self.connection_handles
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(handle);
-                    self.cleanup_completed_handles(cx).await;
-                }
-                Err(e) => {
-                    cx.trace(&format!("Failed to spawn app connection task: {e:?}"));
-                }
-            }
-        }
+        self.serve_connection_tasks(
+            cx,
+            |task| listener.poll_accept(task),
+            |stream, peer| {
+                self.spawn_connection_app_task(&runtime_handle, cx, stream, peer, Arc::clone(&app))
+            },
+        )
+        .await
     }
 
     /// Accept loop for Handler trait objects.
@@ -2978,78 +2925,23 @@ impl TcpServer {
         listener: TcpListener,
         handler: Arc<dyn fastapi_core::Handler>,
     ) -> Result<(), ServerError> {
-        loop {
-            // Check for cancellation at each iteration.
-            if cx.is_cancel_requested() {
-                cx.trace("Server shutdown requested");
-                return Ok(());
-            }
-
-            // Check if draining (graceful shutdown)
-            if self.is_draining() {
-                cx.trace("Server draining, stopping accept loop");
-                return Err(ServerError::Shutdown);
-            }
-
-            // Accept a connection.
-            let (mut stream, peer_addr) = match listener.accept().await {
-                Ok(conn) => conn,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    continue;
+        let handler = handler.as_ref();
+        self.accept_inline_until(
+            cx,
+            listener,
+            self.wait_for_stop(cx),
+            |state, stream, peer| {
+                let mut server = self.clone_for_connection_task();
+                server.connection_state = Some(state);
+                async move {
+                    server
+                        .handle_connection_handler(cx, stream, peer, handler)
+                        .await
                 }
-                Err(e) => {
-                    cx.trace(&format!("Accept error: {e}"));
-                    if is_fatal_accept_error(&e) {
-                        return Err(ServerError::Io(e));
-                    }
-                    continue;
-                }
-            };
-
-            // Check connection limit before processing
-            if !self.try_acquire_connection() {
-                cx.trace(&format!(
-                    "Connection limit reached ({}), rejecting {peer_addr}",
-                    self.config.max_connections
-                ));
-
-                let response = Response::with_status(StatusCode::SERVICE_UNAVAILABLE)
-                    .header("connection", b"close".to_vec())
-                    .body(fastapi_core::ResponseBody::Bytes(
-                        b"503 Service Unavailable: connection limit reached".to_vec(),
-                    ));
-                let mut writer = crate::response::ResponseWriter::new();
-                let response_bytes = writer.write(response);
-                let _ = write_response(&mut stream, response_bytes).await;
-                continue;
-            }
-
-            // Configure the connection.
-            if self.config.tcp_nodelay {
-                let _ = stream.set_nodelay(true);
-            }
-
-            cx.trace(&format!(
-                "Accepted connection from {peer_addr} ({}/{})",
-                self.current_connections(),
-                if self.config.max_connections == 0 {
-                    "∞".to_string()
-                } else {
-                    self.config.max_connections.to_string()
-                }
-            ));
-
-            // Handle the connection with the Handler trait object
-            let result = self
-                .handle_connection_handler(cx, stream, peer_addr, &*handler)
-                .await;
-
-            self.release_connection();
-
-            if let Err(e) = result {
-                cx.trace(&format!("Connection error from {peer_addr}: {e}"));
-            }
-        }
+            },
+        )
+        .await?;
+        Self::inline_stop_result(cx)
     }
 
     /// Serves HTTP requests with concurrent connection handling using `RuntimeHandle::spawn`.
@@ -3129,7 +3021,7 @@ impl TcpServer {
     async fn accept_loop_concurrent_with<H, Fut, A>(
         &self,
         cx: &Cx,
-        mut accept: A,
+        accept: A,
         handler: Arc<H>,
     ) -> Result<(), ServerError>
     where
@@ -3139,43 +3031,62 @@ impl TcpServer {
     {
         let runtime_handle = Runtime::current_handle()
             .expect("serve_concurrent must be called inside an asupersync runtime");
+        self.serve_connection_tasks(cx, accept, |stream, peer| {
+            self.spawn_connection_task(&runtime_handle, cx, stream, peer, Arc::clone(&handler))
+        })
+        .await
+    }
+
+    async fn serve_connection_tasks<A, S>(
+        &self,
+        cx: &Cx,
+        mut accept: A,
+        spawn: S,
+    ) -> Result<(), ServerError>
+    where
+        A: FnMut(&mut std::task::Context<'_>) -> Poll<io::Result<(TcpStream, SocketAddr)>>,
+        S: Fn(TcpStream, SocketAddr) -> Result<JoinHandle<()>, SpawnError>,
+    {
         let _owned_connections = ConnectionAbortGuard {
             abort: Arc::clone(&self.connection_abort),
             draining: Arc::clone(&self.draining),
         };
-        let accept_poll_interval = Duration::from_millis(50);
-
-        loop {
+        let mut stop = std::pin::pin!(self.wait_for_stop(cx));
+        let result = loop {
             self.cleanup_completed_handles(cx).await;
-
-            // Check for cancellation or drain
-            if cx.is_cancel_requested() || self.is_draining() {
-                cx.trace("Server shutting down, draining connections");
-                self.start_drain();
-                self.drain_owned_connection_tasks(cx).await;
-                return Ok(());
-            }
-
-            // Poll accept periodically so shutdown is observed promptly even
-            // when the listener is otherwise idle.
-            let accept_future = std::future::poll_fn(&mut accept);
-            let (mut stream, peer_addr) =
-                match timeout(current_time(), accept_poll_interval, accept_future).await {
-                    Ok(Ok(conn)) => conn,
-                    Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
-                        continue;
+            let has_handles = !self
+                .connection_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty();
+            let accept = std::future::poll_fn(&mut accept);
+            let accepted = if has_handles {
+                // Reap completed tasks even if another connection never arrives.
+                match until_stopped(
+                    stop.as_mut(),
+                    timeout(current_time(), Duration::from_millis(50), accept),
+                )
+                .await
+                {
+                    Some(Ok(conn)) => Some(conn),
+                    Some(Err(_)) => continue,
+                    None => None,
+                }
+            } else {
+                until_stopped(stop.as_mut(), accept).await
+            };
+            let (mut stream, peer_addr) = match accepted {
+                None => break Ok(()),
+                Some(Ok(conn)) => conn,
+                Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Some(Err(e)) => {
+                    cx.trace(&format!("Accept error: {e}"));
+                    if is_fatal_accept_error(&e) {
+                        break Err(ServerError::Io(e));
                     }
-                    Ok(Err(e)) => {
-                        cx.trace(&format!("Accept error: {e}"));
-                        if is_fatal_accept_error(&e) {
-                            self.start_drain();
-                            self.drain_owned_connection_tasks(cx).await;
-                            return Err(ServerError::Io(e));
-                        }
-                        continue;
-                    }
-                    Err(_elapsed) => continue,
-                };
+                    continue;
+                }
+            };
 
             // Check connection limit before processing
             if !self.try_acquire_connection() {
@@ -3191,7 +3102,12 @@ impl TcpServer {
                     ));
                 let mut writer = crate::response::ResponseWriter::new();
                 let response_bytes = writer.write(response);
-                let _ = write_response(&mut stream, response_bytes).await;
+                if until_stopped(stop.as_mut(), write_response(&mut stream, response_bytes))
+                    .await
+                    .is_none()
+                {
+                    break Ok(());
+                }
                 continue;
             }
 
@@ -3210,28 +3126,22 @@ impl TcpServer {
                 }
             ));
 
-            // Spawn connection task using RuntimeHandle
-            match self.spawn_connection_task(
-                &runtime_handle,
-                cx,
-                stream,
-                peer_addr,
-                Arc::clone(&handler),
-            ) {
+            match spawn(stream, peer_addr) {
                 Ok(handle) => {
                     // Store handle for draining
                     self.connection_handles
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(handle);
-                    // Periodically clean up completed handles
-                    self.cleanup_completed_handles(cx).await;
                 }
                 Err(e) => {
                     cx.trace(&format!("Failed to spawn connection task: {e:?}"));
                 }
             }
-        }
+        };
+        self.start_drain();
+        self.drain_owned_connection_tasks(cx).await;
+        result
     }
 
     /// Spawns a connection handler task using [`RuntimeHandle::try_spawn`].
@@ -3401,13 +3311,13 @@ impl TcpServer {
         }
     }
 
-    fn retain_app_request(&self, ctx: &RequestContext) {
+    fn retain_request(&self, ctx: &RequestContext) {
         if let Some(state) = &self.connection_state {
             state.retain_request(ctx);
         }
     }
 
-    async fn finish_app_request(
+    async fn finish_retained_request(
         &self,
         ctx: &RequestContext,
         request: &mut Request,
@@ -3556,7 +3466,7 @@ impl TcpServer {
                 app.config().max_body_size,
             )
             .with_deadline(deadline);
-            self.retain_app_request(&ctx);
+            self.retain_request(&ctx);
 
             // Validate Host header
             if let Err(err) = admit_host_header(&mut request, &self.config) {
@@ -3671,7 +3581,9 @@ impl TcpServer {
                     .await
                     .map_err(ServerError::Io);
                 if !accepted || written.is_err() {
-                    return self.finish_app_request(&ctx, &mut request, written).await;
+                    return self
+                        .finish_retained_request(&ctx, &mut request, written)
+                        .await;
                 }
 
                 // Hand off any already-read bytes to the websocket layer.
@@ -3680,11 +3592,11 @@ impl TcpServer {
                 // The deadline bounded admission, not the long-lived session.
                 // Preserve middleware's dependency cache and cleanup callbacks.
                 let ws_ctx = ctx.without_deadline();
-                self.retain_app_request(&ws_ctx);
+                self.retain_request(&ws_ctx);
 
                 let ws = fastapi_core::WebSocket::new(stream, buffered);
                 let _ = app.handle_websocket(&ws_ctx, &mut request, ws).await;
-                self.finish_app_request(&ws_ctx, &mut request, Ok(()))
+                self.finish_retained_request(&ws_ctx, &mut request, Ok(()))
                     .await?;
                 return Ok(());
             }
@@ -3752,7 +3664,8 @@ impl TcpServer {
             let written = write_response(&mut stream, response_write)
                 .await
                 .map_err(ServerError::Io);
-            self.finish_app_request(&ctx, &mut request, written).await?;
+            self.finish_retained_request(&ctx, &mut request, written)
+                .await?;
 
             if !server_will_keep_alive {
                 return Ok(());
@@ -4158,7 +4071,7 @@ impl TcpServer {
                         app.config().max_body_size,
                     )
                     .with_deadline(deadline);
-                    self.retain_app_request(&ctx);
+                    self.retain_request(&ctx);
 
                     // Preserve the completed-body validator pass, as on HTTP/1.1.
                     if !end_stream
@@ -4194,7 +4107,8 @@ impl TcpServer {
                             Some(&mut flow_control),
                         )
                         .await;
-                    self.finish_app_request(&ctx, &mut request, written).await?;
+                    self.finish_retained_request(&ctx, &mut request, written)
+                        .await?;
 
                     // Yield to keep cancellation responsive.
                     asupersync::runtime::yield_now().await;
@@ -4461,7 +4375,7 @@ impl TcpServer {
         let mut last_stream_id: u32 = 0;
 
         loop {
-            if cx.is_cancel_requested() {
+            if cx.is_cancel_requested() || self.is_draining() {
                 let _ = send_goaway(&mut framed, last_stream_id, h2_error_code::NO_ERROR).await;
                 return Ok(());
             }
@@ -4806,6 +4720,7 @@ impl TcpServer {
                         continue;
                     }
 
+                    self.retain_request(&ctx);
                     let response =
                         match timeout_at(deadline, handler.call(&ctx, &mut request)).await {
                             Ok(response) => response,
@@ -4821,7 +4736,8 @@ impl TcpServer {
                             Some(&mut flow_control),
                         )
                         .await;
-                    finish_request(&ctx, &mut request, written).await?;
+                    self.finish_retained_request(&ctx, &mut request, written)
+                        .await?;
                 }
                 http2::FrameType::WindowUpdate => {
                     validate_window_update_payload(&frame.payload)?;
@@ -4882,7 +4798,7 @@ impl TcpServer {
 
         loop {
             // Check for cancellation
-            if cx.is_cancel_requested() {
+            if cx.is_cancel_requested() || self.is_draining() {
                 return Ok(());
             }
 
@@ -5031,6 +4947,7 @@ impl TcpServer {
             let mut server_will_keep_alive = client_wants_keep_alive
                 && (max_requests == 0 || requests_on_connection < max_requests);
 
+            self.retain_request(&ctx);
             let response = match timeout_at(deadline, handler.call(&ctx, &mut request)).await {
                 Ok(response) => response,
                 Err(_elapsed) => {
@@ -5039,6 +4956,7 @@ impl TcpServer {
                 }
             };
 
+            server_will_keep_alive &= !self.is_draining();
             let response = if server_will_keep_alive {
                 response.header("connection", b"keep-alive".to_vec())
             } else {
@@ -5052,7 +4970,8 @@ impl TcpServer {
             let written = write_response(&mut stream, response_write)
                 .await
                 .map_err(ServerError::Io);
-            finish_request(&ctx, &mut request, written).await?;
+            self.finish_retained_request(&ctx, &mut request, written)
+                .await?;
 
             if !server_will_keep_alive {
                 return Ok(());
@@ -5071,124 +4990,9 @@ impl TcpServer {
         H: Fn(RequestContext, &mut Request) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Response> + Send + 'static,
     {
-        let handler = Arc::new(handler);
-
-        loop {
-            // Check for cancellation at each iteration.
-            if cx.is_cancel_requested() {
-                cx.trace("Server shutdown requested");
-                return Ok(());
-            }
-
-            // Check if draining (graceful shutdown)
-            if self.is_draining() {
-                cx.trace("Server draining, stopping accept loop");
-                return Err(ServerError::Shutdown);
-            }
-
-            // Accept a connection.
-            let (mut stream, peer_addr) = match listener.accept().await {
-                Ok(conn) => conn,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    // Yield and retry.
-                    continue;
-                }
-                Err(e) => {
-                    cx.trace(&format!("Accept error: {e}"));
-                    // For most errors, we continue accepting.
-                    // Only fatal errors should propagate.
-                    if is_fatal_accept_error(&e) {
-                        return Err(ServerError::Io(e));
-                    }
-                    continue;
-                }
-            };
-
-            // Check connection limit before processing
-            if !self.try_acquire_connection() {
-                cx.trace(&format!(
-                    "Connection limit reached ({}), rejecting {peer_addr}",
-                    self.config.max_connections
-                ));
-
-                // Send a 503 Service Unavailable response and close
-                let response = Response::with_status(StatusCode::SERVICE_UNAVAILABLE)
-                    .header("connection", b"close".to_vec())
-                    .body(fastapi_core::ResponseBody::Bytes(
-                        b"503 Service Unavailable: connection limit reached".to_vec(),
-                    ));
-                let mut writer = crate::response::ResponseWriter::new();
-                let response_bytes = writer.write(response);
-                let _ = write_response(&mut stream, response_bytes).await;
-                continue;
-            }
-
-            // Configure the connection.
-            if self.config.tcp_nodelay {
-                let _ = stream.set_nodelay(true);
-            }
-
-            cx.trace(&format!(
-                "Accepted connection from {peer_addr} ({}/{})",
-                self.current_connections(),
-                if self.config.max_connections == 0 {
-                    "∞".to_string()
-                } else {
-                    self.config.max_connections.to_string()
-                }
-            ));
-
-            // Handle inline (single-threaded accept loop).
-            //
-            // For concurrent connection handling with structured concurrency, use
-            // `TcpServer::serve_concurrent()` which spawns tasks via `RuntimeHandle`.
-            let request_id = self.next_request_id();
-            let request_budget =
-                Budget::new().with_deadline(request_deadline(self.config.request_timeout));
-
-            // Create a RequestContext for this request from the runtime-bound context.
-            let request_cx = request_cx_from_parent(cx, request_budget);
-            let ctx = RequestContext::new(request_cx, request_id);
-
-            // Handle the connection and release the slot when done.
-            let result = self
-                .handle_connection(&ctx, stream, peer_addr, &*handler)
-                .await;
-
-            // Release connection slot (always, regardless of success/failure)
-            self.release_connection();
-
-            if let Err(e) = result {
-                cx.trace(&format!("Connection error from {peer_addr}: {e}"));
-            }
-        }
-    }
-
-    /// Handles a single connection.
-    ///
-    /// This reads requests from the connection, passes them to the handler,
-    /// and sends responses. For HTTP/1.1, it handles keep-alive by processing
-    /// multiple requests on the same connection.
-    async fn handle_connection<H, Fut>(
-        &self,
-        ctx: &RequestContext,
-        stream: TcpStream,
-        peer_addr: SocketAddr,
-        handler: &H,
-    ) -> Result<(), ServerError>
-    where
-        H: Fn(RequestContext, &mut Request) -> Fut + Send + Sync,
-        Fut: Future<Output = Response> + Send,
-    {
-        process_connection(
-            ctx.cx(),
-            &self.request_counter,
-            stream,
-            peer_addr,
-            &self.config,
-            |ctx, req| handler(ctx, req),
-        )
-        .await
+        self.accept_generic_until(cx, listener, &handler, self.wait_for_stop(cx))
+            .await?;
+        Self::inline_stop_result(cx)
     }
 }
 
@@ -7966,6 +7770,30 @@ mod tests {
     }
 
     #[test]
+    fn drain_yields_to_a_connection_on_the_same_executor() {
+        block_on(async {
+            let server = TcpServer::default();
+            assert!(server.try_acquire_connection());
+            let mut drain = std::pin::pin!(
+                server.wait_for_drain(Duration::from_secs(1), Some(Duration::from_millis(1)))
+            );
+            // Only release after the waiting task has registered its first pending poll.
+            let mut released = false;
+            let drained = std::future::poll_fn(|task| {
+                let poll = drain.as_mut().poll(task);
+                if poll.is_pending() && !released {
+                    server.release_connection();
+                    released = true;
+                    task.waker().wake_by_ref();
+                }
+                poll
+            })
+            .await;
+            assert!(released && drained);
+        });
+    }
+
+    #[test]
     fn wait_for_drain_timeout_with_connections() {
         block_on(async {
             let server = TcpServer::default();
@@ -8176,51 +8004,49 @@ mod tests {
     }
 
     #[test]
-    // Pre-existing defect that the private-epoch clock masked: under an
-    // asupersync 0.3.x runtime `block_on`, this crate's `Sleep`/`timeout` never
-    // fires (a genuine 50 ms `timeout(current_time(), ..)` around
-    // `pending()` runs for over 60 s), so the accept loop's poll interval
-    // cannot notice `shutdown()` without a new connection. Before the clock
-    // fix every deadline was already expired, which made the loop spin and
-    // "pass" this test by accident. Waking the listener from `shutdown()` was
-    // tried and did not return the loop within the test budget either.
-    #[ignore = "asupersync 0.3.x runtime block_on never fires this crate's timeouts; the accept loop cannot observe shutdown without a connection"]
     fn serve_concurrent_shutdown_wakes_idle_accept_loop() {
-        use std::time::{Duration, Instant as StdInstant};
-
         let server = Arc::new(TcpServer::new(ServerConfig::new("127.0.0.1:0")));
-        let server_for_thread = Arc::clone(&server);
-
-        let serve_thread = std::thread::spawn(move || {
-            block_on(async {
-                let cx = Cx::for_testing();
-                server_for_thread
-                    .serve_concurrent(&cx, |_ctx, _req| async {
-                        Response::ok().body(fastapi_core::ResponseBody::Bytes(b"ok".to_vec()))
-                    })
+        let serving = Arc::clone(&server);
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let reactor = asupersync::runtime::reactor::create_reactor().expect("reactor");
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .with_reactor(reactor)
+                .build()
+                .expect("runtime");
+            let result = runtime.block_on(async {
+                let cx = Cx::current().expect("runtime Cx");
+                let listener = TcpListener::bind("127.0.0.1:0")
                     .await
-            })
+                    .expect("bind listener");
+                let mut serve =
+                    std::pin::pin!(
+                        serving.serve_on_concurrent(&cx, listener, |_, _| async { Response::ok() })
+                    );
+                let mut parked_tx = Some(parked_tx);
+                std::future::poll_fn(|task| {
+                    let poll = serve.as_mut().poll(task);
+                    if poll.is_pending()
+                        && let Some(tx) = parked_tx.take()
+                    {
+                        tx.send(()).expect("accept parked");
+                    }
+                    poll
+                })
+                .await
+            });
+            done_tx.send(result).expect("serving result");
         });
-
-        std::thread::sleep(Duration::from_millis(100));
-        server.shutdown();
-
-        let deadline = StdInstant::now() + Duration::from_secs(2);
-        while !serve_thread.is_finished() {
-            assert!(
-                StdInstant::now() < deadline,
-                "serve_concurrent should exit promptly after shutdown without a new connection"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
-        let result = serve_thread
-            .join()
-            .expect("serve_concurrent regression thread should not panic");
-        assert!(
-            result.is_ok(),
-            "serve_concurrent should stop cleanly on shutdown"
-        );
+        parked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("accept was never polled");
+        server.shutdown_controller().shutdown();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("signal must wake a parked accept")
+            .expect("shutdown");
+        thread.join().expect("server thread");
     }
 
     #[test]
@@ -8714,11 +8540,20 @@ mod concurrent_shutdown_tests {
         }
     }
 
+    enum ServeMode {
+        Concurrent,
+        FailAccept(Arc<AtomicBool>),
+        Inline(ShutdownReceiver),
+        Plain,
+        App,
+        Handler,
+    }
+
     fn spawn_server<H, Fut>(
         grace: Duration,
         handler: H,
         events: Events,
-        accept_failure: Option<Arc<AtomicBool>>,
+        mode: ServeMode,
     ) -> RunningServer
     where
         H: Fn(RequestContext, &mut Request) -> Fut + Send + Sync + 'static,
@@ -8744,28 +8579,57 @@ mod concurrent_shutdown_tests {
                 address_tx
                     .send(listener.local_addr().expect("address"))
                     .expect("send address");
-                let handler = Arc::new(handler);
-                let result = if let Some(accept_failure) = accept_failure {
-                    thread_server
-                        .accept_loop_concurrent_with(
-                            &cx,
-                            |task| {
-                                if accept_failure.load(Ordering::Acquire) {
-                                    Poll::Ready(Err(io::Error::new(
-                                        io::ErrorKind::NotConnected,
-                                        "injected fatal accept error",
-                                    )))
-                                } else {
-                                    listener.poll_accept(task)
-                                }
-                            },
-                            handler,
-                        )
+                let result = match mode {
+                    ServeMode::FailAccept(accept_failure) => {
+                        thread_server
+                            .accept_loop_concurrent_with(
+                                &cx,
+                                |task| {
+                                    if accept_failure.load(Ordering::Acquire) {
+                                        Poll::Ready(Err(io::Error::new(
+                                            io::ErrorKind::NotConnected,
+                                            "injected fatal accept error",
+                                        )))
+                                    } else {
+                                        listener.poll_accept(task)
+                                    }
+                                },
+                                Arc::new(handler),
+                            )
+                            .await
+                    }
+                    ServeMode::Concurrent => {
+                        thread_server
+                            .accept_loop_concurrent(&cx, listener, Arc::new(handler))
+                            .await
+                    }
+                    ServeMode::Plain => {
+                        match thread_server.serve_on(&cx, listener, handler).await {
+                            Err(ServerError::Shutdown) => Ok(()),
+                            other => panic!("expected plain serve drain outcome, got {other:?}"),
+                        }
+                    }
+                    ServeMode::App | ServeMode::Handler => {
+                        let app = Arc::new(
+                            App::builder()
+                                .get("/", move |ctx, req| handler(ctx.clone(), req))
+                                .build(),
+                        );
+                        let result = if matches!(mode, ServeMode::App) {
+                            thread_server.serve_on_app(&cx, listener, app).await
+                        } else {
+                            thread_server.serve_on_handler(&cx, listener, app).await
+                        };
+                        assert!(
+                            matches!(result, Err(ServerError::Shutdown)),
+                            "expected application drain, got {result:?}"
+                        );
+                        Ok(())
+                    }
+                    ServeMode::Inline(mut signal) => thread_server
+                        .accept_loop_with_shutdown(&cx, listener, handler, &mut signal)
                         .await
-                } else {
-                    thread_server
-                        .accept_loop_concurrent(&cx, listener, handler)
-                        .await
+                        .map(|outcome| assert!(outcome.is_shutdown())),
                 };
                 let result = match result {
                     Ok(()) => Ok(()),
@@ -8838,7 +8702,7 @@ mod concurrent_shutdown_tests {
                 }
             },
             Arc::clone(&events),
-            None,
+            ServeMode::Concurrent,
         );
         let mut client = fixture.connect();
         started_rx
@@ -8852,6 +8716,83 @@ mod concurrent_shutdown_tests {
             ["handler dropped", "cleanup", "server returned"]
         );
         fixture.join();
+    }
+
+    #[test]
+    fn external_shutdown_finalizes_a_stalled_inline_request() {
+        let signal = ShutdownController::new();
+        let events = Events::default();
+        let handler_events = Arc::clone(&events);
+        let (started_tx, started_rx) = mpsc::channel();
+        let fixture = spawn_server(
+            Duration::from_millis(80),
+            move |ctx, _| {
+                register_cleanup(&ctx, Arc::clone(&handler_events));
+                let probe = DropEvent {
+                    events: Arc::clone(&handler_events),
+                    label: "handler dropped",
+                };
+                let started_tx = started_tx.clone();
+                async move {
+                    let _probe = probe;
+                    started_tx.send(()).expect("handler signal");
+                    std::future::pending::<Response>().await
+                }
+            },
+            Arc::clone(&events),
+            ServeMode::Inline(signal.subscribe()),
+        );
+        let mut client = fixture.connect();
+        started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("handler started");
+        signal.shutdown();
+        fixture.wait_for_return().expect("shutdown");
+        assert!(read_closed(&mut client).is_empty());
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["handler dropped", "cleanup", "server returned"]
+        );
+        fixture.join();
+    }
+
+    #[test]
+    fn plain_serve_dispatch_finishes_active_response_during_drain() {
+        for mode in [ServeMode::Plain, ServeMode::App, ServeMode::Handler] {
+            let events = Events::default();
+            let handler_events = Arc::clone(&events);
+            let release = ShutdownController::new();
+            let handler_release = release.clone();
+            let (started_tx, started_rx) = mpsc::channel();
+            let fixture = spawn_server(
+                Duration::from_secs(1),
+                move |ctx, _| {
+                    register_cleanup(&ctx, Arc::clone(&handler_events));
+                    let started = started_tx.clone();
+                    let mut release = handler_release.subscribe();
+                    async move {
+                        started.send(()).expect("handler started");
+                        release.wait().await;
+                        Response::ok().body(fastapi_core::ResponseBody::Bytes(b"finished".to_vec()))
+                    }
+                },
+                Arc::clone(&events),
+                mode,
+            );
+            let mut client = fixture.connect();
+            started_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("handler started");
+            fixture.server.start_drain();
+            release.shutdown();
+            fixture.wait_for_return().expect("drained");
+            assert!(read_closed(&mut client).ends_with(b"finished"));
+            assert_eq!(
+                *events.lock().expect("events"),
+                ["cleanup", "server returned"]
+            );
+            fixture.join();
+        }
     }
 
     struct PanickingDropEvent(Events);
@@ -8881,7 +8822,7 @@ mod concurrent_shutdown_tests {
                 }
             },
             Arc::clone(&events),
-            None,
+            ServeMode::Concurrent,
         );
         let mut client = fixture.connect();
         started_rx
@@ -8949,7 +8890,7 @@ mod concurrent_shutdown_tests {
                     }
                 },
                 Arc::clone(&events),
-                None,
+                ServeMode::Concurrent,
             );
             let mut client = fixture.connect();
             started_rx
@@ -9022,7 +8963,7 @@ mod concurrent_shutdown_tests {
                 async move { Response::ok().body(fastapi_core::ResponseBody::stream(body)) }
             },
             Arc::clone(&events),
-            None,
+            ServeMode::Concurrent,
         );
         let mut client = fixture.connect();
         started_rx
@@ -9054,7 +8995,7 @@ mod concurrent_shutdown_tests {
                 async { Response::ok().body(fastapi_core::ResponseBody::Bytes(b"ok".to_vec())) }
             },
             Arc::clone(&events),
-            None,
+            ServeMode::Concurrent,
         );
         let mut client = fixture.connect();
         let mut head = Vec::new();
@@ -9107,7 +9048,7 @@ mod concurrent_shutdown_tests {
                 }
             },
             Arc::clone(&events),
-            None,
+            ServeMode::Concurrent,
         );
         let mut client = fixture.connect_with_headers("Connection: close\r\n");
         started_rx
@@ -9174,7 +9115,7 @@ mod concurrent_shutdown_tests {
                     }
                 },
                 Arc::clone(&events),
-                None,
+                ServeMode::Concurrent,
             );
             let mut client = fixture.connect();
             started_rx
@@ -9220,13 +9161,14 @@ mod concurrent_shutdown_tests {
                 }
             },
             Arc::clone(&events),
-            Some(Arc::clone(&accept_failure)),
+            ServeMode::FailAccept(Arc::clone(&accept_failure)),
         );
         let mut client = fixture.connect();
         started_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("handler started");
         accept_failure.store(true, Ordering::Release);
+        let _wake_accept = std::net::TcpStream::connect(fixture.addr).expect("wake listener");
         assert_eq!(fixture.wait_for_return(), Err(io::ErrorKind::NotConnected));
         assert!(read_closed(&mut client).is_empty());
         assert_eq!(
