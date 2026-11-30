@@ -2194,6 +2194,140 @@ fn cancelled_to_response(reason: &CancelReason) -> Response {
 // Response Model Configuration
 // ============================================================================
 
+/// A nested response field or sequence-element selection.
+///
+/// `All` selects an entire value. `Fields` selects named object fields, and
+/// `Items` selects array elements by their original indices. Negative indices
+/// count from the end. An `Items::all` selection is combined with each matching
+/// index selection, so a specific index can add fields to the common selection.
+///
+/// Root model field names are canonical when alias metadata is supplied to
+/// [`ResponseModelConfig`]. Nested field names are the actual serialized keys:
+/// root alias metadata is never guessed to describe a different nested model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResponseFieldSelection {
+    /// Select this entire field or element, including all descendants.
+    All,
+    /// Select object fields and their nested values.
+    Fields(std::collections::BTreeMap<String, Self>),
+    /// Select array elements. Out-of-bounds indices select nothing.
+    Items {
+        /// A selection applied to every array element.
+        all: Option<Box<Self>>,
+        /// Additional selections for individual original array indices.
+        indices: std::collections::BTreeMap<isize, Self>,
+    },
+}
+
+impl ResponseFieldSelection {
+    /// Select complete object fields by name.
+    #[must_use]
+    pub fn fields<I, S>(fields: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::Fields(
+            fields
+                .into_iter()
+                .map(|name| (name.into(), Self::All))
+                .collect(),
+        )
+    }
+
+    /// Select nested values of named object fields.
+    #[must_use]
+    pub fn nested<I, S>(fields: I) -> Self
+    where
+        I: IntoIterator<Item = (S, Self)>,
+        S: Into<String>,
+    {
+        Self::Fields(
+            fields
+                .into_iter()
+                .map(|(name, selection)| (name.into(), selection))
+                .collect(),
+        )
+    }
+
+    /// Apply a selection to every element of an array.
+    #[must_use]
+    pub fn all_items(selection: Self) -> Self {
+        Self::Items {
+            all: Some(Box::new(selection)),
+            indices: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Select individual array elements, using their original indices.
+    #[must_use]
+    pub fn items(indices: impl IntoIterator<Item = (isize, Self)>) -> Self {
+        Self::Items {
+            all: None,
+            indices: indices.into_iter().collect(),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn object_fields(
+        &self,
+    ) -> Result<&std::collections::BTreeMap<String, Self>, crate::error::ResponseValidationError>
+    {
+        match self {
+            Self::Fields(fields) => Ok(fields),
+            _ => Err(crate::error::ResponseValidationError::serialization_failed(
+                "response selection uses array indices for an object",
+            )),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn union(self, other: Self) -> Result<Self, crate::error::ResponseValidationError> {
+        match (self, other) {
+            (Self::All, _) | (_, Self::All) => Ok(Self::All),
+            (Self::Fields(mut left), Self::Fields(right)) => {
+                merge_response_selection_maps(&mut left, right)?;
+                Ok(Self::Fields(left))
+            }
+            (
+                Self::Items {
+                    all: left_all,
+                    indices: mut left,
+                },
+                Self::Items {
+                    all: right_all,
+                    indices: right,
+                },
+            ) => {
+                let all = match (left_all, right_all) {
+                    (Some(left), Some(right)) => Some(Box::new((*left).union(*right)?)),
+                    (left, right) => left.or(right),
+                };
+                merge_response_selection_maps(&mut left, right)?;
+                Ok(Self::Items { all, indices: left })
+            }
+            _ => Err(crate::error::ResponseValidationError::serialization_failed(
+                "response selection combines object fields and array indices for the same value",
+            )),
+        }
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn merge_response_selection_maps<K: Ord>(
+    left: &mut std::collections::BTreeMap<K, ResponseFieldSelection>,
+    right: std::collections::BTreeMap<K, ResponseFieldSelection>,
+) -> Result<(), crate::error::ResponseValidationError> {
+    for (key, selection) in right {
+        let selection = match left.remove(&key) {
+            Some(previous) => previous.union(selection)?,
+            None => selection,
+        };
+        left.insert(key, selection);
+    }
+    Ok(())
+}
+
 /// Configuration for response model serialization.
 ///
 /// This provides FastAPI-compatible options for controlling how response
@@ -2220,12 +2354,18 @@ fn cancelled_to_response(reason: &CancelReason) -> Response {
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::struct_excessive_bools)] // Mirrors FastAPI's response_model options
 pub struct ResponseModelConfig {
-    /// Only include these fields in the response.
+    /// Only include these root model fields, including each model in a root array.
     /// If None, all fields are included (subject to exclude).
     pub include: Option<std::collections::HashSet<String>>,
 
-    /// Exclude these fields from the response.
+    /// Exclude these root model fields, including each model in a root array.
     pub exclude: Option<std::collections::HashSet<String>>,
+
+    /// A nested inclusion tree, intersected with the flat include selection.
+    pub include_selection: Option<ResponseFieldSelection>,
+
+    /// A nested exclusion tree, applied in addition to the flat exclusions.
+    pub exclude_selection: Option<ResponseFieldSelection>,
 
     /// Use serde aliases in output field names.
     pub by_alias: bool,
@@ -2237,7 +2377,7 @@ pub struct ResponseModelConfig {
     /// Exclude fields that have their default values.
     pub exclude_defaults: bool,
 
-    /// Exclude fields with None values.
+    /// Exclude null object fields recursively, preserving null array elements.
     pub exclude_none: bool,
 
     /// Optional alias metadata for `by_alias` transformations.
@@ -2296,6 +2436,26 @@ impl ResponseModelConfig {
         self
     }
 
+    /// Select nested fields or array elements to include.
+    ///
+    /// This intersects with `include(...)`. Array indices refer to the original
+    /// array before any inclusion or exclusion removes elements.
+    #[must_use]
+    pub fn include_selection(mut self, selection: ResponseFieldSelection) -> Self {
+        self.include_selection = Some(selection);
+        self
+    }
+
+    /// Select nested fields or array elements to exclude.
+    ///
+    /// This adds to `exclude(...)`. Excluding `ResponseFieldSelection::All`
+    /// at the document root produces JSON null.
+    #[must_use]
+    pub fn exclude_selection(mut self, selection: ResponseFieldSelection) -> Self {
+        self.exclude_selection = Some(selection);
+        self
+    }
+
     /// Use serde aliases in output.
     ///
     /// To make this meaningful, supply alias metadata using
@@ -2327,7 +2487,7 @@ impl ResponseModelConfig {
         self
     }
 
-    /// Exclude fields with None values.
+    /// Exclude null object fields recursively without removing null array elements.
     #[must_use]
     pub fn exclude_none(mut self, value: bool) -> Self {
         self.exclude_none = value;
@@ -2381,97 +2541,279 @@ impl ResponseModelConfig {
     pub fn has_filtering(&self) -> bool {
         self.include.is_some()
             || self.exclude.is_some()
+            || self.include_selection.is_some()
+            || self.exclude_selection.is_some()
             || self.exclude_none
             || self.exclude_unset
             || self.exclude_defaults
             || self.by_alias
+            || self.aliases.is_some()
     }
 
-    /// Apply filtering to a JSON value.
+    /// Apply field selections and model metadata to a serialized response.
     ///
-    /// This filters the JSON according to the configuration:
-    /// - Applies include whitelist
-    /// - Applies exclude blacklist
-    /// - Removes None values if exclude_none is set
+    /// Flat selectors, aliases, explicit set-fields, and model defaults apply to
+    /// the root object or each model in a root array. Nested selections traverse
+    /// objects and arrays explicitly. Null object fields are removed recursively
+    /// with `exclude_none`; null array elements retain their positions.
+    ///
+    /// Missing metadata and selectors that address the wrong container type
+    /// produce a response validation error instead of silently bypassing filters.
     #[allow(clippy::result_large_err)]
     pub fn filter_json(
         &self,
         value: serde_json::Value,
     ) -> Result<serde_json::Value, crate::error::ResponseValidationError> {
-        let serde_json::Value::Object(mut map) = value else {
+        if !self.has_filtering() {
             return Ok(value);
+        }
+        let defaults = self.prepare_defaults()?;
+        Ok(self
+            .filter_value(
+                value,
+                self.include_selection.as_ref(),
+                self.exclude_selection.as_ref(),
+                true,
+                defaults.as_ref(),
+            )?
+            .unwrap_or(serde_json::Value::Null))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn prepare_defaults(
+        &self,
+    ) -> Result<
+        Option<serde_json::Map<String, serde_json::Value>>,
+        crate::error::ResponseValidationError,
+    > {
+        // Validate configuration even for an empty collection or a scalar body.
+        // Otherwise a response's data could determine whether a safety filter runs.
+        if self.exclude_unset && self.set_fields.is_none() {
+            return Err(crate::error::ResponseValidationError::serialization_failed(
+                "response_model_exclude_unset requires set-fields metadata \
+                 (use ResponseModelConfig::with_set_fields)",
+            ));
+        }
+        if self.by_alias && self.aliases.is_none() {
+            return Err(crate::error::ResponseValidationError::serialization_failed(
+                "response_model_by_alias requires alias metadata \
+                 (use ResponseModelConfig::with_aliases(...) or \
+                  ResponseModelConfig::with_aliases_from::<T>())",
+            ));
+        }
+        if !self.exclude_defaults {
+            return Ok(None);
+        }
+        let provider = self.defaults_json.ok_or_else(|| {
+            crate::error::ResponseValidationError::serialization_failed(
+                "response_model_exclude_defaults requires defaults metadata \
+                 (use ResponseModelConfig::with_defaults_from::<T>() or \
+                  ResponseModelConfig::with_defaults_json_provider)",
+            )
+        })?;
+        let defaults =
+            provider().map_err(crate::error::ResponseValidationError::serialization_failed)?;
+        let serde_json::Value::Object(mut defaults) = defaults else {
+            return Err(crate::error::ResponseValidationError::serialization_failed(
+                "defaults provider did not return a JSON object",
+            ));
         };
-
-        // Normalize to canonical field names first so include/exclude/set_fields operate
-        // on stable names even when serde serialization uses aliases.
         if let Some(aliases) = self.aliases {
-            normalize_to_canonical(&mut map, aliases)?;
+            normalize_to_canonical(&mut defaults, aliases)?;
         }
+        Ok(Some(defaults))
+    }
 
-        // Exclude unset fields (requires per-response set field list).
-        if self.exclude_unset {
-            let set_fields = self.set_fields.as_ref().ok_or_else(|| {
-                crate::error::ResponseValidationError::serialization_failed(
-                    "response_model_exclude_unset requires set-fields metadata \
-                     (use ResponseModelConfig::with_set_fields)",
-                )
-            })?;
-            map.retain(|k, _| set_fields.contains(k));
+    #[allow(clippy::result_large_err)]
+    fn filter_value(
+        &self,
+        value: serde_json::Value,
+        include: Option<&ResponseFieldSelection>,
+        exclude: Option<&ResponseFieldSelection>,
+        root_model: bool,
+        defaults: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<Option<serde_json::Value>, crate::error::ResponseValidationError> {
+        if matches!(exclude, Some(ResponseFieldSelection::All)) {
+            return Ok(None);
         }
-
-        // Apply include whitelist
-        if let Some(ref include_set) = self.include {
-            map.retain(|key, _| include_set.contains(key));
+        let include = include.filter(|selection| !matches!(selection, ResponseFieldSelection::All));
+        if !root_model && include.is_none() && exclude.is_none() && !self.exclude_none {
+            return Ok(Some(value));
         }
-
-        // Apply exclude blacklist
-        if let Some(ref exclude_set) = self.exclude {
-            map.retain(|key, _| !exclude_set.contains(key));
-        }
-
-        // Remove None values if configured
-        if self.exclude_none {
-            map.retain(|_, v| !v.is_null());
-        }
-
-        // Exclude defaults (requires default JSON provider).
-        if self.exclude_defaults {
-            let provider = self.defaults_json.ok_or_else(|| {
-                crate::error::ResponseValidationError::serialization_failed(
-                    "response_model_exclude_defaults requires defaults metadata \
-                     (use ResponseModelConfig::with_defaults_from::<T>() or \
-                      ResponseModelConfig::with_defaults_json_provider)",
-                )
-            })?;
-            let defaults =
-                provider().map_err(crate::error::ResponseValidationError::serialization_failed)?;
-            let serde_json::Value::Object(defaults_map) = defaults else {
-                return Err(crate::error::ResponseValidationError::serialization_failed(
-                    "defaults provider did not return a JSON object",
-                ));
-            };
-
-            // Remove keys that match the default value exactly.
-            for (k, default_v) in defaults_map {
-                if map.get(&k).is_some_and(|v| v == &default_v) {
-                    map.remove(&k);
+        match value {
+            // Optional nested models and sequence elements may be null. They
+            // contain no fields to project; only an explicit All exclusion removes them.
+            serde_json::Value::Null => Ok(Some(serde_json::Value::Null)),
+            serde_json::Value::Object(map) => self
+                .filter_object(map, include, exclude, root_model, defaults)
+                .map(Some),
+            serde_json::Value::Array(values) => self
+                .filter_array(values, include, exclude, root_model, defaults)
+                .map(Some),
+            value => {
+                if include.is_some() || exclude.is_some() {
+                    return Err(crate::error::ResponseValidationError::serialization_failed(
+                        "response selection addresses fields or indices of a scalar value",
+                    ));
                 }
+                Ok(Some(value))
+            }
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn filter_object(
+        &self,
+        mut map: serde_json::Map<String, serde_json::Value>,
+        include: Option<&ResponseFieldSelection>,
+        exclude: Option<&ResponseFieldSelection>,
+        root_model: bool,
+        defaults: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<serde_json::Value, crate::error::ResponseValidationError> {
+        let included = include
+            .map(ResponseFieldSelection::object_fields)
+            .transpose()?;
+        let excluded = exclude
+            .map(ResponseFieldSelection::object_fields)
+            .transpose()?;
+
+        if root_model {
+            if let Some(aliases) = self.aliases {
+                normalize_to_canonical(&mut map, aliases)?;
+            }
+            if let Some(set_fields) = self.set_fields.as_ref().filter(|_| self.exclude_unset) {
+                map.retain(|key, _| set_fields.contains(key));
+            }
+            if let Some(include) = &self.include {
+                map.retain(|key, _| include.contains(key));
+            }
+            if let Some(exclude) = &self.exclude {
+                map.retain(|key, _| !exclude.contains(key));
+            }
+            if let Some(defaults) = defaults {
+                // Compare whole original fields, before nested selections or null
+                // omission could make a changed field appear equal to its default.
+                map.retain(|key, value| defaults.get(key) != Some(&*value));
             }
         }
 
-        // Apply aliases for output (requires alias metadata).
-        if self.by_alias {
-            let aliases = self.aliases.ok_or_else(|| {
-                crate::error::ResponseValidationError::serialization_failed(
-                    "response_model_by_alias requires alias metadata \
-                     (use ResponseModelConfig::with_aliases(...) or \
-                      ResponseModelConfig::with_aliases_from::<T>())",
-                )
-            })?;
-            apply_aliases(&mut map, aliases)?;
+        let mut filtered = serde_json::Map::new();
+        for (name, value) in map {
+            if self.exclude_none && value.is_null() {
+                continue;
+            }
+            let include = included.and_then(|fields| fields.get(&name));
+            if included.is_some() && include.is_none() {
+                continue;
+            }
+            let exclude = excluded.and_then(|fields| fields.get(&name));
+            if let Some(value) = self.filter_value(value, include, exclude, false, defaults)? {
+                filtered.insert(name, value);
+            }
         }
+        if root_model
+            && self.by_alias
+            && let Some(aliases) = self.aliases
+        {
+            apply_aliases(&mut filtered, aliases)?;
+        }
+        Ok(serde_json::Value::Object(filtered))
+    }
 
-        Ok(serde_json::Value::Object(map))
+    #[allow(clippy::result_large_err)]
+    fn filter_array(
+        &self,
+        values: Vec<serde_json::Value>,
+        include: Option<&ResponseFieldSelection>,
+        exclude: Option<&ResponseFieldSelection>,
+        root_model: bool,
+        defaults: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<serde_json::Value, crate::error::ResponseValidationError> {
+        let included = ResponseItemSelection::new(include, values.len())?;
+        let excluded = ResponseItemSelection::new(exclude, values.len())?;
+        let mut filtered = Vec::with_capacity(values.len());
+        for (index, value) in values.into_iter().enumerate() {
+            let include_item = included.at(index)?;
+            if include.is_some() && include_item.is_none() {
+                continue;
+            }
+            let exclude_item = excluded.at(index)?;
+            if let Some(value) = self.filter_value(
+                value,
+                include_item.as_deref(),
+                exclude_item.as_deref(),
+                root_model,
+                defaults,
+            )? {
+                filtered.push(value);
+            }
+        }
+        Ok(serde_json::Value::Array(filtered))
+    }
+}
+
+/// An array selector with negative indices resolved against the original length.
+struct ResponseItemSelection<'a> {
+    all: Option<&'a ResponseFieldSelection>,
+    indices: std::collections::BTreeMap<usize, ResponseFieldSelection>,
+}
+
+impl<'a> ResponseItemSelection<'a> {
+    #[allow(clippy::result_large_err)]
+    fn new(
+        selection: Option<&'a ResponseFieldSelection>,
+        len: usize,
+    ) -> Result<Self, crate::error::ResponseValidationError> {
+        let Some(selection) = selection else {
+            return Ok(Self {
+                all: None,
+                indices: std::collections::BTreeMap::new(),
+            });
+        };
+        let ResponseFieldSelection::Items { all, indices } = selection else {
+            return Err(crate::error::ResponseValidationError::serialization_failed(
+                "response selection uses object fields for an array",
+            ));
+        };
+        let mut resolved: std::collections::BTreeMap<usize, ResponseFieldSelection> =
+            std::collections::BTreeMap::new();
+        for (index, selection) in indices {
+            let index = if *index < 0 {
+                len.checked_sub(index.unsigned_abs())
+            } else {
+                usize::try_from(*index).ok().filter(|index| *index < len)
+            };
+            if let Some(index) = index {
+                let selection = match resolved.remove(&index) {
+                    Some(previous) => previous.union(selection.clone())?,
+                    None => selection.clone(),
+                };
+                resolved.insert(index, selection);
+            }
+        }
+        Ok(Self {
+            all: all.as_deref(),
+            indices: resolved,
+        })
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn at(
+        &self,
+        index: usize,
+    ) -> Result<
+        Option<std::borrow::Cow<'_, ResponseFieldSelection>>,
+        crate::error::ResponseValidationError,
+    > {
+        Ok(match (self.all, self.indices.get(&index)) {
+            (Some(all), Some(specific)) => Some(std::borrow::Cow::Owned(
+                all.clone().union(specific.clone())?,
+            )),
+            (Some(selection), None) | (None, Some(selection)) => {
+                Some(std::borrow::Cow::Borrowed(selection))
+            }
+            (None, None) => None,
+        })
     }
 }
 
@@ -4418,6 +4760,276 @@ mod tests {
         assert_eq!(filtered.get("id"), Some(&serde_json::json!(1)));
         assert_eq!(filtered.get("name"), Some(&serde_json::json!("Alice")));
         assert!(filtered.get("email").is_none());
+    }
+
+    #[test]
+    fn response_model_config_filters_each_root_collection_model() {
+        let config = ResponseModelConfig::new()
+            .include(
+                ["id", "password", "child"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            )
+            .exclude(["password"].into_iter().map(String::from).collect());
+        let value = serde_json::json!([
+            [{
+                "id": 1,
+                "password": "private",
+                "email": "not included",
+                "child": {"password": "nested field needs an explicit selection"},
+            }],
+            null,
+            {"id": 2, "password": "also private", "child": {"flag": null}},
+        ]);
+        assert_eq!(
+            config.filter_json(value).unwrap(),
+            serde_json::json!([
+                [{
+                    "id": 1,
+                    "child": {"password": "nested field needs an explicit selection"},
+                }],
+                null,
+                {"id": 2, "child": {"flag": null}},
+            ])
+        );
+    }
+
+    #[test]
+    fn response_selection_combines_default_and_original_index_selections() {
+        use ResponseFieldSelection as Selection;
+
+        let config = ResponseModelConfig::new()
+            .include_selection(Selection::Items {
+                all: Some(Box::new(Selection::fields(["id"]))),
+                indices: [
+                    (0, Selection::fields(["name"])),
+                    (-3, Selection::fields(["role"])),
+                    (-1, Selection::All),
+                    (99, Selection::All),
+                    (isize::MIN, Selection::All),
+                ]
+                .into_iter()
+                .collect(),
+            })
+            .exclude_selection(Selection::Items {
+                all: Some(Box::new(Selection::fields(["password"]))),
+                indices: [(1, Selection::All)].into_iter().collect(),
+            });
+        let value = serde_json::json!([
+            {"id": 1, "name": "first", "role": "reader", "password": "a"},
+            {"id": 2, "name": "second", "role": "writer", "password": "b"},
+            {"id": 3, "name": "third", "role": "reader", "password": "c"},
+        ]);
+        assert_eq!(
+            config.filter_json(value).unwrap(),
+            serde_json::json!([
+                {"id": 1, "name": "first", "role": "reader"},
+                {"id": 3, "name": "third", "role": "reader"},
+            ])
+        );
+    }
+
+    #[test]
+    fn response_selection_omits_nested_null_fields_but_keeps_null_elements() {
+        use ResponseFieldSelection as Selection;
+
+        let config = ResponseModelConfig::new()
+            .exclude_none(true)
+            .exclude_selection(Selection::nested([
+                (
+                    "items",
+                    Selection::all_items(Selection::fields(["password"])),
+                ),
+                ("optional", Selection::fields(["secret"])),
+            ]));
+        let value = serde_json::json!({
+            "none": null,
+            "optional": null,
+            "items": [
+                null,
+                {"password": "private", "absent": null, "inner": {"none": null, "keep": true}},
+            ],
+            "matrix": [[null, {"missing": null}], null],
+        });
+        assert_eq!(
+            config.filter_json(value).unwrap(),
+            serde_json::json!({
+                "items": [null, {"inner": {"keep": true}}],
+                "matrix": [[null, {}], null],
+            })
+        );
+    }
+
+    #[test]
+    fn response_model_defaults_normalize_aliases_without_rewriting_nested_models() {
+        static ALIASES: &[(&str, &str)] = &[
+            ("display_name", "displayName"),
+            ("enabled_flag", "enabledFlag"),
+        ];
+        let value = serde_json::json!([
+            {"displayName": "Alice", "enabledFlag": false, "child": {"enabledFlag": false}},
+            {"displayName": "", "enabledFlag": true, "child": {"enabledFlag": false}},
+        ]);
+        for by_alias in [false, true] {
+            let config = ResponseModelConfig::new()
+                .with_aliases(ALIASES)
+                .by_alias(by_alias)
+                .with_defaults_json_provider(|| {
+                    Ok(serde_json::json!({"displayName": "", "enabledFlag": false}))
+                })
+                .exclude_defaults(true);
+            let expected = if by_alias {
+                serde_json::json!([
+                    {"displayName": "Alice", "child": {"enabledFlag": false}},
+                    {"enabledFlag": true, "child": {"enabledFlag": false}},
+                ])
+            } else {
+                serde_json::json!([
+                    {"display_name": "Alice", "child": {"enabledFlag": false}},
+                    {"enabled_flag": true, "child": {"enabledFlag": false}},
+                ])
+            };
+            assert_eq!(config.filter_json(value.clone()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn response_model_defaults_compare_fields_before_recursive_omission() {
+        let config = ResponseModelConfig::new()
+            .with_defaults_json_provider(|| Ok(serde_json::json!({"details": {}})))
+            .exclude_defaults(true)
+            .exclude_none(true);
+        let value = serde_json::json!([
+            {"details": {"omitted": null}},
+            {"details": {}},
+        ]);
+        assert_eq!(
+            config.filter_json(value).unwrap(),
+            serde_json::json!([{"details": {}}, {}])
+        );
+    }
+
+    #[test]
+    fn response_model_metadata_is_required_even_for_empty_collections() {
+        for config in [
+            ResponseModelConfig::new().by_alias(true),
+            ResponseModelConfig::new().exclude_unset(true),
+            ResponseModelConfig::new().exclude_defaults(true),
+        ] {
+            assert!(config.filter_json(serde_json::json!([])).is_err());
+            assert!(config.filter_json(serde_json::Value::Null).is_err());
+        }
+
+        let config = ResponseModelConfig::new()
+            .with_aliases(&[])
+            .by_alias(true)
+            .with_set_fields(["id"].into_iter().map(String::from).collect())
+            .exclude_unset(true);
+        assert_eq!(
+            config
+                .filter_json(serde_json::json!([
+                    {"id": 1, "name": "Alice"},
+                    {"id": 2, "name": "Bob"},
+                ]))
+                .unwrap(),
+            serde_json::json!([{"id": 1}, {"id": 2}])
+        );
+        assert_eq!(
+            config.filter_json(serde_json::json!([])).unwrap(),
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn response_selection_rejects_incompatible_containers_and_merges() {
+        use ResponseFieldSelection as Selection;
+
+        for (selection, value) in [
+            (Selection::fields(["password"]), serde_json::json!([])),
+            (
+                Selection::items([(0, Selection::All)]),
+                serde_json::json!({}),
+            ),
+            (
+                Selection::nested([("user", Selection::fields(["password"]))]),
+                serde_json::json!({"user": "opaque"}),
+            ),
+            (
+                Selection::Items {
+                    all: Some(Box::new(Selection::fields(["password"]))),
+                    indices: [(0, Selection::items([(0, Selection::All)]))]
+                        .into_iter()
+                        .collect(),
+                },
+                serde_json::json!([{"password": "private"}]),
+            ),
+        ] {
+            let config = ResponseModelConfig::new().exclude_selection(selection);
+            assert!(config.filter_json(value).is_err());
+        }
+
+        let optional = ResponseModelConfig::new().include_selection(Selection::nested([(
+            "profile",
+            Selection::fields(["name"]),
+        )]));
+        assert_eq!(
+            optional
+                .filter_json(serde_json::json!({"profile": null, "ignored": true}))
+                .unwrap(),
+            serde_json::json!({"profile": null})
+        );
+    }
+
+    #[test]
+    fn response_selection_composes_with_flat_filters_and_whole_value_selection() {
+        use ResponseFieldSelection as Selection;
+
+        let config = ResponseModelConfig::new()
+            .include(["id", "password"].into_iter().map(String::from).collect())
+            .exclude(["password"].into_iter().map(String::from).collect())
+            .include_selection(Selection::fields(["id", "name", "password"]));
+        assert_eq!(
+            config
+                .filter_json(serde_json::json!({"id": 1, "name": "Alice", "password": "private"}))
+                .unwrap(),
+            serde_json::json!({"id": 1})
+        );
+        assert_eq!(
+            ResponseModelConfig::new()
+                .exclude_selection(Selection::All)
+                .filter_json(serde_json::json!({"password": "private"}))
+                .unwrap(),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            ResponseModelConfig::new()
+                .include_selection(Selection::fields(Vec::<String>::new()))
+                .filter_json(serde_json::json!({"id": 1}))
+                .unwrap(),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            ResponseModelConfig::new()
+                .include_selection(Selection::items([]))
+                .filter_json(serde_json::json!([1, 2]))
+                .unwrap(),
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn response_model_collection_alias_collisions_and_invalid_defaults_fail() {
+        let aliases = ResponseModelConfig::new().with_aliases(&[("user_id", "userId")]);
+        assert!(
+            aliases
+                .filter_json(serde_json::json!([{"user_id": 1, "userId": 2}]))
+                .is_err()
+        );
+        let defaults = ResponseModelConfig::new()
+            .with_defaults_json_provider(|| Ok(serde_json::json!([])))
+            .exclude_defaults(true);
+        assert!(defaults.filter_json(serde_json::json!([])).is_err());
     }
 
     // =========================================================================

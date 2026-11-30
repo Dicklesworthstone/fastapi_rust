@@ -297,9 +297,10 @@ pub use fastapi_core::{
     DependsConfig, FileResponse, FileStream, FromDependency, FromDependencyWithCleanup,
     FromRequest, HttpError, IncludeConfig, IntoResponse, Method, NoCache, OpenApiConfig, Request,
     RequestAuthority, RequestId, RequestIdConfig, RequestIdMiddleware, Response, ResponseBody,
-    ResponseDef, ResponseModel, ResponseModelConfig, ResponseValidationError, RouterDependency,
-    RouterRoute, StateContainer, StaticFiles, StaticFilesConfig, StatusCode, StreamConfig,
-    StreamError, ValidatedResponse, ValidationError, ValidationErrors,
+    ResponseDef, ResponseFieldSelection, ResponseModel, ResponseModelConfig,
+    ResponseValidationError, RouterDependency, RouterRoute, StateContainer, StaticFiles,
+    StaticFilesConfig, StatusCode, StreamConfig, StreamError, ValidatedResponse, ValidationError,
+    ValidationErrors,
 };
 
 // Re-export extractors
@@ -463,6 +464,7 @@ pub mod prelude {
         RequestIdMiddleware,
         Response,
         ResponseDef,
+        ResponseFieldSelection,
         ResponseModel,
         ResponseModelConfig,
         ResponseValidationError,

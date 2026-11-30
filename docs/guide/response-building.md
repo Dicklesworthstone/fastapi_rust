@@ -114,6 +114,82 @@ The core response type includes built-in helpers (examples):
 - `Response::json(&value)` to create a JSON response (sets `Content-Type`)
 - `ResponseFactory::*` helpers in testing/fixtures for common statuses
 
+## Validated Models and Response Projection
+
+`ValidatedResponse<T>` validates the complete model before serializing or filtering
+it. Invalid data and invalid projection configurations become response validation
+errors; filtering cannot conceal a failing validation rule.
+
+Flat `include` and `exclude` selections apply to the root model or to each model
+in a root collection. This also applies to the `include_fields` and
+`exclude_fields` convenience helpers:
+
+```rust
+use fastapi_rust::{ResponseModelConfig, ValidatedResponse};
+
+let response = ValidatedResponse::new(users).with_config(
+    ResponseModelConfig::new()
+        .exclude(["password", "internal_notes"].into_iter().map(String::from).collect()),
+);
+```
+
+Use an explicit `ResponseFieldSelection` tree for nested objects and arrays:
+
+```rust
+use fastapi_rust::{ResponseFieldSelection as Selection, ResponseModelConfig, ValidatedResponse};
+
+let response = ValidatedResponse::new(envelope).with_config(
+    ResponseModelConfig::new()
+        .include_selection(Selection::nested([
+            ("users", Selection::all_items(Selection::fields(["id", "name", "profile"]))),
+            ("next_cursor", Selection::All),
+        ]))
+        .exclude_selection(Selection::nested([
+            ("users", Selection::all_items(Selection::nested([
+                ("profile", Selection::fields(["private_note"])),
+            ]))),
+        ]))
+        .exclude_none(true),
+);
+```
+
+A `Fields` selection addresses an object, and an `Items` selection addresses an
+array. `All` selects the complete value at that position. Flat include selections
+and nested includes intersect; both kinds of exclusions apply. A selector aimed
+at the wrong container type is an error, rather than a silently ignored filter.
+Null optional values remain valid at either kind of position.
+
+`Selection::items([(0, Selection::All), (-1, Selection::All)])` selects the first
+and last array elements. Positive and negative indices use the original array
+length, before inclusion or exclusion removes any elements. Out-of-bounds indices
+select nothing. The public `Items { all, indices }` variant combines an
+all-element selection with selections for particular indices; overlapping
+selections are combined recursively. Excluding `All` at the document root
+produces JSON null.
+
+`exclude_none(true)` removes null **object fields** throughout the response. It
+preserves null array elements and their positions, including inside nested arrays.
+
+Alias, defaults, and set-fields metadata belong to the root model type. When the
+root value is a collection, the same explicit metadata applies to each root
+model; it is not reused for unrelated nested models. Root selections use
+canonical names when alias metadata is present. Nested selections use serialized
+JSON field names, including any Serde aliases. Supply a model's defaults with
+`with_defaults_from::<Model>()`, including for a collection of that model.
+Defaults are compared against whole original fields before nested projection,
+and serialized default names are normalized with the same root alias metadata.
+The single `with_set_fields(...)` set applies to every root model; per-item and
+nested unset tracking require application-provided handling.
+
+Configured `by_alias`, `exclude_defaults`, and `exclude_unset` options require
+their corresponding metadata even when the response collection is empty.
+The ordinary path without any projection or metadata returns the serialized
+value unchanged.
+
+Runtime projection does not change the route's declared OpenAPI model. Use a
+dedicated public response type when a stable projected shape should also be
+the documented contract.
+
 ## File Responses and Fallible Streams
 
 `FileResponse` opens a regular file and streams bounded chunks instead of reading

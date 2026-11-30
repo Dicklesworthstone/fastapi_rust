@@ -3358,3 +3358,194 @@ mod response_media {
         );
     }
 }
+
+mod response_projection {
+    use super::*;
+    use fastapi_rust::ResponseFieldSelection as Selection;
+    use fastapi_rust::core::exclude_fields;
+
+    #[derive(Serialize, Validate, JsonSchema)]
+    #[serde(rename_all = "camelCase")]
+    struct User {
+        #[validate(range(min = 1))]
+        id: u32,
+        user_name: String,
+        password: String,
+        #[validate(nested)]
+        profile: Profile,
+    }
+
+    #[derive(Serialize, Validate, JsonSchema)]
+    #[serde(rename_all = "camelCase")]
+    struct Profile {
+        secret_token: String,
+        nickname: Option<String>,
+        labels: Vec<Option<String>>,
+    }
+
+    fn user(id: u32) -> User {
+        User {
+            id,
+            user_name: format!("user-{id}"),
+            password: format!("private-password-{id}"),
+            profile: Profile {
+                secret_token: format!("private-token-{id}"),
+                nickname: None,
+                labels: vec![None, Some("public".to_owned())],
+            },
+        }
+    }
+
+    #[get("/project-users")]
+    async fn users() -> ValidatedResponse<Vec<User>> {
+        exclude_fields(vec![user(1), user(2)], &["password", "profile"])
+    }
+
+    #[derive(Serialize, Validate, JsonSchema)]
+    #[serde(rename_all = "camelCase")]
+    struct Envelope {
+        #[validate(nested)]
+        user_records: Vec<Option<User>>,
+        next_cursor: Option<String>,
+        internal_note: String,
+    }
+
+    #[get("/project-nested")]
+    async fn nested() -> ValidatedResponse<Envelope> {
+        let include = Selection::nested([
+            (
+                "user_records",
+                Selection::all_items(Selection::fields(["id", "userName", "password", "profile"])),
+            ),
+            ("next_cursor", Selection::All),
+        ]);
+        let exclude = Selection::nested([(
+            "user_records",
+            Selection::Items {
+                all: Some(Box::new(Selection::nested([
+                    ("password", Selection::All),
+                    ("profile", Selection::fields(["secretToken"])),
+                ]))),
+                indices: [(-1, Selection::fields(["profile"]))].into_iter().collect(),
+            },
+        )]);
+        ValidatedResponse::new(Envelope {
+            user_records: vec![Some(user(1)), None, Some(user(2))],
+            next_cursor: None,
+            internal_note: "private-note".to_owned(),
+        })
+        .with_config(
+            ResponseModelConfig::new()
+                .with_aliases(&[
+                    ("user_records", "userRecords"),
+                    ("next_cursor", "nextCursor"),
+                    ("internal_note", "internalNote"),
+                ])
+                .by_alias(true)
+                .include_selection(include)
+                .exclude_selection(exclude)
+                .exclude_none(true),
+        )
+    }
+
+    #[get("/project-indices")]
+    async fn indices() -> ValidatedResponse<Vec<User>> {
+        ValidatedResponse::new(vec![user(1), user(2), user(3), user(4)]).with_config(
+            ResponseModelConfig::new()
+                .include(["id", "userName"].into_iter().map(String::from).collect())
+                .include_selection(Selection::items([
+                    (0, Selection::All),
+                    (2, Selection::All),
+                    (-1, Selection::All),
+                ]))
+                .exclude_selection(Selection::items([
+                    (0, Selection::All),
+                    (-1, Selection::fields(["userName"])),
+                ])),
+        )
+    }
+
+    #[get("/project-invalid")]
+    async fn invalid_selection() -> ValidatedResponse<Vec<User>> {
+        ValidatedResponse::new(vec![user(1)]).with_config(
+            ResponseModelConfig::new().exclude_selection(Selection::fields(["password"])),
+        )
+    }
+
+    #[get("/project-invalid-model")]
+    async fn invalid_model() -> ValidatedResponse<Vec<User>> {
+        // Filtering cannot hide a model-validation failure in an excluded field.
+        exclude_fields(vec![user(0)], &["id", "password", "profile"])
+    }
+
+    #[test]
+    fn flat_response_filters_protect_every_model_in_a_collection() {
+        let client = TestClient::new(App::builder().route_entry(users_route()).build());
+        let response = client.get("/project-users").send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<serde_json::Value>().unwrap(),
+            serde_json::json!([
+                {"id": 1, "userName": "user-1"},
+                {"id": 2, "userName": "user-2"},
+            ])
+        );
+        assert!(!response.text().contains("private-"));
+    }
+
+    #[test]
+    fn nested_response_projection_handles_aliases_and_preserves_null_array_elements() {
+        let client = TestClient::new(App::builder().route_entry(nested_route()).build());
+        let response = client.get("/project-nested").send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<serde_json::Value>().unwrap(),
+            serde_json::json!({
+                "userRecords": [
+                    {
+                        "id": 1,
+                        "userName": "user-1",
+                        "profile": {"labels": [null, "public"]},
+                    },
+                    null,
+                    {"id": 2, "userName": "user-2"},
+                ]
+            })
+        );
+        assert!(!response.text().contains("private-"));
+    }
+
+    #[test]
+    fn response_array_inclusion_and_exclusion_use_the_original_indices() {
+        let client = TestClient::new(App::builder().route_entry(indices_route()).build());
+        let response = client.get("/project-indices").send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<serde_json::Value>().unwrap(),
+            serde_json::json!([
+                {"id": 3, "userName": "user-3"},
+                {"id": 4},
+            ])
+        );
+    }
+
+    #[test]
+    fn invalid_response_filters_and_invalid_models_fail_without_exposing_data() {
+        let client = TestClient::new(
+            App::builder()
+                .route_entry(invalid_selection_route())
+                .route_entry(invalid_model_route())
+                .build(),
+        );
+        for path in ["/project-invalid", "/project-invalid-model"] {
+            let response = client.get(path).send();
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{path}"
+            );
+            assert!(!response.text().contains("private-"), "{path}");
+            assert!(!response.text().contains("user-"), "{path}");
+        }
+    }
+}

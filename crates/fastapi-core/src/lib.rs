@@ -95,8 +95,7 @@ pub use extract::{
     OAuth2PasswordBearer, OAuth2PasswordBearerConfig, OAuth2PasswordRequestForm,
     OAuth2PasswordRequestFormStrict, Page, Pagination, PaginationConfig, Path, PathExtractError,
     PathParams, Query, QueryExtractError, QueryParams, SessionId, State, StateExtractError,
-    UserAgent, Valid, ValidExtractError, Validate, XRequestId,
-    snake_to_header_case,
+    UserAgent, Valid, ValidExtractError, Validate, XRequestId, snake_to_header_case,
 };
 pub use middleware::{
     AddResponseHeader, BoxFuture, ControlFlow, Cors, CorsConfig, Handler, Layer, Layered,
@@ -115,9 +114,10 @@ pub use request::{
 pub use response::{
     Binary, BodyStream, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BUFFER_SIZE, FileResponse, FileStream,
     Html, IntoResponse, Link, LinkHeader, LinkRel, NoContent, Redirect, Response, ResponseBody,
-    ResponseModel, ResponseModelAliases, ResponseModelConfig, ResponseProduces, SameSite,
-    SetCookie, StatusCode, StreamConfig, StreamError, Text, ValidatedResponse, apply_conditional,
-    check_if_match, check_if_none_match, exclude_fields, include_fields, mime_type_for_extension,
+    ResponseFieldSelection, ResponseModel, ResponseModelAliases, ResponseModelConfig,
+    ResponseProduces, SameSite, SetCookie, StatusCode, StreamConfig, StreamError, Text,
+    ValidatedResponse, apply_conditional, check_if_match, check_if_none_match, exclude_fields,
+    include_fields, mime_type_for_extension,
 };
 pub use static_files::{StaticFiles, StaticFilesConfig};
 pub use websocket::{
