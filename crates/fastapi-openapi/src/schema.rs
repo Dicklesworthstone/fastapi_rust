@@ -898,16 +898,47 @@ pub enum SchemaType {
     Null,
 }
 
+/// Which direction of a type's Serde representation a schema describes.
+///
+/// Input schemas describe values accepted by deserialization; output schemas
+/// describe values emitted by serialization. A generator keeps one mode for its
+/// entire graph, including recursive definitions and nested containers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SchemaMode {
+    /// Values accepted from a client.
+    #[default]
+    Input,
+    /// Values returned to a client.
+    Output,
+}
+
 /// Trait for types that can generate JSON Schema.
 pub trait JsonSchema {
-    /// Generate the JSON Schema for this type.
+    /// Generate the default JSON Schema for this type.
+    ///
+    /// Derived implementations use input mode. Existing manual implementations
+    /// retain their explicitly declared schema.
     fn schema() -> Schema;
+
+    /// Generate a standalone schema for values accepted by deserialization.
+    #[must_use]
+    fn input_schema() -> Schema {
+        SchemaGenerator::json_schema_for::<Self>(SchemaMode::Input)
+    }
+
+    /// Generate a standalone schema for values emitted by serialization.
+    #[must_use]
+    fn output_schema() -> Schema {
+        SchemaGenerator::json_schema_for::<Self>(SchemaMode::Output)
+    }
 
     /// Generate this type inside a shared schema graph.
     ///
     /// Implementations containing other model types should use
-    /// generator.subschema::<T>() for those types. The default preserves
-    /// existing manual implementations and imports standalone definitions.
+    /// generator.subschema::<T>() for those types. Direction-aware manual
+    /// implementations can inspect generator.mode(). The default preserves a
+    /// manual implementation's declared schema in both modes and imports its
+    /// standalone definitions without reinterpreting their representation.
     fn schema_with(generator: &SchemaGenerator) -> Schema {
         generator.import_schema(Self::schema())
     }
@@ -928,6 +959,7 @@ pub trait JsonSchema {
 #[derive(Debug)]
 pub struct SchemaGenerator {
     reference_prefix: &'static str,
+    mode: SchemaMode,
     state: RefCell<GenerationState>,
 }
 
@@ -975,29 +1007,58 @@ impl Default for SchemaGenerator {
     fn default() -> Self {
         Self {
             reference_prefix: "#/$defs/",
+            mode: SchemaMode::Input,
             state: RefCell::default(),
         }
     }
 }
 
 impl SchemaGenerator {
-    /// Generate a standalone schema whose local references resolve within the
-    /// returned document. Nonrecursive models do not acquire a $defs keyword.
+    /// Generate a standalone input schema whose local references resolve within
+    /// the returned document. Nonrecursive models do not acquire a $defs keyword.
     #[must_use]
     pub fn json_schema<T: JsonSchema + ?Sized>() -> Schema {
-        let generator = Self::default();
+        Self::json_schema_for::<T>(SchemaMode::Input)
+    }
+
+    /// Generate a standalone schema in the selected direction.
+    ///
+    /// Every nested schema and recursively expanded definition receives this
+    /// same mode. No global or thread-local mode is changed.
+    #[must_use]
+    pub fn json_schema_for<T: JsonSchema + ?Sized>(mode: SchemaMode) -> Schema {
+        let generator = Self {
+            mode,
+            ..Self::default()
+        };
         let schema = generator.subschema::<T>();
         generator.finish_document(schema)
     }
 
-    /// Generate references suitable for an OpenAPI document. Merge the result
-    /// of into_schemas() into that document's components.schemas afterwards.
+    /// Generate input references suitable for an OpenAPI document. Merge the
+    /// result of into_schemas() into its components.schemas afterwards.
     #[must_use]
     pub fn for_openapi() -> Self {
+        Self::for_openapi_mode(SchemaMode::Input)
+    }
+
+    /// Generate an OpenAPI graph in the selected direction.
+    ///
+    /// Generated recursive definitions have direction-specific names, allowing
+    /// input and output graphs for one Rust type to coexist in one document.
+    #[must_use]
+    pub fn for_openapi_mode(mode: SchemaMode) -> Self {
         Self {
             reference_prefix: "#/components/schemas/",
-            ..Self::default()
+            mode,
+            state: RefCell::default(),
         }
+    }
+
+    /// Return the direction shared by every schema in this graph.
+    #[must_use]
+    pub fn mode(&self) -> SchemaMode {
+        self.mode
     }
 
     /// Expand a model, or reference its definition when this edge is recursive.
@@ -1015,7 +1076,11 @@ impl SchemaGenerator {
                     state.reference_log.push(identity);
                 }
                 return Schema::Ref(RefSchema {
-                    reference: format!("{}{}", self.reference_prefix, definition_name(identity)),
+                    reference: format!(
+                        "{}{}",
+                        self.reference_prefix,
+                        definition_name(identity, self.mode)
+                    ),
                 });
             }
             state.active.insert(identity);
@@ -1056,7 +1121,7 @@ impl SchemaGenerator {
                     .borrow()
                     .references
                     .keys()
-                    .any(|identity| definition_name(identity) == name)
+                    .any(|identity| definition_name(identity, self.mode) == name)
             }
             Schema::OneOf(union) => union
                 .one_of
@@ -1094,11 +1159,16 @@ impl SchemaGenerator {
             }
             let generator = Self {
                 reference_prefix: self.reference_prefix,
+                mode: self.mode,
                 state: RefCell::default(),
             };
             let schema = generate(&generator);
             let generated = generator.state.into_inner();
-            merge_definition(&mut definitions, definition_name(identity), schema);
+            merge_definition(
+                &mut definitions,
+                definition_name(identity, self.mode),
+                schema,
+            );
             for (name, definition) in generated.definitions {
                 merge_definition(&mut definitions, name, definition);
             }
@@ -1217,9 +1287,15 @@ fn merge_definition(schemas: &mut HashMap<String, Schema>, name: String, schema:
 
 /// Escape every non-alphanumeric byte, including underscores. The result is a
 /// valid component key and a JSON Pointer segment without lossy sanitization.
-fn definition_name(identity: &str) -> String {
+/// The output prefix contains a double underscore after the common prefix;
+/// escaped identities cannot contain that sequence because every underscore
+/// is followed by two uppercase hexadecimal digits.
+fn definition_name(identity: &str, mode: SchemaMode) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut name = String::from("__fastapi_");
+    let mut name = String::from(match mode {
+        SchemaMode::Input => "__fastapi_",
+        SchemaMode::Output => "__fastapi_output__",
+    });
     for byte in identity.bytes() {
         if byte.is_ascii_alphanumeric() {
             name.push(char::from(byte));
@@ -1472,6 +1548,240 @@ mod tests {
         }
     }
 
+    #[derive(Serialize, Deserialize)]
+    struct DirectionalNode {
+        #[serde(rename(deserialize = "input_name", serialize = "output_name"))]
+        name: String,
+        children: Vec<DirectionalNode>,
+    }
+
+    impl JsonSchema for DirectionalNode {
+        fn schema() -> Schema {
+            SchemaGenerator::json_schema::<Self>()
+        }
+
+        fn schema_with(generator: &SchemaGenerator) -> Schema {
+            let name = match generator.mode() {
+                SchemaMode::Input => "input_name",
+                SchemaMode::Output => "output_name",
+            };
+            Schema::object(
+                HashMap::from([
+                    (name.into(), Schema::string()),
+                    (
+                        "children".into(),
+                        generator.subschema::<Vec<DirectionalNode>>(),
+                    ),
+                ]),
+                vec![name.into(), "children".into()],
+            )
+        }
+    }
+
+    #[test]
+    fn directional_standalone_schemas_follow_nested_serde_values() {
+        let input = serde_json::json!({
+            "input_name": "parent",
+            "children": [{"input_name": "child", "children": []}],
+        });
+        let node: DirectionalNode = serde_json::from_value(input).unwrap();
+        let output = serde_json::to_value(node).unwrap();
+        assert_eq!(
+            output,
+            serde_json::json!({
+                "output_name": "parent",
+                "children": [{"output_name": "child", "children": []}],
+            })
+        );
+        assert!(serde_json::from_value::<DirectionalNode>(output).is_err());
+
+        let input = serde_json::to_value(DirectionalNode::input_schema()).unwrap();
+        let output = serde_json::to_value(DirectionalNode::output_schema()).unwrap();
+        assert_eq!(
+            input,
+            serde_json::to_value(DirectionalNode::schema()).unwrap()
+        );
+        for (schema, name, other) in [
+            (&input, "input_name", "output_name"),
+            (&output, "output_name", "input_name"),
+        ] {
+            assert_eq!(schema["properties"][name]["type"], "string");
+            assert!(schema["properties"].get(other).is_none());
+            assert_local_references(schema, schema);
+            assert_no_nested_definitions(schema, true);
+            let child = schema["properties"]["children"]["items"]["$ref"]
+                .as_str()
+                .unwrap();
+            let target = schema.pointer(child.strip_prefix('#').unwrap()).unwrap();
+            assert_eq!(target["properties"][name]["type"], "string");
+            assert!(target["properties"].get(other).is_none());
+            let decoded: Schema = serde_json::from_value(schema.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), *schema);
+        }
+        assert_ne!(
+            input["properties"]["children"]["items"]["$ref"],
+            output["properties"]["children"]["items"]["$ref"]
+        );
+    }
+
+    #[test]
+    fn recursive_input_and_output_components_coexist_without_collisions() {
+        let input_generator = SchemaGenerator::for_openapi();
+        let output_generator = SchemaGenerator::for_openapi_mode(SchemaMode::Output);
+        assert_eq!(input_generator.mode(), SchemaMode::Input);
+        assert_eq!(output_generator.mode(), SchemaMode::Output);
+        let input = input_generator.subschema::<DirectionalNode>();
+        let output = output_generator.subschema::<DirectionalNode>();
+        let mut components = input_generator.into_schemas();
+        for (name, schema) in output_generator.into_schemas() {
+            assert!(components.insert(name, schema).is_none());
+        }
+        assert_eq!(components.len(), 2);
+        let document = serde_json::json!({
+            "input": input,
+            "output": output,
+            "components": {"schemas": components},
+        });
+        assert_local_references(&document, &document);
+        assert_no_nested_definitions(&document, false);
+        for (direction, name) in [("input", "input_name"), ("output", "output_name")] {
+            let reference = document[direction]["properties"]["children"]["items"]["$ref"]
+                .as_str()
+                .unwrap();
+            let target = document
+                .pointer(reference.strip_prefix('#').unwrap())
+                .unwrap();
+            assert_eq!(target["properties"][name]["type"], "string");
+        }
+
+        // Constructing an output graph must not affect subsequent default input
+        // generation, including when a caller retains several generators.
+        let again = SchemaGenerator::json_schema::<DirectionalNode>();
+        assert_eq!(
+            serde_json::to_value(again).unwrap(),
+            serde_json::to_value(DirectionalNode::input_schema()).unwrap()
+        );
+    }
+
+    struct DirectionalLeft;
+    struct DirectionalRight;
+
+    impl JsonSchema for DirectionalLeft {
+        fn schema() -> Schema {
+            SchemaGenerator::json_schema::<Self>()
+        }
+
+        fn schema_with(generator: &SchemaGenerator) -> Schema {
+            let name = match generator.mode() {
+                SchemaMode::Input => "right_input",
+                SchemaMode::Output => "right_output",
+            };
+            Schema::object(
+                HashMap::from([(name.into(), generator.subschema::<DirectionalRight>())]),
+                vec![name.into()],
+            )
+        }
+    }
+
+    impl JsonSchema for DirectionalRight {
+        fn schema() -> Schema {
+            SchemaGenerator::json_schema::<Self>()
+        }
+
+        fn schema_with(generator: &SchemaGenerator) -> Schema {
+            let name = match generator.mode() {
+                SchemaMode::Input => "left_input",
+                SchemaMode::Output => "left_output",
+            };
+            Schema::object(
+                HashMap::from([(name.into(), generator.subschema::<Option<DirectionalLeft>>())]),
+                vec![name.into()],
+            )
+        }
+    }
+
+    #[test]
+    fn regenerated_mutual_recursion_and_containers_retain_output_mode() {
+        for schema in [
+            SchemaGenerator::json_schema_for::<DirectionalLeft>(SchemaMode::Output),
+            SchemaGenerator::json_schema_for::<DirectionalRight>(SchemaMode::Output),
+            SchemaGenerator::json_schema_for::<Option<Vec<Box<DirectionalLeft>>>>(
+                SchemaMode::Output,
+            ),
+            SchemaGenerator::json_schema_for::<HashMap<String, DirectionalLeft>>(
+                SchemaMode::Output,
+            ),
+            SchemaGenerator::json_schema_for::<[DirectionalLeft; 2]>(SchemaMode::Output),
+            SchemaGenerator::json_schema_for::<(DirectionalLeft, DirectionalRight)>(
+                SchemaMode::Output,
+            ),
+        ] {
+            let document = serde_json::to_value(schema).unwrap();
+            assert_local_references(&document, &document);
+            assert_no_nested_definitions(&document, true);
+            let definitions = document["$defs"].as_object().unwrap();
+            assert!(!definitions.is_empty());
+            for (name, definition) in definitions {
+                assert!(name.starts_with("__fastapi_output__"));
+                let fields = definition["properties"].as_object().unwrap();
+                assert_eq!(fields.len(), 1);
+                let field = fields.keys().next().unwrap();
+                assert!(field == "left_output" || field == "right_output");
+            }
+        }
+    }
+
+    struct DeclaredOutputWrapper;
+
+    impl JsonSchema for DeclaredOutputWrapper {
+        fn schema() -> Schema {
+            DirectionalNode::output_schema()
+        }
+    }
+
+    #[test]
+    fn manual_standalone_imports_preserve_their_declared_direction() {
+        // A legacy manual schema can explicitly describe an output contract.
+        // Its imported definitions must retain that contract even when composed
+        // into a separate input graph.
+        let generator = SchemaGenerator::for_openapi();
+        let explicit_output = generator.subschema::<DeclaredOutputWrapper>();
+        let input = generator.subschema::<DirectionalNode>();
+        let document = serde_json::json!({
+            "declared": explicit_output,
+            "input": input,
+            "components": {"schemas": generator.into_schemas()},
+        });
+        assert_local_references(&document, &document);
+        assert_eq!(document["components"]["schemas"].as_object().unwrap().len(), 2);
+        for (root, name) in [("declared", "output_name"), ("input", "input_name")] {
+            let reference = document[root]["properties"]["children"]["items"]["$ref"]
+                .as_str()
+                .unwrap();
+            let target = document
+                .pointer(reference.strip_prefix('#').unwrap())
+                .unwrap();
+            assert_eq!(target["properties"][name]["type"], "string");
+        }
+    }
+
+    #[test]
+    fn direction_namespaces_cannot_alias_escaped_rust_identities() {
+        let identities = [
+            "Node",
+            "output_Node",
+            "output::Node<u8>",
+            "__fastapi_output_Node",
+            "output_3ANode",
+        ];
+        let mut names = HashSet::new();
+        for identity in identities {
+            assert!(names.insert(definition_name(identity, SchemaMode::Input)));
+            assert!(names.insert(definition_name(identity, SchemaMode::Output)));
+        }
+        assert_eq!(names.len(), identities.len() * 2);
+    }
+
     #[test]
     fn recursive_manual_schema_is_self_contained_and_round_trips() {
         let schema = serde_json::to_value(ManualNode::schema()).unwrap();
@@ -1573,29 +1883,32 @@ mod tests {
 
     #[test]
     fn schema_panic_rolls_back_failed_subtrees_and_preserves_completed_siblings() {
-        let generator = SchemaGenerator::for_openapi();
-        let sibling = generator.subschema::<ManualNode>();
-        for _ in 0..2 {
+        for mode in [SchemaMode::Input, SchemaMode::Output] {
+            let generator = SchemaGenerator::for_openapi_mode(mode);
+            let sibling = generator.subschema::<ManualNode>();
+            for _ in 0..2 {
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        generator.subschema::<PanicsAfterReferences>()
+                    }))
+                    .is_err()
+                );
+            }
+            let definitions = generator.into_schemas();
+            assert_eq!(definitions.len(), 1);
+            assert!(!definitions.contains_key("abandoned"));
             assert!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    generator.subschema::<PanicsAfterReferences>()
-                }))
-                .is_err()
+                !definitions.contains_key(&definition_name(
+                    std::any::type_name::<PanicsAfterReferences>(),
+                    mode,
+                ))
             );
+            let document = serde_json::json!({
+                "schema": sibling,
+                "components": {"schemas": definitions},
+            });
+            assert_local_references(&document, &document);
         }
-        let definitions = generator.into_schemas();
-        assert_eq!(definitions.len(), 1);
-        assert!(!definitions.contains_key("abandoned"));
-        assert!(
-            !definitions.contains_key(&definition_name(
-                std::any::type_name::<PanicsAfterReferences>(),
-            ))
-        );
-        let document = serde_json::json!({
-            "schema": sibling,
-            "components": {"schemas": definitions},
-        });
-        assert_local_references(&document, &document);
     }
 
     #[test]
@@ -1608,7 +1921,7 @@ mod tests {
             "left::Node<[u8; 2]>",
         ]
         .into_iter()
-        .map(definition_name)
+        .map(|identity| definition_name(identity, SchemaMode::Input))
         .collect();
         assert_eq!(names.len(), 5);
         assert!(names.iter().all(|name| {

@@ -117,14 +117,14 @@ fn generic_structs_and_enums_keep_the_concrete_type_in_each_route() {
         "integer"
     );
     assert_eq!(count_schema["required"], json!(["items"]));
-    assert_eq!(
-        counts["responses"]["200"]["content"]["application/json"]["schema"],
-        *count_schema
-    );
-    assert_eq!(
-        products["responses"]["200"]["content"]["application/json"]["schema"],
-        *product_schema
-    );
+    let count_output = &counts["responses"]["200"]["content"]["application/json"]["schema"];
+    let mut expected_count_output = count_schema.clone();
+    expected_count_output["required"] = json!(["items", "next"]);
+    assert_eq!(*count_output, expected_count_output);
+    let product_output = &products["responses"]["200"]["content"]["application/json"]["schema"];
+    let mut expected_product_output = product_schema.clone();
+    expected_product_output["anyOf"][0]["required"] = json!(["items", "next"]);
+    assert_eq!(*product_output, expected_product_output);
     for (path, body) in [
         ("/counts", json!({"items":[1,2], "next":null})),
         (
@@ -223,8 +223,20 @@ fn served_validation_constraints_match_request_behavior_and_response_models() {
     );
     assert_eq!(
         operation["responses"]["200"]["content"]["application/json"]["schema"],
-        reference
+        json!({"$ref":"#/components/schemas/ConstrainedInput-Output"})
     );
+    let output = &spec["components"]["schemas"]["ConstrainedInput-Output"];
+    let input_required = spec["components"]["schemas"]["ConstrainedInput"]["required"]
+        .as_array()
+        .unwrap();
+    for field in ["score", "contact"] {
+        assert!(!input_required.contains(&json!(field)));
+        assert!(output["required"].as_array().unwrap().contains(&json!(field)));
+    }
+    let mut expected_output = spec["components"]["schemas"]["ConstrainedInput"].clone();
+    expected_output["required"] =
+        json!(["displayName", "quantity", "score", "code", "contact", "tags"]);
+    assert_eq!(*output, expected_output);
     let fields = &spec["components"]["schemas"]["ConstrainedInput"]["properties"];
     assert_eq!(fields["displayName"]["type"], "string");
     assert_eq!(fields["displayName"]["minLength"], 2);
@@ -549,9 +561,17 @@ fn flattened_objects_publish_the_actual_wire_fields_and_keep_inner_requirements(
     );
     assert_eq!(
         operation["responses"]["200"]["content"]["application/json"]["schema"],
-        reference
+        json!({"$ref": "#/components/schemas/FlatRecord-Output"})
     );
+    let output = &spec["components"]["schemas"]["FlatRecord-Output"];
+    for field in ["label", "userId", "displayName", "version", "email", "active"] {
+        assert!(output["required"].as_array().unwrap().contains(&json!(field)));
+    }
     let schema = &spec["components"]["schemas"]["FlatRecord"];
+    let mut expected_output = schema.clone();
+    expected_output["required"] =
+        json!(["version", "label", "userId", "displayName", "email", "active"]);
+    assert_eq!(*output, expected_output);
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["properties"]["userId"]["type"], "integer");
     assert_eq!(schema["properties"]["userId"]["minimum"], 1.0);
@@ -653,10 +673,10 @@ fn generic_flattened_pages_keep_separate_item_schemas() {
         assert_eq!(schema["properties"]["total"]["type"], "integer");
         assert!(schema["properties"].get("pagination").is_none());
         assert_eq!(schema["required"], json!(["items", "total"]));
-        assert_eq!(
-            operation["responses"]["200"]["content"]["application/json"]["schema"],
-            *schema
-        );
+        let output = &operation["responses"]["200"]["content"]["application/json"]["schema"];
+        let mut expected_output = schema.clone();
+        expected_output["required"] = json!(["items", "total", "cursor"]);
+        assert_eq!(*output, expected_output);
         let body = json!({"items": items, "total": 2, "cursor": null});
         let response = client.post(path).json(&body).send();
         assert_eq!(response.status(), StatusCode::OK);
@@ -820,10 +840,20 @@ mod recursive_models {
             served.pointer(&label_reference[1..]).unwrap()["properties"]["value"]["type"],
             "string"
         );
-        assert_eq!(
-            counts["responses"]["200"]["content"]["application/json"]["schema"],
-            *count_schema
-        );
+        let output = &counts["responses"]["200"]["content"]["application/json"]["schema"];
+        let input_identity = count_reference
+            .strip_prefix("#/components/schemas/__fastapi_")
+            .unwrap();
+        let output_reference = format!("#/components/schemas/__fastapi_output__{input_identity}");
+        let mut expected_output = count_schema.clone();
+        expected_output["required"] = json!(["value", "children", "next"]);
+        expected_output["properties"]["children"]["items"]["$ref"] =
+            json!(output_reference);
+        expected_output["properties"]["next"]["anyOf"][0]["$ref"] =
+            json!(output_reference);
+        assert_eq!(*output, expected_output);
+        let definition = served.pointer(&output_reference[1..]).unwrap();
+        assert_eq!(*definition, expected_output);
         for (path, body) in [
             (
                 "/recursive-counts",
@@ -1114,5 +1144,212 @@ mod custom_codecs {
             client.post("/codec-items").json(&invalid).send().status(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
+    }
+}
+
+
+mod directional_models {
+    use super::*;
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    #[serde(rename_all(serialize = "camelCase", deserialize = "snake_case"))]
+    struct DirectionalAccount {
+        #[serde(rename(serialize = "displayName", deserialize = "login_name"))]
+        display_name: String,
+        #[serde(skip_serializing)]
+        password: String,
+        #[serde(skip_deserializing)]
+        server_id: u64,
+        #[serde(default)]
+        note: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nickname: Option<String>,
+        #[serde(default)]
+        children: Vec<DirectionalAccount>,
+    }
+
+    #[post("/directional/accounts")]
+    async fn account(mut body: Json<DirectionalAccount>) -> Json<DirectionalAccount> {
+        assert_eq!(body.0.password, "root-secret");
+        // The server assigns this value; incoming values cannot set it.
+        body.0.server_id = 42;
+        body
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    #[serde(rename_all(serialize = "camelCase", deserialize = "snake_case"))]
+    struct DirectionalIdentifier {
+        account_id: u64,
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    #[serde(rename_all(serialize = "camelCase", deserialize = "snake_case"))]
+    struct DirectionalSearch {
+        search_term: String,
+    }
+
+    #[get("/directional/accounts/{account_id}")]
+    async fn lookup(
+        path: Path<DirectionalIdentifier>,
+        query: Query<DirectionalSearch>,
+    ) -> Json<DirectionalIdentifier> {
+        let _search_term = query.0.search_term;
+        Json(path.0)
+    }
+
+    #[post("/directional/search")]
+    async fn search_form(form: Form<DirectionalSearch>) -> Json<DirectionalSearch> {
+        Json(form.0)
+    }
+
+    fn client() -> TestClient<App> {
+        TestClient::new(
+            App::builder()
+                .openapi(fastapi_rust::OpenApiConfig::new())
+                .route_entry(account_route())
+                .route_entry(lookup_route())
+                .route_entry(search_form_route())
+                .build(),
+        )
+    }
+
+    fn assert_references(document: &Value, value: &Value) {
+        match value {
+            Value::Object(object) => {
+                if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
+                    let pointer = reference.strip_prefix('#').expect("local model reference");
+                    assert!(document.pointer(pointer).is_some(), "unresolved {reference}");
+                }
+                for value in object.values() {
+                    assert_references(document, value);
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    assert_references(document, value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn request_and_response_contracts_match_directional_serde_values() {
+        let client = client();
+        let doc: Value = client.get("/openapi.json").send().json().unwrap();
+        assert_references(&doc, &doc);
+        let operation = &doc["paths"]["/directional/accounts"]["post"];
+        assert_eq!(
+            operation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/DirectionalAccount"
+        );
+        assert_eq!(
+            operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/DirectionalAccount-Output"
+        );
+        let input = &doc["components"]["schemas"]["DirectionalAccount"];
+        let output = &doc["components"]["schemas"]["DirectionalAccount-Output"];
+        assert!(input["properties"].get("password").is_some());
+        assert!(input["properties"].get("login_name").is_some());
+        assert!(input["properties"].get("server_id").is_none());
+        assert_eq!(input["required"], json!(["login_name", "password"]));
+        assert!(output["properties"].get("password").is_none());
+        assert!(output["properties"].get("login_name").is_none());
+        assert_eq!(output["properties"]["displayName"]["type"], "string");
+        assert_eq!(output["properties"]["serverId"]["type"], "integer");
+        assert_eq!(
+            output["required"],
+            json!(["displayName", "serverId", "note", "children"])
+        );
+
+        let input_child = input["properties"]["children"]["items"]["$ref"].as_str().unwrap();
+        let output_child = output["properties"]["children"]["items"]["$ref"].as_str().unwrap();
+        assert_ne!(input_child, output_child);
+        assert!(
+            doc.pointer(&input_child[1..]).unwrap()["properties"]
+                .get("password")
+                .is_some()
+        );
+        assert!(
+            doc.pointer(&output_child[1..]).unwrap()["properties"]
+                .get("password")
+                .is_none()
+        );
+
+        let response = client
+            .post("/directional/accounts")
+            .json(&json!({
+                "login_name":"Ada",
+                "password":"root-secret",
+                "server_id":999,
+                "children":[{"login_name":"Grace","password":"child-secret"}]
+            }))
+            .send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!({
+                "displayName":"Ada", "serverId":42, "note":"",
+                "children":[{"displayName":"Grace","serverId":0,"note":"","children":[]}]
+            })
+        );
+        assert!(!response.text().contains("secret"));
+        assert_eq!(
+            client
+                .post("/directional/accounts")
+                .json(&json!({"displayName":"Ada","password":"opaque"}))
+                .send()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[test]
+    fn path_query_and_form_metadata_use_deserialization_names() {
+        let client = client();
+        let doc: Value = client.get("/openapi.json").send().json().unwrap();
+        let operation = &doc["paths"]["/directional/accounts/{account_id}"]["get"];
+        let parameters = operation["parameters"].as_array().unwrap();
+        let path = parameters.iter().find(|p| p["in"] == "path").unwrap();
+        assert_eq!(path["name"], "account_id");
+        assert_eq!(path["schema"]["type"], "integer");
+        assert_eq!(path["required"], true);
+        let query = parameters.iter().find(|p| p["in"] == "query").unwrap();
+        assert_eq!(query["name"], "search_term");
+        assert_eq!(query["schema"]["type"], "string");
+        assert_eq!(query["required"], true);
+        assert_eq!(
+            client
+                .get("/directional/accounts/9?search_term=hello")
+                .send()
+                .json::<Value>()
+                .unwrap(),
+            json!({"accountId":9})
+        );
+
+        let form = &doc["paths"]["/directional/search"]["post"];
+        assert_eq!(
+            form["requestBody"]["content"]["application/x-www-form-urlencoded"]["schema"]["$ref"],
+            "#/components/schemas/DirectionalSearch"
+        );
+        assert_eq!(
+            form["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/DirectionalSearch-Output"
+        );
+        assert_eq!(
+            doc["components"]["schemas"]["DirectionalSearch"]["required"],
+            json!(["search_term"])
+        );
+        assert_eq!(
+            doc["components"]["schemas"]["DirectionalSearch-Output"]["required"],
+            json!(["searchTerm"])
+        );
+        let response = client
+            .post("/directional/search")
+            .header_str("content-type", "application/x-www-form-urlencoded")
+            .body_str("search_term=hello+world")
+            .send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().unwrap(), json!({"searchTerm":"hello world"}));
     }
 }

@@ -746,9 +746,13 @@ Current parity status and the concrete gap list are tracked in:
   required, including optional extractors. One grouped path extractor is required;
   separate scalar path arguments are rejected instead of reading the first value twice.
   Explicit numeric/UUID converter schemas remain authoritative, so narrower handler
-  constraints on those converters are not fully described. Tuple aliases,
-  recursive/custom schema references, directional serde attributes, arbitrary extractor
-  metadata remain outside this coverage.
+  constraints on those converters are not fully described. Tuple aliases, recursive
+  flattened composition, and arbitrary extractor metadata remain outside this coverage.
+  Input and output schema generation follows directional Serde names/skips, defaults,
+  and conditional field omission. Request bodies and parameters use deserialization
+  schemas; responses use serialization schemas. Distinct named output contracts receive
+  an `-Output` component, and recursive definitions retain separate direction identities.
+  Custom codecs can declare their wire type with `#[schema(value_type = WireType)]`.
   `BearerToken`, `BasicAuth`, and `OAuth2PasswordBearer` register security schemes
   and operation requirements through their extractor traits, including type aliases.
   Default OAuth2 documentation uses `/token` and empty scopes. Required extractors

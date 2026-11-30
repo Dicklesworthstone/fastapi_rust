@@ -348,6 +348,14 @@ mod custom_codecs {
     fn wire_nullability_and_serde_missing_field_behavior_are_independent() {
         let schema = serde_json::to_value(Counters::schema()).unwrap();
         assert_eq!(schema["required"], json!(["required"]));
+        let output = serde_json::to_value(
+            fastapi_openapi::SchemaGenerator::json_schema_for::<Counters>(
+                fastapi_openapi::SchemaMode::Output,
+            ),
+        )
+        .unwrap();
+        assert_eq!(output["required"], json!(["required", "defaulted"]));
+        assert_eq!(output["properties"], schema["properties"]);
         for key in ["required", "defaulted"] {
             assert_eq!(
                 schema["properties"][key]["anyOf"],
@@ -362,5 +370,395 @@ mod custom_codecs {
                 json!({"required":required,"defaulted":null})
             );
         }
+    }
+}
+
+
+mod directional {
+    use super::*;
+    use fastapi_openapi::{SchemaGenerator, SchemaMode};
+
+    fn schema<T: fastapi_openapi::JsonSchema>(mode: SchemaMode) -> Value {
+        serde_json::to_value(SchemaGenerator::json_schema_for::<T>(mode)).unwrap()
+    }
+
+    fn required(schema: &Value) -> Vec<&str> {
+        schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|names| names.iter().map(|name| name.as_str().unwrap()).collect())
+            .unwrap_or_default()
+    }
+
+    fn external_payload<'a>(schema: &'a Value, name: &str) -> &'a Value {
+        schema["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|branch| branch.get("properties")?.get(name))
+            .expect("documented external variant")
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+    #[serde(
+        deny_unknown_fields,
+        rename_all(serialize = "camelCase", deserialize = "snake_case")
+    )]
+    struct Account {
+        #[serde(skip_serializing)]
+        password: String,
+        #[serde(skip_deserializing)]
+        server_id: u64,
+        #[serde(rename(serialize = "displayName", deserialize = "user_name"))]
+        name: String,
+        #[serde(default)]
+        retry_count: u32,
+        note: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nickname: Option<String>,
+    }
+
+    #[test]
+    fn named_models_separate_input_credentials_from_output_fields_and_presence() {
+        let input = schema::<Account>(SchemaMode::Input);
+        let output = schema::<Account>(SchemaMode::Output);
+        assert_eq!(input, serde_json::to_value(Account::schema()).unwrap());
+        assert_eq!(required(&input), ["password", "user_name"]);
+        assert_eq!(
+            required(&output),
+            ["serverId", "displayName", "retryCount", "note"]
+        );
+        assert!(input["properties"].get("server_id").is_none());
+        assert!(input["properties"].get("serverId").is_none());
+        assert!(output["properties"].get("password").is_none());
+        assert!(output["properties"].get("user_name").is_none());
+        assert_eq!(
+            output["properties"]["note"]["anyOf"],
+            json!([{"type":"string"},{"type":"null"}])
+        );
+        assert!(output["properties"].get("nickname").is_some());
+
+        let account: Account =
+            serde_json::from_value(json!({"password":"secret","user_name":"Ada"})).unwrap();
+        assert_eq!(account.password, "secret");
+        assert_eq!(account.server_id, 0);
+        assert_eq!(
+            serde_json::to_value(&account).unwrap(),
+            json!({"serverId":0,"displayName":"Ada","retryCount":0,"note":null})
+        );
+        assert!(serde_json::from_value::<Account>(json!({"user_name":"Ada"})).is_err());
+        assert!(
+            serde_json::from_value::<Account>(
+                json!({"password":"secret","displayName":"Ada"})
+            )
+            .is_err()
+        );
+        let populated = Account {
+            nickname: Some("A".to_string()),
+            note: Some("visible".to_string()),
+            ..account
+        };
+        assert_eq!(
+            serde_json::to_value(populated).unwrap(),
+            json!({"serverId":0,"displayName":"Ada","retryCount":0,"note":"visible","nickname":"A"})
+        );
+    }
+
+    #[derive(Default, Serialize, Deserialize, JsonSchema)]
+    #[serde(
+        default,
+        rename_all(serialize = "SCREAMING_SNAKE_CASE", deserialize = "kebab-case")
+    )]
+    struct Defaulted {
+        retry_count: u32,
+        optional: Option<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<String>,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all(serialize = "camelCase"))]
+    struct OneSided {
+        #[serde(rename(deserialize = "request"))]
+        field_name: u32,
+    }
+
+    #[test]
+    fn container_defaults_and_one_sided_renames_keep_their_direction() {
+        let input = schema::<Defaulted>(SchemaMode::Input);
+        let output = schema::<Defaulted>(SchemaMode::Output);
+        assert!(required(&input).is_empty());
+        assert_eq!(required(&output), ["RETRY_COUNT", "OPTIONAL"]);
+        assert!(input["properties"].get("retry-count").is_some());
+        assert!(output["properties"].get("RETRY_COUNT").is_some());
+        let defaulted: Defaulted = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(
+            serde_json::to_value(defaulted).unwrap(),
+            json!({"RETRY_COUNT":0,"OPTIONAL":null})
+        );
+
+        let input = schema::<OneSided>(SchemaMode::Input);
+        let output = schema::<OneSided>(SchemaMode::Output);
+        assert_eq!(required(&input), ["request"]);
+        assert_eq!(required(&output), ["fieldName"]);
+        let value: OneSided = serde_json::from_value(json!({"request":7})).unwrap();
+        assert_eq!(serde_json::to_value(value).unwrap(), json!({"fieldName":7}));
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+    #[serde(
+        rename_all(serialize = "snake_case", deserialize = "SCREAMING_SNAKE_CASE"),
+        rename_all_fields(serialize = "camelCase", deserialize = "snake_case")
+    )]
+    enum Event {
+        #[serde(skip_serializing)]
+        Credentials { password_hash: String },
+        #[serde(skip_deserializing)]
+        Receipt { server_id: u32 },
+        #[serde(
+            rename(serialize = "dataOut", deserialize = "data_in"),
+            rename_all(serialize = "kebab-case", deserialize = "SCREAMING_SNAKE_CASE")
+        )]
+        Record {
+            item_count: u32,
+            #[serde(rename(serialize = "outputNote", deserialize = "input_note"), default)]
+            note: String,
+            #[serde(skip_serializing)]
+            internal_secret: Option<String>,
+            #[serde(skip_deserializing)]
+            server_clock: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            label: Option<String>,
+        },
+        IdleState,
+    }
+
+    #[test]
+    fn external_enums_apply_directional_variant_field_and_container_rules() {
+        let input = schema::<Event>(SchemaMode::Input);
+        let output = schema::<Event>(SchemaMode::Output);
+        let request_record = external_payload(&input, "data_in");
+        let response_record = external_payload(&output, "dataOut");
+        assert_eq!(required(request_record), ["ITEM_COUNT"]);
+        assert_eq!(
+            required(response_record),
+            ["item-count", "outputNote", "server-clock"]
+        );
+        assert!(request_record["properties"].get("INTERNAL_SECRET").is_some());
+        assert!(request_record["properties"].get("SERVER_CLOCK").is_none());
+        assert!(response_record["properties"].get("internal-secret").is_none());
+        assert_eq!(
+            external_payload(&input, "CREDENTIALS")["properties"]["password_hash"]["type"],
+            "string"
+        );
+        assert_eq!(
+            external_payload(&output, "receipt")["properties"]["serverId"]["type"],
+            "integer"
+        );
+        assert!(
+            input["oneOf"].as_array().unwrap().iter()
+                .all(|branch| branch["properties"].get("RECEIPT").is_none())
+        );
+        assert!(
+            output["oneOf"].as_array().unwrap().iter()
+                .all(|branch| branch["properties"].get("credentials").is_none())
+        );
+
+        let event: Event =
+            serde_json::from_value(json!({"data_in":{"ITEM_COUNT":3}})).unwrap();
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            json!({"dataOut":{"item-count":3,"outputNote":"","server-clock":0}})
+        );
+        let idle: Event = serde_json::from_value(json!("IDLE_STATE")).unwrap();
+        assert_eq!(serde_json::to_value(idle).unwrap(), json!("idle_state"));
+        assert!(
+            serde_json::from_value::<Event>(json!({"RECEIPT":{"server_id":9}})).is_err()
+        );
+        assert!(
+            serde_json::to_value(Event::Credentials {
+                password_hash: "private".into()
+            })
+            .is_err()
+        );
+        assert_eq!(
+            serde_json::to_value(Event::Receipt { server_id: 9 }).unwrap(),
+            json!({"receipt":{"serverId":9}})
+        );
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(
+        tag = "kind",
+        content = "payload",
+        rename_all(serialize = "snake_case", deserialize = "SCREAMING_SNAKE_CASE")
+    )]
+    enum Adjacent {
+        DataField {
+            #[serde(skip_serializing)]
+            write_only: String,
+            #[serde(skip_deserializing)]
+            read_only: u32,
+            #[serde(default)]
+            count: u32,
+        },
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum Untagged {
+        Record {
+            #[serde(rename(serialize = "response", deserialize = "request"))]
+            value: u32,
+        },
+        Unit,
+    }
+
+    #[test]
+    fn adjacent_and_untagged_payloads_retain_direction_and_actual_wire_shapes() {
+        let input = schema::<Adjacent>(SchemaMode::Input);
+        let output = schema::<Adjacent>(SchemaMode::Output);
+        let request_branch = &input["oneOf"][0];
+        let response_branch = &output["oneOf"][0];
+        assert_eq!(request_branch["properties"]["kind"]["enum"], json!(["DATA_FIELD"]));
+        assert_eq!(response_branch["properties"]["kind"]["enum"], json!(["data_field"]));
+        assert_eq!(required(&request_branch["properties"]["payload"]), ["write_only"]);
+        assert_eq!(required(&response_branch["properties"]["payload"]), ["read_only", "count"]);
+        let value: Adjacent = serde_json::from_value(
+            json!({"kind":"DATA_FIELD","payload":{"write_only":"secret"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(value).unwrap(),
+            json!({"kind":"data_field","payload":{"read_only":0,"count":0}})
+        );
+
+        let input = schema::<Untagged>(SchemaMode::Input);
+        let output = schema::<Untagged>(SchemaMode::Output);
+        assert_eq!(required(&input["anyOf"][0]), ["request"]);
+        assert_eq!(required(&output["anyOf"][0]), ["response"]);
+        let value: Untagged = serde_json::from_value(json!({"request":4})).unwrap();
+        assert_eq!(serde_json::to_value(value).unwrap(), json!({"response":4}));
+        assert!(serde_json::from_value::<Untagged>(json!({"response":4})).is_err());
+    }
+
+    #[derive(Default, Serialize, Deserialize, JsonSchema)]
+    #[serde(default)]
+    struct FlatFields {
+        #[serde(rename(serialize = "countOut", deserialize = "count_in"))]
+        count: u32,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    struct Flat {
+        label: String,
+        #[serde(flatten)]
+        fields: FlatFields,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(transparent)]
+    struct Transparent(FlatFields);
+
+    #[test]
+    fn flattened_models_and_transparent_wrappers_share_the_selected_mode() {
+        let input = schema::<Flat>(SchemaMode::Input);
+        let output = schema::<Flat>(SchemaMode::Output);
+        assert_eq!(required(&input), ["label"]);
+        assert_eq!(required(&output), ["label", "countOut"]);
+        assert!(input["properties"].get("count_in").is_some());
+        assert!(output["properties"].get("countOut").is_some());
+        let value: Flat = serde_json::from_value(json!({"label":"flat"})).unwrap();
+        assert_eq!(
+            serde_json::to_value(value).unwrap(),
+            json!({"label":"flat","countOut":0})
+        );
+        let input = schema::<Transparent>(SchemaMode::Input);
+        let output = schema::<Transparent>(SchemaMode::Output);
+        assert!(required(&input).is_empty());
+        assert_eq!(required(&output), ["countOut"]);
+        let value: Transparent = serde_json::from_value(json!({"count_in":6})).unwrap();
+        assert_eq!(serde_json::to_value(value).unwrap(), json!({"countOut":6}));
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    enum TupleDirections {
+        Input(#[serde(skip_serializing)] u32),
+        Output(#[serde(skip_deserializing)] u32),
+        Pair(
+            #[serde(skip_serializing)] u32,
+            #[serde(skip_deserializing)] String,
+            bool,
+        ),
+    }
+
+    #[test]
+    fn fixed_tuple_and_newtype_variant_skips_change_each_wire_shape() {
+        let input = schema::<TupleDirections>(SchemaMode::Input);
+        let output = schema::<TupleDirections>(SchemaMode::Output);
+        assert_eq!(external_payload(&input, "Input")["type"], "integer");
+        assert_eq!(external_payload(&output, "Output")["type"], "integer");
+        let input_pair = external_payload(&input, "Pair");
+        let output_pair = external_payload(&output, "Pair");
+        assert_eq!(input_pair["prefixItems"][0]["type"], "integer");
+        assert_eq!(output_pair["prefixItems"][0]["type"], "string");
+        assert_eq!(input_pair["prefixItems"][1]["type"], "boolean");
+        assert_eq!(output_pair["prefixItems"][1]["type"], "boolean");
+        assert_eq!(input_pair["minItems"], 2);
+        assert_eq!(output_pair["maxItems"], 2);
+
+        let value: TupleDirections = serde_json::from_value(json!({"Input":7})).unwrap();
+        assert_eq!(serde_json::to_value(value).unwrap(), json!("Input"));
+        let value: TupleDirections = serde_json::from_value(json!("Output")).unwrap();
+        assert_eq!(serde_json::to_value(value).unwrap(), json!({"Output":0}));
+        let value: TupleDirections =
+            serde_json::from_value(json!({"Pair":[7,true]})).unwrap();
+        assert_eq!(serde_json::to_value(value).unwrap(), json!({"Pair":["",true]}));
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "kind")]
+    enum RecursiveEvent {
+        #[serde(rename(serialize = "nodeOut", deserialize = "node_in"))]
+        Node {
+            #[serde(rename(serialize = "valueOut", deserialize = "value_in"))]
+            value: u32,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            next: Option<Box<RecursiveEvent>>,
+            #[serde(skip_serializing)]
+            secret: Option<String>,
+        },
+    }
+
+    #[test]
+    fn recursive_internal_enums_keep_direction_in_every_resolving_definition() {
+        let input = schema::<RecursiveEvent>(SchemaMode::Input);
+        let output = schema::<RecursiveEvent>(SchemaMode::Output);
+        for (document, tag, field, absent) in [
+            (&input, "node_in", "value_in", "valueOut"),
+            (&output, "nodeOut", "valueOut", "value_in"),
+        ] {
+            assert_local_references(document, document);
+            for definition in document["$defs"].as_object().unwrap().values() {
+                let branch = &definition["oneOf"][0];
+                assert_eq!(branch["properties"]["kind"]["enum"], json!([tag]));
+                assert!(branch["properties"].get(field).is_some());
+                assert!(branch["properties"].get(absent).is_none());
+            }
+        }
+        let request_ref = &input["oneOf"][0]["properties"]["next"]["anyOf"][0]["$ref"];
+        let response_ref = &output["oneOf"][0]["properties"]["next"]["anyOf"][0]["$ref"];
+        assert!(request_ref.is_string());
+        assert!(response_ref.is_string());
+        assert_ne!(request_ref, response_ref);
+        let event: RecursiveEvent = serde_json::from_value(json!({
+            "kind":"node_in","value_in":1,"secret":"private",
+            "next":{"kind":"node_in","value_in":2}
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            json!({"kind":"nodeOut","valueOut":1,"next":{"kind":"nodeOut","valueOut":2}})
+        );
     }
 }

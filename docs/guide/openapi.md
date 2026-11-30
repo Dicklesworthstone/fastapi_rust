@@ -41,8 +41,8 @@ let app = App::builder()
 The served `/openapi.json` describes `id` as a required integer with `int64`
 format. For multiple placeholders, use one `Path<(String, i64)>` whose elements
 follow route order, or a named model deriving both `Deserialize` and `JsonSchema`.
-Named fields match serialized names, including symmetric serde renames and raw
-Rust identifiers such as `r#type`. Separate scalar `Path` arguments are rejected.
+Named fields match deserialization names, including directional Serde renames and
+raw Rust identifiers such as `r#type`. Separate scalar `Path` arguments are rejected.
 
 Optional path extractors still describe required URL placeholders. Existing
 `Option<Path<T>>` extraction returns `None` for malformed values; it does not
@@ -51,10 +51,64 @@ parameter schemas because URL values are text.
 
 Explicit `:int`, `:float` and `:uuid` converter schemas remain authoritative.
 Handler-specific narrowing on those converters is not fully represented. Literal
-tuples are supported; tuple aliases, directional serde attributes and arbitrary
-extractor metadata remain limits.
+tuples are supported; tuple aliases and arbitrary extractor metadata remain limits.
 Manually created `RouteEntry` values can use `.path_schema::<T>(&["id"])` while
 retaining parameter descriptions and examples from their router metadata.
+
+## Input and Output Schemas
+
+Generated request bodies, forms, query fields, headers, and path parameters use
+Serde's deserialization representation. Responses use its serialization
+representation. A model can therefore describe both sides of an endpoint:
+
+```rust
+use fastapi_rust::prelude::*;
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct User {
+    #[serde(rename(serialize = "displayName", deserialize = "display_name"))]
+    name: String,
+    #[serde(skip_serializing)]
+    password: String,
+    #[serde(skip_deserializing)]
+    id: u64,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nickname: Option<String>,
+}
+```
+
+The input schema requires `display_name` and `password`. It omits `id`, which
+Serde initializes while deserializing. The output schema requires `displayName`,
+`id` and `labels` and omits `password`. The `nickname` property is optional in
+both schemas because it may be absent on input and skipped on output.
+
+Defaults and nullability are independent: a defaulted field or an ordinary
+`Option<T>` can be absent from input, but is required in output when serialization
+always writes it. `skip_serializing_if` permits output omission without inferring
+the predicate's behavior. Directional `rename`, `rename_all`, `rename_all_fields`,
+and field/variant skips also apply to supported enum representations.
+
+Named input components retain the model name. A different output schema uses
+`<Model>-Output`; identical nonrecursive shapes can share their original
+component. Recursive graphs have distinct input/output definition keys, including
+concrete generic models, so both directions can coexist in one document. An
+incompatible explicit component-name collision remains an error.
+
+For standalone schemas, `JsonSchema::schema()` and `input_schema()` generate input
+contracts. Use `output_schema()` for serialization, or select
+`SchemaGenerator::json_schema_for::<T>(SchemaMode::Output)` explicitly. Manual
+implementations that need direction-specific behavior can inspect
+`generator.mode()` in `schema_with` and compose nested models through that same
+generator. A legacy manual `schema()` continues to describe the explicitly
+supplied shape in either direction.
+
+Some Serde compositions still require an explicit schema: conditionally omitted
+tuple fields, direction-dependent transparent-wrapper fields, optional flattened
+objects, recursive flattening, and custom codecs without a declared wire type.
+Serde aliases retain the canonical deserialization name in documentation; the
+schema does not enumerate every accepted alias.
 
 ## Custom Serde codecs
 
@@ -112,7 +166,8 @@ served and exported documents use references that resolve in the enclosing
 document. Ordinary nonrecursive nested models retain their inline schemas.
 
 Generated recursive definition keys distinguish concrete Rust types, including
-generic arguments. Existing named root components retain their model names.
+generic arguments, and their input/output mode. Named input roots retain their
+model names; distinct response contracts use the output component described above.
 Components sharing a name must have identical schemas; conflicting definitions
 are rejected during route registration or document construction.
 

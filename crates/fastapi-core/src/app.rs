@@ -296,7 +296,14 @@ impl RouteOpenApi {
 
     /// Keep recursive references in the document's shared component namespace.
     fn inline_schema<T: fastapi_openapi::JsonSchema>(&mut self) -> fastapi_openapi::Schema {
-        let generator = fastapi_openapi::SchemaGenerator::for_openapi();
+        self.inline_schema_for::<T>(fastapi_openapi::SchemaMode::Input)
+    }
+
+    fn inline_schema_for<T: fastapi_openapi::JsonSchema>(
+        &mut self,
+        mode: fastapi_openapi::SchemaMode,
+    ) -> fastapi_openapi::Schema {
+        let generator = fastapi_openapi::SchemaGenerator::for_openapi_mode(mode);
         let schema = generator.subschema::<T>();
         for (name, definition) in generator.into_schemas() {
             insert_openapi_schema(&mut self.schemas, name, definition);
@@ -305,10 +312,35 @@ impl RouteOpenApi {
     }
 
     fn schema<T: fastapi_openapi::JsonSchema>(&mut self) -> fastapi_openapi::Schema {
-        let schema = self.inline_schema::<T>();
+        self.schema_for::<T>(fastapi_openapi::SchemaMode::Input)
+    }
+
+    fn schema_for<T: fastapi_openapi::JsonSchema>(
+        &mut self,
+        mode: fastapi_openapi::SchemaMode,
+    ) -> fastapi_openapi::Schema {
+        let schema = self.inline_schema_for::<T>(mode);
         if let Some(name) = T::schema_name() {
-            insert_openapi_schema(&mut self.schemas, name.to_string(), schema);
-            fastapi_openapi::Schema::reference(name)
+            // Symmetric models keep their existing component names. A distinct
+            // serialization contract must not overwrite the request model,
+            // even when the two directions occur on different routes.
+            let name = if mode == fastapi_openapi::SchemaMode::Output {
+                let input = fastapi_openapi::SchemaGenerator::for_openapi_mode(
+                    fastapi_openapi::SchemaMode::Input,
+                )
+                .subschema::<T>();
+                if serde_json::to_value(&input).expect("OpenAPI schema must serialize")
+                    == serde_json::to_value(&schema).expect("OpenAPI schema must serialize")
+                {
+                    name.to_string()
+                } else {
+                    format!("{name}-Output")
+                }
+            } else {
+                name.to_string()
+            };
+            insert_openapi_schema(&mut self.schemas, name.clone(), schema);
+            fastapi_openapi::Schema::reference(&name)
         } else {
             schema
         }
@@ -594,14 +626,18 @@ impl RouteEntry {
         self
     }
 
-    /// Describe a typed JSON response, preserving its status and description.
+    /// Describe a typed JSON response using its serialization schema,
+    /// preserving its status and description. A model whose output differs
+    /// from its input uses a separate output component.
     #[must_use]
     pub fn response_schema<T: fastapi_openapi::JsonSchema>(
         mut self,
         status: u16,
         description: impl Into<String>,
     ) -> Self {
-        let schema = self.openapi.schema::<T>();
+        let schema = self
+            .openapi
+            .schema_for::<T>(fastapi_openapi::SchemaMode::Output);
         self.openapi.responses.insert(
             status.to_string(),
             fastapi_openapi::Response {
