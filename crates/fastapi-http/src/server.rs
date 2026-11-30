@@ -1305,7 +1305,8 @@ where
             }
         };
 
-        server_will_keep_alive &= !state.is_some_and(ConnectionState::is_draining);
+        server_will_keep_alive &=
+            !cx.is_cancel_requested() && !state.is_some_and(ConnectionState::is_draining);
         response = if server_will_keep_alive {
             response.header("connection", b"keep-alive".to_vec())
         } else {
@@ -2179,6 +2180,16 @@ async fn until_stopped<S: Future, F: Future>(
     .await
 }
 
+/// Keep yielding through teardown even when the ambient task is cancelled.
+/// Sleep completes immediately on cancellation. A timeout's deadline stays armed.
+async fn wait_during_drain(interval: Duration) {
+    if interval.is_zero() {
+        asupersync::runtime::yield_now().await;
+    } else {
+        let _ = timeout(current_time(), interval, std::future::pending::<()>()).await;
+    }
+}
+
 /// A forced connection close drops I/O and handler futures before finalizing
 /// their retained request. Cleanup gets a separate bounded grace period;
 /// callbacks that do not complete within it are dropped with the connection.
@@ -2429,6 +2440,9 @@ impl TcpServer {
             }
         })
         .await;
+        if self.shutdown_controller.is_shutting_down() {
+            self.start_drain();
+        }
     }
 
     /// Waits for all in-flight connections to drain, with a timeout.
@@ -2450,11 +2464,7 @@ impl TcpServer {
             }
             // Cooperate with the connection tasks that release the slots,
             // including when both run on the same executor thread.
-            if poll_interval.is_zero() {
-                asupersync::runtime::yield_now().await;
-            } else {
-                asupersync::time::sleep(current_time(), poll_interval.min(remaining)).await;
-            }
+            wait_during_drain(poll_interval.min(remaining)).await;
         }
         true
     }
@@ -2577,7 +2587,10 @@ impl TcpServer {
         Fut: Future<Output = Response> + Send + 'static,
     {
         let mut server_stop = std::pin::pin!(self.wait_for_stop(cx));
-        let stop = until_stopped(server_stop.as_mut(), shutdown.wait());
+        let stop = async {
+            let _ = until_stopped(server_stop.as_mut(), shutdown.wait()).await;
+            self.start_drain();
+        };
         self.accept_generic_until(cx, listener, &handler, stop)
             .await?;
         Ok(GracefulOutcome::ShutdownSignaled)
@@ -2688,7 +2701,6 @@ impl TcpServer {
             let result = match until_stopped(stop.as_mut(), owned.as_mut()).await {
                 Some(result) => result,
                 None => {
-                    self.start_drain();
                     // Allow the current response to finish, then force-close
                     // and finalize resources with the separate cleanup budget.
                     let result =
@@ -2713,7 +2725,6 @@ impl TcpServer {
                 cx.trace(&format!("Connection error from {peer_addr}: {e}"));
             }
         }
-        self.start_drain();
         Ok(())
     }
 
@@ -3278,7 +3289,8 @@ impl TcpServer {
             }
 
             // Let other tasks progress without spinning throughout the drain budget.
-            asupersync::time::sleep(current_time(), Duration::from_millis(10)).await;
+            let remaining = drain_timeout.saturating_sub(start.elapsed());
+            wait_during_drain(Duration::from_millis(10).min(remaining)).await;
         }
 
         self.cleanup_completed_handles(cx).await;
@@ -3649,7 +3661,7 @@ impl TcpServer {
                     request_timeout_response()
                 }
             };
-            server_will_keep_alive &= !self.is_draining();
+            server_will_keep_alive &= !cx.is_cancel_requested() && !self.is_draining();
 
             response = if server_will_keep_alive {
                 response.header("connection", b"keep-alive".to_vec())
@@ -4956,7 +4968,7 @@ impl TcpServer {
                 }
             };
 
-            server_will_keep_alive &= !self.is_draining();
+            server_will_keep_alive &= !cx.is_cancel_requested() && !self.is_draining();
             let response = if server_will_keep_alive {
                 response.header("connection", b"keep-alive".to_vec())
             } else {
@@ -7771,26 +7783,33 @@ mod tests {
 
     #[test]
     fn drain_yields_to_a_connection_on_the_same_executor() {
-        block_on(async {
-            let server = TcpServer::default();
-            assert!(server.try_acquire_connection());
-            let mut drain = std::pin::pin!(
-                server.wait_for_drain(Duration::from_secs(1), Some(Duration::from_millis(1)))
-            );
-            // Only release after the waiting task has registered its first pending poll.
-            let mut released = false;
-            let drained = std::future::poll_fn(|task| {
-                let poll = drain.as_mut().poll(task);
-                if poll.is_pending() && !released {
-                    server.release_connection();
-                    released = true;
-                    task.waker().wake_by_ref();
+        for cancelled in [false, true] {
+            block_on(async {
+                if cancelled {
+                    Cx::current()
+                        .expect("runtime Cx")
+                        .cancel_fast(asupersync::types::CancelKind::User);
                 }
-                poll
-            })
-            .await;
-            assert!(released && drained);
-        });
+                let server = TcpServer::default();
+                assert!(server.try_acquire_connection());
+                let mut drain = std::pin::pin!(
+                    server.wait_for_drain(Duration::from_secs(1), Some(Duration::from_millis(1)))
+                );
+                // Only release after the waiting task has registered its first pending poll.
+                let mut released = false;
+                let drained = std::future::poll_fn(|task| {
+                    let poll = drain.as_mut().poll(task);
+                    if poll.is_pending() && !released {
+                        server.release_connection();
+                        released = true;
+                        task.waker().wake_by_ref();
+                    }
+                    poll
+                })
+                .await;
+                assert!(released && drained);
+            });
+        }
     }
 
     #[test]
@@ -8047,6 +8066,39 @@ mod tests {
             .expect("signal must wake a parked accept")
             .expect("shutdown");
         thread.join().expect("server thread");
+    }
+
+    #[test]
+    fn plain_server_can_serve_again_after_parent_cancellation() {
+        let reactor = asupersync::runtime::reactor::create_reactor().expect("reactor");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let server = TcpServer::default();
+            let cancelled = Cx::detached_cancel_context();
+            cancelled.cancel_fast(asupersync::types::CancelKind::User);
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+            server
+                .serve_on(&cancelled, listener, |_, _| async { Response::ok() })
+                .await
+                .expect("parent cancellation");
+            assert!(!server.is_draining());
+
+            let fresh = Cx::current().expect("runtime Cx");
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+            let mut serving = std::pin::pin!(
+                server.serve_on(&fresh, listener, |_, _| async { Response::ok() })
+            );
+            std::future::poll_fn(|task| {
+                assert!(serving.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            server.start_drain();
+            assert!(matches!(serving.await, Err(ServerError::Shutdown)));
+        });
     }
 
     #[test]
