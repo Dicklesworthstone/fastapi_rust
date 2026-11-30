@@ -753,15 +753,17 @@ Current parity status and the concrete gap list are tracked in:
   schemas; responses use serialization schemas. Distinct named output contracts receive
   an `-Output` component, and recursive definitions retain separate direction identities.
   Custom codecs can declare their wire type with `#[schema(value_type = WireType)]`.
-  `BearerToken`, `BasicAuth`, and `OAuth2PasswordBearer` register security schemes
+  `BearerToken`, `BasicAuth`, `ApiKey`, and `OAuth2PasswordBearer` register security schemes
   and operation requirements through their extractor traits, including type aliases.
-  Default OAuth2 documentation uses `/token` and empty scopes. Required extractors
+  API key documentation uses the configured header, query parameter or cookie.
+  OAuth2 uses the configured token and refresh URLs and available scopes, defaulting
+  to `/token` and empty scopes. Required extractors
   form a conjunction; optional-only authentication includes an anonymous alternative.
   Manual route requirements retain their alternatives and scopes, with explicit
   definitions registered through `RouteEntry::security_scheme`. Conflicting or
   missing definitions are rejected during document construction. These declarations
-  do not validate tokens/passwords, enforce OAuth scopes, or create token endpoints;
-  custom configuration is explicit metadata.
+  describe the credentials that handlers receive. Applications validate credentials,
+  enforce OAuth scopes and provide token endpoints.
 - **HTTPS redirects**: use the server-admitted effective authority, preserve encoded
   origin targets and queries, and support bracketed IPv6 and configured HTTPS ports.
   Malformed authority/target inputs return 400 without a redirect. Proxy scheme-header

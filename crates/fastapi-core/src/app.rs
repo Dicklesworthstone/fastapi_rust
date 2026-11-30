@@ -255,7 +255,7 @@ struct RouteOpenApi {
     validation_error_types: Vec<TypeId>,
     parameters: Vec<fastapi_openapi::Parameter>,
     path_schemas: HashMap<String, fastapi_openapi::Schema>,
-    security: Vec<fastapi_openapi::SecurityMetadata>,
+    security: Vec<fn(&StateContainer) -> Option<fastapi_openapi::SecurityMetadata>>,
     security_schemes: HashMap<String, fastapi_openapi::SecurityScheme>,
 }
 
@@ -382,15 +382,17 @@ impl RouteOpenApi {
             }
         }
         operation.parameters.extend(self.parameters.clone());
-        self.apply_security(operation);
     }
 
-    fn apply_security(&self, operation: &mut fastapi_openapi::Operation) {
-        if self.security.is_empty() {
+    fn apply_security(
+        security: &[fastapi_openapi::SecurityMetadata],
+        operation: &mut fastapi_openapi::Operation,
+    ) {
+        if security.is_empty() {
             return;
         }
         let mut required = fastapi_openapi::SecurityRequirement::new();
-        for metadata in self.security.iter().filter(|metadata| metadata.required) {
+        for metadata in security.iter().filter(|metadata| metadata.required) {
             let scopes = required.entry(metadata.name.clone()).or_default();
             for scope in &metadata.scopes {
                 if !scopes.contains(scope) {
@@ -419,7 +421,7 @@ impl RouteOpenApi {
             operation
                 .security
                 .push(fastapi_openapi::SecurityRequirement::new());
-            for metadata in &self.security {
+            for metadata in security {
                 let alternative = fastapi_openapi::SecurityRequirement::from([(
                     metadata.name.clone(),
                     metadata.scopes.clone(),
@@ -729,9 +731,7 @@ impl RouteEntry {
     /// an explicitly declared route requirement makes authentication mandatory.
     #[must_use]
     pub fn security_schema<T: crate::extract::FromRequest>(mut self) -> Self {
-        if let Some(metadata) = T::security_metadata() {
-            self.openapi.security.push(metadata);
-        }
+        self.openapi.security.push(T::security_metadata_with_state);
         self
     }
 
@@ -1957,6 +1957,7 @@ impl AppBuilder {
             let spec = Self::generate_openapi_builder(
                 &self.config,
                 &self.routes,
+                &self.state,
                 &self.exception_handlers,
                 &openapi_config,
             )
@@ -2099,6 +2100,7 @@ impl AppBuilder {
     fn generate_openapi_builder(
         app_config: &AppConfig,
         routes: &[RouteEntry],
+        state: &StateContainer,
         exception_handlers: &ExceptionHandlers,
         config: &OpenApiConfig,
     ) -> fastapi_openapi::OpenApiBuilder {
@@ -2141,7 +2143,13 @@ impl AppBuilder {
             for (name, schema) in &entry.openapi.schemas {
                 insert_openapi_schema(&mut schemas, name.clone(), schema.clone());
             }
-            for metadata in &entry.openapi.security {
+            let security: Vec<_> = entry
+                .openapi
+                .security
+                .iter()
+                .filter_map(|metadata| metadata(state))
+                .collect();
+            for metadata in &security {
                 let scheme = entry
                     .openapi
                     .security_schemes
@@ -2170,6 +2178,7 @@ impl AppBuilder {
                         .or_insert_with(|| response.clone());
                 }
                 entry.openapi.apply(operation, exception_handlers);
+                RouteOpenApi::apply_security(&security, operation);
             }
         }
 
@@ -2338,6 +2347,7 @@ impl App {
         AppBuilder::generate_openapi_builder(
             &self.config,
             &self.routes[..self.openapi_route_count],
+            &self.state,
             &self.exception_handlers,
             &self.openapi_config,
         )
@@ -2889,10 +2899,6 @@ mod tests {
         required.scopes = vec!["write".to_owned(), "read".to_owned()];
         let mut optional = SecurityMetadata::new("Basic", SecurityScheme::basic());
         optional.required = false;
-        let metadata = RouteOpenApi {
-            security: vec![required, optional.clone()],
-            ..Default::default()
-        };
         let mut operation = Operation {
             security: vec![
                 HashMap::from([("OAuth".to_owned(), vec!["read".to_owned()])]),
@@ -2900,7 +2906,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        metadata.apply(&mut operation, &ExceptionHandlers::new());
+        RouteOpenApi::apply_security(&[required, optional.clone()], &mut operation);
         assert_eq!(operation.security.len(), 2);
         assert_eq!(
             operation.security[0],
@@ -2921,15 +2927,11 @@ mod tests {
         );
 
         // An optional extractor also leaves a solely manual requirement mandatory.
-        let metadata = RouteOpenApi {
-            security: vec![optional],
-            ..Default::default()
-        };
         let mut operation = Operation {
             security: vec![HashMap::from([("ApiKey".to_owned(), Vec::new())])],
             ..Default::default()
         };
-        metadata.apply(&mut operation, &ExceptionHandlers::new());
+        RouteOpenApi::apply_security(&[optional], &mut operation);
         assert_eq!(
             operation.security,
             [HashMap::from([("ApiKey".to_owned(), Vec::new())])]

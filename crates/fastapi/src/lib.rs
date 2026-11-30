@@ -307,11 +307,16 @@ pub use fastapi_core::{
     // Common header types
     Accept,
     AddResponseHeader,
+    // Auth extractors
+    ApiKey,
+    ApiKeyConfig,
+    ApiKeyError,
+    ApiKeyErrorKind,
+    ApiKeyLocation,
     AppState,
     Authorization,
     // Background tasks
     BackgroundTasks,
-    // Auth extractors
     BasicAuth,
     BasicAuthError,
     BearerToken,
@@ -400,10 +405,12 @@ pub mod prelude {
     pub use crate::{
         // Core types
         APIRouter,
+        // Auth
+        ApiKey,
+        ApiKeyConfig,
         App,
         AppBuilder,
         AppConfig,
-        // Auth
         BasicAuth,
         BearerToken,
         CleanupFn,
@@ -502,24 +509,26 @@ pub mod testing {
 /// Extractors module for type-safe request data extraction.
 pub mod extractors {
     pub use fastapi_core::{
-        Accept, AppState, Authorization, BackgroundTasks, BasicAuth, BearerToken, ContentType,
-        Cookie, Form, FormExtractError, FormExtractErrorKind, Header, HeaderValues, Host, Json,
-        JsonConfig, MultipartForm, NamedHeader, OAuth2PasswordBearer, OAuth2PasswordRequestForm,
-        OAuth2PasswordRequestFormStrict, Page, Pagination, PaginationConfig, Path, PathParams,
-        Query, QueryParams, State, UploadFile, UserAgent, Valid, ValidExtractError, XRequestId,
+        Accept, ApiKey, ApiKeyConfig, AppState, Authorization, BackgroundTasks, BasicAuth,
+        BearerToken, ContentType, Cookie, Form, FormExtractError, FormExtractErrorKind, Header,
+        HeaderValues, Host, Json, JsonConfig, MultipartForm, NamedHeader, OAuth2PasswordBearer,
+        OAuth2PasswordRequestForm, OAuth2PasswordRequestFormStrict, Page, Pagination,
+        PaginationConfig, Path, PathParams, Query, QueryParams, State, UploadFile, UserAgent,
+        Valid, ValidExtractError, XRequestId,
     };
 }
 
 /// Extractors module for request data extraction (extended).
 pub mod extract {
     pub use fastapi_core::{
-        Accept, AppState, Authorization, ContentType, Form, FormExtractError, FormExtractErrorKind,
-        FromHeaderValue, Header, HeaderExtractError, HeaderName, HeaderValues, Host, Json,
-        JsonConfig, JsonExtractError, MultipartForm, NamedHeader, OAuth2BearerError,
-        OAuth2BearerErrorKind, OAuth2PasswordBearer, OAuth2PasswordBearerConfig,
-        OAuth2PasswordRequestForm, OAuth2PasswordRequestFormStrict, Path, PathExtractError,
-        PathParams, Query, QueryExtractError, QueryParams, State, StateExtractError, UploadFile,
-        UserAgent, Valid, ValidExtractError, XRequestId,
+        Accept, ApiKey, ApiKeyConfig, ApiKeyError, ApiKeyErrorKind, ApiKeyLocation, AppState,
+        Authorization, ContentType, Form, FormExtractError, FormExtractErrorKind, FromHeaderValue,
+        Header, HeaderExtractError, HeaderName, HeaderValues, Host, Json, JsonConfig,
+        JsonExtractError, MultipartForm, NamedHeader, OAuth2BearerError, OAuth2BearerErrorKind,
+        OAuth2PasswordBearer, OAuth2PasswordBearerConfig, OAuth2PasswordRequestForm,
+        OAuth2PasswordRequestFormStrict, Path, PathExtractError, PathParams, Query,
+        QueryExtractError, QueryParams, State, StateExtractError, UploadFile, UserAgent, Valid,
+        ValidExtractError, XRequestId,
     };
 }
 

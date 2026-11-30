@@ -246,12 +246,14 @@ separate from recursive type support.
 
 ## Authentication Metadata
 
-`BearerToken`, `BasicAuth`, and `OAuth2PasswordBearer` publish matching
+`BearerToken`, `BasicAuth`, `ApiKey`, and `OAuth2PasswordBearer` publish matching
 `components.securitySchemes` and operation `security` requirements when used
 in macro handlers. Qualified types and aliases work through
-`FromRequest::security_metadata()`. Default names are the extractor names;
-Bearer tokens have no assumed token format. OAuth2 password metadata uses
-`/token` with an empty scope map. Applications provide their token endpoint.
+`FromRequest`. Default names are the extractor names. The default API key is
+the `X-API-Key` header. Registering `ApiKeyConfig` in application state sets
+the documented header, query parameter or cookie name and description.
+Request-local overrides affect only that request. OAuth2 password metadata
+defaults to `/token` with an empty scope map. Applications provide the token endpoint.
 
 Multiple required extractors appear together in one requirement object (AND).
 Optional-only extractors add an empty-object alternative for anonymous access.
@@ -268,9 +270,9 @@ standalone document construction. Identical definitions deduplicate; conflicting
 definitions and unregistered requirement names fail during document construction.
 
 Security declarations describe authentication; handlers still validate opaque
-tokens, passwords and authorization scopes. Custom token URLs, refresh URLs and
-scope descriptions can be supplied with an explicit `SecurityScheme::OAuth2`
-definition. `OAuth2PasswordBearerConfig` is not automatically inspected. Other
+tokens, passwords and authorization scopes. Register `OAuth2PasswordBearerConfig`
+in application state to document the token URL, refresh URL, scheme name,
+description and available scopes. Each operation retains its own required scopes. Other
 OAuth flows, middleware policies and dependency security are not inferred.
 
 ## Missing / In Progress

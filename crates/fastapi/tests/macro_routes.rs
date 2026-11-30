@@ -977,6 +977,117 @@ async fn protected_oauth(_cx: &Cx, token: OAuth2PasswordBearer) -> Json<String> 
     Json(token.token().to_owned())
 }
 
+#[get("/protected/key")]
+async fn protected_key(key: ApiKey) -> Json<bool> {
+    Json(key.key() == "test-key")
+}
+
+#[get("/optional/key")]
+async fn optional_key(key: Option<fastapi_rust::extract::ApiKey>) -> Json<bool> {
+    Json(key.is_some())
+}
+
+#[test]
+fn api_key_configuration_matches_extraction_and_served_contract() {
+    for (config, location, name) in [
+        (None, "header", "X-API-Key"),
+        (
+            Some(ApiKeyConfig::header("X-Service-Key")),
+            "header",
+            "X-Service-Key",
+        ),
+        (
+            Some(ApiKeyConfig::query("access_key")),
+            "query",
+            "access_key",
+        ),
+        (
+            Some(ApiKeyConfig::cookie("session_key")),
+            "cookie",
+            "session_key",
+        ),
+    ] {
+        let mut builder = App::builder()
+            .route_entry(protected_key_route())
+            .route_entry(optional_key_route())
+            .openapi(fastapi_rust::OpenApiConfig::new());
+        let configured = config.is_some();
+        if let Some(config) = config {
+            builder = builder.state(config.with_description("Service credential"));
+        }
+        let app = builder.build();
+        let exported = serde_json::to_value(app.openapi_builder().build()).unwrap();
+        let client = TestClient::new(app);
+        let document = client
+            .get("/openapi.json")
+            .send()
+            .json::<serde_json::Value>()
+            .unwrap();
+        assert_eq!(exported, document);
+        let scheme = &document["components"]["securitySchemes"]["ApiKey"];
+        assert_eq!(scheme["type"], "apiKey");
+        assert_eq!(scheme["in"], location);
+        assert_eq!(scheme["name"], name);
+        assert_eq!(
+            scheme["description"].as_str(),
+            configured.then_some("Service credential")
+        );
+        assert_eq!(
+            document["paths"]["/protected/key"]["get"]["security"],
+            serde_json::json!([{"ApiKey": []}])
+        );
+        assert_eq!(
+            document["paths"]["/optional/key"]["get"]["security"],
+            serde_json::json!([{}, {"ApiKey": []}])
+        );
+        assert_eq!(client.get("/protected/key").send().status_code(), 401);
+        assert!(!client.get("/optional/key").send().json::<bool>().unwrap());
+        let request = match location {
+            "query" => client.get(&format!("/protected/key?{name}=test-key")),
+            "cookie" => client
+                .get("/protected/key")
+                .header("cookie", format!("{name}=test-key")),
+            _ => client.get("/protected/key").header(name, "test-key"),
+        };
+        assert!(request.send().json::<bool>().unwrap());
+        if configured {
+            let wrong = client
+                .get("/protected/key")
+                .header("X-API-Key", "test-key")
+                .send();
+            assert_eq!(wrong.status_code(), 401);
+        }
+    }
+}
+
+#[test]
+fn password_flow_uses_configured_endpoints_and_available_scopes() {
+    let app = App::builder()
+        .route_entry(protected_oauth_route())
+        .state(
+            fastapi_rust::OAuth2PasswordBearerConfig::new("/auth/token")
+                .with_refresh_url("/auth/refresh")
+                .with_scheme_name("Accounts")
+                .with_description("Account authentication")
+                .with_scope("read", "Read account"),
+        )
+        .build();
+    let document = serde_json::to_value(app.openapi_builder().build()).unwrap();
+    assert_eq!(
+        document["components"]["securitySchemes"],
+        serde_json::json!({
+            "Accounts": {"type": "oauth2", "description": "Account authentication", "flows": {
+                "password": {"tokenUrl": "/auth/token", "refreshUrl": "/auth/refresh",
+                    "scopes": {"read": "Read account"}}
+            }}
+        })
+    );
+    assert_eq!(
+        document["paths"]["/protected/oauth"]["get"]["security"],
+        serde_json::json!([{"Accounts": []}])
+    );
+}
+
 #[get("/protected/alias")]
 async fn protected_alias(_cx: &Cx, token: AuthAlias) -> Json<String> {
     Json(token.token().to_owned())

@@ -219,10 +219,18 @@ pub trait FromRequest: Sized {
 
     /// Describe authentication performed by this extractor for OpenAPI.
     ///
-    /// Route registration calls this once; it does not extract credentials or
-    /// authorize requests. Ordinary extractors have no security metadata.
+    /// OpenAPI generation calls this for extractors with static metadata. It does not extract credentials
+    /// or authorize requests. Ordinary extractors have no security metadata.
     fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
         None
+    }
+
+    /// Describe authentication using the final application state at OpenAPI generation.
+    /// Request-local configuration affects extraction for that request only.
+    fn security_metadata_with_state(
+        _state: &crate::app::StateContainer,
+    ) -> Option<fastapi_openapi::SecurityMetadata> {
+        Self::security_metadata()
     }
 
     /// Location of values checked by [`Valid`].
@@ -555,6 +563,15 @@ impl<T: FromRequest> FromRequest for Option<T> {
 
     fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
         T::security_metadata().map(|mut metadata| {
+            metadata.required = false;
+            metadata
+        })
+    }
+
+    fn security_metadata_with_state(
+        state: &crate::app::StateContainer,
+    ) -> Option<fastapi_openapi::SecurityMetadata> {
+        T::security_metadata_with_state(state).map(|mut metadata| {
             metadata.required = false;
             metadata
         })
@@ -4959,6 +4976,26 @@ impl Default for OAuth2PasswordBearerConfig {
 }
 
 impl OAuth2PasswordBearerConfig {
+    fn metadata(&self) -> fastapi_openapi::SecurityMetadata {
+        use fastapi_openapi::{OAuthFlows, OAuthPasswordFlow, SecurityMetadata, SecurityScheme};
+
+        SecurityMetadata::new(
+            self.scheme_name
+                .as_deref()
+                .unwrap_or("OAuth2PasswordBearer"),
+            SecurityScheme::OAuth2 {
+                flows: OAuthFlows {
+                    password: OAuthPasswordFlow {
+                        token_url: self.token_url.clone(),
+                        refresh_url: self.refresh_url.clone(),
+                        scopes: self.scopes.clone(),
+                    },
+                },
+                description: self.description.clone(),
+            },
+        )
+    }
+
     /// Create a new configuration with the given token URL.
     #[must_use]
     pub fn new(token_url: impl Into<String>) -> Self {
@@ -5089,10 +5126,16 @@ impl FromRequest for OAuth2PasswordBearer {
     type Error = OAuth2BearerError;
 
     fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
-        Some(fastapi_openapi::SecurityMetadata::new(
-            "OAuth2PasswordBearer",
-            fastapi_openapi::SecurityScheme::password("/token"),
-        ))
+        Some(OAuth2PasswordBearerConfig::default().metadata())
+    }
+
+    fn security_metadata_with_state(
+        state: &crate::app::StateContainer,
+    ) -> Option<fastapi_openapi::SecurityMetadata> {
+        state
+            .get_ref::<OAuth2PasswordBearerConfig>()
+            .map(OAuth2PasswordBearerConfig::metadata)
+            .or_else(Self::security_metadata)
     }
 
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
@@ -5755,16 +5798,7 @@ impl FromRequest for BearerToken {
 // API Key Extractor
 // ============================================================================
 
-/// API key extraction location.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApiKeyLocation {
-    /// Extract from HTTP header.
-    Header,
-    /// Extract from query string.
-    Query,
-    /// Extract from cookie.
-    Cookie,
-}
+pub use fastapi_openapi::ApiKeyLocation;
 
 /// API key authentication extractor.
 ///
@@ -5854,6 +5888,17 @@ impl Default for ApiKeyConfig {
 }
 
 impl ApiKeyConfig {
+    fn metadata(&self) -> fastapi_openapi::SecurityMetadata {
+        fastapi_openapi::SecurityMetadata::new(
+            "ApiKey",
+            fastapi_openapi::SecurityScheme::ApiKey {
+                name: self.name.clone(),
+                location: self.location,
+                description: self.description.clone(),
+            },
+        )
+    }
+
     /// Create a config for header-based API key.
     #[must_use]
     pub fn header(name: impl Into<String>) -> Self {
@@ -5968,6 +6013,19 @@ impl IntoResponse for ApiKeyError {
 
 impl FromRequest for ApiKey {
     type Error = ApiKeyError;
+
+    fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
+        Some(ApiKeyConfig::default().metadata())
+    }
+
+    fn security_metadata_with_state(
+        state: &crate::app::StateContainer,
+    ) -> Option<fastapi_openapi::SecurityMetadata> {
+        state
+            .get_ref::<ApiKeyConfig>()
+            .map(ApiKeyConfig::metadata)
+            .or_else(Self::security_metadata)
+    }
 
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         let (name, location) = extractor_config::<ApiKeyConfig>(req)
@@ -6680,6 +6738,12 @@ where
         T::security_metadata()
     }
 
+    fn security_metadata_with_state(
+        state: &crate::app::StateContainer,
+    ) -> Option<fastapi_openapi::SecurityMetadata> {
+        T::security_metadata_with_state(state)
+    }
+
     fn validation_location() -> Vec<crate::error::LocItem> {
         T::validation_location()
     }
@@ -7121,10 +7185,9 @@ mod oauth2_tests {
             ("grant_type=password", vec!["username", "password"]),
         ] {
             let mut req = password_form_request(Body::Bytes(body.as_bytes().to_vec()));
-            let error = futures_executor::block_on(OAuth2PasswordRequestForm::from_request(
-                &ctx, &mut req,
-            ))
-            .unwrap_err();
+            let error =
+                futures_executor::block_on(OAuth2PasswordRequestForm::from_request(&ctx, &mut req))
+                    .unwrap_err();
             let value = password_form_validation(error);
             let details = value["detail"].as_array().unwrap();
             assert_eq!(details.len(), fields.len());
@@ -7220,12 +7283,8 @@ mod oauth2_tests {
             let mut req = password_form_request(Body::Bytes(
                 b"username=alice&password=p&grant_type=other&grant_type=password".to_vec(),
             ));
-            futures_executor::block_on(extract_password_form(
-                strict,
-                &test_context(),
-                &mut req,
-            ))
-            .unwrap();
+            futures_executor::block_on(extract_password_form(strict, &test_context(), &mut req))
+                .unwrap();
         }
     }
 
@@ -7318,8 +7377,7 @@ mod oauth2_tests {
 
         for strict in [false, true] {
             let dropped = Arc::new(AtomicBool::new(false));
-            let mut req =
-                password_form_request(Body::streaming(PendingBody(Arc::clone(&dropped))));
+            let mut req = password_form_request(Body::streaming(PendingBody(Arc::clone(&dropped))));
             let ctx = test_context();
             let mut extraction = Box::pin(extract_password_form(strict, &ctx, &mut req));
             let mut task_cx = Context::from_waker(std::task::Waker::noop());
