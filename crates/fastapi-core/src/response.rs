@@ -211,6 +211,30 @@ impl From<io::Error> for StreamError {
 /// A streamed response body with explicit source failures.
 pub type BodyStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, StreamError>> + Send>>;
 
+/// Poll for the next nonempty response chunk without monopolizing the executor.
+///
+/// An empty producer chunk carries no response bytes and is not an end marker.
+/// After a bounded run of empty chunks, schedule another poll and yield so that
+/// cancellation, deadlines, and other requests can make progress. All response
+/// owners use this helper, including HTTP/1, HTTP/2, and the in-process client.
+#[doc(hidden)]
+pub fn poll_body_chunk(
+    stream: &mut BodyStream,
+    cx: &mut Context<'_>,
+) -> Poll<Option<Result<Vec<u8>, StreamError>>> {
+    const MAX_EMPTY_CHUNKS_PER_POLL: usize = 32;
+
+    for _ in 0..MAX_EMPTY_CHUNKS_PER_POLL {
+        match stream.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => {}
+            result => return result,
+        }
+    }
+
+    cx.waker().wake_by_ref();
+    Poll::Pending
+}
+
 /// Response body.
 pub enum ResponseBody {
     /// Empty body.
@@ -2858,6 +2882,39 @@ mod tests {
     use super::*;
     use crate as fastapi_core;
     use crate::error::HttpError;
+
+    #[test]
+    fn response_chunk_polling_preserves_data_errors_and_eof_across_empty_runs() {
+        for fail in [false, true] {
+            let mut chunks = Vec::new();
+            chunks.extend((0..129).map(|_| Ok(Vec::new())));
+            chunks.push(Ok(b"payload".to_vec()));
+            chunks.extend((0..129).map(|_| Ok(Vec::new())));
+            if fail {
+                chunks.push(Err(StreamError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "source failed after empty chunks",
+                ))));
+            }
+            let mut stream: BodyStream = Box::pin(asupersync::stream::iter(chunks));
+            futures_executor::block_on(async {
+                let chunk = std::future::poll_fn(|cx| poll_body_chunk(&mut stream, cx))
+                    .await
+                    .expect("data after empty chunks")
+                    .expect("successful data chunk");
+                assert_eq!(chunk, b"payload");
+                let terminal = std::future::poll_fn(|cx| poll_body_chunk(&mut stream, cx)).await;
+                if fail {
+                    assert!(matches!(
+                        terminal,
+                        Some(Err(StreamError::Io(error))) if error.kind() == io::ErrorKind::UnexpectedEof
+                    ));
+                } else {
+                    assert!(terminal.is_none());
+                }
+            });
+        }
+    }
 
     #[test]
     fn response_remove_header_removes_all_instances_case_insensitive() {

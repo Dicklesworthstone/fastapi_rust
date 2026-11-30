@@ -109,7 +109,7 @@ async fn collect_response(
                 if cx.is_cancel_requested() {
                     std::task::Poll::Ready(Some(Err(StreamError::Cancelled)))
                 } else {
-                    stream.as_mut().poll_next(poll_cx)
+                    crate::response::poll_body_chunk(&mut stream, poll_cx)
                 }
             })
             .await
@@ -7474,6 +7474,82 @@ mod test_server_tests {
     use serial_test::serial;
     use std::net::TcpStream as StdTcpStreamAlias;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn empty_response_chunks_yield_and_preserve_cancellation_cleanup() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct EmptyBody {
+            polls: Arc<AtomicUsize>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl asupersync::stream::Stream for EmptyBody {
+            type Item = Result<Vec<u8>, StreamError>;
+
+            fn poll_next(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                // Fail decisively instead of hanging if a collector spins inside
+                // a single poll and never gives its owner control again.
+                assert!(self.polls.fetch_add(1, Ordering::SeqCst) < 1024);
+                Poll::Ready(Some(Ok(Vec::new())))
+            }
+        }
+
+        impl Drop for EmptyBody {
+            fn drop(&mut self) {
+                self.events.lock().push("body drop");
+            }
+        }
+
+        struct WakeCounter(AtomicUsize);
+
+        impl Wake for WakeCounter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let ctx = RequestContext::new(Cx::for_testing(), 1);
+        let cleanup_events = Arc::clone(&events);
+        ctx.cleanup_stack().push(Box::new(move || {
+            Box::pin(async move { cleanup_events.lock().push("cleanup") })
+        }));
+        let mut request = Request::new(Method::Get, "/empty-stream");
+        let tasks = crate::request::BackgroundTasks::new();
+        tasks.add_async(DiscardedBackgroundTask {
+            events: Arc::clone(&events),
+            name: "background drop",
+            panic_on_drop: false,
+        });
+        request.insert_extension(tasks);
+        let response = Response::ok().body(ResponseBody::try_stream(EmptyBody {
+            polls: Arc::clone(&polls),
+            events: Arc::clone(&events),
+        }));
+        let mut finish = std::pin::pin!(finish_test_request(&ctx, &mut request, response));
+        let wakes = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut poll_cx = Context::from_waker(&waker);
+
+        assert!(finish.as_mut().poll(&mut poll_cx).is_pending());
+        assert!(wakes.0.load(Ordering::SeqCst) > 0);
+        assert!(events.lock().is_empty());
+        let polls_before_cancel = polls.load(Ordering::SeqCst);
+
+        ctx.cx().set_cancel_requested(true);
+        assert!(matches!(
+            finish.as_mut().poll(&mut poll_cx),
+            Poll::Ready(Err(StreamError::Cancelled))
+        ));
+        assert_eq!(polls.load(Ordering::SeqCst), polls_before_cancel);
+        assert_eq!(*events.lock(), ["body drop", "background drop", "cleanup"]);
+    }
 
     struct FailingResponseStream {
         events: Arc<Mutex<Vec<&'static str>>>,

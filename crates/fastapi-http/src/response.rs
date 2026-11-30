@@ -144,30 +144,23 @@ impl Stream for ChunkedEncoder {
             return Poll::Ready(None);
         }
 
-        loop {
-            let Some(body) = self.body.as_mut() else {
-                return Poll::Ready(None);
-            };
-            match body.as_mut().poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ok(chunk))) => {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    return Poll::Ready(Some(Ok(Self::encode_chunk(&chunk))));
-                }
-                Poll::Ready(Some(Err(error))) => {
-                    self.finished = true;
-                    // Release the failed producer before the transport begins
-                    // connection teardown and request dependency cleanup.
-                    drop(self.body.take());
-                    return Poll::Ready(Some(Err(error)));
-                }
-                Poll::Ready(None) => {
-                    self.finished = true;
-                    drop(self.body.take());
-                    return Poll::Ready(Some(Ok(self.encode_final_chunk())));
-                }
+        let Some(body) = self.body.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match fastapi_core::response::poll_body_chunk(body, cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(Self::encode_chunk(&chunk)))),
+            Poll::Ready(Some(Err(error))) => {
+                self.finished = true;
+                // Release the failed producer before the transport begins
+                // connection teardown and request dependency cleanup.
+                drop(self.body.take());
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                self.finished = true;
+                drop(self.body.take());
+                Poll::Ready(Some(Ok(self.encode_final_chunk())))
             }
         }
     }
@@ -443,6 +436,88 @@ mod tests {
 
         let expected = b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n";
         assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn chunked_encoder_yields_and_can_cancel_an_always_ready_empty_body() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        struct EmptyBody {
+            polls: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Stream for EmptyBody {
+            type Item = Result<Vec<u8>, StreamError>;
+
+            fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                // Fail promptly if the encoder spins, instead of hanging the
+                // test runner with an unbounded source.
+                assert!(self.polls.fetch_add(1, Ordering::SeqCst) < 128);
+                Poll::Ready(Some(Ok(Vec::new())))
+            }
+        }
+
+        impl Drop for EmptyBody {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct WakeFlag(AtomicBool);
+
+        impl Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let request_cx = asupersync::Cx::for_testing();
+        let body = crate::streaming::CancelAwareStream::new(
+            EmptyBody {
+                polls: Arc::clone(&polls),
+                dropped: Arc::clone(&dropped),
+            },
+            request_cx.clone(),
+        );
+        let response = Response::ok().body(ResponseBody::try_stream(body));
+        let ResponseWrite::Stream(mut encoder) = ResponseWriter::new().write(response) else {
+            panic!("expected a streaming response");
+        };
+        let wake = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(matches!(
+            Pin::new(&mut encoder).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        assert!(Pin::new(&mut encoder).poll_next(&mut cx).is_pending());
+        assert!(polls.load(Ordering::SeqCst) > 0);
+        assert!(
+            wake.0.load(Ordering::SeqCst),
+            "yield must schedule a repoll"
+        );
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        request_cx.set_cancel_requested(true);
+        assert!(matches!(
+            Pin::new(&mut encoder).poll_next(&mut cx),
+            Poll::Ready(Some(Err(StreamError::Cancelled)))
+        ));
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(matches!(
+            Pin::new(&mut encoder).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
     }
 
     struct FailingBody {
