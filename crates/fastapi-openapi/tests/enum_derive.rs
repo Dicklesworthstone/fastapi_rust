@@ -324,6 +324,62 @@ mod custom_codecs {
         );
     }
 
+    #[derive(Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(from = "Vec<String>", into = "String")]
+    #[schema(input_type = Vec<String>, output_type = String)]
+    struct Label(String);
+
+    impl From<Vec<String>> for Label {
+        fn from(words: Vec<String>) -> Self {
+            Self(words.join(" "))
+        }
+    }
+
+    impl From<Label> for String {
+        fn from(label: Label) -> Self {
+            label.0
+        }
+    }
+
+    #[test]
+    fn whole_model_deserializes_an_array_and_serializes_a_string() {
+        let label: Label = serde_json::from_value(json!(["main", "street"])).unwrap();
+        assert_eq!(serde_json::to_value(label).unwrap(), json!("main street"));
+        assert!(serde_json::from_value::<Label>(json!("main street")).is_err());
+        assert_eq!(
+            serde_json::to_value(Label::input_schema()).unwrap(),
+            json!({"type":"array", "items":{"type":"string"}})
+        );
+        assert_eq!(
+            serde_json::to_value(Label::output_schema()).unwrap(),
+            json!({"type":"string"})
+        );
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(from = "u32")]
+    #[schema(input_type = u32)]
+    struct Count {
+        total: u32,
+    }
+
+    impl From<u32> for Count {
+        fn from(total: u32) -> Self {
+            Self { total }
+        }
+    }
+
+    #[test]
+    fn input_conversion_preserves_struct_inference_for_output() {
+        let count: Count = serde_json::from_value(json!(7)).unwrap();
+        assert_eq!(serde_json::to_value(count).unwrap(), json!({"total":7}));
+        let input = serde_json::to_value(Count::input_schema()).unwrap();
+        let output = serde_json::to_value(Count::output_schema()).unwrap();
+        assert_eq!(input["type"], "integer");
+        assert_eq!(output["properties"]["total"]["type"], "integer");
+        assert_eq!(output["required"], json!(["total"]));
+    }
+
     fn decode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
         Option::<String>::deserialize(d)?
             .map(|s| s.parse().map_err(serde::de::Error::custom))
@@ -332,6 +388,48 @@ mod custom_codecs {
 
     fn encode<S: serde::Serializer>(value: &Option<u32>, s: S) -> Result<S::Ok, S::Error> {
         value.map(|n| n.to_string()).serialize(s)
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "kind", content = "value")]
+    enum Encoded {
+        Read(
+            #[serde(deserialize_with = "decode")]
+            #[schema(input_type = Option<String>)]
+            Option<u32>,
+        ),
+        Write {
+            #[serde(serialize_with = "encode")]
+            #[schema(output_type = Option<String>)]
+            count: Option<u32>,
+        },
+    }
+
+    #[test]
+    fn one_sided_enum_field_codecs_infer_the_unmodified_side() {
+        let read: Encoded = serde_json::from_value(json!({"kind":"Read","value":"8"})).unwrap();
+        let write: Encoded =
+            serde_json::from_value(json!({"kind":"Write","value":{"count":9}})).unwrap();
+        assert_eq!(
+            serde_json::to_value(read).unwrap(),
+            json!({"kind":"Read","value":8})
+        );
+        assert_eq!(
+            serde_json::to_value(write).unwrap(),
+            json!({"kind":"Write","value":{"count":"9"}})
+        );
+        for (schema, read_type, write_type) in [
+            (Encoded::input_schema(), "string", "integer"),
+            (Encoded::output_schema(), "integer", "string"),
+        ] {
+            let schema = serde_json::to_value(schema).unwrap();
+            let read = &schema["oneOf"][0]["properties"]["value"];
+            let write = &schema["oneOf"][1]["properties"]["value"]["properties"]["count"];
+            assert_eq!(read["anyOf"][0]["type"], read_type);
+            assert_eq!(write["anyOf"][0]["type"], write_type);
+            assert_eq!(read["anyOf"][1]["type"], "null");
+            assert_eq!(write["anyOf"][1]["type"], "null");
+        }
     }
 
     #[derive(Deserialize, Serialize, JsonSchema)]

@@ -13,7 +13,7 @@
 //!
 //! Input schemas describe deserialization; output schemas describe serialization.
 //! Nested models retain the same direction through the shared schema generator.
-//! Custom codecs can declare a shared wire type. Conditional tuple/transparent
+//! Custom codecs can declare shared or direction-specific wire types. Conditional tuple/transparent
 //! fields and optional flattened fields require an explicit schema.
 //!
 //! # Attributes
@@ -21,7 +21,8 @@
 //! - `#[schema(title = "...")]` - Set schema title
 //! - `#[schema(description = "...")]` - Set schema description
 //! - `#[schema(format = "...")]` - Override format (e.g., "email", "date-time")
-//! - `#[schema(value_type = WireType)]` - Declare the JSON type used by a Serde codec
+//! - `#[schema(value_type = WireType)]` - Declare a shared wire type for a Serde codec
+//! - `#[schema(input_type = ReadType, output_type = WriteType)]` - Declare wire types per direction
 //! - `#[schema(nullable)]` - Mark field as nullable
 //! - `#[schema(skip)]` - Skip field in schema generation
 //!
@@ -262,15 +263,28 @@ impl SchemaAttrs {
         Some(quote! { __fastapi_schema_generator.subschema::<#wire_type>() #format #nullable })
     }
 
-    fn from_attributes(attrs: &[Attribute]) -> syn::Result<Self> {
+    fn from_attributes(attrs: &[Attribute], direction: SchemaDirection) -> syn::Result<Self> {
         let mut result = Self::default();
+        let mut input_type = None;
+        let mut output_type = None;
         for attr in attrs.iter().filter(|attr| attr.path().is_ident("schema")) {
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("value_type") {
-                    if result.value_type.is_some() {
-                        return Err(meta.error("duplicate schema value_type"));
+                    if result.value_type.is_some() || input_type.is_some() || output_type.is_some()
+                    {
+                        return Err(meta.error("overlapping wire type declarations"));
                     }
                     result.value_type = Some(meta.value()?.parse()?);
+                } else if meta.path.is_ident("input_type") || meta.path.is_ident("output_type") {
+                    let slot = if meta.path.is_ident("input_type") {
+                        &mut input_type
+                    } else {
+                        &mut output_type
+                    };
+                    if result.value_type.is_some() || slot.is_some() {
+                        return Err(meta.error("duplicate wire type for this schema direction"));
+                    }
+                    *slot = Some(meta.value()?.parse()?);
                 } else if meta.path.is_ident("title") {
                     result.title = Some(meta.value()?.parse::<syn::LitStr>()?.value());
                 } else if meta.path.is_ident("description") {
@@ -292,6 +306,10 @@ impl SchemaAttrs {
                 Ok(())
             })?;
         }
+        result.value_type = result.value_type.or(match direction {
+            SchemaDirection::Input => input_type,
+            SchemaDirection::Output => output_type,
+        });
         if result.description.is_none() {
             result.description = extract_doc_comment(attrs);
         }
@@ -612,16 +630,13 @@ fn serde_representation_attrs(
         )?;
         for item in items {
             let path = item.path();
-            let unsupported = [
-                "other",
-                "from",
-                "try_from",
-                "into",
-                "field_identifier",
-                "variant_identifier",
-            ]
-            .iter()
-            .any(|name| path.is_ident(name));
+            let conversion = match direction {
+                SchemaDirection::Input => path.is_ident("from") || path.is_ident("try_from"),
+                SchemaDirection::Output => path.is_ident("into"),
+            };
+            let unsupported = ["other", "field_identifier", "variant_identifier"]
+                .iter()
+                .any(|name| path.is_ident(name));
             let incompatible_shape = if allow_struct_composition {
                 ["tag", "content", "untagged"]
                     .iter()
@@ -629,11 +644,22 @@ fn serde_representation_attrs(
             } else {
                 path.is_ident("flatten") || path.is_ident("transparent")
             };
-            let custom_codec = ["with", "serialize_with", "deserialize_with"]
-                .iter()
-                .any(|name| path.is_ident(name));
-            if (custom_codec && !explicit_wire_type)
-                || unsupported
+            let codec_attr = match direction {
+                SchemaDirection::Input => "deserialize_with",
+                SchemaDirection::Output => "serialize_with",
+            };
+            let custom_codec = path.is_ident("with") || path.is_ident(codec_attr);
+            if (custom_codec && !explicit_wire_type) || conversion {
+                let hint = match direction {
+                    SchemaDirection::Input => "input_type",
+                    SchemaDirection::Output => "output_type",
+                };
+                return Err(syn::Error::new_spanned(
+                    &item,
+                    format!("declare the codec's {hint} or implement JsonSchema explicitly"),
+                ));
+            }
+            if unsupported
                 || incompatible_shape
                 || (!allow_struct_composition && path.is_ident("alias"))
             {
@@ -669,7 +695,7 @@ fn generate_struct_representation(
     let mut fields = Vec::new();
     for field in &data.fields {
         let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
-        let attrs = SchemaAttrs::from_attributes(&field.attrs)?;
+        let attrs = SchemaAttrs::from_attributes(&field.attrs, direction)?;
         if !serde.skip && !attrs.skip {
             serde_representation_attrs(
                 &field.attrs,
@@ -780,7 +806,7 @@ fn generate_struct_representation(
             required.push(name);
         }
     }
-    let attrs = SchemaAttrs::from_attributes(&input.attrs)?;
+    let attrs = SchemaAttrs::from_attributes(&input.attrs, direction)?;
     let title = attrs.title.unwrap_or_else(|| input.ident.to_string());
     let description = attrs.description.map_or_else(
         || quote! { None },
@@ -846,7 +872,7 @@ fn enum_named_payload(
     let mut required = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for field in &fields.named {
-        let attrs = SchemaAttrs::from_attributes(&field.attrs)?;
+        let attrs = SchemaAttrs::from_attributes(&field.attrs, direction)?;
         let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
         if attrs.skip || serde.skip {
             continue;
@@ -919,7 +945,7 @@ fn enum_payload(
         Fields::Unnamed(fields) => {
             let mut schemas = Vec::new();
             for field in &fields.unnamed {
-                let attrs = SchemaAttrs::from_attributes(&field.attrs)?;
+                let attrs = SchemaAttrs::from_attributes(&field.attrs, direction)?;
                 let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
                 if !attrs.skip && !serde.skip {
                     serde_representation_attrs(
@@ -1006,11 +1032,11 @@ fn generate_enum_schema(
     let mut seen_names = std::collections::HashSet::new();
     for variant in &data.variants {
         let attrs = enum_serde_attrs(&variant.attrs, direction)?;
-        let variant_schema = SchemaAttrs::from_attributes(&variant.attrs)?;
+        let variant_schema = SchemaAttrs::from_attributes(&variant.attrs, direction)?;
         if variant_schema.value_type.is_some() {
             return Err(syn::Error::new_spanned(
                 variant,
-                "schema value_type belongs on a field or model",
+                "schema wire types belong on a field or model",
             ));
         }
         if attrs.skip || variant_schema.skip {
@@ -1182,7 +1208,7 @@ fn schema_body(
     direction: SchemaDirection,
 ) -> syn::Result<TokenStream2> {
     let name_str = input.ident.to_string();
-    let struct_attrs = SchemaAttrs::from_attributes(&input.attrs)?;
+    let struct_attrs = SchemaAttrs::from_attributes(&input.attrs, direction)?;
     if let Some(schema) = struct_attrs.wire_schema() {
         return Ok(schema);
     }
@@ -1211,7 +1237,7 @@ fn schema_body(
     let mut has_flatten = false;
     for field in &data.fields {
         let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
-        let attrs = SchemaAttrs::from_attributes(&field.attrs)?;
+        let attrs = SchemaAttrs::from_attributes(&field.attrs, direction)?;
         has_flatten |= serde.flatten && !serde.skip && !attrs.skip;
     }
     if serde_attrs.transparent || has_flatten {
@@ -1223,7 +1249,7 @@ fn schema_body(
             let mut result = Vec::new();
             let mut names = std::collections::HashSet::new();
             for field in &fields.named {
-                let attrs = SchemaAttrs::from_attributes(&field.attrs)?;
+                let attrs = SchemaAttrs::from_attributes(&field.attrs, direction)?;
                 let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
                 if attrs.skip || serde.skip {
                     continue;
@@ -1266,7 +1292,7 @@ fn schema_body(
             {
                 let field = fields.unnamed.first().expect("one newtype field");
                 let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
-                let attrs = SchemaAttrs::from_attributes(&field.attrs)?;
+                let attrs = SchemaAttrs::from_attributes(&field.attrs, direction)?;
                 // Serde newtype structs delegate to their field even when a
                 // skip attribute would omit an ordinary tuple element.
                 if serde.skip || attrs.skip {
@@ -1330,15 +1356,42 @@ mod enum_tests {
             "struct S { #[schema(value_type = )] field: u32 }",
             "struct S { #[schema(value_type = String, value_type = u32)] field: u32 }",
             "enum E { #[schema(value_type = String)] Variant }",
+            "enum E { #[schema(output_type = u32)] Variant }",
+            "#[schema(value_type = String, input_type = u32)] struct S(u32);",
+            "#[schema(output_type = u32)] #[schema(value_type = u32)] struct S(u32);",
+            "struct S { #[schema(input_type = u32, input_type = u64)] field: u32 }",
+            "struct S { #[schema(output_type = u32, output_type = u64)] field: u32 }",
         ] {
             let input = syn::parse_str(source).unwrap();
             assert!(expand_schema(&input).is_err(), "{source}");
         }
     }
 
+    #[test]
+    fn bidirectional_codecs_require_both_active_wire_types() {
+        for (source, missing) in [
+            (
+                r#"struct S { #[serde(with = "codec")] #[schema(input_type = u32)] id: Id }"#,
+                "output_type",
+            ),
+            (
+                r#"struct S { #[serde(with = "codec")] #[schema(output_type = u32)] id: Id }"#,
+                "input_type",
+            ),
+            (
+                r#"#[serde(from = "A", into = "B")] #[schema(input_type = A)] struct S(Id);"#,
+                "output_type",
+            ),
+        ] {
+            let input = syn::parse_str(source).unwrap();
+            let error = expand_schema(&input).unwrap_err();
+            assert!(error.to_string().contains(missing), "{source}: {error}");
+        }
+    }
+
     fn struct_error_for(source: &str) -> String {
         let input: DeriveInput = syn::parse_str(source).unwrap();
-        generate_struct_representation(&input, SchemaDirection::Input)
+        expand_schema(&input)
             .expect_err("representation must not produce a misleading schema")
             .to_string()
     }

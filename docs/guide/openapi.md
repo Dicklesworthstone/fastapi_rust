@@ -130,8 +130,28 @@ Here the application's `decimal_string` module reads and writes a decimal ID
 as a JSON string. A codec for a whole model (for example, Serde's `from` and
 `into` conversions) can place the same annotation on the model. Validators run
 on decoded Rust values. Describe wire constraints on the wire type itself, or
-set an explicit `#[schema(format = "...")]` hint. Codecs that produce and
-consume different shapes need separate request and response models.
+set an explicit `#[schema(format = "...")]` hint.
+
+When a codec accepts one JSON type and emits another, declare each direction on
+the same model or field. For example, a normalized ID can accept a decimal
+string in a request and return a JSON integer in the response:
+
+```rust
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct NormalizedId {
+    #[serde(deserialize_with = "read_decimal_string", serialize_with = "write_number")]
+    #[schema(input_type = String, output_type = u32)]
+    id: DatabaseId,
+}
+```
+
+A one-sided Serde conversion needs only its corresponding override. For example,
+`#[serde(from = "u32")]` and `#[schema(input_type = u32)]` on a named struct
+describe integer input and retain its ordinary serialized object schema.
+`#[serde(with = "codec")]` applies to both directions and needs either
+`value_type` or both directional types. An override always describes the entire
+wire value, including its nullability. Serde defaults and omission rules still
+determine whether an enclosing property is required.
 
 ## Recursive Models
 

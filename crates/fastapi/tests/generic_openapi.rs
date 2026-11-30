@@ -1105,6 +1105,64 @@ mod custom_codecs {
         ),
     }
 
+    fn encode_number<S: serde::Serializer>(
+        id: &DatabaseId,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(id.0)
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    struct NormalizedId {
+        #[serde(
+            deserialize_with = "decimal_string::deserialize",
+            serialize_with = "encode_number"
+        )]
+        #[schema(input_type = String, output_type = u32)]
+        id: DatabaseId,
+    }
+
+    #[post("/normalized-id")]
+    async fn normalize(body: Json<NormalizedId>) -> Json<NormalizedId> {
+        body
+    }
+
+    #[test]
+    fn served_asymmetric_codec_describes_request_and_response_components() {
+        let client = TestClient::new(
+            App::builder()
+                .openapi(OpenApiConfig::new())
+                .route_entry(normalize_route())
+                .build(),
+        );
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        let op = &spec["paths"]["/normalized-id"]["post"];
+        let input = &op["requestBody"]["content"]["application/json"]["schema"]["$ref"];
+        let output = &op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"];
+        assert_ne!(input, output);
+        for (reference, expected) in [(input, "string"), (output, "integer")] {
+            let pointer = reference.as_str().unwrap().strip_prefix('#').unwrap();
+            let model = spec.pointer(pointer).unwrap();
+            assert_eq!(model["properties"]["id"]["type"], expected);
+            assert_eq!(model["required"], json!(["id"]));
+        }
+
+        let reply = client
+            .post("/normalized-id")
+            .json(&json!({"id":"42"}))
+            .send();
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.json::<Value>().unwrap(), json!({"id":42}));
+        assert_eq!(
+            client
+                .post("/normalized-id")
+                .json(&json!({"id":42}))
+                .send()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
     #[post("/codec-items")]
     async fn codec_items(body: Json<ItemWithCodec>) -> Json<ItemWithCodec> {
         body
