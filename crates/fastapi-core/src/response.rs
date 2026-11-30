@@ -739,6 +739,50 @@ impl Stream for FileStream {
     }
 }
 
+/// Emits framing and file data separately so even large ranges use the same bounded
+/// reads, opened handle, cancellation, and early-EOF handling as a single range.
+pub(crate) struct MultipartFileStream {
+    file: FileStream,
+    ranges: crate::range::MultipartRanges,
+}
+
+impl MultipartFileStream {
+    pub(crate) fn new(mut file: FileStream, ranges: crate::range::MultipartRanges) -> Self {
+        // No interval is active until the first part header is requested.
+        file.remaining = 0;
+        Self { file, ranges }
+    }
+}
+
+impl Stream for MultipartFileStream {
+    type Item = Result<Vec<u8>, StreamError>;
+
+    fn poll_next(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.file.state == FileStreamState::Failed || this.ranges.closing.is_none() {
+            return Poll::Ready(None);
+        }
+        if this.file.remaining > 0 {
+            return Pin::new(&mut this.file).poll_next(ctx);
+        }
+        if this
+            .file
+            .cx
+            .as_ref()
+            .is_some_and(asupersync::Cx::is_cancel_requested)
+        {
+            return this.file.fail(StreamError::Cancelled);
+        }
+        if let Some((range, header)) = this.ranges.parts.next() {
+            this.file.seek_to = Some(range.start);
+            this.file.remaining = range.len();
+            return Poll::Ready(Some(Ok(header)));
+        }
+        this.file.file = None;
+        Poll::Ready(this.ranges.closing.take().map(Ok))
+    }
+}
+
 // ============================================================================
 // Header Validation (CRLF Injection Prevention)
 // ============================================================================
@@ -3648,6 +3692,50 @@ mod tests {
                     .await
                     .is_none()
             );
+        });
+    }
+
+    #[test]
+    fn multipart_file_response_reuses_its_handle_and_reports_late_truncation() {
+        let path = file_stream_fixture("multipart");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let context = crate::RequestContext::new(asupersync::Cx::for_testing(), 1);
+        let mut request = crate::Request::new(crate::Method::Get, "/file");
+        request
+            .headers_mut()
+            .insert("range", b"bytes=1-2,7-9".to_vec());
+        let response = FileResponse::from_file(file, "logical.txt")
+            .stream_config(StreamConfig::new().with_max_buffer_size(1))
+            .into_response_with_context(&context, &request);
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let (_, _, ResponseBody::Stream(mut stream)) = response.into_parts() else {
+            panic!("expected streamed multipart response");
+        };
+        // Replacing the path cannot change which file supplies later intervals.
+        let original = path.with_extension("original");
+        std::fs::rename(&path, &original).unwrap();
+        std::fs::write(&path, b"abcdefghij").unwrap();
+        futures_executor::block_on(async {
+            assert!(stream.next().await.unwrap().unwrap().starts_with(b"--"));
+            assert_eq!(stream.next().await.unwrap().unwrap(), b"1");
+            assert_eq!(stream.next().await.unwrap().unwrap(), b"2");
+            let second_header = stream.next().await.unwrap().unwrap();
+            assert!(
+                std::str::from_utf8(&second_header)
+                    .unwrap()
+                    .contains("bytes 7-9/10")
+            );
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(original)
+                .unwrap()
+                .set_len(4)
+                .unwrap();
+            assert!(
+                matches!(stream.next().await, Some(Err(StreamError::Io(error))) if error.kind() == io::ErrorKind::UnexpectedEof)
+            );
+            assert!(stream.next().await.is_none());
         });
     }
 

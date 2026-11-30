@@ -10,7 +10,7 @@
 //! - Content-Type detection from file extension
 //! - Weak metadata ETags and conditional requests without reading file contents
 //! - Last-Modified headers
-//! - Bounded streaming, HEAD, and single byte ranges
+//! - Bounded streaming, HEAD, and single or multipart byte ranges
 //! - Optional directory listing
 //! - Symlink handling (configurable)
 //! - Path traversal prevention
@@ -59,9 +59,12 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::range::{ByteRange, IfRangeResult, RangeError, check_if_range, parse_range_header};
+use crate::range::{
+    ByteRange, IfRangeResult, MultipartRanges, RangeError, check_if_range, response_ranges,
+};
 use crate::response::{
-    check_if_match, check_if_none_match, mime_type_for_extension, open_response_file,
+    MultipartFileStream, check_if_match, check_if_none_match, mime_type_for_extension,
+    open_response_file,
 };
 use crate::{
     FileStream, Method, Request, RequestContext, Response, ResponseBody, StatusCode, StreamConfig,
@@ -267,9 +270,8 @@ impl StaticFiles {
 
     /// Serve a GET or HEAD using the real request method and conditional headers.
     ///
-    /// Files are opened once and streamed in bounded chunks. Single ranges are
-    /// supported; valid disjoint multiple ranges are ignored and receive the
-    /// complete representation. HEAD ignores Range and never reads file data.
+    /// Files are opened once and streamed in bounded chunks. Disjoint ranges
+    /// use multipart/byteranges. HEAD ignores Range and never reads file data.
     /// Uses the already-decoded routing path. An original request target, when
     /// present, must decode to that same path. Construct encoded requests with
     /// [`Request::from_target`]; [`Request::new`] accepts a decoded path.
@@ -293,7 +295,16 @@ impl StaticFiles {
     }
 
     fn finish_response(&self, method: Method, mut response: Response) -> Response {
+        let multipart = response.status() == StatusCode::PARTIAL_CONTENT
+            && response.headers().iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("content-type")
+                    && value.starts_with(b"multipart/byteranges; boundary=")
+            });
         for (name, value) in &self.config.extra_headers {
+            if multipart && name.eq_ignore_ascii_case("content-type") {
+                // The configured type is carried by each MIME part.
+                continue;
+            }
             if !matches!(
                 name.to_ascii_lowercase().as_str(),
                 "content-length"
@@ -439,11 +450,19 @@ impl StaticFiles {
         if let Some(ctx) = ctx {
             stream = stream.with_context(ctx.cx().clone());
         }
-        let content_type = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(mime_type_for_extension)
-            .unwrap_or("application/octet-stream");
+        let content_type = self
+            .config
+            .extra_headers
+            .iter()
+            .rev()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_else(|| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(mime_type_for_extension)
+                    .unwrap_or("application/octet-stream")
+            });
         Some(serve_file_stream(
             stream,
             Some(request),
@@ -575,7 +594,24 @@ pub(crate) fn serve_file_stream(
             return response_for(status);
         }
         match requested_range(req, size, etag.as_deref(), last_modified.as_deref()) {
-            Ok(Some(range)) => {
+            Ok(Some(ranges)) if ranges.len() > 1 => {
+                let Some(multipart) = MultipartRanges::new(ranges, size, content_type) else {
+                    return Response::with_status(StatusCode::INTERNAL_SERVER_ERROR);
+                };
+                return response_for(StatusCode::PARTIAL_CONTENT)
+                    .header("accept-ranges", b"bytes".to_vec())
+                    .header(
+                        "content-type",
+                        format!("multipart/byteranges; boundary={}", multipart.boundary)
+                            .into_bytes(),
+                    )
+                    .header("content-length", multipart.length.to_string().into_bytes())
+                    .body(ResponseBody::try_stream(MultipartFileStream::new(
+                        stream, multipart,
+                    )));
+            }
+            Ok(Some(ranges)) => {
+                let range = ranges[0];
                 if stream.select_range(range.start, range.len()).is_err() {
                     return Response::with_status(StatusCode::INTERNAL_SERVER_ERROR);
                 }
@@ -651,7 +687,7 @@ fn requested_range(
     size: u64,
     etag: Option<&str>,
     last_modified: Option<&str>,
-) -> Result<Option<ByteRange>, RangeError> {
+) -> Result<Option<Vec<ByteRange>>, RangeError> {
     if request.method() != Method::Get {
         return Ok(None);
     }
@@ -664,13 +700,12 @@ fn requested_range(
     }) {
         return Ok(None);
     }
-    match parse_range_header(range_header, size) {
-        Ok(ranges) if ranges.len() == 1 => Ok(Some(ranges[0])),
+    match response_ranges(range_header, size) {
+        Ok(ranges) => Ok(Some(ranges)),
         Err(
             error @ (RangeError::NotSatisfiable { .. } | RangeError::MultipleRangesNotSupported),
         ) => Err(error),
-        // Unsupported units, invalid syntax, and disjoint multiple ranges
-        // receive the complete representation.
+        // Unsupported units and invalid syntax receive the complete representation.
         _ => Ok(None),
     }
 }
@@ -1197,7 +1232,7 @@ mod tests {
         assert_eq!(invalid.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(header(&invalid, "content-range"), Some("bytes */10"));
         assert!(body_bytes(invalid).is_empty());
-        for range in ["items=0-1", "bytes=bad", "bytes=0-1,7-8"] {
+        for range in ["items=0-1", "bytes=bad"] {
             let response = request(&files, Method::Get, "/data.txt", &[("range", range)]);
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(body_bytes(response), b"0123456789");
@@ -1223,6 +1258,39 @@ mod tests {
         );
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(body_bytes(response), b"01");
+    }
+
+    #[test]
+    fn mounted_disjoint_ranges_have_exact_mime_framing_and_part_media_type() {
+        let root = fixture("multipart-ranges");
+        std::fs::write(root.join("sample.txt"), b"0123456789").unwrap();
+        let files = StaticFiles::with_config(
+            StaticFilesConfig::new(&root).header("Content-Type", "application/x-sample"),
+        );
+        let response = request(
+            &files,
+            Method::Get,
+            "/sample.txt",
+            &[("range", "bytes=7-8,0-1")],
+        );
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header(&response, "content-range"), None);
+        assert_eq!(header(&response, "accept-ranges"), Some("bytes"));
+        let boundary = header(&response, "content-type")
+            .unwrap()
+            .strip_prefix("multipart/byteranges; boundary=")
+            .unwrap();
+        let expected = format!(
+            "--{boundary}\r\nContent-Type: application/x-sample\r\nContent-Range: bytes 7-8/10\r\n\r\n78\r\n--{boundary}\r\nContent-Type: application/x-sample\r\nContent-Range: bytes 0-1/10\r\n\r\n01\r\n--{boundary}--\r\n"
+        );
+        assert_eq!(
+            header(&response, "content-length")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap(),
+            expected.len()
+        );
+        assert_eq!(body_bytes(response), expected.as_bytes());
     }
 
     #[test]

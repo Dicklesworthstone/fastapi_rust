@@ -205,6 +205,29 @@ impl RangeSpec {
 /// assert_eq!(ranges[0].end, 999);
 /// ```
 pub fn parse_range_header(header: &str, resource_size: u64) -> Result<Vec<ByteRange>, RangeError> {
+    let mut ranges = resolve_ranges(header, resource_size)?;
+    normalize_ranges(&mut ranges);
+    Ok(ranges)
+}
+
+/// Keep MIME parts in the order of the first request for any bytes in each
+/// coalesced interval. The public range parser retains its offset-sorted result.
+pub(crate) fn response_ranges(header: &str, size: u64) -> Result<Vec<ByteRange>, RangeError> {
+    let requested = resolve_ranges(header, size)?;
+    if requested.len() == 1 {
+        return Ok(requested);
+    }
+    let mut parts = requested.clone();
+    normalize_ranges(&mut parts);
+    parts.sort_by_key(|part| {
+        requested
+            .iter()
+            .position(|r| part.start <= r.start && r.end <= part.end)
+    });
+    Ok(parts)
+}
+
+fn resolve_ranges(header: &str, resource_size: u64) -> Result<Vec<ByteRange>, RangeError> {
     let specs = parse_range_spec(header)?;
 
     let mut ranges = Vec::with_capacity(specs.len());
@@ -223,7 +246,6 @@ pub fn parse_range_header(header: &str, resource_size: u64) -> Result<Vec<ByteRa
         return Err(RangeError::NotSatisfiable { resource_size });
     }
 
-    normalize_ranges(&mut ranges);
     Ok(ranges)
 }
 
@@ -326,6 +348,55 @@ fn normalize_ranges(ranges: &mut Vec<ByteRange>) {
         }
     }
     *ranges = out;
+}
+
+/// The MIME envelope for selected intervals. File contents stay on disk until polled.
+pub(crate) struct MultipartRanges {
+    pub(crate) boundary: String,
+    pub(crate) length: u64,
+    pub(crate) parts: std::vec::IntoIter<(ByteRange, Vec<u8>)>,
+    pub(crate) closing: Option<Vec<u8>>,
+}
+
+impl MultipartRanges {
+    pub(crate) fn new(ranges: Vec<ByteRange>, size: u64, media_type: &str) -> Option<Self> {
+        use std::hash::{BuildHasher, RandomState};
+
+        // A fresh boundary avoids having to scan a potentially huge file for a delimiter.
+        let random = RandomState::new();
+        let boundary = format!(
+            "fastapi-{:016x}{:016x}",
+            random.hash_one(0u8),
+            random.hash_one(1u8)
+        );
+        let closing = format!("\r\n--{boundary}--\r\n").into_bytes();
+        let mut length = closing.len() as u64;
+        let mut parts = Vec::with_capacity(ranges.len());
+        let media_type =
+            if media_type.is_empty() || media_type.bytes().any(|b| b.is_ascii_control()) {
+                "application/octet-stream"
+            } else {
+                media_type
+            };
+        for range in ranges {
+            let prefix = if parts.is_empty() { "" } else { "\r\n" };
+            let header = format!(
+                "{prefix}--{boundary}\r\nContent-Type: {media_type}\r\nContent-Range: {}\r\n\r\n",
+                range.content_range_header(size),
+            )
+            .into_bytes();
+            length = length
+                .checked_add(header.len() as u64)?
+                .checked_add(range.len())?;
+            parts.push((range, header));
+        }
+        Some(Self {
+            boundary,
+            length,
+            parts: parts.into_iter(),
+            closing: Some(closing),
+        })
+    }
 }
 
 /// Check if a request supports range requests based on Accept-Ranges.
@@ -647,6 +718,51 @@ mod tests {
         assert_eq!(ranges.len(), 2);
         assert_eq!(ranges[0], ByteRange::new(0, 10));
         assert_eq!(ranges[1], ByteRange::new(20, 30));
+    }
+
+    #[test]
+    fn multipart_orders_coalesced_intervals_and_counts_exact_payload_bytes() {
+        let ranges = response_ranges("bytes=7-8,99-,0-1,5-6,3-3", 10).unwrap();
+        assert_eq!(
+            ranges,
+            [
+                ByteRange::new(5, 8),
+                ByteRange::new(0, 1),
+                ByteRange::new(3, 3)
+            ]
+        );
+        let mut envelope = MultipartRanges::new(ranges, 10, "application/x-data").unwrap();
+        let boundary = &envelope.boundary;
+        let mut expected = String::new();
+        let mut bytes = Vec::new();
+        for (range, header) in envelope.parts {
+            bytes.extend(header);
+            bytes.extend_from_slice(&b"0123456789"[range.start as usize..=range.end as usize]);
+        }
+        bytes.extend(envelope.closing.take().unwrap());
+        for (interval, payload) in [("5-8", "5678"), ("0-1", "01"), ("3-3", "3")] {
+            expected.push_str(&format!("--{boundary}\r\nContent-Type: application/x-data\r\nContent-Range: bytes {interval}/10\r\n\r\n{payload}\r\n"));
+        }
+        expected.push_str(&format!("--{boundary}--\r\n"));
+        assert_eq!(bytes, expected.as_bytes());
+        assert_eq!(bytes.len() as u64, envelope.length);
+    }
+
+    #[test]
+    fn multipart_validates_media_type_and_checks_total_length() {
+        let ranges = response_ranges("bytes=0-0,2-2", 3).unwrap();
+        let mut envelope = MultipartRanges::new(ranges, 3, "broken\nmedia type").unwrap();
+        let (_, header) = envelope.parts.next().unwrap();
+        assert!(
+            std::str::from_utf8(&header)
+                .unwrap()
+                .contains("Content-Type: application/octet-stream\r\n")
+        );
+        let ranges = vec![
+            ByteRange::new(0, u64::MAX - 4),
+            ByteRange::new(u64::MAX - 2, u64::MAX - 1),
+        ];
+        assert!(MultipartRanges::new(ranges, u64::MAX, "text/plain").is_none());
     }
 
     #[test]

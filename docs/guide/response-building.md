@@ -216,8 +216,11 @@ not claim to be a content hash.
 
 A satisfiable single normalized byte range returns 206 with Content-Range.
 Suffix and open-ended ranges are supported; an unsatisfiable range returns 416.
-Overlapping/adjacent ranges are merged. Valid disjoint multiple ranges receive
-the complete representation. HEAD ignores Range. If-Range accepts a matching
+Overlapping or adjacent ranges are merged. Disjoint ranges return a 206
+`multipart/byteranges` response in requested order. Each part carries its own
+Content-Range and file media type. The overall Content-Length includes the MIME
+framing. Both route-returned files and static mounts stream the selected bytes
+from the same opened file in bounded chunks. HEAD ignores Range. If-Range accepts a matching
 Last-Modified string; weak ETags cannot satisfy its strong entity-tag comparison.
 An unmatched or unusable If-Range falls back to a complete response.
 
