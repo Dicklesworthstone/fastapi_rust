@@ -11,14 +11,15 @@
 //! - Serde enums: external, internal, adjacent, and untagged representations,
 //!   including symmetric renames, skipped fields/variants, and ordered tuples.
 //!
-//! Enum options requiring separate input/output schemas or custom codecs are
-//! rejected with a diagnostic instead of generating an incorrect wire schema.
+//! Enum fields using custom codecs can declare a shared wire type. Directional
+//! enum representations require separate input and output models.
 //!
 //! # Attributes
 //!
 //! - `#[schema(title = "...")]` - Set schema title
 //! - `#[schema(description = "...")]` - Set schema description
 //! - `#[schema(format = "...")]` - Override format (e.g., "email", "date-time")
+//! - `#[schema(value_type = WireType)]` - Declare the JSON type used by a Serde codec
 //! - `#[schema(nullable)]` - Mark field as nullable
 //! - `#[schema(skip)]` - Skip field in schema generation
 //!
@@ -42,6 +43,7 @@ struct SchemaAttrs {
     title: Option<String>,
     description: Option<String>,
     format: Option<String>,
+    value_type: Option<Type>,
     nullable: bool,
     skip: bool,
 }
@@ -68,9 +70,18 @@ struct SerdeSchemaAttrs {
     skip: bool,
     flatten: bool,
     transparent: bool,
+    custom_deserializer: bool,
 }
 
 impl SerdeSchemaAttrs {
+    fn is_required(&self, ty: &Type, container_default: bool) -> bool {
+        // A custom deserializer also handles Option fields. Serde then
+        // requires presence unless a field or container default is available.
+        !self.default
+            && !container_default
+            && (self.custom_deserializer || unwrap_option_type(ty).is_none())
+    }
+
     fn from_attributes(attributes: &[Attribute]) -> Self {
         let mut result = Self::default();
         for attribute in attributes
@@ -101,6 +112,11 @@ impl SerdeSchemaAttrs {
                             ..
                         }) = value.value
                         {
+                            if value.path.is_ident("with")
+                                || value.path.is_ident("deserialize_with")
+                            {
+                                result.custom_deserializer = true;
+                            }
                             if value.path.is_ident("rename") {
                                 result.rename = Some(name.value());
                             } else if value.path.is_ident("rename_all") {
@@ -123,48 +139,49 @@ impl SerdeSchemaAttrs {
 }
 
 impl SchemaAttrs {
-    fn from_attributes(attrs: &[Attribute]) -> Self {
+    fn wire_schema(&self) -> Option<TokenStream2> {
+        let wire_type = self.value_type.as_ref()?;
+        // Validators run after decoding. A codec may change type, units, or
+        // length, so carry only explicit hints onto its declared wire schema.
+        let format = self.format.as_ref().map(|s| quote! { .with_format(#s) });
+        let nullable = self.nullable.then(|| quote! { .nullable() });
+        Some(quote! { __fastapi_schema_generator.subschema::<#wire_type>() #format #nullable })
+    }
+
+    fn from_attributes(attrs: &[Attribute]) -> syn::Result<Self> {
         let mut result = Self::default();
-
-        for attr in attrs {
-            if !attr.path().is_ident("schema") {
-                continue;
-            }
-
-            let _ = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("title") {
-                    if let Ok(value) = meta.value()
-                        && let Ok(Lit::Str(s)) = value.parse::<Lit>()
-                    {
-                        result.title = Some(s.value());
+        for attr in attrs.iter().filter(|attr| attr.path().is_ident("schema")) {
+            attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("value_type") {
+                    if result.value_type.is_some() {
+                        return Err(meta.error("duplicate schema value_type"));
                     }
+                    result.value_type = Some(meta.value()?.parse()?);
+                } else if meta.path.is_ident("title") {
+                    result.title = Some(meta.value()?.parse::<syn::LitStr>()?.value());
                 } else if meta.path.is_ident("description") {
-                    if let Ok(value) = meta.value()
-                        && let Ok(Lit::Str(s)) = value.parse::<Lit>()
-                    {
-                        result.description = Some(s.value());
-                    }
+                    result.description = Some(meta.value()?.parse::<syn::LitStr>()?.value());
                 } else if meta.path.is_ident("format") {
-                    if let Ok(value) = meta.value()
-                        && let Ok(Lit::Str(s)) = value.parse::<Lit>()
-                    {
-                        result.format = Some(s.value());
-                    }
+                    result.format = Some(meta.value()?.parse::<syn::LitStr>()?.value());
                 } else if meta.path.is_ident("nullable") {
                     result.nullable = true;
                 } else if meta.path.is_ident("skip") {
                     result.skip = true;
+                } else if meta.input.peek(syn::Token![=]) {
+                    // Keep accepting schema hints that this generator does not use.
+                    let _: Expr = meta.value()?.parse()?;
+                } else if meta.input.peek(syn::token::Paren) {
+                    let content;
+                    syn::parenthesized!(content in meta.input);
+                    let _: TokenStream2 = content.parse()?;
                 }
                 Ok(())
-            });
+            })?;
         }
-
-        // Also check doc comments for description
         if result.description.is_none() {
             result.description = extract_doc_comment(attrs);
         }
-
-        result
+        Ok(result)
     }
 }
 
@@ -410,6 +427,9 @@ fn generate_field_schema(
         value.map_or_else(|| quote! { None }, |value| quote! { Some(#value) })
     }
 
+    if let Some(schema) = attrs.wire_schema() {
+        return schema;
+    }
     let schema = generate_type_schema(ty);
     let minimum = option_tokens(validation.range_ge);
     let maximum = option_tokens(validation.range_le);
@@ -456,10 +476,12 @@ fn generate_field_schema(
 }
 
 /// Validate representations whose shape must be shared by input/output schemas.
-/// Custom codecs and directional names require an explicit implementation.
+/// A declared wire type resolves custom field codecs. Directional names still
+/// require separate input and output models.
 fn serde_representation_attrs(
     attributes: &[Attribute],
     allow_struct_composition: bool,
+    explicit_wire_type: bool,
 ) -> syn::Result<SerdeSchemaAttrs> {
     for attribute in attributes
         .iter()
@@ -475,9 +497,6 @@ fn serde_representation_attrs(
                 "skip_serializing",
                 "skip_deserializing",
                 "skip_serializing_if",
-                "serialize_with",
-                "deserialize_with",
-                "with",
                 "from",
                 "try_from",
                 "into",
@@ -497,7 +516,11 @@ fn serde_representation_attrs(
             } else {
                 path.is_ident("flatten") || path.is_ident("transparent")
             };
-            if unsupported
+            let custom_codec = ["with", "serialize_with", "deserialize_with"]
+                .iter()
+                .any(|name| path.is_ident(name));
+            if (custom_codec && !explicit_wire_type)
+                || unsupported
                 || directional
                 || incompatible_shape
                 || (!allow_struct_composition && path.is_ident("alias"))
@@ -536,7 +559,7 @@ fn serde_representation_attrs(
 }
 
 fn enum_serde_attrs(attributes: &[Attribute]) -> syn::Result<SerdeSchemaAttrs> {
-    serde_representation_attrs(attributes, false)
+    serde_representation_attrs(attributes, false, false)
 }
 
 /// Compose named object fields or delegate a transparent wrapper to its value.
@@ -547,13 +570,13 @@ fn generate_struct_representation(input: &DeriveInput) -> syn::Result<TokenStrea
     let Data::Struct(data) = &input.data else {
         return Err(syn::Error::new_spanned(input, "expected a struct"));
     };
-    let container = serde_representation_attrs(&input.attrs, true)?;
+    let container = serde_representation_attrs(&input.attrs, true, false)?;
     let mut fields = Vec::new();
     for field in &data.fields {
         let serde = SerdeSchemaAttrs::from_attributes(&field.attrs);
-        let attrs = SchemaAttrs::from_attributes(&field.attrs);
+        let attrs = SchemaAttrs::from_attributes(&field.attrs)?;
         if !serde.skip && !attrs.skip {
-            serde_representation_attrs(&field.attrs, true)?;
+            serde_representation_attrs(&field.attrs, true, attrs.value_type.is_some())?;
             let validation = crate::validate::parse_validation_attrs(&field.attrs)?;
             fields.push((field, serde, attrs, validation));
         }
@@ -631,6 +654,7 @@ fn generate_struct_representation(input: &DeriveInput) -> syn::Result<TokenStrea
             ));
         };
         let rust_name = ident.unraw().to_string();
+        let field_required = serde.is_required(&field.ty, container.default);
         let name = serde.rename.unwrap_or_else(|| {
             container.rename_all.as_ref().map_or_else(
                 || rust_name.clone(),
@@ -645,11 +669,11 @@ fn generate_struct_representation(input: &DeriveInput) -> syn::Result<TokenStrea
         }
         let schema = generate_field_schema(&field.ty, &attrs, &validation);
         properties.push(quote! { (#name.to_string(), #schema) });
-        if unwrap_option_type(&field.ty).is_none() && !serde.default && !container.default {
+        if field_required {
             required.push(name);
         }
     }
-    let attrs = SchemaAttrs::from_attributes(&input.attrs);
+    let attrs = SchemaAttrs::from_attributes(&input.attrs)?;
     let title = attrs.title.unwrap_or_else(|| input.ident.to_string());
     let description = attrs.description.map_or_else(
         || quote! { None },
@@ -714,13 +738,14 @@ fn enum_named_payload(
     let mut required = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for field in &fields.named {
-        let attrs = SchemaAttrs::from_attributes(&field.attrs);
-        let serde = enum_serde_attrs(&field.attrs)?;
+        let attrs = SchemaAttrs::from_attributes(&field.attrs)?;
+        let serde = serde_representation_attrs(&field.attrs, false, attrs.value_type.is_some())?;
         if attrs.skip || serde.skip {
             continue;
         }
         let ident = field.ident.as_ref().expect("named field");
         let rust_name = ident.unraw().to_string();
+        let field_required = serde.is_required(&field.ty, false);
         let name = serde.rename.unwrap_or_else(|| {
             rename_all.map_or_else(
                 || rust_name.clone(),
@@ -742,7 +767,7 @@ fn enum_named_payload(
         let validation = crate::validate::parse_validation_attrs(&field.attrs)?;
         let schema = generate_field_schema(&field.ty, &attrs, &validation);
         insertions.push(quote! { properties.insert(#name.to_string(), #schema); });
-        if unwrap_option_type(&field.ty).is_none() && !serde.default {
+        if field_required {
             required.push(name);
         }
     }
@@ -784,8 +809,9 @@ fn enum_payload(
         Fields::Unnamed(fields) => {
             let mut schemas = Vec::new();
             for field in &fields.unnamed {
-                let attrs = SchemaAttrs::from_attributes(&field.attrs);
-                let serde = enum_serde_attrs(&field.attrs)?;
+                let attrs = SchemaAttrs::from_attributes(&field.attrs)?;
+                let serde =
+                    serde_representation_attrs(&field.attrs, false, attrs.value_type.is_some())?;
                 if !attrs.skip && !serde.skip {
                     let validation = crate::validate::parse_validation_attrs(&field.attrs)?;
                     schemas.push(generate_field_schema(&field.ty, &attrs, &validation));
@@ -851,7 +877,14 @@ fn generate_enum_schema(data: &DataEnum, attributes: &[Attribute]) -> syn::Resul
     let mut seen_names = std::collections::HashSet::new();
     for variant in &data.variants {
         let attrs = enum_serde_attrs(&variant.attrs)?;
-        if attrs.skip || SchemaAttrs::from_attributes(&variant.attrs).skip {
+        let variant_schema = SchemaAttrs::from_attributes(&variant.attrs)?;
+        if variant_schema.value_type.is_some() {
+            return Err(syn::Error::new_spanned(
+                variant,
+                "schema value_type belongs on a field or model",
+            ));
+        }
+        if attrs.skip || variant_schema.skip {
             continue;
         }
         if has_untagged && !tagging.untagged && !attrs.tagging.untagged {
@@ -957,7 +990,7 @@ fn generate_enum_schema(data: &DataEnum, attributes: &[Attribute]) -> syn::Resul
     }
 }
 
-fn schema_impl(input: &DeriveInput, body: &TokenStream2) -> TokenStream {
+fn schema_impl(input: &DeriveInput, body: &TokenStream2) -> TokenStream2 {
     let name = &input.ident;
     let name_str = name.to_string();
     let mut generics = input.generics.clone();
@@ -990,17 +1023,25 @@ fn schema_impl(input: &DeriveInput, body: &TokenStream2) -> TokenStream {
             fn schema_name() -> Option<&'static str> { #component_name }
         }
     }
-    .into()
+}
+
+pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    expand_schema(&input)
+        .unwrap_or_else(|error| error.to_compile_error())
+        .into()
 }
 
 #[allow(clippy::too_many_lines)]
-pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
+fn expand_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let name = &input.ident;
     let name_str = name.to_string();
 
     // Parse struct-level attributes
-    let struct_attrs = SchemaAttrs::from_attributes(&input.attrs);
+    let struct_attrs = SchemaAttrs::from_attributes(&input.attrs)?;
+    if let Some(schema) = struct_attrs.wire_schema() {
+        return Ok(schema_impl(input, &schema));
+    }
     let serde_attrs = SerdeSchemaAttrs::from_attributes(&input.attrs);
     let title = struct_attrs.title.as_ref().map_or_else(
         || quote! { Some(#name_str.to_string()) },
@@ -1017,13 +1058,12 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
         && (serde_attrs.transparent
             || data.fields.iter().any(|field| {
                 let attrs = SerdeSchemaAttrs::from_attributes(&field.attrs);
-                attrs.flatten && !attrs.skip && !SchemaAttrs::from_attributes(&field.attrs).skip
+                attrs.flatten
+                    && !attrs.skip
+                    && SchemaAttrs::from_attributes(&field.attrs).is_ok_and(|schema| !schema.skip)
             }))
     {
-        return match generate_struct_representation(&input) {
-            Ok(schema) => schema_impl(&input, &schema),
-            Err(error) => error.to_compile_error().into(),
-        };
+        return Ok(schema_impl(input, &generate_struct_representation(input)?));
     }
 
     // Handle struct data
@@ -1032,25 +1072,20 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
             Fields::Named(fields) => {
                 let mut result = Vec::new();
                 for f in &fields.named {
-                    let attrs = SchemaAttrs::from_attributes(&f.attrs);
+                    let attrs = SchemaAttrs::from_attributes(&f.attrs)?;
                     let field_serde = SerdeSchemaAttrs::from_attributes(&f.attrs);
                     if attrs.skip || field_serde.skip {
                         continue;
                     }
-                    let validation = match crate::validate::parse_validation_attrs(&f.attrs) {
-                        Ok(validation) => validation,
-                        Err(error) => return error.to_compile_error().into(),
-                    };
+                    let validation = crate::validate::parse_validation_attrs(&f.attrs)?;
                     let field_name = f.ident.as_ref().expect("named field").unraw().to_string();
+                    let is_optional = !field_serde.is_required(&f.ty, serde_attrs.default);
                     let field_name = field_serde.rename.unwrap_or_else(|| {
                         serde_attrs.rename_all.as_ref().map_or_else(
                             || field_name.clone(),
                             |rule| crate::response_model::apply_rename_all(rule, &field_name),
                         )
                     });
-                    let is_optional = unwrap_option_type(&f.ty).is_some()
-                        || field_serde.default
-                        || serde_attrs.default;
                     result.push(FieldInfo {
                         name: field_name,
                         ty: f.ty.clone(),
@@ -1062,24 +1097,19 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
                 result
             }
             Fields::Unnamed(_) | Fields::Unit => {
-                return match enum_payload(&data.fields, None, false, None) {
-                    Ok((payload, _)) => schema_impl(&input, &payload),
-                    Err(error) => error.to_compile_error().into(),
-                };
+                let (payload, _) = enum_payload(&data.fields, None, false, None)?;
+                return Ok(schema_impl(input, &payload));
             }
         },
         Data::Enum(data) => {
-            let schema = match generate_enum_schema(data, &input.attrs) {
-                Ok(schema) => schema,
-                Err(error) => return error.to_compile_error().into(),
-            };
-            return schema_impl(&input, &schema);
+            let schema = generate_enum_schema(data, &input.attrs)?;
+            return Ok(schema_impl(input, &schema));
         }
         Data::Union(_) => {
-            return quote! {
-                compile_error!("JsonSchema derive does not support unions");
-            }
-            .into();
+            return Err(syn::Error::new_spanned(
+                input,
+                "JsonSchema derive does not support unions",
+            ));
         }
     };
 
@@ -1107,8 +1137,8 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
     } else {
         quote! { None }
     };
-    schema_impl(
-        &input,
+    Ok(schema_impl(
+        input,
         &quote! {
             let mut properties = std::collections::HashMap::new();
             #(#property_insertions)*
@@ -1120,12 +1150,24 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
                 additional_properties: #additional,
             })
         },
-    )
+    ))
 }
 
 #[cfg(test)]
 mod enum_tests {
     use super::*;
+
+    #[test]
+    fn invalid_wire_type_annotations_report_a_derive_error() {
+        for source in [
+            "struct S { #[schema(value_type = )] field: u32 }",
+            "struct S { #[schema(value_type = String, value_type = u32)] field: u32 }",
+            "enum E { #[schema(value_type = String)] Variant }",
+        ] {
+            let input = syn::parse_str(source).unwrap();
+            assert!(expand_schema(&input).is_err(), "{source}");
+        }
+    }
 
     fn struct_error_for(source: &str) -> String {
         let input: DeriveInput = syn::parse_str(source).unwrap();

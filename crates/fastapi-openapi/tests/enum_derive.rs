@@ -291,3 +291,76 @@ fn ambiguous_recursive_composition_is_rejected_with_the_intended_diagnostic() {
         assert!(message.contains(expected), "{message}");
     }
 }
+
+mod custom_codecs {
+    use super::*;
+
+    #[derive(Clone, JsonSchema, Serialize, Deserialize)]
+    #[serde(from = "Vec<String>", into = "Vec<String>")]
+    #[schema(value_type = Vec<String>)]
+    struct Joined(String);
+
+    impl From<Vec<String>> for Joined {
+        fn from(parts: Vec<String>) -> Self {
+            Self(parts.join(","))
+        }
+    }
+
+    impl From<Joined> for Vec<String> {
+        fn from(joined: Joined) -> Self {
+            joined.0.split(',').map(str::to_string).collect()
+        }
+    }
+
+    #[test]
+    fn whole_model_conversion_publishes_its_wire_contract() {
+        let value = json!(["left", "right"]);
+        let joined: Joined = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(joined.0, "left,right");
+        assert_eq!(serde_json::to_value(joined).unwrap(), value);
+        assert_eq!(
+            serde_json::to_value(Joined::schema()).unwrap(),
+            json!({"type":"array", "items":{"type":"string"}})
+        );
+    }
+
+    fn decode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+        Option::<String>::deserialize(d)?
+            .map(|s| s.parse().map_err(serde::de::Error::custom))
+            .transpose()
+    }
+
+    fn encode<S: serde::Serializer>(value: &Option<u32>, s: S) -> Result<S::Ok, S::Error> {
+        value.map(|n| n.to_string()).serialize(s)
+    }
+
+    #[derive(Deserialize, Serialize, JsonSchema)]
+    struct Counters {
+        #[serde(serialize_with = "encode", deserialize_with = "decode")]
+        #[schema(value_type = Option<String>)]
+        required: Option<u32>,
+        #[serde(default, serialize_with = "encode", deserialize_with = "decode")]
+        #[schema(value_type = Option<String>)]
+        defaulted: Option<u32>,
+    }
+
+    #[test]
+    fn wire_nullability_and_serde_missing_field_behavior_are_independent() {
+        let schema = serde_json::to_value(Counters::schema()).unwrap();
+        assert_eq!(schema["required"], json!(["required"]));
+        for key in ["required", "defaulted"] {
+            assert_eq!(
+                schema["properties"][key]["anyOf"],
+                json!([{"type":"string"},{"type":"null"}])
+            );
+        }
+        assert!(serde_json::from_value::<Counters>(json!({})).is_err());
+        for required in [json!("42"), Value::Null] {
+            let counters: Counters = serde_json::from_value(json!({"required":required})).unwrap();
+            assert_eq!(
+                serde_json::to_value(counters).unwrap(),
+                json!({"required":required,"defaulted":null})
+            );
+        }
+    }
+}

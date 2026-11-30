@@ -1029,3 +1029,88 @@ mod recursive_models {
         assert!(message.contains("internally tagged recursive newtype payloads"));
     }
 }
+
+mod custom_codecs {
+    use super::*;
+    use fastapi_rust::OpenApiConfig;
+
+    // The domain type deliberately has no serde or JsonSchema implementation.
+    struct DatabaseId(u32);
+
+    mod decimal_string {
+        use super::DatabaseId;
+        use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+        pub fn serialize<S: Serializer>(id: &DatabaseId, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_str(&id.0.to_string())
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<DatabaseId, D::Error> {
+            String::deserialize(deserializer)?
+                .parse()
+                .map(DatabaseId)
+                .map_err(D::Error::custom)
+        }
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    struct ItemWithCodec {
+        #[serde(with = "decimal_string")]
+        #[schema(value_type = String)]
+        id: DatabaseId,
+        event: Event,
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    #[serde(tag = "kind", content = "value")]
+    enum Event {
+        Lookup(
+            #[serde(with = "decimal_string")]
+            #[schema(value_type = String)]
+            DatabaseId,
+        ),
+    }
+
+    #[post("/codec-items")]
+    async fn codec_items(body: Json<ItemWithCodec>) -> Json<ItemWithCodec> {
+        body
+    }
+
+    #[test]
+    fn served_codec_schemas_and_round_trip_match_the_wire_values() {
+        let client = TestClient::new(
+            App::builder()
+                .openapi(OpenApiConfig::new())
+                .route_entry(codec_items_route())
+                .build(),
+        );
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        let op = &spec["paths"]["/codec-items"]["post"];
+        let model = &op["requestBody"]["content"]["application/json"]["schema"];
+        assert_eq!(
+            op["responses"]["200"]["content"]["application/json"]["schema"],
+            *model
+        );
+        let object = spec
+            .pointer(model["$ref"].as_str().unwrap().trim_start_matches('#'))
+            .unwrap();
+        let properties = &object["properties"];
+        assert_eq!(properties["id"]["type"], "string");
+        assert_eq!(
+            properties["event"]["oneOf"][0]["properties"]["value"]["type"],
+            "string"
+        );
+
+        let body = json!({"id":"1234","event":{"kind":"Lookup","value":"42"}});
+        let response = client.post("/codec-items").json(&body).send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().unwrap(), body);
+        let invalid = json!({"id":1234,"event":{"kind":"Lookup","value":"42"}});
+        assert_eq!(
+            client.post("/codec-items").json(&invalid).send().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+}

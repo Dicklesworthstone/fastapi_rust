@@ -56,6 +56,29 @@ extractor metadata remain limits.
 Manually created `RouteEntry` values can use `.path_schema::<T>(&["id"])` while
 retaining parameter descriptions and examples from their router metadata.
 
+## Custom Serde codecs
+
+Use `#[schema(value_type = WireType)]` when a field's Serde codec changes its
+JSON representation. Supply the complete type accepted and emitted by the codec,
+including `Option` for a nullable wire value. The derive resolves this type
+through the same schema generator used by request and response models.
+
+```rust
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct Product {
+    #[serde(with = "decimal_string")]
+    #[schema(value_type = String)]
+    product_id: u64,
+}
+```
+
+Here the application's `decimal_string` module reads and writes a decimal ID
+as a JSON string. A codec for a whole model (for example, Serde's `from` and
+`into` conversions) can place the same annotation on the model. Validators run
+on decoded Rust values. Describe wire constraints on the wire type itself, or
+set an explicit `#[schema(format = "...")]` hint. Codecs that produce and
+consume different shapes need separate request and response models.
+
 ## Recursive Models
 
 Derived schemas support tree models, recursive enums, mutually recursive types,
