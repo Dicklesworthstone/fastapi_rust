@@ -66,6 +66,33 @@ async fn get_user(_cx: &Cx, id: Path<i64>, q: Query<Pagination>) -> StatusCode {
 }
 ```
 
+## Uploaded files
+
+A route can accept a multipart file by its parameter name. Use a vector for repeated
+parts and wrap either shape in `Option` when the field can be omitted.
+
+```rust
+use fastapi_rust::prelude::*;
+
+#[post("/attachments")]
+async fn attachments(
+    _cx: &Cx,
+    document: UploadFile,
+    images: Option<Vec<UploadFile>>,
+) -> Json<usize> {
+    let image_bytes = images.unwrap_or_default().iter().map(UploadFile::size).sum::<usize>();
+    Json(document.size() + image_bytes)
+}
+```
+
+Upload several images with repeated `images` parts. A scalar field uses the last
+part with its name. The handler receives each file with its original filename,
+content type and spool backing. Per-file and total size limits come from
+`MultipartConfig` and the application body limit. Missing required fields and
+text supplied for a file produce 422 responses. The served OpenAPI operation
+describes the file fields and their requiredness under `multipart/form-data`.
+Use a `MultipartForm` argument to read text fields and files together.
+
 ## Next Steps
 
 - [Response Building](response-building.md) - Creating responses

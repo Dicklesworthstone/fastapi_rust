@@ -1189,6 +1189,64 @@ fn unquote(s: &str) -> String {
     }
 }
 
+/// Failure to bind a named multipart file parameter.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileFieldError {
+    /// The request contained no part with the required name.
+    Missing(String),
+    /// A selected part had no filename. Lists also report its index within the field.
+    ExpectedFile { name: String, index: Option<usize> },
+    /// The temporary file belonging to a parsed part could not be transferred.
+    Storage,
+}
+
+/// Bind file parameters from a single parsed multipart body in a generated route.
+#[doc(hidden)]
+pub trait MultipartFileField: Sized {
+    fn optional(form: &mut MultipartForm, name: &str) -> Result<Option<Self>, FileFieldError>;
+
+    fn required(form: &mut MultipartForm, name: &str) -> Result<Self, FileFieldError> {
+        Self::optional(form, name)?.ok_or_else(|| FileFieldError::Missing(name.to_owned()))
+    }
+}
+
+fn uploaded_part(
+    part: Part,
+    spool_threshold: usize,
+    index: Option<usize>,
+) -> Result<UploadFile, FileFieldError> {
+    if !part.is_file() {
+        return Err(FileFieldError::ExpectedFile {
+            name: part.name,
+            index,
+        });
+    }
+    UploadFile::from_part_with_spool_threshold(part, spool_threshold).ok_or(FileFieldError::Storage)
+}
+
+impl MultipartFileField for UploadFile {
+    fn optional(form: &mut MultipartForm, name: &str) -> Result<Option<Self>, FileFieldError> {
+        let threshold = form.spool_threshold;
+        // HTML form scalar selection uses the last value for a repeated name.
+        form.take_named_parts(name)
+            .last()
+            .map(|part| uploaded_part(part, threshold, None))
+            .transpose()
+    }
+}
+
+impl MultipartFileField for Vec<UploadFile> {
+    fn optional(form: &mut MultipartForm, name: &str) -> Result<Option<Self>, FileFieldError> {
+        let threshold = form.spool_threshold;
+        let files = form
+            .take_named_parts(name)
+            .enumerate()
+            .map(|(index, part)| uploaded_part(part, threshold, Some(index)))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((!files.is_empty()).then_some(files))
+    }
+}
+
 /// Parsed multipart form data.
 #[derive(Debug)]
 pub struct MultipartForm {
@@ -1228,6 +1286,10 @@ impl MultipartForm {
             parts,
             spool_threshold,
         }
+    }
+
+    fn take_named_parts<'a>(&'a mut self, name: &'a str) -> impl Iterator<Item = Part> + 'a {
+        self.parts.extract_if(.., move |part| part.name == name)
     }
 
     /// Get all parts.
@@ -1800,6 +1862,63 @@ mod tests {
         assert!(
             max_buffer_len < 8 * 1024,
             "incremental parser buffer grew too large: {max_buffer_len}"
+        );
+    }
+
+    #[test]
+    fn named_file_list_transfers_its_spool_and_keeps_interleaved_fields() {
+        let parser = MultipartParser::new("b", MultipartConfig::new().spool_threshold(1));
+        let mut state = MultipartStreamState::default();
+        let mut buffer = concat!(
+            "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"first\"\r\n\r\nabc\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"next\"\r\n\r\nz\r\n--b--\r\n"
+        ).as_bytes().to_vec();
+        let parts = parser
+            .parse_incremental(&mut buffer, &mut state, true)
+            .unwrap();
+        let path = parts[0].spooled_path().unwrap().to_path_buf();
+        let mut form = MultipartForm::from_parts_with_spool_threshold(parts, 1);
+        let files = Vec::<UploadFile>::required(&mut form, "f").unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].spooled_path(), Some(path.as_path()));
+        assert_eq!(files[0].filename, "first");
+        assert_eq!(files[1].filename, "next");
+        assert_eq!(form.get_field("note"), Some("hello"));
+        assert!(UploadFile::optional(&mut form, "f").unwrap().is_none());
+        drop(form);
+        assert_eq!(files[0].bytes().unwrap(), b"abc");
+        drop(files);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn scalar_files_select_last_value_and_lists_locate_text_parts() {
+        let parser = MultipartParser::new("b", MultipartConfig::new());
+        let body = concat!(
+            "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\r\na\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\ntext\r\n--b--\r\n",
+        )
+        .as_bytes();
+        let mut form = MultipartForm::from_parts(parser.parse(body).unwrap());
+        assert_eq!(
+            UploadFile::required(&mut form, "f").unwrap_err(),
+            FileFieldError::ExpectedFile {
+                name: "f".into(),
+                index: None
+            }
+        );
+        assert_eq!(
+            UploadFile::required(&mut form, "missing").unwrap_err(),
+            FileFieldError::Missing("missing".into())
+        );
+        let mut form = MultipartForm::from_parts(parser.parse(body).unwrap());
+        assert_eq!(
+            Vec::<UploadFile>::optional(&mut form, "f").unwrap_err(),
+            FileFieldError::ExpectedFile {
+                name: "f".into(),
+                index: Some(1)
+            }
         );
     }
 

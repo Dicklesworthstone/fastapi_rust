@@ -599,6 +599,35 @@ impl RouteEntry {
         self.with_body_schema(schema, "application/json", required)
     }
 
+    /// Describe multipart file fields by name, cardinality and requiredness.
+    /// An empty field list describes a raw multipart form.
+    #[must_use]
+    pub fn multipart_schema(mut self, fields: &[(&str, bool, bool)], body_required: bool) -> Self {
+        use fastapi_openapi::Schema;
+        let mut properties = HashMap::new();
+        let mut required = Vec::new();
+        for &(name, multiple, mandatory) in fields {
+            let file = Schema::string().with_format("binary");
+            properties.insert(
+                name.to_owned(),
+                if multiple { Schema::array(file) } else { file },
+            );
+            if mandatory {
+                required.push(name.to_owned());
+            }
+        }
+        if !fields.is_empty() {
+            self.openapi
+                .validation_error_types
+                .push(TypeId::of::<crate::multipart::FileFieldError>());
+        }
+        self.with_body_schema(
+            Schema::object(properties, required),
+            "multipart/form-data",
+            body_required,
+        )
+    }
+
     fn with_body_schema(
         mut self,
         schema: fastapi_openapi::Schema,

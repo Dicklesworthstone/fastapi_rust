@@ -411,3 +411,205 @@ mod oauth2_password_forms {
         }
     }
 }
+
+mod file_parameters {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[post("/attachments")]
+    async fn attachments(
+        _cx: &Cx,
+        document: UploadFile,
+        images: Vec<fastapi_rust::UploadFile>,
+        preview: Option<UploadFile>,
+    ) -> Json<Vec<String>> {
+        let describe =
+            |file: UploadFile| format!("{}:{}:{}", file.filename, file.size(), file.is_spooled());
+        let mut files = vec![describe(document)];
+        files.extend(images.into_iter().map(describe));
+        files.extend(preview.map(describe));
+        Json(files)
+    }
+
+    #[post("/optional-files")]
+    async fn optional_files(_cx: &Cx, r#type: Option<Vec<UploadFile>>) -> Json<Option<usize>> {
+        Json(r#type.map(|files| files.len()))
+    }
+
+    fn client() -> TestClient<App> {
+        TestClient::new(
+            App::builder()
+                .state(MultipartConfig::new().max_file_size(8).spool_threshold(2))
+                .route_entry(attachments_route())
+                .route_entry(optional_files_route())
+                .route_entry(upload_route())
+                .openapi(fastapi_rust::OpenApiConfig::new())
+                .build(),
+        )
+    }
+
+    fn send(
+        client: &TestClient<App>,
+        path: &str,
+        parts: &[(&str, Option<&str>, &[u8])],
+    ) -> fastapi_rust::TestResponse {
+        let mut body = Vec::new();
+        for &(name, filename, data) in parts {
+            body.extend_from_slice(
+                format!("--b\r\nContent-Disposition: form-data; name=\"{name}\"").as_bytes(),
+            );
+            if let Some(filename) = filename {
+                body.extend_from_slice(format!("; filename=\"{filename}\"").as_bytes());
+            }
+            body.extend_from_slice(b"\r\n\r\n");
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"--b--\r\n");
+        client
+            .post(path)
+            .header_str("content-type", "multipart/form-data; boundary=b")
+            .body(body)
+            .send()
+    }
+
+    #[test]
+    fn named_file_parameters_share_one_form_and_keep_file_order_and_storage() {
+        let client = client();
+        let response = send(
+            &client,
+            "/attachments",
+            &[
+                ("document", Some("old"), b""),
+                ("images", Some("two"), b"12"),
+                ("unused", None, b"text"),
+                ("document", Some("last"), b"1234"),
+                ("preview", Some("empty"), b""),
+                ("images", Some("binary"), &[0, 255, 1]),
+            ],
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!([
+                "last:4:true",
+                "two:2:false",
+                "binary:3:true",
+                "empty:0:false"
+            ])
+        );
+        let response = send(
+            &client,
+            "/attachments",
+            &[("document", Some("a"), b"a"), ("images", Some("b"), b"b")],
+        );
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!(["a:1:false", "b:1:false"])
+        );
+    }
+
+    #[test]
+    fn file_presence_and_type_failures_identify_the_named_part() {
+        let client = client();
+        for (parts, location) in [
+            (
+                vec![("images", Some("img"), b"x".as_slice())],
+                json!(["body", "document"]),
+            ),
+            (
+                vec![("document", Some("doc"), b"x")],
+                json!(["body", "images"]),
+            ),
+            (
+                vec![
+                    ("document", Some("doc"), b"x"),
+                    ("images", Some("img"), b"x"),
+                    ("images", None, b"x"),
+                ],
+                json!(["body", "images", 1]),
+            ),
+            (
+                vec![
+                    ("document", Some("doc"), b"x"),
+                    ("images", Some("img"), b"x"),
+                    ("preview", None, b"x"),
+                ],
+                json!(["body", "preview"]),
+            ),
+        ] {
+            let response = send(&client, "/attachments", &parts);
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                response.json::<Value>().unwrap()["detail"][0]["loc"],
+                location
+            );
+        }
+    }
+
+    #[test]
+    fn optional_files_preserve_parser_errors_and_transport_limits() {
+        let client = client();
+        let absent = client.post("/optional-files").send();
+        assert_eq!(absent.status(), StatusCode::OK);
+        assert!(absent.json::<Value>().unwrap().is_null());
+        let present = send(&client, "/optional-files", &[("type", Some("a"), b"")]);
+        assert_eq!(present.json::<Value>().unwrap(), json!(1));
+        assert_eq!(
+            send(
+                &client,
+                "/optional-files",
+                &[("type", Some("a"), b"123456789")]
+            )
+            .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            client
+                .post("/optional-files")
+                .header_str("content-type", "multipart/form-data")
+                .body_str("broken")
+                .send()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .post("/optional-files")
+                .header_str("content-type", "text/plain")
+                .body_str("wrong")
+                .send()
+                .status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+    }
+
+    #[test]
+    fn served_schema_describes_file_fields_and_raw_forms_as_multipart() {
+        let doc: Value = client().get("/openapi.json").send().json().unwrap();
+        let operation = &doc["paths"]["/attachments"]["post"];
+        let body = &operation["requestBody"];
+        let schema = &body["content"]["multipart/form-data"]["schema"];
+        assert_eq!(body["required"], true);
+        assert_eq!(schema["required"], json!(["document", "images"]));
+        for name in ["document", "preview"] {
+            assert_eq!(schema["properties"][name]["type"], "string");
+            assert_eq!(schema["properties"][name]["format"], "binary");
+        }
+        assert_eq!(schema["properties"]["images"]["type"], "array");
+        assert_eq!(schema["properties"]["images"]["items"]["format"], "binary");
+        assert!(operation["responses"]["422"].is_object());
+        let optional = &doc["paths"]["/optional-files"]["post"]["requestBody"];
+        assert_eq!(optional["required"], false);
+        assert_eq!(
+            optional["content"]["multipart/form-data"]["schema"]["properties"]["type"]["items"]["format"],
+            "binary"
+        );
+        let raw = &doc["paths"]["/upload"]["post"]["requestBody"];
+        assert_eq!(raw["required"], true);
+        assert_eq!(
+            raw["content"]["multipart/form-data"]["schema"]["type"],
+            "object"
+        );
+    }
+}

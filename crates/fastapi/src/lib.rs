@@ -334,6 +334,8 @@ pub use fastapi_core::{
     JsonConfig,
     JsonExtractError,
     MAX_PER_PAGE,
+    MultipartConfig,
+    MultipartForm,
     NamedHeader,
     OAuth2BearerError,
     OAuth2PasswordBearer,
@@ -356,6 +358,7 @@ pub use fastapi_core::{
     SameSite,
     // State
     State,
+    UploadFile,
     UserAgent,
     Valid,
     ValidExtractError,
@@ -433,6 +436,8 @@ pub mod prelude {
         // Macros
         JsonSchema,
         Method,
+        MultipartConfig,
+        MultipartForm,
         NoCache,
         OAuth2PasswordBearer,
         OAuth2PasswordRequestForm,
@@ -466,6 +471,7 @@ pub mod prelude {
         StatusCode,
         StreamConfig,
         StreamError,
+        UploadFile,
         Valid,
         ValidExtractError,
         Validate,
@@ -498,9 +504,9 @@ pub mod extractors {
     pub use fastapi_core::{
         Accept, AppState, Authorization, BackgroundTasks, BasicAuth, BearerToken, ContentType,
         Cookie, Form, FormExtractError, FormExtractErrorKind, Header, HeaderValues, Host, Json,
-        JsonConfig, NamedHeader, OAuth2PasswordBearer, OAuth2PasswordRequestForm,
+        JsonConfig, MultipartForm, NamedHeader, OAuth2PasswordBearer, OAuth2PasswordRequestForm,
         OAuth2PasswordRequestFormStrict, Page, Pagination, PaginationConfig, Path, PathParams,
-        Query, QueryParams, State, UserAgent, Valid, ValidExtractError, XRequestId,
+        Query, QueryParams, State, UploadFile, UserAgent, Valid, ValidExtractError, XRequestId,
     };
 }
 
@@ -509,11 +515,11 @@ pub mod extract {
     pub use fastapi_core::{
         Accept, AppState, Authorization, ContentType, Form, FormExtractError, FormExtractErrorKind,
         FromHeaderValue, Header, HeaderExtractError, HeaderName, HeaderValues, Host, Json,
-        JsonConfig, JsonExtractError, NamedHeader, OAuth2BearerError, OAuth2BearerErrorKind,
-        OAuth2PasswordBearer, OAuth2PasswordBearerConfig, OAuth2PasswordRequestForm,
-        OAuth2PasswordRequestFormStrict, Path, PathExtractError, PathParams, Query,
-        QueryExtractError, QueryParams, State, StateExtractError, UserAgent, Valid,
-        ValidExtractError, XRequestId,
+        JsonConfig, JsonExtractError, MultipartForm, NamedHeader, OAuth2BearerError,
+        OAuth2BearerErrorKind, OAuth2PasswordBearer, OAuth2PasswordBearerConfig,
+        OAuth2PasswordRequestForm, OAuth2PasswordRequestFormStrict, Path, PathExtractError,
+        PathParams, Query, QueryExtractError, QueryParams, State, StateExtractError, UploadFile,
+        UserAgent, Valid, ValidExtractError, XRequestId,
     };
 }
 

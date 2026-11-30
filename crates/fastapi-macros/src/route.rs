@@ -11,6 +11,7 @@
 use proc_macro::TokenStream;
 use proc_macro2::Span;
 use quote::quote;
+use syn::ext::IdentExt;
 use syn::{
     FnArg, GenericArgument, ItemFn, LitStr, PathArguments, ReturnType, Token, Type, parse::Parse,
     parse::ParseStream, parse_macro_input, punctuated::Punctuated,
@@ -279,7 +280,7 @@ fn get_extractable_types(
         .filter_map(|arg| {
             let ty = extract_param_type(arg)?;
             // Skip reference types (context types like &Cx, &RequestContext)
-            if is_context_type(ty) {
+            if is_context_type(ty) || upload_type(ty).is_some() {
                 return None;
             }
             Some(ty)
@@ -312,6 +313,59 @@ fn generic_types<'a>(ty: &'a Type, name: &str) -> Option<Vec<&'a Type>> {
     )
 }
 
+const MULTIPART_CONTENT_TYPE: &str = "multipart/form-data";
+
+fn plain_type(ty: &Type, name: &str) -> bool {
+    matches!(ty, Type::Path(path) if path.path.segments.last().is_some_and(|last| {
+        last.ident == name && matches!(last.arguments, PathArguments::None)
+    }))
+}
+
+/// File bindings use the Rust parameter name as their multipart field name.
+struct UploadParameter<'a> {
+    index: usize,
+    name: String,
+    present_ty: &'a Type,
+    required: bool,
+    multiple: bool,
+}
+
+fn upload_type(ty: &Type) -> Option<(&Type, bool, bool)> {
+    let optional = generic_types(ty, "Option").and_then(|types| types.first().copied());
+    let present = optional.unwrap_or(ty);
+    let list = generic_types(present, "Vec").and_then(|types| types.first().copied());
+    plain_type(list.unwrap_or(present), "UploadFile").then_some((
+        present,
+        optional.is_none(),
+        list.is_some(),
+    ))
+}
+
+fn upload_parameters(
+    inputs: &Punctuated<FnArg, Token![,]>,
+) -> syn::Result<Vec<UploadParameter<'_>>> {
+    let mut files = Vec::new();
+    for (index, arg) in inputs.iter().enumerate() {
+        let FnArg::Typed(param) = arg else { continue };
+        if let Some((present_ty, required, multiple)) = upload_type(&param.ty) {
+            let syn::Pat::Ident(binding) = &*param.pat else {
+                return Err(syn::Error::new_spanned(
+                    &param.pat,
+                    "give each uploaded file parameter its multipart field name",
+                ));
+            };
+            files.push(UploadParameter {
+                index,
+                name: binding.ident.unraw().to_string(),
+                present_ty,
+                required,
+                multiple,
+            });
+        }
+    }
+    Ok(files)
+}
+
 /// Body extractor information for OpenAPI request body generation.
 struct BodyExtractorInfo {
     /// The inner type name (e.g., "CreateUser" from Json<CreateUser>).
@@ -331,7 +385,13 @@ fn extract_body_info(ty: &Type) -> Option<BodyExtractorInfo> {
     let (extractor, required) = unwrap_extractor(ty);
     let mut info = extract_json_info(extractor)
         .or_else(|| extract_model_info(extractor, "Form", FORM_CONTENT_TYPE))
-        .or_else(|| extract_oauth2_form_info(extractor))?;
+        .or_else(|| extract_oauth2_form_info(extractor))
+        .or_else(|| plain_type(extractor, "MultipartForm").then(|| BodyExtractorInfo {
+            type_name: "MultipartForm".into(),
+            ty: extractor.clone(),
+            content_type: MULTIPART_CONTENT_TYPE,
+            required: true,
+        }))?;
     info.required = required;
     Some(info)
 }
@@ -645,25 +705,53 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
 
     // Generate request body builder call if a body extractor is present
     let body_info = find_body_extractor(fn_inputs);
-    let request_body_call = body_info.as_ref().map(|info| {
-        let schema = &info.type_name;
-        let content_type = info.content_type;
-        let required = info.required;
-        quote! { .request_body(#schema, #content_type, #required) }
-    });
-    let request_schema_call = body_info.as_ref().map(|info| {
-        let ty = &info.ty;
-        let required = info.required;
-        if info.content_type == FORM_CONTENT_TYPE {
-            quote! {
-                use fastapi_core::app::FormRequestSchema as _;
-                let __entry = (&&::core::marker::PhantomData::<#ty>)
-                    .register_form(__entry, #required);
+    let upload_fields = match upload_parameters(fn_inputs) {
+        Ok(fields) => fields,
+        Err(error) => return error.to_compile_error().into(),
+    };
+    if !upload_fields.is_empty() && body_info.is_some() {
+        return syn::Error::new(fn_name.span(),
+            "named UploadFile parameters consume one multipart body; use MultipartForm to read files and ordinary fields together",
+        ).to_compile_error().into();
+    }
+    let upload_body_required = upload_fields.iter().any(|file| file.required);
+    let request_body_call = if upload_fields.is_empty() {
+        body_info.as_ref().map(|info| {
+            let schema = &info.type_name;
+            let content_type = info.content_type;
+            let required = info.required;
+            quote! { .request_body(#schema, #content_type, #required) }
+        })
+    } else {
+        Some(
+            quote! { .request_body("MultipartForm", #MULTIPART_CONTENT_TYPE, #upload_body_required) },
+        )
+    };
+    let request_schema_call = if upload_fields.is_empty() {
+        body_info.as_ref().map(|info| {
+            let ty = &info.ty;
+            let required = info.required;
+            if info.content_type == MULTIPART_CONTENT_TYPE {
+                quote! { let __entry = __entry.multipart_schema(&[], #required); }
+            } else if info.content_type == FORM_CONTENT_TYPE {
+                quote! {
+                    use fastapi_core::app::FormRequestSchema as _;
+                    let __entry = (&&::core::marker::PhantomData::<#ty>)
+                        .register_form(__entry, #required);
+                }
+            } else {
+                quote! { let __entry = __entry.request_schema::<#ty>(#required); }
             }
-        } else {
-            quote! { let __entry = __entry.request_schema::<#ty>(#required); }
-        }
-    });
+        })
+    } else {
+        let fields = upload_fields.iter().map(|file| {
+            let (name, multiple, required) = (&file.name, file.multiple, file.required);
+            quote! { (#name, #multiple, #required) }
+        });
+        Some(quote! {
+            let __entry = __entry.multipart_schema(&[#(#fields),*], #upload_body_required);
+        })
+    };
 
     let return_ty = get_return_type(fn_output);
     let return_type_call = return_ty
@@ -853,6 +941,39 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         }
 
         let ident = syn::Ident::new(&format!("__fastapi_arg_{i}"), Span::call_site());
+        if let Some(field) = upload_fields.iter().find(|field| field.index == i) {
+            if upload_fields.first().is_some_and(|field| field.index == i) {
+                arg_extracts.push(quote! {
+                    let mut __multipart = if req.body().is_empty() && req.headers().get("content-type").is_none() {
+                        fastapi_core::MultipartForm::new()
+                    } else {
+                        match __extract_or_response(
+                            <fastapi_core::MultipartForm as fastapi_core::FromRequest>::from_request(ctx, req).await,
+                            ctx,
+                            req,
+                        ) {
+                            Ok(form) => form,
+                            Err(response) => return response,
+                        }
+                    };
+                });
+            }
+            let name = &field.name;
+            let present_ty = field.present_ty;
+            let select = if field.required { quote! { required } } else { quote! { optional } };
+            arg_extracts.push(quote! {
+                let #ident: #ty = match __extract_or_response(
+                    <#present_ty as fastapi_core::multipart::MultipartFileField>::#select(&mut __multipart, #name),
+                    ctx,
+                    req,
+                ) {
+                    Ok(file) => file,
+                    Err(response) => return response,
+                };
+            });
+            call_args.push(quote! { #ident });
+            continue;
+        }
         arg_extracts.push(quote! {
             // Normalize errors through a generic function before matching. Matching
             // Infallible directly would make the response conversion an unreachable

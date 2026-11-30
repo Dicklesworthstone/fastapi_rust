@@ -309,6 +309,23 @@ impl IntoResponse for MultipartExtractError {
     }
 }
 
+impl IntoResponse for multipart::FileFieldError {
+    fn into_response(self) -> crate::Response {
+        let error = match self {
+            Self::Missing(name) => ValidationError::missing(crate::error::loc::body_field(&name)),
+            Self::ExpectedFile { name, index } => {
+                let mut loc = crate::error::loc::body_field(&name);
+                if let Some(index) = index {
+                    loc.push(crate::error::LocItem::index(index));
+                }
+                ValidationError::type_error(loc, "uploaded file")
+            }
+            Self::Storage => return HttpError::internal().into_response(),
+        };
+        ValidationErrors::single(error).into_response()
+    }
+}
+
 impl FromRequest for multipart::MultipartForm {
     type Error = MultipartExtractError;
 
