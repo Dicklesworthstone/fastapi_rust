@@ -1732,6 +1732,36 @@ mod receive_limits {
     }
 
     #[test]
+    fn blocked_response_allows_delayed_credit_and_bounds_partial_control_frames() {
+        for mode in 0..3 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let config = ServerConfig::new("127.0.0.1:0")
+                .with_keep_alive_timeout(Duration::from_secs(2))
+                .with_request_read_timeout(Duration::from_millis(250));
+            let (server, addr, thread) = spawn(mode, config, 512, Arc::clone(&calls));
+            for partial in [false, true] {
+                let mut stream = connect(addr);
+                h2_handshake_with_window(&mut stream, 0);
+                write_frame(&mut stream, 0x1, 0x5, 1, &headers(Some(0)));
+                let _ = read_header_block(&mut stream, 1);
+                let update = wire_frame(0x8, 0, 1, &3_u32.to_be_bytes());
+                if partial {
+                    stream.write_all(&update[..10]).unwrap();
+                    assert!(closed(&mut stream).is_empty());
+                } else {
+                    // An idle client can grant credit after a full request-read budget.
+                    std::thread::sleep(Duration::from_millis(400));
+                    stream.write_all(&update).unwrap();
+                    assert_eq!(read_data_body(&mut stream, 1), b"ok:");
+                    stream.shutdown(Shutdown::Both).unwrap();
+                }
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            stop(&server, addr, thread);
+        }
+    }
+
+    #[test]
     fn keep_alive_bounds_idle_http2_even_without_a_request_read_limit() {
         for mode in 0..3 {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -3902,7 +3932,7 @@ mod request_header_admission {
         Closure,
     }
 
-    fn admitted_response(request: &Request, calls: &AtomicUsize) -> Response {
+    fn admitted_response(request: &mut Request, calls: &AtomicUsize) -> Response {
         calls.fetch_add(1, Ordering::SeqCst);
         let body = ["host", "cookie", "accept", "content-length"]
             .map(|name| {
@@ -3916,6 +3946,14 @@ mod request_header_admission {
     fn spawn_admission_server(
         mode: Dispatch,
         calls: Arc<AtomicUsize>,
+    ) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
+        spawn_admission_server_with(mode, calls, admitted_response)
+    }
+
+    fn spawn_admission_server_with(
+        mode: Dispatch,
+        calls: Arc<AtomicUsize>,
+        respond: fn(&mut Request, &AtomicUsize) -> Response,
     ) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
         let server = Arc::new(TcpServer::new(ServerConfig::new("127.0.0.1:0")));
         let (addr_tx, addr_rx) = mpsc::channel();
@@ -3934,7 +3972,7 @@ mod request_header_admission {
                             let app = Arc::new(
                                 App::builder()
                                     .get("/headers", move |_, request: &mut Request| {
-                                        let response = admitted_response(request, &calls);
+                                        let response = respond(request, &calls);
                                         async move { response }
                                     })
                                     .build(),
@@ -3953,7 +3991,7 @@ mod request_header_admission {
                         Dispatch::Closure => {
                             let _ = server
                                 .serve_on(&cx, listener, move |_, request: &mut Request| {
-                                    let response = admitted_response(request, &calls);
+                                    let response = respond(request, &calls);
                                     async move { response }
                                 })
                                 .await;
@@ -4175,6 +4213,91 @@ mod request_header_admission {
             }
             assert_eq!(calls.load(Ordering::SeqCst), 2);
             stream.shutdown(Shutdown::Both).unwrap();
+            server.shutdown();
+            drop(TcpStream::connect(addr));
+            thread.join().expect("server join");
+        }
+    }
+
+    #[test]
+    fn upload_trailers_end_the_body_and_preserve_hpack_state() {
+        fn echo(request: &mut Request, calls: &AtomicUsize) -> Response {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let mut out = request.headers().get("x-proof").unwrap().to_vec();
+            out.push(b'\n');
+            out.extend(request.take_body().into_bytes());
+            Response::ok().body(ResponseBody::Bytes(out))
+        }
+
+        for mode in [Dispatch::App, Dispatch::Handler, Dispatch::Closure] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (server, addr, thread) =
+                spawn_admission_server_with(mode, Arc::clone(&calls), echo);
+            let mut stream = connect_h2(addr);
+            let base = encode_headers(&request_headers());
+            let mut headers = base.clone();
+            for (name, value) in [
+                (b"x-proof".as_slice(), b"head".as_slice()),
+                (b"content-length", b"6"),
+            ] {
+                fastapi_http::http2::hpack_encode_literal_without_indexing(
+                    &mut headers,
+                    name,
+                    value,
+                );
+            }
+            write_frame(&mut stream, 0x1, 0x4, 1, &headers);
+            write_frame(&mut stream, 0, 0x8, 1, b"\x02abc\x00\x00");
+            write_frame(&mut stream, 0, 0, 1, b"def");
+
+            // Literal with incremental indexing. END_STREAM belongs to the
+            // first HEADERS, while END_HEADERS follows the rest of its value.
+            write_frame(&mut stream, 0x1, 0x1, 1, b"\x40\x07x-proof\x07tr");
+            write_frame(&mut stream, 0x9, 0x4, 1, b"ailer");
+            let _ = read_header_block(&mut stream, 1);
+            assert_eq!(read_data_body(&mut stream, 1), b"head\nabcdef", "{mode:?}");
+
+            // Index 62 resolves only if the preceding trailers were decoded.
+            let mut next = base;
+            next.push(0xbe);
+            write_frame(&mut stream, 0x1, 0x5, 3, &next);
+            let _ = read_header_block(&mut stream, 3);
+            assert_eq!(read_data_body(&mut stream, 3), b"trailer\n", "{mode:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            stream.shutdown(Shutdown::Both).unwrap();
+            server.shutdown();
+            drop(TcpStream::connect(addr));
+            thread.join().expect("server join");
+        }
+    }
+
+    #[test]
+    fn invalid_request_trailers_never_dispatch() {
+        let cases = [
+            ("missing END_STREAM", 0x4, "3", "x-proof", "ok"),
+            ("pseudo-header", 0x5, "3", ":path", "/changed"),
+            ("framing field", 0x5, "3", "content-length", "3"),
+            ("incomplete body", 0x5, "4", "x-proof", "ok"),
+        ];
+        for mode in [Dispatch::App, Dispatch::Handler, Dispatch::Closure] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (server, addr, thread) = spawn_admission_server(mode, Arc::clone(&calls));
+            for (case, flags, length, name, value) in cases {
+                let mut stream = connect_h2(addr);
+                let mut headers = request_headers();
+                headers.push((b"content-length".to_vec(), length.as_bytes().to_vec()));
+                write_frame(&mut stream, 0x1, 0x4, 1, &encode_headers(&headers));
+                write_frame(&mut stream, 0, 0, 1, b"abc");
+                let mut trailers = Vec::new();
+                fastapi_http::http2::hpack_encode_literal_without_indexing(
+                    &mut trailers,
+                    name.as_bytes(),
+                    value.as_bytes(),
+                );
+                write_frame(&mut stream, 0x1, flags, 1, &trailers);
+                assert_connection_closed(&mut stream);
+                assert_eq!(calls.load(Ordering::SeqCst), 0, "{mode:?}: {case}");
+            }
             server.shutdown();
             drop(TcpStream::connect(addr));
             thread.join().expect("server join");

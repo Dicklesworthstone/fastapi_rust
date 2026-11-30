@@ -977,6 +977,53 @@ impl<'a> H2PeerStreams<'a> {
         Ok((end_stream, headers))
     }
 
+    /// Consume the final field section without merging it into the request headers.
+    async fn request_trailers(
+        &mut self,
+        framed: &mut http2::FramedH2,
+        first: &http2::Frame,
+        started: Option<u64>,
+    ) -> Result<(), ServerError> {
+        let (end_stream, fields) = self.headers(framed, first, started).await?;
+        if !end_stream {
+            return Err(http2::Http2Error::Protocol("trailers must end the stream").into());
+        }
+        for (name, value) in fields {
+            // Pseudo-fields contain ':' and fail regular field-name validation.
+            let name = h2_regular_field_name(name)?;
+            validate_h2_field_value(&value)?;
+            // These fields govern framing, routing, authentication, or how
+            // the request is processed before its content has been received.
+            if is_h2_forbidden_header_name(&name)
+                || matches!(
+                    name.as_str(),
+                    "content-length"
+                        | "host"
+                        | "trailer"
+                        | "expect"
+                        | "max-forwards"
+                        | "authorization"
+                        | "proxy-authorization"
+                        | "cookie"
+                        | "range"
+                        | "if-match"
+                        | "if-none-match"
+                        | "if-modified-since"
+                        | "if-unmodified-since"
+                        | "if-range"
+                        | "content-encoding"
+                        | "content-type"
+                        | "content-range"
+                )
+            {
+                return Err(
+                    http2::Http2Error::Protocol("field is forbidden in request trailers").into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Consume frames belonging to refused streams at their wire position.
     /// No handler, body buffer, or stream-level credit is allocated for them.
     async fn consume_refused(
@@ -1756,6 +1803,17 @@ where
                                     break;
                                 }
                             }
+                            http2::FrameType::Headers if f.header.stream_id == stream_id => {
+                                peer.request_trailers(&mut framed, &f, request_started)
+                                    .await?;
+                                check_h2_body_length(
+                                    content_length,
+                                    body.len(),
+                                    default_body_limit,
+                                    true,
+                                )?;
+                                break;
+                            }
                             http2::FrameType::RstStream => {
                                 validate_rst_stream_payload(f.header.stream_id, &f.payload)?;
                                 if f.header.stream_id == stream_id {
@@ -2137,11 +2195,14 @@ async fn h2_fc_clamp_send(
             return Ok(Some(send));
         }
 
-        // Window exhausted -- read peer frames until we get a WINDOW_UPDATE.
-        let frame = framed.read_frame(H2_RECV_FRAME_SIZE).await?;
+        // Waiting for new response credit is allowed to outlast a request read.
+        // Once a frame arrives, its bytes and continuations share a read deadline.
+        framed.wait_for_data().await?;
+        let mut started = Some(current_time().as_nanos());
+        let frame = read_h2_frame(framed, H2_RECV_FRAME_SIZE, peer.config, &mut started).await?;
         peer.record_frame(&frame);
         if peer
-            .consume_refused(framed, &frame, Some(stream_id), Some(current_time().as_nanos()))
+            .consume_refused(framed, &frame, Some(stream_id), started)
             .await?
         {
             continue;
@@ -4064,6 +4125,17 @@ impl TcpServer {
                                         break;
                                     }
                                 }
+                                http2::FrameType::Headers if f.header.stream_id == stream_id => {
+                                    peer.request_trailers(&mut framed, &f, request_started)
+                                        .await?;
+                                    check_h2_body_length(
+                                        content_length,
+                                        body.len(),
+                                        body_limit,
+                                        true,
+                                    )?;
+                                    break;
+                                }
                                 http2::FrameType::RstStream => {
                                     validate_rst_stream_payload(f.header.stream_id, &f.payload)?;
                                     if f.header.stream_id == stream_id {
@@ -4445,6 +4517,17 @@ impl TcpServer {
                                     if data_end_stream {
                                         break;
                                     }
+                                }
+                                http2::FrameType::Headers if f.header.stream_id == stream_id => {
+                                    peer.request_trailers(&mut framed, &f, request_started)
+                                        .await?;
+                                    check_h2_body_length(
+                                        content_length,
+                                        body.len(),
+                                        body_limit,
+                                        true,
+                                    )?;
+                                    break;
                                 }
                                 http2::FrameType::RstStream => {
                                     validate_rst_stream_payload(f.header.stream_id, &f.payload)?;
@@ -5515,10 +5598,7 @@ fn request_from_h2_headers(headers: http2::HeaderList) -> Result<H2RequestHead, 
         }
 
         saw_regular_headers = true;
-        if name.is_empty() || !name.iter().copied().all(is_h2_field_name_byte) {
-            return Err(http2::Http2Error::Protocol("invalid HTTP/2 header name"));
-        }
-        let name = String::from_utf8(name).expect("lowercase ASCII header name");
+        let name = h2_regular_field_name(name)?;
         if is_h2_forbidden_header_name(&name) && name != "te" {
             return Err(http2::Http2Error::Protocol(
                 "connection-specific header is forbidden in HTTP/2",
@@ -5634,6 +5714,13 @@ fn request_from_h2_headers(headers: http2::HeaderList) -> Result<H2RequestHead, 
         request: req,
         content_length,
     })
+}
+
+fn h2_regular_field_name(name: Vec<u8>) -> Result<String, http2::Http2Error> {
+    if name.is_empty() || !name.iter().copied().all(is_h2_field_name_byte) {
+        return Err(http2::Http2Error::Protocol("invalid HTTP/2 header name"));
+    }
+    Ok(String::from_utf8(name).expect("lowercase ASCII header name"))
 }
 
 fn is_h2_field_name_byte(byte: u8) -> bool {
