@@ -5,6 +5,83 @@ use fastapi_openapi::JsonSchema as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+#[test]
+fn aliases_describe_accepted_enum_names_and_only_canonical_output() {
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    enum State {
+        #[serde(
+            rename(serialize = "active", deserialize = "enabled"),
+            alias = "on",
+            alias = "yes"
+        )]
+        Active,
+        Off,
+    }
+
+    for spelling in ["enabled", "on", "yes"] {
+        let state: State = serde_json::from_value(json!(spelling)).unwrap();
+        assert_eq!(serde_json::to_value(state).unwrap(), "active");
+    }
+    let input = serde_json::to_value(State::input_schema()).unwrap();
+    let output = serde_json::to_value(State::output_schema()).unwrap();
+    assert_eq!(input["enum"], json!(["enabled", "on", "yes", "Off"]));
+    assert_eq!(output["enum"], json!(["active", "Off"]));
+}
+
+#[test]
+fn payload_aliases_use_the_correct_key_or_discriminator_in_each_representation() {
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    enum External {
+        #[serde(alias = "Legacy")]
+        Current(u32),
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "kind")]
+    enum Internal {
+        #[serde(alias = "Legacy")]
+        Current { count: u32 },
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "kind", content = "payload")]
+    enum Adjacent {
+        #[serde(alias = "Legacy")]
+        Current(u32),
+    }
+
+    let external: External = serde_json::from_value(json!({"Legacy": 2})).unwrap();
+    assert_eq!(serde_json::to_value(external).unwrap(), json!({"Current": 2}));
+    let input = serde_json::to_value(External::input_schema()).unwrap();
+    let output = serde_json::to_value(External::output_schema()).unwrap();
+    assert_eq!(input["oneOf"][1]["required"], json!(["Legacy"]));
+    assert_eq!(input["oneOf"][1]["properties"]["Legacy"]["type"], "integer");
+    assert_eq!(output["oneOf"].as_array().unwrap().len(), 1);
+    assert_eq!(output["oneOf"][0]["required"], json!(["Current"]));
+
+    let internal: Internal = serde_json::from_value(json!({"kind":"Legacy", "count":2})).unwrap();
+    assert_eq!(
+        serde_json::to_value(internal).unwrap(),
+        json!({"kind":"Current", "count":2})
+    );
+    let adjacent: Adjacent = serde_json::from_value(json!({"kind":"Legacy", "payload":2})).unwrap();
+    assert_eq!(
+        serde_json::to_value(adjacent).unwrap(),
+        json!({"kind":"Current", "payload":2})
+    );
+    for (input, output, key) in [
+        (Internal::input_schema(), Internal::output_schema(), "count"),
+        (Adjacent::input_schema(), Adjacent::output_schema(), "payload"),
+    ] {
+        let input = serde_json::to_value(input).unwrap();
+        let output = serde_json::to_value(output).unwrap();
+        assert_eq!(input["oneOf"][1]["properties"]["kind"]["enum"], json!(["Legacy"]));
+        assert_eq!(input["oneOf"][1]["properties"][key]["type"], "integer");
+        assert_eq!(output["oneOf"].as_array().unwrap().len(), 1);
+        assert_eq!(output["oneOf"][0]["properties"]["kind"]["enum"], json!(["Current"]));
+    }
+}
+
 #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum ExternalMessage {

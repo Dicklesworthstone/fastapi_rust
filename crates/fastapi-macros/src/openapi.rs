@@ -77,6 +77,7 @@ enum SchemaDirection {
 #[derive(Default)]
 struct SerdeSchemaAttrs {
     rename: Option<String>,
+    aliases: Vec<String>,
     rename_all: Option<String>,
     rename_all_fields: Option<String>,
     tagging: SerdeEnumTagging,
@@ -197,6 +198,13 @@ impl SerdeSchemaAttrs {
                                 || value.path.is_ident("deserialize_with")
                             {
                                 result.custom_deserializer = true;
+                            } else if value.path.is_ident("alias")
+                                && direction == SchemaDirection::Input
+                            {
+                                let alias = name.value();
+                                if !result.aliases.contains(&alias) {
+                                    result.aliases.push(alias);
+                                }
                             } else if value.path.is_ident("skip_serializing_if") {
                                 result.skip_serializing_if = true;
                             } else if value.path.is_ident("tag") {
@@ -545,12 +553,19 @@ fn generate_field_schema(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepresentationSite {
+    Struct,
+    Enum,
+    EnumField,
+}
+
 /// Reject shapes whose wire type cannot be inferred. A declared wire type
 /// resolves custom field codecs; ordinary directional naming and omission are
 /// represented by the corresponding input or output expansion.
 fn serde_representation_attrs(
     attributes: &[Attribute],
-    allow_struct_composition: bool,
+    site: RepresentationSite,
     explicit_wire_type: bool,
     direction: SchemaDirection,
 ) -> syn::Result<SerdeSchemaAttrs> {
@@ -570,7 +585,7 @@ fn serde_representation_attrs(
             let unsupported = ["other", "field_identifier", "variant_identifier"]
                 .iter()
                 .any(|name| path.is_ident(name));
-            let incompatible_shape = if allow_struct_composition {
+            let incompatible_shape = if site == RepresentationSite::Struct {
                 ["tag", "content", "untagged"]
                     .iter()
                     .any(|name| path.is_ident(name))
@@ -594,7 +609,7 @@ fn serde_representation_attrs(
             }
             if unsupported
                 || incompatible_shape
-                || (!allow_struct_composition && path.is_ident("alias"))
+                || (site == RepresentationSite::EnumField && path.is_ident("alias"))
             {
                 return Err(syn::Error::new_spanned(
                     &item,
@@ -610,7 +625,7 @@ fn enum_serde_attrs(
     attributes: &[Attribute],
     direction: SchemaDirection,
 ) -> syn::Result<SerdeSchemaAttrs> {
-    serde_representation_attrs(attributes, false, false, direction)
+    serde_representation_attrs(attributes, RepresentationSite::Enum, false, direction)
 }
 
 /// Compose named object fields or delegate a transparent wrapper to its value.
@@ -624,7 +639,7 @@ fn generate_struct_representation(
     let Data::Struct(data) = &input.data else {
         return Err(syn::Error::new_spanned(input, "expected a struct"));
     };
-    let container = serde_representation_attrs(&input.attrs, true, false, direction)?;
+    let container = serde_representation_attrs(&input.attrs, RepresentationSite::Struct, false, direction)?;
     let mut fields = Vec::new();
     for field in &data.fields {
         let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
@@ -632,7 +647,7 @@ fn generate_struct_representation(
         if !serde.skip && !attrs.skip {
             serde_representation_attrs(
                 &field.attrs,
-                true,
+                RepresentationSite::Struct,
                 attrs.value_type.is_some(),
                 direction,
             )?;
@@ -808,7 +823,12 @@ fn enum_named_payload(
         if attrs.skip || serde.skip {
             continue;
         }
-        serde_representation_attrs(&field.attrs, false, attrs.value_type.is_some(), direction)?;
+        serde_representation_attrs(
+            &field.attrs,
+            RepresentationSite::EnumField,
+            attrs.value_type.is_some(),
+            direction,
+        )?;
         let ident = field.ident.as_ref().expect("named field");
         let rust_name = ident.unraw().to_string();
         let name = serde.rename.clone().unwrap_or_else(|| {
@@ -879,7 +899,7 @@ fn enum_payload(
                 if !attrs.skip && !serde.skip {
                     serde_representation_attrs(
                         &field.attrs,
-                        false,
+                        RepresentationSite::EnumField,
                         attrs.value_type.is_some(),
                         direction,
                     )?;
@@ -985,12 +1005,6 @@ fn generate_enum_schema(
                 container.rename_all.as_deref(),
             )
         });
-        if !untagged && !seen_names.insert(name.clone()) {
-            return Err(syn::Error::new_spanned(
-                variant,
-                "duplicate serialized enum variant name",
-            ));
-        }
         let rename_fields = attrs
             .rename_all
             .as_deref()
@@ -1003,66 +1017,28 @@ fn generate_enum_schema(
             direction,
         )?;
         simple &= unit && !untagged;
-        simple_names.push(name.clone());
-        let schema = if untagged {
-            payload
-        } else if let Some(tag) = &tagging.tag {
-            if let Some(content) = &tagging.content {
-                let payload_property = (!unit).then(|| {
-                    quote! {
-                        properties.insert(#content.to_string(), #payload);
-                    }
-                });
-                let additional = if container.deny_unknown_fields {
-                    quote! { Some(Box::new(fastapi_openapi::Schema::Boolean(false))) }
-                } else {
-                    quote! { None }
-                };
-                quote! {
-                    fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
-                        properties: {
-                            let mut properties = std::collections::HashMap::new();
-                            properties.insert(#tag.to_string(), fastapi_openapi::Schema::string_enum(vec![#name.to_string()]));
-                            #payload_property
-                            properties
-                        },
-                        required: {
-                            let mut required = vec![#tag.to_string()];
-                            if !#unit { required.push(#content.to_string()); }
-                            required
-                        },
-                        additional_properties: #additional,
-                        ..fastapi_openapi::ObjectSchema::default()
-                    })
-                }
-            } else if unit {
-                let additional = if container.deny_unknown_fields {
-                    quote! { Some(Box::new(fastapi_openapi::Schema::Boolean(false))) }
-                } else {
-                    quote! { None }
-                };
-                quote! {
-                    fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
-                        additional_properties: #additional,
-                        ..fastapi_openapi::ObjectSchema::default()
-                    }).with_discriminator(#tag, #name)
-                }
-            } else {
-                quote! { __fastapi_schema_generator.tagged_schema(#payload, #tag, #name) }
+        if untagged {
+            variants.push(payload);
+            continue;
+        }
+        let names = std::iter::once(&name)
+            .chain(attrs.aliases.iter().filter(|alias| *alias != &name));
+        for wire_name in names {
+            if !seen_names.insert(wire_name.clone()) {
+                return Err(syn::Error::new_spanned(
+                    variant,
+                    format!("duplicate serialized enum variant name or input alias: {wire_name}"),
+                ));
             }
-        } else if unit {
-            quote! { fastapi_openapi::Schema::string_enum(vec![#name.to_string()]) }
-        } else {
-            quote! {
-                fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
-                    properties: std::collections::HashMap::from([(#name.to_string(), #payload)]),
-                    required: vec![#name.to_string()],
-                    additional_properties: Some(Box::new(fastapi_openapi::Schema::Boolean(false))),
-                    ..fastapi_openapi::ObjectSchema::default()
-                })
-            }
-        };
-        variants.push(schema);
+            simple_names.push(wire_name.clone());
+            variants.push(tagged_variant_schema(
+                &payload,
+                unit,
+                wire_name,
+                tagging,
+                container.deny_unknown_fields,
+            ));
+        }
     }
     if variants.is_empty() {
         Ok(quote! { fastapi_openapi::Schema::Boolean(false) })
@@ -1072,6 +1048,71 @@ fn generate_enum_schema(
         Ok(quote! { fastapi_openapi::Schema::any_of(vec![#(#variants),*]) })
     } else {
         Ok(quote! { fastapi_openapi::Schema::one_of(vec![#(#variants),*]) })
+    }
+}
+
+fn tagged_variant_schema(
+    payload: &TokenStream2,
+    unit: bool,
+    name: &str,
+    tagging: &SerdeEnumTagging,
+    deny_unknown_fields: bool,
+) -> TokenStream2 {
+    if let Some(tag) = &tagging.tag {
+        if let Some(content) = &tagging.content {
+            let payload_property = (!unit).then(|| {
+                quote! {
+                    properties.insert(#content.to_string(), #payload);
+                }
+            });
+            let additional = if deny_unknown_fields {
+                quote! { Some(Box::new(fastapi_openapi::Schema::Boolean(false))) }
+            } else {
+                quote! { None }
+            };
+            quote! {
+                fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
+                    properties: {
+                        let mut properties = std::collections::HashMap::new();
+                        properties.insert(#tag.to_string(), fastapi_openapi::Schema::string_enum(vec![#name.to_string()]));
+                        #payload_property
+                        properties
+                    },
+                    required: {
+                        let mut required = vec![#tag.to_string()];
+                        if !#unit { required.push(#content.to_string()); }
+                        required
+                    },
+                    additional_properties: #additional,
+                    ..fastapi_openapi::ObjectSchema::default()
+                })
+            }
+        } else if unit {
+            let additional = if deny_unknown_fields {
+                quote! { Some(Box::new(fastapi_openapi::Schema::Boolean(false))) }
+            } else {
+                quote! { None }
+            };
+            quote! {
+                fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
+                    additional_properties: #additional,
+                    ..fastapi_openapi::ObjectSchema::default()
+                }).with_discriminator(#tag, #name)
+            }
+        } else {
+            quote! { __fastapi_schema_generator.tagged_schema(#payload, #tag, #name) }
+        }
+    } else if unit {
+        quote! { fastapi_openapi::Schema::string_enum(vec![#name.to_string()]) }
+    } else {
+        quote! {
+            fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
+                properties: std::collections::HashMap::from([(#name.to_string(), #payload)]),
+                required: vec![#name.to_string()],
+                additional_properties: Some(Box::new(fastapi_openapi::Schema::Boolean(false))),
+                ..fastapi_openapi::ObjectSchema::default()
+            })
+        }
     }
 }
 
@@ -1212,7 +1253,7 @@ fn schema_body(
             ));
         }
     };
-    let serde_attrs = serde_representation_attrs(&input.attrs, true, false, direction)?;
+    let serde_attrs = serde_representation_attrs(&input.attrs, RepresentationSite::Struct, false, direction)?;
     let title = struct_attrs.title.as_ref().map_or_else(
         || quote! { Some(#name_str.to_string()) },
         |t| quote! { Some(#t.to_string()) },
@@ -1246,7 +1287,7 @@ fn schema_body(
                 }
                 serde_representation_attrs(
                     &field.attrs,
-                    true,
+                    RepresentationSite::Struct,
                     attrs.value_type.is_some(),
                     direction,
                 )?;
@@ -1561,6 +1602,9 @@ mod enum_tests {
 
     #[test]
     fn rejects_ambiguous_names_and_nonterminal_untagged_variants() {
+        assert!(
+            error_for(r#"enum E { #[serde(alias = "B")] A, B }"#).contains("input alias: B")
+        );
         assert!(
             error_for(r#"enum E { #[serde(rename = "same")] A, #[serde(rename = "same")] B }"#)
                 .contains("duplicate serialized")
