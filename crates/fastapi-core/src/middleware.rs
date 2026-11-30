@@ -4624,65 +4624,61 @@ impl Middleware for ETagMiddleware {
                 return response;
             }
 
-            // Decompose response to work with parts
-            let (status, headers, body) = response.into_parts();
+            use crate::response::{ResponseBody, StatusCode};
 
-            // Check for existing ETag (for Manual mode or pre-set ETags)
-            let existing_etag = Self::get_existing_etag(&headers);
+            // Only a successful retrieval can be turned into a cache hit. A
+            // handler may already have evaluated file preconditions (304/412).
+            if !matches!(response.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
+                return response;
+            }
 
-            // Get body bytes if available
-            let body_bytes = match &body {
-                crate::response::ResponseBody::Bytes(bytes) => Some(bytes.clone()),
-                crate::response::ResponseBody::Empty => Some(Vec::new()),
-                crate::response::ResponseBody::Stream(_) => None,
-            };
-
-            // Determine the ETag to use
-            let etag = if let Some(existing) = existing_etag {
-                Some(existing)
-            } else if config.mode == ETagMode::Auto {
-                if let Some(ref bytes) = body_bytes {
-                    if bytes.len() >= config.min_size {
-                        Some(Self::generate_etag(bytes, config.weak))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+            let (response, etag) = if let Some(tag) = Self::get_existing_etag(response.headers()) {
+                (response, tag)
             } else {
-                None
+                if config.mode != ETagMode::Auto || response.status() != StatusCode::OK {
+                    return response;
+                }
+                let bytes = match response.body_ref() {
+                    ResponseBody::Bytes(bytes) => bytes.as_slice(),
+                    ResponseBody::Empty if req.method() == crate::request::Method::Get => &[],
+                    _ => return response,
+                };
+                if bytes.len() < config.min_size {
+                    return response;
+                }
+                let tag = Self::generate_etag(bytes, config.weak);
+                (response.header("etag", tag.as_bytes().to_vec()), tag)
             };
 
-            // Check If-None-Match header
-            if let Some(ref etag_value) = etag
-                && let Some(if_none_match) = req.headers().get("if-none-match")
-                && let Ok(value) = std::str::from_utf8(if_none_match)
-            {
-                let client_etags = Self::parse_if_none_match(value);
-
-                // Check for wildcard or matching ETag
-                let matches = client_etags.iter().any(|client_etag| {
-                    client_etag == "*" || Self::etags_match_weak(client_etag, etag_value)
+            let matches = req
+                .headers()
+                .get("if-none-match")
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .is_some_and(|value| {
+                    Self::parse_if_none_match(value).iter().any(|candidate| {
+                        candidate == "*" || Self::etags_match_weak(candidate, &etag)
+                    })
                 });
-
-                if matches {
-                    // Return 304 Not Modified with ETag header
-                    return Response::with_status(crate::response::StatusCode::NOT_MODIFIED)
-                        .header("etag", etag_value.as_bytes().to_vec());
-                }
+            if !matches {
+                return response;
             }
 
-            // Rebuild response with ETag header if we have one
-            let mut new_response = Response::with_status(status)
-                .body(body)
-                .rebuild_with_headers(headers);
-
-            if let Some(etag_value) = etag {
-                new_response = new_response.header("etag", etag_value.into_bytes());
-            }
-
-            new_response
+            let (_, mut headers, _) = response.into_parts();
+            // Preserve cache policy, validators, variants, cookies and CORS.
+            // Payload headers described the previous 200/206 body.
+            headers.retain(|(name, _)| {
+                !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "content-length"
+                        | "transfer-encoding"
+                        | "trailer"
+                        | "content-range"
+                        | "content-type"
+                        | "content-encoding"
+                        | "content-disposition"
+                )
+            });
+            Response::with_status(StatusCode::NOT_MODIFIED).rebuild_with_headers(headers)
         })
     }
 
@@ -13927,6 +13923,60 @@ mod rate_limit_tests {
 
         // Should return 304 since custom ETag matches
         assert_eq!(response.status().as_u16(), 304);
+    }
+
+    #[test]
+    fn etag_middleware_respects_file_preconditions_and_error_responses() {
+        use crate::response::StatusCode;
+
+        let mw = ETagMiddleware::new();
+        let ctx = test_context();
+        let mut req = Request::new(crate::request::Method::Get, "/file");
+        req.headers_mut().insert("if-none-match", b"*".to_vec());
+        for status in [
+            StatusCode::PRECONDITION_FAILED,
+            StatusCode::NOT_FOUND,
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            StatusCode::NOT_MODIFIED,
+        ] {
+            let response = Response::with_status(status)
+                .with_weak_etag("\"file\"")
+                .header("cache-control", b"private".to_vec());
+            let response = futures_executor::block_on(mw.after(&ctx, &req, response));
+            assert_eq!(response.status(), status);
+            assert!(response.headers().iter().any(|(n, _)| n == "cache-control"));
+        }
+    }
+
+    #[test]
+    fn etag_middleware_keeps_one_validator_and_revalidation_metadata() {
+        use crate::response::StatusCode;
+
+        let mw = ETagMiddleware::new();
+        let ctx = test_context();
+        let mut req = Request::new(crate::request::Method::Get, "/data");
+        let partial = || Response::with_status(StatusCode::PARTIAL_CONTENT)
+            .with_etag("\"complete-representation\"")
+            .header("content-range", b"bytes 0-3/100".to_vec())
+            .header("content-length", b"4".to_vec())
+            .header("vary", b"Accept-Encoding".to_vec())
+            .header("cache-control", b"private".to_vec())
+            .header("content-location", b"/data".to_vec())
+            .body(ResponseBody::Bytes(b"data".to_vec()));
+        let original = futures_executor::block_on(mw.after(&ctx, &req, partial()));
+        assert_eq!(original.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(original.headers().iter().filter(|(n, _)| n.eq_ignore_ascii_case("etag")).count(), 1);
+        let untagged = partial().remove_header("etag");
+        let response = futures_executor::block_on(mw.after(&ctx, &req, untagged));
+        assert!(response.headers().iter().all(|(n, _)| !n.eq_ignore_ascii_case("etag")));
+        req.headers_mut().insert("if-none-match", b"W/\"complete-representation\"".to_vec());
+        let cached = futures_executor::block_on(mw.after(&ctx, &req, partial()));
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+        assert!(cached.body_ref().is_empty());
+        for name in ["etag", "vary", "cache-control", "content-location"] {
+            assert_eq!(cached.headers().iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).count(), 1);
+        }
+        assert!(cached.headers().iter().all(|(n, _)| n != "content-range" && n != "content-length"));
     }
 
     #[test]
