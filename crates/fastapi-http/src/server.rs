@@ -893,6 +893,8 @@ struct H2PeerStreams<'a> {
     server: Option<&'a TcpServer>,
     decoder: http2::HpackDecoder,
     flow_control: http2::H2FlowControl,
+    // Response credit for the currently admitted stream, including updates during upload.
+    send_window: i64,
     highest_opened: u32,
     // Only refused streams for which the peer may still send a body.
     refused: Vec<u32>,
@@ -908,6 +910,7 @@ impl<'a> H2PeerStreams<'a> {
             server,
             decoder: http2::HpackDecoder::new(),
             flow_control: http2::H2FlowControl::new(),
+            send_window: 0,
             highest_opened: 0,
             refused: Vec::new(),
         }
@@ -920,6 +923,12 @@ impl<'a> H2PeerStreams<'a> {
             ));
         }
         self.highest_opened = id;
+        Ok(())
+    }
+
+    fn admit(&mut self, id: u32) -> Result<(), http2::Http2Error> {
+        self.open(id)?;
+        self.send_window = i64::from(self.flow_control.peer_initial_window_size());
         Ok(())
     }
 
@@ -1573,9 +1582,10 @@ where
     {
         return Err(http2::Http2Error::Protocol("expected client SETTINGS after preface").into());
     }
-    apply_http2_settings_with_fc(
+    apply_peer_settings(
+        &mut peer.flow_control,
+        None,
         &mut peer_max_frame_size,
-        Some(&mut peer.flow_control),
         &first.payload,
     )?;
 
@@ -1615,9 +1625,10 @@ where
                 if is_ack {
                     continue;
                 }
-                apply_http2_settings_with_fc(
+                apply_peer_settings(
+                    &mut peer.flow_control,
+                    None,
                     &mut peer_max_frame_size,
-                    Some(&mut peer.flow_control),
                     &frame.payload,
                 )?;
                 h2_receive_io(
@@ -1651,7 +1662,7 @@ where
             }
             http2::FrameType::Headers => {
                 let stream_id = frame.header.stream_id;
-                peer.open(stream_id)?;
+                peer.admit(stream_id)?;
                 last_stream_id = stream_id;
                 let (end_stream, headers) = peer.headers(&mut framed, &frame, request_started).await?;
                 let H2RequestHead {
@@ -1757,19 +1768,13 @@ where
                                     validate_priority_payload(f.header.stream_id, &f.payload)?;
                                 }
                                 if f.header.frame_type() == http2::FrameType::WindowUpdate {
-                                    validate_window_update_payload(&f.payload)?;
-                                    let increment = u32::from_be_bytes([
-                                        f.payload[0],
-                                        f.payload[1],
-                                        f.payload[2],
-                                        f.payload[3],
-                                    ]) & 0x7FFF_FFFF;
-                                    if f.header.stream_id == 0 {
-                                        apply_send_conn_window_update(
-                                            &mut peer.flow_control,
-                                            increment,
-                                        )?;
-                                    }
+                                    apply_peer_window_update_for_send(
+                                        &mut peer.flow_control,
+                                        &mut peer.send_window,
+                                        stream_id,
+                                        f.header.stream_id,
+                                        &f.payload,
+                                    )?;
                                 }
                                 if f.header.frame_type() == http2::FrameType::Ping {
                                     if f.header.stream_id != 0 || f.payload.len() != 8 {
@@ -1799,9 +1804,10 @@ where
                                         &f.payload,
                                     )?;
                                     if !is_ack {
-                                        apply_http2_settings_with_fc(
+                                        apply_peer_settings(
+                                            &mut peer.flow_control,
+                                            Some(&mut peer.send_window),
                                             &mut peer_max_frame_size,
-                                            Some(&mut peer.flow_control),
                                             &f.payload,
                                         )?;
                                         h2_receive_io(
@@ -1976,9 +1982,6 @@ async fn process_connection_http2_write_response(
             .await?;
     }
 
-    // Track per-stream send window (peer's receive window for this stream).
-    let mut stream_send_window = i64::from(peer.flow_control.peer_initial_window_size());
-
     match body {
         fastapi_core::ResponseBody::Empty => Ok(()),
         fastapi_core::ResponseBody::Bytes(bytes) => {
@@ -1993,7 +1996,6 @@ async fn process_connection_http2_write_response(
                 let send_len = h2_fc_clamp_send(
                     framed,
                     peer,
-                    &mut stream_send_window,
                     stream_id,
                     send_len,
                     peer_max_frame_size,
@@ -2021,7 +2023,6 @@ async fn process_connection_http2_write_response(
                             let send_len = h2_fc_clamp_send(
                                 framed,
                                 peer,
-                                &mut stream_send_window,
                                 stream_id,
                                 send_len,
                                 peer_max_frame_size,
@@ -2084,21 +2085,20 @@ async fn reset_h2_after_stream_error(
 async fn h2_fc_clamp_send(
     framed: &mut http2::FramedH2,
     peer: &mut H2PeerStreams<'_>,
-    stream_send_window: &mut i64,
     stream_id: u32,
     desired: usize,
     peer_max_frame_size: &mut u32,
 ) -> Result<usize, ServerError> {
     loop {
         let conn_avail = usize::try_from(peer.flow_control.send_conn_window().max(0)).unwrap_or(0);
-        let stream_avail = usize::try_from((*stream_send_window).max(0)).unwrap_or(0);
+        let stream_avail = usize::try_from(peer.send_window.max(0)).unwrap_or(0);
         let peer_max = usize::try_from(*peer_max_frame_size).unwrap_or(16 * 1024);
         let allowed = desired.min(conn_avail).min(stream_avail).min(peer_max);
 
         if allowed > 0 {
             let send = allowed;
             peer.flow_control.consume_send_conn_window(u32::try_from(send).unwrap_or(u32::MAX));
-            *stream_send_window -= i64::try_from(send).unwrap_or(i64::MAX);
+            peer.send_window -= i64::try_from(send).unwrap_or(i64::MAX);
             return Ok(send);
         }
 
@@ -2115,7 +2115,7 @@ async fn h2_fc_clamp_send(
             http2::FrameType::WindowUpdate => {
                 apply_peer_window_update_for_send(
                     &mut peer.flow_control,
-                    stream_send_window,
+                    &mut peer.send_window,
                     stream_id,
                     frame.header.stream_id,
                     &frame.payload,
@@ -2140,9 +2140,9 @@ async fn h2_fc_clamp_send(
                     &frame.payload,
                 )?;
                 if !is_ack {
-                    apply_peer_settings_for_send(
+                    apply_peer_settings(
                         &mut peer.flow_control,
-                        stream_send_window,
+                        Some(&mut peer.send_window),
                         peer_max_frame_size,
                         &frame.payload,
                     )?;
@@ -3851,9 +3851,10 @@ impl TcpServer {
             );
         }
 
-        apply_http2_settings_with_fc(
+        apply_peer_settings(
+            &mut peer.flow_control,
+            None,
             &mut peer_max_frame_size,
-            Some(&mut peer.flow_control),
             &first.payload,
         )?;
 
@@ -3897,9 +3898,10 @@ impl TcpServer {
                         // ACK for our SETTINGS.
                         continue;
                     }
-                    apply_http2_settings_with_fc(
+                    apply_peer_settings(
+                        &mut peer.flow_control,
+                        None,
                         &mut peer_max_frame_size,
-                        Some(&mut peer.flow_control),
                         &frame.payload,
                     )?;
                     // ACK peer SETTINGS.
@@ -3938,7 +3940,7 @@ impl TcpServer {
                 }
                 http2::FrameType::Headers => {
                     let stream_id = frame.header.stream_id;
-                    peer.open(stream_id)?;
+                    peer.admit(stream_id)?;
                     last_stream_id = stream_id;
                     let (end_stream, headers) = peer.headers(&mut framed, &frame, request_started).await?;
                     let H2RequestHead {
@@ -4049,19 +4051,13 @@ impl TcpServer {
                                         validate_priority_payload(f.header.stream_id, &f.payload)?;
                                     }
                                     if f.header.frame_type() == http2::FrameType::WindowUpdate {
-                                        validate_window_update_payload(&f.payload)?;
-                                        let increment = u32::from_be_bytes([
-                                            f.payload[0],
-                                            f.payload[1],
-                                            f.payload[2],
-                                            f.payload[3],
-                                        ]) & 0x7FFF_FFFF;
-                                        if f.header.stream_id == 0 {
-                                            apply_send_conn_window_update(
-                                                &mut peer.flow_control,
-                                                increment,
-                                            )?;
-                                        }
+                                        apply_peer_window_update_for_send(
+                                            &mut peer.flow_control,
+                                            &mut peer.send_window,
+                                            stream_id,
+                                            f.header.stream_id,
+                                            &f.payload,
+                                        )?;
                                     }
                                     if f.header.frame_type() == http2::FrameType::Ping {
                                         if f.header.stream_id != 0 || f.payload.len() != 8 {
@@ -4094,9 +4090,10 @@ impl TcpServer {
                                             &f.payload,
                                         )?;
                                         if !is_ack {
-                                            apply_http2_settings_with_fc(
+                                            apply_peer_settings(
+                                                &mut peer.flow_control,
+                                                Some(&mut peer.send_window),
                                                 &mut peer_max_frame_size,
-                                                Some(&mut peer.flow_control),
                                                 &f.payload,
                                             )?;
                                             h2_receive_io(
@@ -4291,9 +4288,6 @@ impl TcpServer {
             self.record_bytes_out((http2::FrameHeader::LEN + remaining.len()) as u64);
         }
 
-        // Track per-stream send window (peer's receive window for this stream).
-        let mut stream_send_window = i64::from(peer.flow_control.peer_initial_window_size());
-
         // Write body with send-side flow control.
         match body {
             fastapi_core::ResponseBody::Empty => Ok(()),
@@ -4308,7 +4302,6 @@ impl TcpServer {
                     let send_len = h2_fc_clamp_send(
                         framed,
                         peer,
-                        &mut stream_send_window,
                         stream_id,
                         send_len,
                         peer_max_frame_size,
@@ -4338,7 +4331,6 @@ impl TcpServer {
                                 let send_len = h2_fc_clamp_send(
                                     framed,
                                     peer,
-                                    &mut stream_send_window,
                                     stream_id,
                                     send_len,
                                     peer_max_frame_size,
@@ -4409,9 +4401,10 @@ impl TcpServer {
             );
         }
 
-        apply_http2_settings_with_fc(
+        apply_peer_settings(
+            &mut peer.flow_control,
+            None,
             &mut peer_max_frame_size,
-            Some(&mut peer.flow_control),
             &first.payload,
         )?;
 
@@ -4459,9 +4452,10 @@ impl TcpServer {
                     if is_ack {
                         continue;
                     }
-                    apply_http2_settings_with_fc(
+                    apply_peer_settings(
+                        &mut peer.flow_control,
+                        None,
                         &mut peer_max_frame_size,
-                        Some(&mut peer.flow_control),
                         &frame.payload,
                     )?;
                     h2_receive_io(
@@ -4498,7 +4492,7 @@ impl TcpServer {
                 }
                 http2::FrameType::Headers => {
                     let stream_id = frame.header.stream_id;
-                    peer.open(stream_id)?;
+                    peer.admit(stream_id)?;
                     last_stream_id = stream_id;
                     let (end_stream, headers) = peer.headers(&mut framed, &frame, request_started).await?;
                     let H2RequestHead {
@@ -4603,19 +4597,13 @@ impl TcpServer {
                                         validate_priority_payload(f.header.stream_id, &f.payload)?;
                                     }
                                     if f.header.frame_type() == http2::FrameType::WindowUpdate {
-                                        validate_window_update_payload(&f.payload)?;
-                                        let increment = u32::from_be_bytes([
-                                            f.payload[0],
-                                            f.payload[1],
-                                            f.payload[2],
-                                            f.payload[3],
-                                        ]) & 0x7FFF_FFFF;
-                                        if f.header.stream_id == 0 {
-                                            apply_send_conn_window_update(
-                                                &mut peer.flow_control,
-                                                increment,
-                                            )?;
-                                        }
+                                        apply_peer_window_update_for_send(
+                                            &mut peer.flow_control,
+                                            &mut peer.send_window,
+                                            stream_id,
+                                            f.header.stream_id,
+                                            &f.payload,
+                                        )?;
                                     }
                                     if f.header.frame_type() == http2::FrameType::Ping {
                                         if f.header.stream_id != 0 || f.payload.len() != 8 {
@@ -4648,9 +4636,10 @@ impl TcpServer {
                                             &f.payload,
                                         )?;
                                         if !is_ack {
-                                            apply_http2_settings_with_fc(
+                                            apply_peer_settings(
+                                                &mut peer.flow_control,
+                                                Some(&mut peer.send_window),
                                                 &mut peer_max_frame_size,
-                                                Some(&mut peer.flow_control),
                                                 &f.payload,
                                             )?;
                                             h2_receive_io(
@@ -5187,12 +5176,13 @@ const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 0x6;
 
 #[cfg(test)]
 fn apply_http2_settings(max_frame_size: &mut u32, payload: &[u8]) -> Result<(), http2::Http2Error> {
-    apply_http2_settings_with_fc(max_frame_size, None, payload)
+    apply_peer_settings(&mut http2::H2FlowControl::new(), None, max_frame_size, payload)
 }
 
-fn apply_http2_settings_with_fc(
+fn apply_peer_settings(
+    flow_control: &mut http2::H2FlowControl,
+    mut stream_send_window: Option<&mut i64>,
     max_frame_size: &mut u32,
-    mut flow_control: Option<&mut http2::H2FlowControl>,
     payload: &[u8],
 ) -> Result<(), http2::Http2Error> {
     // SETTINGS payload is a sequence of (u16 id, u32 value) pairs.
@@ -5222,12 +5212,17 @@ fn apply_http2_settings_with_fc(
                         "SETTINGS_INITIAL_WINDOW_SIZE exceeds maximum",
                     ));
                 }
-                if let Some(ref mut fc) = flow_control {
-                    // The peer's INITIAL_WINDOW_SIZE controls the send window
-                    // for streams the peer will receive data on (our response
-                    // streams). It must not alter our receive-side threshold.
-                    fc.set_peer_initial_window_size(value);
+                if let Some(window) = stream_send_window.as_deref_mut() {
+                    let delta = i64::from(value) - i64::from(flow_control.peer_initial_window_size());
+                    let updated = *window + delta;
+                    if updated > MAX_FLOW_CONTROL_WINDOW {
+                        return Err(http2::Http2Error::Protocol(
+                            "SETTINGS_INITIAL_WINDOW_SIZE change causes stream window to exceed 2^31-1",
+                        ));
+                    }
+                    *window = updated;
                 }
+                flow_control.set_peer_initial_window_size(value);
             }
             SETTINGS_MAX_FRAME_SIZE => {
                 // SETTINGS_MAX_FRAME_SIZE (RFC 7540: 16384..=16777215)
@@ -5372,54 +5367,6 @@ fn apply_peer_window_update_for_send(
             ));
         }
         *stream_send_window = new_window;
-    }
-
-    Ok(())
-}
-
-fn apply_peer_settings_for_send(
-    flow_control: &mut http2::H2FlowControl,
-    stream_send_window: &mut i64,
-    peer_max_frame_size: &mut u32,
-    payload: &[u8],
-) -> Result<(), http2::Http2Error> {
-    if !payload.len().is_multiple_of(6) {
-        return Err(http2::Http2Error::Protocol(
-            "SETTINGS length must be a multiple of 6",
-        ));
-    }
-
-    for chunk in payload.as_chunks::<6>().0 {
-        let id = u16::from_be_bytes([chunk[0], chunk[1]]);
-        let value = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
-
-        if id == SETTINGS_INITIAL_WINDOW_SIZE {
-            // SETTINGS_INITIAL_WINDOW_SIZE applies to all existing stream send windows.
-            if value > 0x7FFF_FFFF {
-                return Err(http2::Http2Error::Protocol(
-                    "SETTINGS_INITIAL_WINDOW_SIZE exceeds maximum",
-                ));
-            }
-            let old = i64::from(flow_control.peer_initial_window_size());
-            let new = i64::from(value);
-            let delta = new - old;
-            let updated = *stream_send_window + delta;
-            if updated > MAX_FLOW_CONTROL_WINDOW {
-                return Err(http2::Http2Error::Protocol(
-                    "SETTINGS_INITIAL_WINDOW_SIZE change causes stream window to exceed 2^31-1",
-                ));
-            }
-            flow_control.set_peer_initial_window_size(value);
-            *stream_send_window = updated;
-        } else if id == 0x5 {
-            // SETTINGS_MAX_FRAME_SIZE (RFC 7540 §6.5.2): 16384..=16777215.
-            if !(16_384..=16_777_215).contains(&value) {
-                return Err(http2::Http2Error::Protocol(
-                    "invalid SETTINGS_MAX_FRAME_SIZE",
-                ));
-            }
-            *peer_max_frame_size = value;
-        }
     }
 
     Ok(())
@@ -6271,7 +6218,7 @@ mod tests {
         flow_control.set_initial_window_size(12_345);
         flow_control.set_peer_initial_window_size(23_456);
 
-        apply_http2_settings_with_fc(&mut max_frame_size, Some(&mut flow_control), &payload)
+        apply_peer_settings(&mut flow_control, None, &mut max_frame_size, &payload)
             .expect("SETTINGS_MAX_CONCURRENT_STREAMS is informational");
 
         assert_eq!(flow_control.initial_window_size(), 12_345);
@@ -6286,7 +6233,7 @@ mod tests {
         let mut flow_control = http2::H2FlowControl::new();
         flow_control.set_initial_window_size(12_345);
 
-        apply_http2_settings_with_fc(&mut max_frame_size, Some(&mut flow_control), &payload)
+        apply_peer_settings(&mut flow_control, None, &mut max_frame_size, &payload)
             .expect("valid SETTINGS_INITIAL_WINDOW_SIZE should apply");
 
         assert_eq!(
@@ -6304,7 +6251,7 @@ mod tests {
         let mut flow_control = http2::H2FlowControl::new();
 
         let err =
-            apply_http2_settings_with_fc(&mut max_frame_size, Some(&mut flow_control), &payload)
+            apply_peer_settings(&mut flow_control, None, &mut max_frame_size, &payload)
                 .expect_err("SETTINGS_INITIAL_WINDOW_SIZE above 2^31 - 1 must fail");
 
         assert!(
@@ -6534,9 +6481,9 @@ mod tests {
         let mut peer_max_frame_size = 16_384u32;
 
         let payload = [0x00, 0x04, 0x00, 0x01, 0x11, 0x70]; // id=4, value=70000
-        apply_peer_settings_for_send(
+        apply_peer_settings(
             &mut flow_control,
-            &mut stream_window,
+            Some(&mut stream_window),
             &mut peer_max_frame_size,
             &payload,
         )
@@ -6552,9 +6499,9 @@ mod tests {
         let mut flow_control = http2::H2FlowControl::new();
         let mut stream_window = 0i64;
         let mut peer_max_frame_size = 16_384u32;
-        let err = apply_peer_settings_for_send(
+        let err = apply_peer_settings(
             &mut flow_control,
-            &mut stream_window,
+            Some(&mut stream_window),
             &mut peer_max_frame_size,
             &[0, 1, 2],
         )
@@ -6571,9 +6518,9 @@ mod tests {
         let mut stream_window = 0i64;
         let mut peer_max_frame_size = 16_384u32;
         let payload = [0x00, 0x04, 0x80, 0x00, 0x00, 0x00]; // id=4, value=2^31
-        let err = apply_peer_settings_for_send(
+        let err = apply_peer_settings(
             &mut flow_control,
-            &mut stream_window,
+            Some(&mut stream_window),
             &mut peer_max_frame_size,
             &payload,
         )
@@ -6602,9 +6549,9 @@ mod tests {
             new_initial.to_be_bytes()[2],
             new_initial.to_be_bytes()[3],
         ];
-        let err = apply_peer_settings_for_send(
+        let err = apply_peer_settings(
             &mut flow_control,
-            &mut stream_window,
+            Some(&mut stream_window),
             &mut peer_max_frame_size,
             &payload,
         )
@@ -6619,9 +6566,9 @@ mod tests {
         let mut peer_max_frame_size = 65_535u32;
         let payload = [0x00, 0x05, 0x00, 0x00, 0x40, 0x00]; // id=5, value=16384
 
-        apply_peer_settings_for_send(
+        apply_peer_settings(
             &mut flow_control,
-            &mut stream_window,
+            Some(&mut stream_window),
             &mut peer_max_frame_size,
             &payload,
         )
@@ -6637,9 +6584,9 @@ mod tests {
         let mut peer_max_frame_size = 16_384u32;
         let payload = [0x00, 0x05, 0x00, 0x00, 0x3F, 0xFF]; // id=5, value=16383
 
-        let err = apply_peer_settings_for_send(
+        let err = apply_peer_settings(
             &mut flow_control,
-            &mut stream_window,
+            Some(&mut stream_window),
             &mut peer_max_frame_size,
             &payload,
         )

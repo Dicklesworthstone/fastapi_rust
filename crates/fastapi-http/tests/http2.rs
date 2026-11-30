@@ -4055,6 +4055,62 @@ mod request_header_admission {
     }
 
     #[test]
+    fn stream_response_credit_survives_request_upload_in_all_dispatch_modes() {
+        let expected = b"host=localhost\ncookie=<absent>\naccept=<absent>\ncontent-length=<absent>";
+        for mode in [Dispatch::App, Dispatch::Handler, Dispatch::Closure] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (server, addr, thread) = spawn_admission_server(mode, Arc::clone(&calls));
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            h2_handshake_with_window(&mut stream, 8);
+
+            let headers = encode_headers(&request_headers());
+            write_frame(&mut stream, 0x1, 0x4, 1, &headers);
+            write_frame(&mut stream, 0x8, 0, 1, &window_update_payload(5));
+
+            // A concurrent request and its late credit must leave stream 1's
+            // five extra bytes intact. Lower the initial size from 8 to 2.
+            write_frame(&mut stream, 0x1, 0x5, 3, &headers);
+            let (ty, _, sid, code) = read_frame(&mut stream);
+            assert_eq!((ty, sid, code), (0x3, 3, rst_stream_payload(0x7).to_vec()));
+            write_frame(&mut stream, 0x8, 0, 3, &window_update_payload(23));
+            write_frame(&mut stream, 0x4, 0, 0, &[0, 4, 0, 0, 0, 2]);
+            write_frame(&mut stream, 0, 1, 1, &[]);
+
+            // PING marks all DATA the server can emit before more credit.
+            // New stream 5 inherits the updated initial size alone.
+            for (id, available) in [(1, 7), (5, 2)] {
+                if id == 5 {
+                    write_frame(&mut stream, 0x1, 0x5, id, &headers);
+                }
+                let _ = read_header_block(&mut stream, id);
+                write_frame(&mut stream, 0x6, 0, 0, b"credit?!");
+                let mut body = Vec::new();
+                loop {
+                    let (ty, flags, sid, payload) = read_frame(&mut stream);
+                    if (ty, sid) == (0x6, 0) {
+                        assert_eq!(flags & 1, 1);
+                        assert_eq!(payload, b"credit?!");
+                        break;
+                    }
+                    assert_eq!((ty, flags & 1, sid), (0, 0, id), "{mode:?}");
+                    body.extend_from_slice(&payload);
+                }
+                assert_eq!(body, &expected[..available], "{mode:?} stream {id}");
+                write_frame(&mut stream, 0x8, 0, id, &window_update_payload(1024));
+                body.extend(read_data_body(&mut stream, id));
+                assert_eq!(body, expected, "{mode:?} stream {id}");
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            stream.shutdown(Shutdown::Both).unwrap();
+            server.shutdown();
+            drop(TcpStream::connect(addr));
+            thread.join().expect("server join");
+        }
+    }
+
+    #[test]
     fn malformed_heads_never_dispatch_in_any_server_mode() {
         let mut cases = Vec::new();
         let mut headers = request_headers();
