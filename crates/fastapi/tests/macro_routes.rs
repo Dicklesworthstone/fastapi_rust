@@ -20,6 +20,75 @@ use fastapi_rust::testing::TestClient;
 use fastapi_rust::{PathParams, ResponseBody};
 use std::sync::{Arc, Mutex};
 
+#[get("/download-manifest")]
+async fn download_manifest() -> Result<FileResponse, HttpError> {
+    let file = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .map_err(|_| HttpError::internal())?;
+    Ok(FileResponse::from_file(file, "logical-name.txt").download_as("manifest.txt"))
+}
+
+#[test]
+fn file_handler_negotiates_downloads_from_the_opened_handle() {
+    let client = TestClient::new(
+        App::builder()
+            .route_entry(download_manifest_route())
+            .build(),
+    );
+    let path = "/download-manifest";
+    let contents = include_bytes!("../Cargo.toml");
+    let size = contents.len();
+    let full = client.get(path).send();
+    assert_eq!(full.status(), StatusCode::OK);
+    assert_eq!(full.bytes(), contents);
+    let etag = full.header_str("etag").unwrap();
+    let modified = full.header_str("last-modified").unwrap();
+
+    let sliced = client
+        .get(path)
+        .header_str("range", "bytes=2-5")
+        .header_str("if-range", modified)
+        .send();
+    assert_eq!(sliced.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(sliced.bytes(), &contents[2..=5]);
+    assert_eq!(sliced.header_str("content-length"), Some("4"));
+    assert_eq!(
+        sliced.header_str("content-range").unwrap(),
+        format!("bytes 2-5/{size}")
+    );
+    assert_eq!(
+        sliced.header_str("content-disposition"),
+        Some("attachment; filename=\"manifest.txt\"")
+    );
+
+    let past_end = format!("bytes={size}-");
+    let unsatisfiable = client.get(path).header_str("range", &past_end).send();
+    assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(
+        unsatisfiable.header_str("content-range").unwrap(),
+        format!("bytes */{size}")
+    );
+    assert!(unsatisfiable.bytes().is_empty());
+
+    let cached = client
+        .get(path)
+        .header_str("range", &past_end)
+        .header_str("if-none-match", etag)
+        .send();
+    assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+    assert!(cached.bytes().is_empty());
+    let stale = client
+        .get(path)
+        .header_str("range", "bytes=2-5")
+        .header_str("if-range", "\"stale\"")
+        .send();
+    assert_eq!(stale.status(), StatusCode::OK);
+    assert_eq!(stale.bytes(), contents);
+    let head = client.head(path).header_str("range", &past_end).send();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.header_str("content-length").unwrap(), size.to_string());
+    assert!(head.bytes().is_empty());
+}
+
 #[derive(Serialize, Validate, JsonSchema)]
 struct ValidatedOutput {
     #[validate(range(min = 1))]

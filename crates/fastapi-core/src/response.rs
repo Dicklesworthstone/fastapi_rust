@@ -361,6 +361,7 @@ impl StreamConfig {
 pub struct FileStream {
     file: Option<asupersync::fs::File>,
     file_size: u64,
+    modified: Option<std::time::SystemTime>,
     remaining: u64,
     seek_to: Option<u64>,
     buffer: Vec<u8>,
@@ -378,7 +379,7 @@ enum FileStreamState {
     Failed,
 }
 
-fn open_response_file(path: &std::path::Path) -> io::Result<std::fs::File> {
+pub(crate) fn open_response_file(path: &std::path::Path) -> io::Result<std::fs::File> {
     // Reject known special files before open: opening a FIFO for reading can
     // otherwise block before the handle-level regular-file check is reached.
     // from_file still validates the opened handle and supplies its actual size.
@@ -435,6 +436,7 @@ impl FileStream {
         Ok(Self {
             file: Some(asupersync::fs::File::from_std(file)),
             file_size,
+            modified: metadata.modified().ok(),
             remaining: file_size,
             seek_to: Some(0),
             buffer: Vec::new(),
@@ -492,6 +494,10 @@ impl FileStream {
     #[must_use]
     pub fn file_size(&self) -> u64 {
         self.file_size
+    }
+
+    pub(crate) fn modified(&self) -> Option<std::time::SystemTime> {
+        self.modified
     }
 
     /// Bytes still owed by the selected representation.
@@ -1804,30 +1810,48 @@ impl FileResponse {
     /// Returns 404 for a missing path, 403 for access denied, and 500 for other
     /// opening or configuration errors. Directories cannot be file responses.
     #[must_use]
-    pub fn into_response_sync(mut self) -> Response {
+    pub fn into_response_sync(self) -> Response {
+        self.build_response(None, None)
+    }
+
+    fn build_response(
+        mut self,
+        ctx: Option<&crate::RequestContext>,
+        request: Option<&crate::Request>,
+    ) -> Response {
         let file = self
             .file
             .take()
             .map_or_else(|| open_response_file(&self.path), Ok);
         match file.and_then(|file| FileStream::from_file(file, self.stream_config.clone())) {
-            Ok(stream) => {
+            Ok(mut stream) => {
+                if let Some(ctx) = ctx {
+                    stream = stream.with_context(ctx.cx().clone());
+                }
                 let content_type = self
                     .content_type
                     .as_deref()
                     .unwrap_or_else(|| self.infer_content_type());
 
-                Response::ok()
-                    .header("content-type", content_type.as_bytes().to_vec())
-                    .header(
+                let response = crate::static_files::serve_file_stream(
+                    stream,
+                    request,
+                    StatusCode::OK,
+                    content_type,
+                    true,
+                    true,
+                );
+                if matches!(
+                    response.status(),
+                    StatusCode::OK | StatusCode::PARTIAL_CONTENT
+                ) {
+                    response.header(
                         "content-disposition",
                         self.content_disposition().into_bytes(),
                     )
-                    .header("accept-ranges", b"bytes".to_vec())
-                    .header(
-                        "content-length",
-                        stream.remaining().to_string().into_bytes(),
-                    )
-                    .body(ResponseBody::try_stream(stream))
+                } else {
+                    response
+                }
             }
             Err(error) => {
                 let status = match error.kind() {
@@ -1844,6 +1868,14 @@ impl FileResponse {
 impl IntoResponse for FileResponse {
     fn into_response(self) -> Response {
         self.into_response_sync()
+    }
+
+    fn into_response_with_context(
+        self,
+        ctx: &crate::RequestContext,
+        req: &crate::Request,
+    ) -> Response {
+        self.build_response(Some(ctx), Some(req))
     }
 }
 
@@ -3202,6 +3234,32 @@ mod tests {
             );
             assert!(
                 std::future::poll_fn(|cx| stream.as_mut().poll_next(cx))
+                    .await
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn file_response_observes_request_cancellation_after_headers() {
+        let path = file_stream_fixture("request-cancel");
+        std::fs::write(&path, vec![b'x'; 4096]).unwrap();
+        let ctx = crate::RequestContext::new(asupersync::Cx::for_testing(), 1);
+        let request = crate::Request::new(crate::Method::Get, "/download");
+        let response = FileResponse::new(&path)
+            .stream_config(StreamConfig::new().with_chunk_size(1024))
+            .into_response_with_context(&ctx, &request);
+        let ResponseBody::Stream(mut body) = response.into_parts().2 else {
+            panic!("expected file stream");
+        };
+        futures_executor::block_on(async {
+            let first = std::future::poll_fn(|cx| body.as_mut().poll_next(cx)).await;
+            assert_eq!(first.unwrap().unwrap().len(), 1024);
+            ctx.cx().set_cancel_requested(true);
+            let cancelled = std::future::poll_fn(|cx| body.as_mut().poll_next(cx)).await;
+            assert!(matches!(cancelled, Some(Err(StreamError::Cancelled))));
+            assert!(
+                std::future::poll_fn(|cx| body.as_mut().poll_next(cx))
                     .await
                     .is_none()
             );

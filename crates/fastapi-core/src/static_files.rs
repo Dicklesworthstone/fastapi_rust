@@ -56,12 +56,13 @@
 //! another process concurrently replacing directories or symlinks. Serve from
 //! a directory that untrusted processes cannot modify.
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::range::{ByteRange, IfRangeResult, RangeError, check_if_range, parse_range_header};
-use crate::response::{check_if_match, check_if_none_match, mime_type_for_extension};
+use crate::response::{
+    check_if_match, check_if_none_match, mime_type_for_extension, open_response_file,
+};
 use crate::{
     FileStream, Method, Request, RequestContext, Response, ResponseBody, StatusCode, StreamConfig,
 };
@@ -433,101 +434,24 @@ impl StaticFiles {
         path: &Path,
         status: StatusCode,
     ) -> Option<Response> {
-        // Reject special files before opening: opening a FIFO could block forever.
-        if !std::fs::metadata(path).ok()?.is_file() {
-            return None;
+        let file = open_response_file(path).ok()?;
+        let mut stream = FileStream::from_file(file, StreamConfig::default()).ok()?;
+        if let Some(ctx) = ctx {
+            stream = stream.with_context(ctx.cx().clone());
         }
-        let file = File::open(path).ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() {
-            return None;
-        }
-        let size = metadata.len();
-        let modified = metadata.modified().ok();
-        let etag = self
-            .config
-            .enable_etag
-            .then_some(modified)
-            .flatten()
-            .map(|modified| generate_etag(size, modified));
-        let last_modified = self
-            .config
-            .enable_last_modified
-            .then_some(modified)
-            .flatten()
-            .map(format_http_date);
-        let response_for = |status| {
-            let mut response = Response::with_status(status);
-            if let Some(etag) = &etag {
-                response = response.header("etag", etag.as_bytes().to_vec());
-            }
-            if let Some(last_modified) = &last_modified {
-                response = response.header("last-modified", last_modified.as_bytes().to_vec());
-            }
-            response
-        };
-
-        // Error pages retain their error status regardless of conditional headers.
-        if status == StatusCode::OK
-            && let Some(precondition) = precondition_status(request, etag.as_deref(), modified)
-        {
-            return Some(response_for(precondition));
-        }
-
-        let selected_range = if status == StatusCode::OK {
-            match requested_range(request, size, etag.as_deref(), last_modified.as_deref()) {
-                Ok(range) => range,
-                Err(_) => {
-                    return Some(
-                        response_for(StatusCode::RANGE_NOT_SATISFIABLE)
-                            .header("content-range", format!("bytes */{size}").into_bytes())
-                            .header("content-length", b"0".to_vec()),
-                    );
-                }
-            }
-        } else {
-            None
-        };
         let content_type = path
             .extension()
             .and_then(|ext| ext.to_str())
             .map(mime_type_for_extension)
             .unwrap_or("application/octet-stream");
-        let mut response = response_for(if selected_range.is_some() {
-            StatusCode::PARTIAL_CONTENT
-        } else {
-            status
-        })
-        .header("content-type", content_type.as_bytes().to_vec())
-        .header(
-            "content-length",
-            selected_range
-                .map_or(size, |range| range.len())
-                .to_string()
-                .into_bytes(),
-        );
-        if status == StatusCode::OK {
-            response = response.header("accept-ranges", b"bytes".to_vec());
-        }
-        if let Some(range) = selected_range {
-            response = response.header(
-                "content-range",
-                range.content_range_header(size).into_bytes(),
-            );
-        }
-        if request.method() == Method::Head || size == 0 {
-            return Some(response);
-        }
-        let mut stream = FileStream::from_file(file, StreamConfig::default()).ok()?;
-        let (offset, length) = selected_range.map_or((0, size), |range| (range.start, range.len()));
-        stream.select_range(offset, length).ok()?;
-        if stream.remaining() != length {
-            return None;
-        }
-        if let Some(ctx) = ctx {
-            stream = stream.with_context(ctx.cx().clone());
-        }
-        Some(response.body(ResponseBody::try_stream(stream)))
+        Some(serve_file_stream(
+            stream,
+            Some(request),
+            status,
+            content_type,
+            self.config.enable_etag,
+            self.config.enable_last_modified,
+        ))
     }
 
     fn generate_directory_listing(
@@ -611,6 +535,78 @@ fn normalize_prefix(prefix: &str) -> String {
         "static file prefix must be a literal absolute URL path"
     );
     prefix.to_owned()
+}
+
+/// Select headers and bytes from one snapshot of the already opened file.
+pub(crate) fn serve_file_stream(
+    mut stream: FileStream,
+    request: Option<&Request>,
+    status: StatusCode,
+    content_type: &str,
+    enable_etag: bool,
+    enable_last_modified: bool,
+) -> Response {
+    let size = stream.file_size();
+    let modified = stream.modified();
+    let etag = modified
+        .filter(|_| enable_etag)
+        .map(|time| generate_etag(size, time));
+    let last_modified = modified
+        .filter(|_| enable_last_modified)
+        .map(format_http_date);
+    let response_for = |status| {
+        let mut response = Response::with_status(status);
+        if let Some(etag) = &etag {
+            response = response.header("etag", etag.as_bytes().to_vec());
+        }
+        if let Some(date) = &last_modified {
+            response = response.header("last-modified", date.as_bytes().to_vec());
+        }
+        response
+    };
+
+    // Only retrievals negotiate the selected representation. Custom error pages
+    // keep their original status regardless of the request preconditions.
+    let retrieval = request.filter(|req| {
+        status == StatusCode::OK && matches!(req.method(), Method::Get | Method::Head)
+    });
+    let mut response = if let Some(req) = retrieval {
+        if let Some(status) = precondition_status(req, etag.as_deref(), modified) {
+            return response_for(status);
+        }
+        match requested_range(req, size, etag.as_deref(), last_modified.as_deref()) {
+            Ok(Some(range)) => {
+                if stream.select_range(range.start, range.len()).is_err() {
+                    return Response::with_status(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                response_for(StatusCode::PARTIAL_CONTENT).header(
+                    "content-range",
+                    range.content_range_header(size).into_bytes(),
+                )
+            }
+            Ok(None) => response_for(status),
+            Err(_) => {
+                return response_for(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header("content-range", format!("bytes */{size}").into_bytes())
+                    .header("content-length", b"0".to_vec());
+            }
+        }
+    } else {
+        response_for(status)
+    };
+    if status == StatusCode::OK {
+        response = response.header("accept-ranges", b"bytes".to_vec());
+    }
+    response = response
+        .header("content-type", content_type.as_bytes().to_vec())
+        .header(
+            "content-length",
+            stream.remaining().to_string().into_bytes(),
+        );
+    if request.is_some_and(|req| req.method() == Method::Head) || size == 0 {
+        return response;
+    }
+    response.body(ResponseBody::try_stream(stream))
 }
 
 fn request_header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
