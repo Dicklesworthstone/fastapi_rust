@@ -2012,50 +2012,74 @@ where
 
 /// Poll the admitted stream's application work while continuing to service its
 /// connection. Dropping this future on reset also drops the in-flight work.
+/// Race application work against complete peer frames. Preserve a ready output
+/// while finishing a selected control reply; a reset drops that output instead
+/// of starting a response on the cancelled stream.
 async fn h2_wait_for_work<F: Future>(
     framed: &mut http2::FramedH2,
     peer: &mut H2PeerStreams<'_>,
     stream_id: u32,
     peer_max_frame_size: &mut u32,
     work: F,
-    mut prefer_peer: bool,
 ) -> Result<Option<F::Output>, ServerError> {
     enum Event<T> {
         Application(T),
-        Peer(Result<(http2::Frame, Option<u64>), ServerError>),
+        Peer(Result<(http2::Frame, Option<u64>), ServerError>, Option<T>),
     }
     let mut work = std::pin::pin!(work);
     loop {
         let event = {
             let mut incoming = std::pin::pin!(peer.response_frame(framed, stream_id));
             std::future::poll_fn(|cx| {
-                if prefer_peer && let Poll::Ready(frame) = incoming.as_mut().poll(cx) {
-                    return Poll::Ready(Event::Peer(frame));
-                }
-                if let Poll::Ready(value) = work.as_mut().poll(cx) {
-                    return Poll::Ready(Event::Application(value));
-                }
-                if prefer_peer {
-                    Poll::Pending
-                } else {
-                    incoming.as_mut().poll(cx).map(Event::Peer)
+                let ready = match work.as_mut().poll(cx) {
+                    Poll::Ready(value) => Some(value),
+                    Poll::Pending => None,
+                };
+                // A complete reset already available on the connection wins
+                // over simultaneously ready handler or body output.
+                match incoming.as_mut().poll(cx) {
+                    Poll::Ready(frame) => Poll::Ready(Event::Peer(frame, ready)),
+                    Poll::Pending => match ready {
+                        Some(value) => Poll::Ready(Event::Application(value)),
+                        None => Poll::Pending,
+                    },
                 }
             })
             .await
         };
-        match event {
+        let ((frame, started), mut ready) = match event {
             Event::Application(value) => return Ok(Some(value)),
-            Event::Peer(result) => {
-                let (frame, started) = result?;
-                if !handle_h2_active_frame(
-                    framed, peer, stream_id, peer_max_frame_size, &frame, started,
-                )
-                .await?
-                {
-                    return Ok(None);
+            Event::Peer(result, ready) => (result?, ready),
+        };
+        let keep_stream = {
+            let mut control = std::pin::pin!(handle_h2_active_frame(
+                framed,
+                peer,
+                stream_id,
+                peer_max_frame_size,
+                &frame,
+                started,
+            ));
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(result) = control.as_mut().poll(cx) {
+                    return Poll::Ready(result);
                 }
-                prefer_peer = false;
-            }
+                // A blocked ACK must not prevent application progress. Once
+                // ready, hold the output without polling a completed future.
+                if ready.is_none()
+                    && let Poll::Ready(value) = work.as_mut().poll(cx)
+                {
+                    ready = Some(value);
+                }
+                Poll::Pending
+            })
+            .await?
+        };
+        if !keep_stream {
+            return Ok(None);
+        }
+        if let Some(value) = ready {
+            return Ok(Some(value));
         }
     }
 }
@@ -2075,7 +2099,6 @@ async fn dispatch_h2_response(
         stream_id,
         peer_max_frame_size,
         timeout_at(deadline, handler),
-        false,
     )
     .await?
     else {
@@ -2213,7 +2236,6 @@ async fn write_h2_response(
             Ok(ResponseDelivery::Complete)
         }
         fastapi_core::ResponseBody::Stream(mut s) => {
-            let mut prefer_peer = false;
             loop {
                 let Some(next) = h2_wait_for_work(
                     framed,
@@ -2221,13 +2243,11 @@ async fn write_h2_response(
                     stream_id,
                     peer_max_frame_size,
                     poll_fn(|cx| fastapi_core::response::poll_body_chunk(&mut s, cx)),
-                    prefer_peer,
                 )
                 .await?
                 else {
                     return Ok(ResponseDelivery::PeerReset);
                 };
-                prefer_peer = true;
                 match next {
                     Some(Ok(chunk)) => {
                         let mut remaining = chunk.as_slice();
@@ -2397,6 +2417,9 @@ async fn handle_h2_active_frame(
             }
         }
         http2::FrameType::Goaway => {
+            if frame.header.stream_id != 0 {
+                return Err(http2::Http2Error::Protocol("GOAWAY stream id must be zero").into());
+            }
             validate_goaway_payload(&frame.payload)?;
             return Err(ServerError::Http2(http2::Http2Error::Protocol(
                 "received GOAWAY while writing response",
@@ -6471,6 +6494,92 @@ mod tests {
             },
             payload,
         }
+    }
+
+    #[test]
+    fn buffered_h2_controls_precede_ready_work_without_repolling_it() {
+        use std::io::Read;
+        use std::sync::atomic::AtomicUsize;
+
+        struct ReadyOutput(Arc<AtomicUsize>);
+
+        impl Drop for ReadyOutput {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let reactor = asupersync::runtime::reactor::create_reactor().expect("reactor");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            for reset in [true, false] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+                let addr = listener.local_addr().expect("address");
+                let mut client =
+                    std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+                        .expect("connect");
+                client
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("timeout");
+                let (socket, _) = listener.accept().await.expect("accepted socket");
+                let buffered = if reset {
+                    vec![0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 8]
+                } else {
+                    vec![
+                        0, 0, 8, 6, 0, 0, 0, 0, 0, b'r', b'e', b'a', b'd', b'y', b'!', b'!',
+                        b'!',
+                    ]
+                };
+                // Constructor-owned read-ahead makes the complete peer frame
+                // and application output ready in the same poll.
+                let mut framed = http2::FramedH2::new(socket, buffered);
+                let config = ServerConfig::new("127.0.0.1:0");
+                let mut peer = H2PeerStreams::new(&config, None);
+                peer.admit(1).expect("stream admission");
+                let mut max_frame = 16 * 1024;
+                let drops = Arc::new(AtomicUsize::new(0));
+                let polls = Arc::new(AtomicUsize::new(0));
+                let polled = Arc::clone(&polls);
+                let mut output = Some(ReadyOutput(Arc::clone(&drops)));
+                let work = std::future::poll_fn(move |_| {
+                    assert_eq!(
+                        polled.fetch_add(1, Ordering::SeqCst),
+                        0,
+                        "completed work must not be polled again"
+                    );
+                    Poll::Ready(output.take().expect("work output"))
+                });
+                let result = h2_wait_for_work(&mut framed, &mut peer, 1, &mut max_frame, work)
+                    .await
+                    .expect("peer control");
+                assert!(polls.load(Ordering::SeqCst) <= 1);
+                if reset {
+                    assert!(
+                        result.is_none(),
+                        "buffered RST_STREAM must discard ready output"
+                    );
+                    assert_eq!(drops.load(Ordering::SeqCst), 1);
+                } else {
+                    assert!(result.is_some(), "PING must preserve ready output");
+                    assert_eq!(polls.load(Ordering::SeqCst), 1);
+                    assert_eq!(drops.load(Ordering::SeqCst), 0);
+                    let mut ack = [0; 17];
+                    client.read_exact(&mut ack).expect("PING acknowledgement");
+                    assert_eq!(
+                        ack,
+                        [
+                            0, 0, 8, 6, 1, 0, 0, 0, 0, b'r', b'e', b'a', b'd', b'y', b'!',
+                            b'!', b'!'
+                        ]
+                    );
+                    drop(result);
+                    assert_eq!(drops.load(Ordering::SeqCst), 1);
+                }
+            }
+        });
     }
 
     #[test]

@@ -4700,3 +4700,454 @@ mod request_header_admission {
         }
     }
 }
+
+mod pending_peer_controls {
+    use super::*;
+    use asupersync::stream::Stream;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    #[derive(Clone, Copy)]
+    enum SuspendAt {
+        Handler,
+        Body,
+    }
+
+    struct Probe {
+        stage: SuspendAt,
+        ready: AtomicBool,
+        waker: Mutex<Option<Waker>>,
+        entered: mpsc::Sender<()>,
+        cleaned: mpsc::Sender<()>,
+        events: Mutex<Vec<&'static str>>,
+        work_drops: AtomicUsize,
+        background_drops: AtomicUsize,
+        cleanups: AtomicUsize,
+    }
+
+    impl Probe {
+        fn release(&self) {
+            self.ready.store(true, Ordering::SeqCst);
+            if let Some(waker) = self.waker.lock().expect("work waker").take() {
+                waker.wake();
+            }
+        }
+
+        fn event(&self, event: &'static str) {
+            self.events.lock().expect("events").push(event);
+        }
+    }
+
+    struct PendingWork {
+        probe: Arc<Probe>,
+        entered: bool,
+    }
+
+    impl PendingWork {
+        fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+            if !self.entered {
+                self.entered = true;
+                self.probe.event("work_poll");
+                self.probe.entered.send(()).expect("report pending work");
+            }
+            *self.probe.waker.lock().expect("work waker") = Some(cx.waker().clone());
+            if self.probe.ready.load(Ordering::SeqCst) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl Drop for PendingWork {
+        fn drop(&mut self) {
+            assert_eq!(self.probe.cleanups.load(Ordering::SeqCst), 0);
+            assert_eq!(self.probe.work_drops.fetch_add(1, Ordering::SeqCst), 0);
+            self.probe.event("work_drop");
+        }
+    }
+
+    struct PendingHandler(PendingWork);
+
+    impl Future for PendingHandler {
+        type Output = Response;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            match self.0.poll(cx) {
+                Poll::Ready(()) => Poll::Ready(
+                    Response::ok().body(ResponseBody::Bytes(b"resumed".to_vec())),
+                ),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    struct PendingBody {
+        work: PendingWork,
+        yielded: bool,
+    }
+
+    impl Stream for PendingBody {
+        type Item = Vec<u8>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if self.yielded {
+                return Poll::Ready(None);
+            }
+            match self.work.poll(cx) {
+                Poll::Ready(()) => {
+                    self.yielded = true;
+                    Poll::Ready(Some(b"resumed".to_vec()))
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    struct QueuedBackground(Arc<Probe>);
+
+    impl Future for QueuedBackground {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            assert_eq!(self.0.cleanups.load(Ordering::SeqCst), 0);
+            self.0.event("background");
+            Poll::Ready(())
+        }
+    }
+
+    impl Drop for QueuedBackground {
+        fn drop(&mut self) {
+            assert_eq!(self.0.cleanups.load(Ordering::SeqCst), 0);
+            assert_eq!(self.0.background_drops.fetch_add(1, Ordering::SeqCst), 0);
+            self.0.event("background_drop");
+        }
+    }
+
+    fn response(
+        ctx: &RequestContext,
+        req: &mut Request,
+        probe: Arc<Probe>,
+    ) -> Pin<Box<dyn Future<Output = Response> + Send>> {
+        if req.path() == "/next" {
+            probe.event("next");
+            let mut body = b"next:".to_vec();
+            body.extend_from_slice(req.headers().get("x-dynamic").unwrap_or(b"missing"));
+            return Box::pin(std::future::ready(
+                Response::ok().body(ResponseBody::Bytes(body)),
+            ));
+        }
+        let cleanup_probe = Arc::clone(&probe);
+        ctx.cleanup_stack().push(Box::new(move || {
+            Box::pin(async move {
+                assert_eq!(cleanup_probe.work_drops.load(Ordering::SeqCst), 1);
+                assert_eq!(cleanup_probe.background_drops.load(Ordering::SeqCst), 1);
+                assert_eq!(cleanup_probe.cleanups.fetch_add(1, Ordering::SeqCst), 0);
+                cleanup_probe.event("cleanup");
+                cleanup_probe.cleaned.send(()).expect("report cleanup");
+            })
+        }));
+        let tasks = fastapi_core::BackgroundTasks::new();
+        tasks.add_async(QueuedBackground(Arc::clone(&probe)));
+        req.insert_extension(tasks);
+        let work = PendingWork {
+            probe: Arc::clone(&probe),
+            entered: false,
+        };
+        match probe.stage {
+            SuspendAt::Handler => Box::pin(PendingHandler(work)),
+            SuspendAt::Body => Box::pin(std::future::ready(Response::ok().body(
+                ResponseBody::stream(PendingBody {
+                    work,
+                    yielded: false,
+                }),
+            ))),
+        }
+    }
+
+    struct Fixture {
+        server: Arc<TcpServer>,
+        addr: SocketAddr,
+        thread: std::thread::JoinHandle<()>,
+        probe: Arc<Probe>,
+        entered: mpsc::Receiver<()>,
+        cleaned: mpsc::Receiver<()>,
+    }
+
+    impl Fixture {
+        fn spawn(mode: u8, stage: SuspendAt) -> Self {
+            let (entered_tx, entered) = mpsc::channel();
+            let (cleaned_tx, cleaned) = mpsc::channel();
+            let probe = Arc::new(Probe {
+                stage,
+                ready: AtomicBool::new(false),
+                waker: Mutex::new(None),
+                entered: entered_tx,
+                cleaned: cleaned_tx,
+                events: Mutex::new(Vec::new()),
+                work_drops: AtomicUsize::new(0),
+                background_drops: AtomicUsize::new(0),
+                cleanups: AtomicUsize::new(0),
+            });
+            let handler_probe = Arc::clone(&probe);
+            let (server, addr, thread) = if mode < 2 {
+                let next_probe = Arc::clone(&probe);
+                let app = App::builder()
+                    .get("/blocked", move |ctx: &RequestContext, req: &mut Request| {
+                        response(ctx, req, Arc::clone(&handler_probe))
+                    })
+                    .get("/next", move |ctx: &RequestContext, req: &mut Request| {
+                        response(ctx, req, Arc::clone(&next_probe))
+                    })
+                    .build();
+                if mode == 0 {
+                    spawn_server(app)
+                } else {
+                    spawn_server_handler(&(Arc::new(app) as Arc<dyn fastapi_core::Handler>))
+                }
+            } else {
+                let server = Arc::new(TcpServer::new(ServerConfig::new("127.0.0.1:0")));
+                let thread_server = Arc::clone(&server);
+                let (addr_tx, addr_rx) = mpsc::channel();
+                let thread = std::thread::spawn(move || {
+                    let runtime = http2_test_runtime();
+                    runtime.block_on(async move {
+                        let cx = runtime_cx();
+                        let listener = asupersync::net::TcpListener::bind("127.0.0.1:0")
+                            .await
+                            .expect("bind");
+                        addr_tx
+                            .send(listener.local_addr().expect("address"))
+                            .expect("send address");
+                        let result = thread_server
+                            .serve_on(&cx, listener, move |ctx, req| {
+                                response(&ctx, req, Arc::clone(&handler_probe))
+                            })
+                            .await;
+                        assert!(
+                            matches!(result, Err(fastapi_http::ServerError::Shutdown)),
+                            "explicit drain must return Shutdown: {result:?}"
+                        );
+                    });
+                });
+                let addr = addr_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("address");
+                (server, addr, thread)
+            };
+            Self {
+                server,
+                addr,
+                thread,
+                probe,
+                entered,
+                cleaned,
+            }
+        }
+
+        fn begin(&self) -> TcpStream {
+            let mut client = TcpStream::connect(self.addr).expect("connect");
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            client
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .expect("write timeout");
+            client.write_all(PREFACE).expect("preface");
+            write_frame(&mut client, 0x4, 0, 0, &[]);
+            read_settings_handshake(&mut client);
+            write_frame(&mut client, 0x4, 1, 0, &[]);
+            write_frame(&mut client, 0x1, 0x5, 1, &headers("/blocked"));
+            if matches!(self.probe.stage, SuspendAt::Body) {
+                assert_response_head(&mut client, 1);
+            }
+            self.entered
+                .recv_timeout(Duration::from_secs(5))
+                .expect("handler or body must be polled and suspended");
+            assert_eq!(*self.probe.events.lock().expect("events"), ["work_poll"]);
+            client
+        }
+
+        fn await_cleanup(&self) {
+            self.cleaned
+                .recv_timeout(Duration::from_secs(5))
+                .expect("cleanup must finish without waiting for the request deadline");
+            assert_eq!(self.probe.work_drops.load(Ordering::SeqCst), 1);
+            assert_eq!(self.probe.background_drops.load(Ordering::SeqCst), 1);
+            assert_eq!(self.probe.cleanups.load(Ordering::SeqCst), 1);
+        }
+
+        fn stop(self, client: TcpStream) {
+            client.shutdown(Shutdown::Both).expect("close client");
+            self.server.shutdown();
+            drop(TcpStream::connect(self.addr));
+            self.thread.join().expect("join pending-work server");
+        }
+    }
+
+    fn headers(path: &str) -> Vec<u8> {
+        let mut headers = Vec::new();
+        for (name, value) in [
+            (":method", "GET"),
+            (":scheme", "http"),
+            (":path", path),
+            (":authority", "localhost"),
+        ] {
+            fastapi_http::http2::hpack_encode_literal_without_indexing(
+                &mut headers,
+                name.as_bytes(),
+                value.as_bytes(),
+            );
+        }
+        headers
+    }
+
+    fn assert_response_head(client: &mut TcpStream, expected_stream: u32) {
+        let (kind, flags, id, block) = read_frame(client);
+        assert_eq!((kind, flags, id), (0x1, 0x4, expected_stream));
+        let decoded = fastapi_http::http2::HpackDecoder::new()
+            .decode(&block)
+            .expect("response headers");
+        assert!(decoded.contains(&(b":status".to_vec(), b"200".to_vec())));
+    }
+
+    fn assert_response(client: &mut TcpStream, id: u32, expected: &[u8]) {
+        assert_response_head(client, id);
+        let mut body = Vec::new();
+        loop {
+            let (kind, flags, stream_id, payload) = read_frame(client);
+            assert_eq!((kind, stream_id), (0x0, id));
+            body.extend_from_slice(&payload);
+            if flags & 0x1 != 0 {
+                break;
+            }
+        }
+        assert_eq!(body, expected);
+    }
+
+    fn assert_ping(client: &mut TcpStream, payload: &[u8]) {
+        let (kind, flags, id, reply) = read_frame(client);
+        assert_eq!((kind, flags, id), (0x6, 0x1, 0));
+        assert_eq!(reply, payload);
+    }
+
+    fn reset_pending(stage: SuspendAt) {
+        for mode in 0..3 {
+            let fixture = Fixture::spawn(mode, stage);
+            let mut client = fixture.begin();
+            // No response DATA has been produced and the default send window
+            // still has all its credit. Cancellation must not depend on a
+            // producer completing or the flow-control window becoming empty.
+            write_frame(&mut client, 0x3, 0, 1, &rst_stream_payload(0x8));
+            fixture.await_cleanup();
+            assert_eq!(
+                *fixture.probe.events.lock().expect("events"),
+                ["work_poll", "work_drop", "background_drop", "cleanup"],
+                "mode {mode}: abandoned work drops before cleanup without running background work"
+            );
+
+            write_frame(&mut client, 0x6, 0, 0, b"reusable");
+            assert_ping(&mut client, b"reusable");
+            write_frame(&mut client, 0x1, 0x5, 3, &headers("/next"));
+            assert_response(&mut client, 3, b"next:missing");
+            assert_eq!(
+                *fixture.probe.events.lock().expect("events"),
+                ["work_poll", "work_drop", "background_drop", "cleanup", "next"]
+            );
+            fixture.stop(client);
+        }
+    }
+
+    #[test]
+    fn peer_reset_cancels_pending_handlers_and_reuses_every_dispatch_mode() {
+        reset_pending(SuspendAt::Handler);
+    }
+
+    #[test]
+    fn peer_reset_cancels_pending_body_producers_and_reuses_every_dispatch_mode() {
+        reset_pending(SuspendAt::Body);
+    }
+
+    #[test]
+    fn ping_is_acknowledged_while_a_handler_is_pending_without_cancelling_it() {
+        for mode in 0..3 {
+            let fixture = Fixture::spawn(mode, SuspendAt::Handler);
+            let mut client = fixture.begin();
+            write_frame(&mut client, 0x6, 0, 0, b"working!");
+            assert_ping(&mut client, b"working!");
+            assert!(!fixture.probe.ready.load(Ordering::SeqCst));
+            assert_eq!(*fixture.probe.events.lock().expect("events"), ["work_poll"]);
+            fixture.probe.release();
+            assert_response(&mut client, 1, b"resumed");
+            fixture.await_cleanup();
+            assert_eq!(
+                *fixture.probe.events.lock().expect("events"),
+                ["work_poll", "work_drop", "background", "background_drop", "cleanup"]
+            );
+            fixture.stop(client);
+        }
+    }
+
+    #[test]
+    fn partial_peer_frame_survives_handler_completion_and_connection_reuse() {
+        for mode in 0..3 {
+            // Split once inside the frame header and once inside its payload.
+            for split in [4, 12] {
+                let fixture = Fixture::spawn(mode, SuspendAt::Handler);
+                let mut client = fixture.begin();
+                let ping = [
+                    0, 0, 8, 0x6, 0, 0, 0, 0, 0, b'p', b'a', b'r', b't', b'i', b'a',
+                    b'l', b'!',
+                ];
+                client.write_all(&ping[..split]).expect("partial PING");
+                fixture.probe.release();
+                // An incomplete incoming frame must not hold a ready response
+                // hostage. Bytes consumed before readiness remain owned by the
+                // connection; the next read must continue the same frame.
+                assert_response(&mut client, 1, b"resumed");
+                fixture.await_cleanup();
+                client.write_all(&ping[split..]).expect("complete PING");
+                assert_ping(&mut client, b"partial!");
+                write_frame(&mut client, 0x1, 0x5, 3, &headers("/next"));
+                assert_response(&mut client, 3, b"next:missing");
+                fixture.stop(client);
+            }
+        }
+    }
+
+    #[test]
+    fn refused_fragmented_headers_update_hpack_while_a_handler_is_pending() {
+        for mode in 0..3 {
+            let fixture = Fixture::spawn(mode, SuspendAt::Handler);
+            let mut client = fixture.begin();
+            let mut refused = headers("/next");
+            refused.extend_from_slice(&[0x40, 9]);
+            refused.extend_from_slice(b"x-dynamic");
+            refused.push(8);
+            refused.extend_from_slice(b"retained");
+            let split = refused.len() - 5;
+            write_frame(&mut client, 0x1, 0x1, 3, &refused[..split]);
+            write_frame(&mut client, 0x9, 0x4, 3, &refused[split..]);
+            let (kind, flags, id, code) = read_frame(&mut client);
+            assert_eq!((kind, flags, id), (0x3, 0, 3));
+            assert_eq!(code, rst_stream_payload(0x7));
+            assert_eq!(*fixture.probe.events.lock().expect("events"), ["work_poll"]);
+
+            fixture.probe.release();
+            assert_response(&mut client, 1, b"resumed");
+            fixture.await_cleanup();
+            let mut next = headers("/next");
+            next.push(0xbe); // Dynamic index 62 introduced by the refused stream.
+            write_frame(&mut client, 0x1, 0x5, 5, &next);
+            assert_response(&mut client, 5, b"next:retained");
+            assert_eq!(
+                *fixture.probe.events.lock().expect("events"),
+                ["work_poll", "work_drop", "background", "background_drop", "cleanup", "next"]
+            );
+            fixture.stop(client);
+        }
+    }
+}
