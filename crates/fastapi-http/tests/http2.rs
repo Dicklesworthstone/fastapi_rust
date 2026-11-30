@@ -450,17 +450,7 @@ fn http2_handler_uses_the_apps_request_body_limit() {
 fn http2_dispatch_modes_finalize_stream_and_background_resources() {
     for mode in 0..3 {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let handler_events = Arc::clone(&events);
-        let app = App::builder()
-            .get("/", move |ctx: &RequestContext, req: &mut Request| {
-                std::future::ready(cleanup_response(ctx, req, Arc::clone(&handler_events)))
-            })
-            .build();
-        let (server, addr, server_thread) = match mode {
-            0 => spawn_server(app),
-            1 => spawn_server_handler(&(Arc::new(app) as Arc<dyn fastapi_core::Handler>)),
-            _ => spawn_cleanup_closure(Arc::clone(&events)),
-        };
+        let (server, addr, server_thread) = spawn_cleanup_server(mode, &events);
         let mut stream = TcpStream::connect(addr).expect("connect");
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -498,6 +488,87 @@ fn http2_dispatch_modes_finalize_stream_and_background_resources() {
                 "cleanup"
             ]
         );
+    }
+}
+
+#[test]
+fn http2_peer_reset_during_response_discards_background_and_reuses_connection() {
+    for mode in 0..3 {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (server, addr, thread) = spawn_cleanup_server(mode, &events);
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        stream.write_all(PREFACE).expect("preface");
+        // One byte of response credit makes the writer stop inside its first chunk.
+        write_frame(&mut stream, 0x4, 0, 0, &[0, 4, 0, 0, 0, 1]);
+        read_settings_handshake(&mut stream);
+        write_frame(&mut stream, 0x4, 1, 0, &[]);
+        let request = [0x82, 0x86, 0x84, 0x01, 1, b'x'];
+        write_frame(&mut stream, 0x1, 0x5, 1, &request);
+        let (ty, flags, id, _) = read_frame(&mut stream);
+        assert_eq!((ty, flags, id), (0x1, 0x4, 1));
+        let (ty, flags, id, first_byte) = read_frame(&mut stream);
+        assert_eq!((ty, flags, id), (0x0, 0, 1));
+        assert_eq!(first_byte, b"l");
+
+        // A peer can abandon a refused upload without sending a final frame.
+        // Keep stream 1 alive across more such refusals than the recent-ID cache.
+        const NEXT_STREAM_ID: u32 = 133;
+        for id in (3..NEXT_STREAM_ID).step_by(2) {
+            write_frame(&mut stream, 0x1, 0x4, id, &request);
+        }
+        for expected in (3..NEXT_STREAM_ID).step_by(2) {
+            let (ty, flags, id, code) = read_frame(&mut stream);
+            assert_eq!((ty, flags, id), (0x3, 0, expected));
+            assert_eq!(code, rst_stream_payload(0x7));
+        }
+        assert_eq!(*events.lock().expect("events"), ["body"]);
+
+        write_frame(&mut stream, 0x3, 0, 1, &rst_stream_payload(0x8));
+        // This ACK must follow cleanup and precede any frames for the next request.
+        write_frame(&mut stream, 0x4, 0, 0, &[0, 4, 0, 0, 0xff, 0xff]);
+        let (ty, flags, id, ack) = read_frame(&mut stream);
+        assert_eq!((ty, flags, id), (0x4, 1, 0));
+        assert!(ack.is_empty());
+        assert_eq!(*events.lock().expect("events"), ["body", "cleanup"]);
+
+        write_frame(&mut stream, 0x1, 0x5, NEXT_STREAM_ID, &request);
+        let headers = read_header_block(&mut stream, NEXT_STREAM_ID);
+        let decoded = fastapi_http::http2::HpackDecoder::new()
+            .decode(&headers)
+            .expect("response headers");
+        assert!(decoded.contains(&(b":status".to_vec(), b"200".to_vec())));
+        assert_eq!(
+            read_data_body(&mut stream, NEXT_STREAM_ID),
+            b"live h2 resource"
+        );
+        stream.shutdown(Shutdown::Both).expect("close client");
+        server.shutdown();
+        drop(TcpStream::connect(addr));
+        thread.join().expect("join server");
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["body", "cleanup", "body", "background", "cleanup"]
+        );
+    }
+}
+
+fn spawn_cleanup_server(
+    mode: u8,
+    events: &Arc<std::sync::Mutex<Vec<&'static str>>>,
+) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
+    let handler_events = Arc::clone(events);
+    let app = App::builder()
+        .get("/", move |ctx: &RequestContext, req: &mut Request| {
+            std::future::ready(cleanup_response(ctx, req, Arc::clone(&handler_events)))
+        })
+        .build();
+    match mode {
+        0 => spawn_server(app),
+        1 => spawn_server_handler(&(Arc::new(app) as Arc<dyn fastapi_core::Handler>)),
+        _ => spawn_cleanup_closure(Arc::clone(events)),
     }
 }
 

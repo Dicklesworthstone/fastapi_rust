@@ -938,6 +938,12 @@ impl<'a> H2PeerStreams<'a> {
         }
     }
 
+    fn record_frame_out(&self, payload_len: usize) {
+        if let Some(server) = self.server {
+            server.record_bytes_out((http2::FrameHeader::LEN + payload_len) as u64);
+        }
+    }
+
     async fn headers(
         &mut self,
         framed: &mut http2::FramedH2,
@@ -996,9 +1002,7 @@ impl<'a> H2PeerStreams<'a> {
                             send_window_updates(framed, increment, id, 0),
                         )
                         .await?;
-                        if let Some(server) = self.server {
-                            server.record_bytes_out((http2::FrameHeader::LEN + 4) as u64);
-                        }
+                        self.record_frame_out(4);
                     }
                     done
                 }
@@ -1044,9 +1048,7 @@ impl<'a> H2PeerStreams<'a> {
             ),
         )
         .await?;
-        if let Some(server) = self.server {
-            server.record_bytes_out((http2::FrameHeader::LEN + 4) as u64);
-        }
+        self.record_frame_out(4);
         Ok(true)
     }
 
@@ -1504,7 +1506,13 @@ where
         let written = write_response(&mut stream, response_write)
             .await
             .map_err(ServerError::Io);
-        finish_owned_request(state, &ctx, &mut request, written).await?;
+        finish_owned_request(
+            state,
+            &ctx,
+            &mut request,
+            written.map(|()| ResponseDelivery::Complete),
+        )
+        .await?;
 
         if !server_will_keep_alive {
             return Ok(());
@@ -1514,14 +1522,20 @@ where
 
 /// Retain cleanup that has already taken callbacks out of its stack. Pending
 /// background work must instead be dropped before forced resource cleanup.
+#[derive(Clone, Copy)]
+enum ResponseDelivery {
+    Complete,
+    PeerReset,
+}
+
 async fn finish_owned_request(
     state: Option<&ConnectionState>,
     ctx: &RequestContext,
     request: &mut Request,
-    written: Result<(), ServerError>,
+    written: Result<ResponseDelivery, ServerError>,
 ) -> Result<(), ServerError> {
     if let Some(tasks) = App::take_background_tasks(request) {
-        if written.is_ok() {
+        if matches!(written, Ok(ResponseDelivery::Complete)) {
             tasks.execute_all().await;
         } else {
             // Skipped jobs can still own dependency resources and run user code
@@ -1546,7 +1560,7 @@ async fn finish_owned_request(
             .take();
         state.finalizing.store(false, Ordering::Release);
     }
-    written
+    written.map(|_| ())
 }
 
 async fn process_connection_http2<H, Fut>(
@@ -1678,7 +1692,7 @@ where
                     return h2_receive_io(
                         config,
                         request_started,
-                        process_connection_http2_write_response(
+                        write_h2_response(
                             &mut framed,
                             WireResponse::new(request_method, response),
                             stream_id,
@@ -1686,7 +1700,8 @@ where
                             &mut peer,
                         ),
                     )
-                    .await;
+                    .await
+                    .map(|_| ());
                 }
 
                 if !end_stream {
@@ -1848,7 +1863,7 @@ where
                 if !end_stream
                     && let Err(response) = config.pre_body_validators.validate_all(&request)
                 {
-                    process_connection_http2_write_response(
+                    write_h2_response(
                         &mut framed,
                         WireResponse::new(request_method, response),
                         stream_id,
@@ -1871,7 +1886,7 @@ where
                     Ok(response) => response,
                     Err(_elapsed) => request_timeout_response(),
                 };
-                let written = process_connection_http2_write_response(
+                let written = write_h2_response(
                     &mut framed,
                     WireResponse::new(request_method, response),
                     stream_id,
@@ -1900,13 +1915,13 @@ where
     }
 }
 
-async fn process_connection_http2_write_response(
+async fn write_h2_response(
     framed: &mut http2::FramedH2,
     response: WireResponse,
     stream_id: u32,
     peer_max_frame_size: &mut u32,
     peer: &mut H2PeerStreams<'_>,
-) -> Result<(), ServerError> {
+) -> Result<ResponseDelivery, ServerError> {
     use std::future::poll_fn;
 
     const FLAG_END_STREAM: u8 = 0x1;
@@ -1926,16 +1941,17 @@ async fn process_connection_http2_write_response(
             break;
         }
     }
+
     if add_content_length {
-        headers.push((
-            "content-length".to_string(),
-            body.len().to_string().into_bytes(),
-        ));
+        let len = body.len();
+        headers.push(("content-length".to_string(), len.to_string().into_bytes()));
     }
 
+    // Encode headers: :status + response headers (filtered for HTTP/2).
     let mut block: Vec<u8> = Vec::new();
     let status_bytes = status.as_u16().to_string().into_bytes();
     http2::hpack_encode_literal_without_indexing(&mut block, b":status", &status_bytes);
+
     for (name, value) in &headers {
         if is_h2_forbidden_header_name(name) {
             continue;
@@ -1944,32 +1960,35 @@ async fn process_connection_http2_write_response(
         http2::hpack_encode_literal_without_indexing(&mut block, n.as_bytes(), value);
     }
 
+    // Write HEADERS + CONTINUATION if needed.
     let max = usize::try_from(*peer_max_frame_size).unwrap_or(16 * 1024);
-    let mut headers_flags = FLAG_END_HEADERS;
-    if body.is_empty() {
-        headers_flags |= FLAG_END_STREAM;
-    }
-
     if block.len() <= max {
-        framed
-            .write_frame(http2::FrameType::Headers, headers_flags, stream_id, &block)
-            .await?;
-    } else {
-        // Split into HEADERS + CONTINUATION.
-        let mut first_flags = 0u8;
+        let mut flags = FLAG_END_HEADERS;
         if body.is_empty() {
-            first_flags |= FLAG_END_STREAM;
+            flags |= FLAG_END_STREAM;
+        }
+        framed
+            .write_frame(http2::FrameType::Headers, flags, stream_id, &block)
+            .await?;
+        peer.record_frame_out(block.len());
+    } else {
+        let mut flags = 0u8;
+        if body.is_empty() {
+            flags |= FLAG_END_STREAM;
         }
         let (first, rest) = block.split_at(max);
         framed
-            .write_frame(http2::FrameType::Headers, first_flags, stream_id, first)
+            .write_frame(http2::FrameType::Headers, flags, stream_id, first)
             .await?;
+        peer.record_frame_out(first.len());
+
         let mut remaining = rest;
         while remaining.len() > max {
             let (chunk, r) = remaining.split_at(max);
             framed
                 .write_frame(http2::FrameType::Continuation, 0, stream_id, chunk)
                 .await?;
+            peer.record_frame_out(chunk.len());
             remaining = r;
         }
         framed
@@ -1980,76 +1999,92 @@ async fn process_connection_http2_write_response(
                 remaining,
             )
             .await?;
+        peer.record_frame_out(remaining.len());
     }
 
+    // Write body with send-side flow control.
     match body {
-        fastapi_core::ResponseBody::Empty => Ok(()),
+        fastapi_core::ResponseBody::Empty => Ok(ResponseDelivery::Complete),
         fastapi_core::ResponseBody::Bytes(bytes) => {
             if bytes.is_empty() {
-                return Ok(());
+                return Ok(ResponseDelivery::Complete);
             }
             let mut remaining = bytes.as_slice();
             while !remaining.is_empty() {
                 let max = usize::try_from(*peer_max_frame_size).unwrap_or(16 * 1024);
                 let send_len = remaining.len().min(max);
-
-                let send_len = h2_fc_clamp_send(
+                let Some(send_len) = h2_fc_clamp_send(
                     framed,
                     peer,
                     stream_id,
                     send_len,
                     peer_max_frame_size,
                 )
-                .await?;
+                .await?
+                else {
+                    return Ok(ResponseDelivery::PeerReset);
+                };
 
                 let (chunk, r) = remaining.split_at(send_len);
                 let flags = if r.is_empty() { FLAG_END_STREAM } else { 0 };
                 framed
                     .write_frame(http2::FrameType::Data, flags, stream_id, chunk)
                     .await?;
+                peer.record_frame_out(chunk.len());
                 remaining = r;
             }
-            Ok(())
+            Ok(ResponseDelivery::Complete)
         }
         fastapi_core::ResponseBody::Stream(mut s) => {
             loop {
-                let next = poll_fn(|cx| fastapi_core::response::poll_body_chunk(&mut s, cx)).await;
+                let next =
+                    poll_fn(|cx| fastapi_core::response::poll_body_chunk(&mut s, cx)).await;
                 match next {
                     Some(Ok(chunk)) => {
                         let mut remaining = chunk.as_slice();
                         while !remaining.is_empty() {
                             let max = usize::try_from(*peer_max_frame_size).unwrap_or(16 * 1024);
                             let send_len = remaining.len().min(max);
-                            let send_len = h2_fc_clamp_send(
+                            let Some(send_len) = h2_fc_clamp_send(
                                 framed,
                                 peer,
                                 stream_id,
                                 send_len,
                                 peer_max_frame_size,
                             )
-                            .await?;
+                            .await?
+                            else {
+                                return Ok(ResponseDelivery::PeerReset);
+                            };
 
                             let (c, r) = remaining.split_at(send_len);
                             framed
                                 .write_frame(http2::FrameType::Data, 0, stream_id, c)
                                 .await?;
+                            peer.record_frame_out(c.len());
                             remaining = r;
                         }
                     }
                     Some(Err(error)) => {
-                        // Release the producer before reset I/O and request cleanup.
+                        // The body must release its dependencies before cleanup.
                         drop(s);
                         return Err(reset_h2_after_stream_error(framed, stream_id, error).await);
                     }
                     None => {
                         framed
-                            .write_frame(http2::FrameType::Data, FLAG_END_STREAM, stream_id, &[])
+                            .write_frame(
+                                http2::FrameType::Data,
+                                FLAG_END_STREAM,
+                                stream_id,
+                                &[],
+                            )
                             .await?;
+                        peer.record_frame_out(0);
                         break;
                     }
                 }
             }
-            Ok(())
+            Ok(ResponseDelivery::Complete)
         }
     }
 }
@@ -2088,7 +2123,7 @@ async fn h2_fc_clamp_send(
     stream_id: u32,
     desired: usize,
     peer_max_frame_size: &mut u32,
-) -> Result<usize, ServerError> {
+) -> Result<Option<usize>, ServerError> {
     loop {
         let conn_avail = usize::try_from(peer.flow_control.send_conn_window().max(0)).unwrap_or(0);
         let stream_avail = usize::try_from(peer.send_window.max(0)).unwrap_or(0);
@@ -2099,7 +2134,7 @@ async fn h2_fc_clamp_send(
             let send = allowed;
             peer.flow_control.consume_send_conn_window(u32::try_from(send).unwrap_or(u32::MAX));
             peer.send_window -= i64::try_from(send).unwrap_or(i64::MAX);
-            return Ok(send);
+            return Ok(Some(send));
         }
 
         // Window exhausted -- read peer frames until we get a WINDOW_UPDATE.
@@ -2161,9 +2196,7 @@ async fn h2_fc_clamp_send(
             http2::FrameType::RstStream => {
                 validate_rst_stream_payload(frame.header.stream_id, &frame.payload)?;
                 if frame.header.stream_id == stream_id {
-                    return Err(ServerError::Http2(http2::Http2Error::Protocol(
-                        "stream reset by peer during response",
-                    )));
+                    return Ok(None);
                 }
             }
             http2::FrameType::Priority => {
@@ -3468,7 +3501,13 @@ impl TcpServer {
         request: &mut Request,
         written: Result<(), ServerError>,
     ) -> Result<(), ServerError> {
-        finish_owned_request(self.connection_state.as_deref(), ctx, request, written).await
+        finish_owned_request(
+            self.connection_state.as_deref(),
+            ctx,
+            request,
+            written.map(|()| ResponseDelivery::Complete),
+        )
+        .await
     }
 
     async fn handle_connection_app(
@@ -3960,7 +3999,7 @@ impl TcpServer {
                         return h2_receive_io(
                             &self.config,
                             request_started,
-                            self.write_h2_response(
+                            write_h2_response(
                                 &mut framed,
                                 WireResponse::new(request_method, response),
                                 stream_id,
@@ -3968,7 +4007,8 @@ impl TcpServer {
                                 &mut peer,
                             ),
                         )
-                        .await;
+                        .await
+                        .map(|_| ());
                     }
 
                     if !end_stream {
@@ -4148,7 +4188,7 @@ impl TcpServer {
                         && let Err(response) =
                             self.config.pre_body_validators.validate_all(&request)
                     {
-                        self.write_h2_response(
+                        write_h2_response(
                             &mut framed,
                             WireResponse::new(request_method, response),
                             stream_id,
@@ -4166,17 +4206,21 @@ impl TcpServer {
                     };
 
                     // Send response on the same stream.
-                    let written = self
-                        .write_h2_response(
-                            &mut framed,
-                            WireResponse::new(request_method, response),
-                            stream_id,
-                            &mut peer_max_frame_size,
-                            &mut peer,
-                        )
-                        .await;
-                    self.finish_retained_request(&ctx, &mut request, written)
-                        .await?;
+                    let written = write_h2_response(
+                        &mut framed,
+                        WireResponse::new(request_method, response),
+                        stream_id,
+                        &mut peer_max_frame_size,
+                        &mut peer,
+                    )
+                    .await;
+                    finish_owned_request(
+                        self.connection_state.as_deref(),
+                        &ctx,
+                        &mut request,
+                        written,
+                    )
+                    .await?;
 
                     // Yield to keep cancellation responsive.
                     asupersync::runtime::yield_now().await;
@@ -4196,175 +4240,6 @@ impl TcpServer {
                 _ => {
                     handle_h2_idle_frame(&frame)?;
                 }
-            }
-        }
-    }
-
-    async fn write_h2_response(
-        &self,
-        framed: &mut http2::FramedH2,
-        response: WireResponse,
-        stream_id: u32,
-        peer_max_frame_size: &mut u32,
-        peer: &mut H2PeerStreams<'_>,
-    ) -> Result<(), ServerError> {
-        use std::future::poll_fn;
-
-        const FLAG_END_STREAM: u8 = 0x1;
-        const FLAG_END_HEADERS: u8 = 0x4;
-
-        let WireResponse {
-            status,
-            mut headers,
-            body,
-        } = response;
-        let body = body.unwrap_or(fastapi_core::ResponseBody::Empty);
-
-        let mut add_content_length = matches!(body, fastapi_core::ResponseBody::Bytes(_));
-        for (name, _) in &headers {
-            if name.eq_ignore_ascii_case("content-length") {
-                add_content_length = false;
-                break;
-            }
-        }
-
-        if add_content_length {
-            let len = body.len();
-            headers.push(("content-length".to_string(), len.to_string().into_bytes()));
-        }
-
-        // Encode headers: :status + response headers (filtered for HTTP/2).
-        let mut block: Vec<u8> = Vec::new();
-        let status_bytes = status.as_u16().to_string().into_bytes();
-        http2::hpack_encode_literal_without_indexing(&mut block, b":status", &status_bytes);
-
-        for (name, value) in &headers {
-            if is_h2_forbidden_header_name(name) {
-                continue;
-            }
-            let n = name.to_ascii_lowercase();
-            http2::hpack_encode_literal_without_indexing(&mut block, n.as_bytes(), value);
-        }
-
-        // Write HEADERS + CONTINUATION if needed.
-        let max = usize::try_from(*peer_max_frame_size).unwrap_or(16 * 1024);
-        if block.len() <= max {
-            let mut flags = FLAG_END_HEADERS;
-            if body.is_empty() {
-                flags |= FLAG_END_STREAM;
-            }
-            framed
-                .write_frame(http2::FrameType::Headers, flags, stream_id, &block)
-                .await?;
-            self.record_bytes_out((http2::FrameHeader::LEN + block.len()) as u64);
-        } else {
-            let mut flags = 0u8;
-            if body.is_empty() {
-                flags |= FLAG_END_STREAM;
-            }
-            let (first, rest) = block.split_at(max);
-            framed
-                .write_frame(http2::FrameType::Headers, flags, stream_id, first)
-                .await?;
-            self.record_bytes_out((http2::FrameHeader::LEN + first.len()) as u64);
-
-            let mut remaining = rest;
-            while remaining.len() > max {
-                let (chunk, r) = remaining.split_at(max);
-                framed
-                    .write_frame(http2::FrameType::Continuation, 0, stream_id, chunk)
-                    .await?;
-                self.record_bytes_out((http2::FrameHeader::LEN + chunk.len()) as u64);
-                remaining = r;
-            }
-            framed
-                .write_frame(
-                    http2::FrameType::Continuation,
-                    FLAG_END_HEADERS,
-                    stream_id,
-                    remaining,
-                )
-                .await?;
-            self.record_bytes_out((http2::FrameHeader::LEN + remaining.len()) as u64);
-        }
-
-        // Write body with send-side flow control.
-        match body {
-            fastapi_core::ResponseBody::Empty => Ok(()),
-            fastapi_core::ResponseBody::Bytes(bytes) => {
-                if bytes.is_empty() {
-                    return Ok(());
-                }
-                let mut remaining = bytes.as_slice();
-                while !remaining.is_empty() {
-                    let max = usize::try_from(*peer_max_frame_size).unwrap_or(16 * 1024);
-                    let send_len = remaining.len().min(max);
-                    let send_len = h2_fc_clamp_send(
-                        framed,
-                        peer,
-                        stream_id,
-                        send_len,
-                        peer_max_frame_size,
-                    )
-                    .await?;
-
-                    let (chunk, r) = remaining.split_at(send_len);
-                    let flags = if r.is_empty() { FLAG_END_STREAM } else { 0 };
-                    framed
-                        .write_frame(http2::FrameType::Data, flags, stream_id, chunk)
-                        .await?;
-                    self.record_bytes_out((http2::FrameHeader::LEN + chunk.len()) as u64);
-                    remaining = r;
-                }
-                Ok(())
-            }
-            fastapi_core::ResponseBody::Stream(mut s) => {
-                loop {
-                    let next =
-                        poll_fn(|cx| fastapi_core::response::poll_body_chunk(&mut s, cx)).await;
-                    match next {
-                        Some(Ok(chunk)) => {
-                            let mut remaining = chunk.as_slice();
-                            while !remaining.is_empty() {
-                                let max = usize::try_from(*peer_max_frame_size).unwrap_or(16 * 1024);
-                                let send_len = remaining.len().min(max);
-                                let send_len = h2_fc_clamp_send(
-                                    framed,
-                                    peer,
-                                    stream_id,
-                                    send_len,
-                                    peer_max_frame_size,
-                                )
-                                .await?;
-
-                                let (c, r) = remaining.split_at(send_len);
-                                framed
-                                    .write_frame(http2::FrameType::Data, 0, stream_id, c)
-                                    .await?;
-                                self.record_bytes_out((http2::FrameHeader::LEN + c.len()) as u64);
-                                remaining = r;
-                            }
-                        }
-                        Some(Err(error)) => {
-                            // The body must release its dependencies before cleanup.
-                            drop(s);
-                            return Err(reset_h2_after_stream_error(framed, stream_id, error).await);
-                        }
-                        None => {
-                            framed
-                                .write_frame(
-                                    http2::FrameType::Data,
-                                    FLAG_END_STREAM,
-                                    stream_id,
-                                    &[],
-                                )
-                                .await?;
-                            self.record_bytes_out(http2::FrameHeader::LEN as u64);
-                            break;
-                        }
-                    }
-                }
-                Ok(())
             }
         }
     }
@@ -4506,7 +4381,7 @@ impl TcpServer {
                         return h2_receive_io(
                             &self.config,
                             request_started,
-                            self.write_h2_response(
+                            write_h2_response(
                                 &mut framed,
                                 WireResponse::new(request_method, response),
                                 stream_id,
@@ -4514,7 +4389,8 @@ impl TcpServer {
                                 &mut peer,
                             ),
                         )
-                        .await;
+                        .await
+                        .map(|_| ());
                     }
 
                     if !end_stream {
@@ -4694,7 +4570,7 @@ impl TcpServer {
                         && let Err(response) =
                             self.config.pre_body_validators.validate_all(&request)
                     {
-                        self.write_h2_response(
+                        write_h2_response(
                             &mut framed,
                             WireResponse::new(request_method, response),
                             stream_id,
@@ -4711,17 +4587,21 @@ impl TcpServer {
                             Ok(response) => response,
                             Err(_elapsed) => request_timeout_response(),
                         };
-                    let written = self
-                        .write_h2_response(
-                            &mut framed,
-                            WireResponse::new(request_method, response),
-                            stream_id,
-                            &mut peer_max_frame_size,
-                            &mut peer,
-                        )
-                        .await;
-                    self.finish_retained_request(&ctx, &mut request, written)
-                        .await?;
+                    let written = write_h2_response(
+                        &mut framed,
+                        WireResponse::new(request_method, response),
+                        stream_id,
+                        &mut peer_max_frame_size,
+                        &mut peer,
+                    )
+                    .await;
+                    finish_owned_request(
+                        self.connection_state.as_deref(),
+                        &ctx,
+                        &mut request,
+                        written,
+                    )
+                    .await?;
                 }
                 http2::FrameType::WindowUpdate => {
                     validate_window_update_payload(&frame.payload)?;
