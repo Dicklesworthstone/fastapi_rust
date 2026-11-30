@@ -8,8 +8,9 @@
 //! - Directory mounting at path prefix
 //! - Index file support (index.html by default)
 //! - Content-Type detection from file extension
-//! - ETag generation for caching
+//! - Weak metadata ETags and conditional requests without reading file contents
 //! - Last-Modified headers
+//! - Bounded streaming, HEAD, and single byte ranges
 //! - Optional directory listing
 //! - Symlink handling (configurable)
 //! - Path traversal prevention
@@ -17,12 +18,13 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use fastapi_core::static_files::{StaticFiles, StaticFilesConfig};
+//! ```
+//! use fastapi_core::{App, StaticFiles, StaticFilesConfig};
 //!
 //! // Basic usage - serve ./public at /static
 //! let static_handler = StaticFiles::new("./public")
 //!     .prefix("/static");
+//! let app = App::builder().static_files(static_handler).build();
 //!
 //! // Advanced configuration
 //! let static_handler = StaticFiles::with_config(StaticFilesConfig {
@@ -47,11 +49,22 @@
 //! - **Hidden file exclusion**: Files starting with `.` are not served by default.
 //! - **Symlink protection**: Symlinks are not followed by default to prevent
 //!   serving files outside the intended directory.
+//!
+//! The configured root is trusted. Every requested component, index file, and
+//! custom error page is checked against its canonical root. These checks use
+//! portable filesystem APIs; they do not provide a race-free sandbox against
+//! another process concurrently replacing directories or symlinks. Serve from
+//! a directory that untrusted processes cannot modify.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::response::{Response, ResponseBody, StatusCode, mime_type_for_extension};
+use crate::range::{ByteRange, IfRangeResult, RangeError, check_if_range, parse_range_header};
+use crate::response::{check_if_match, check_if_none_match, mime_type_for_extension};
+use crate::{
+    FileStream, Method, Request, RequestContext, Response, ResponseBody, StatusCode, StreamConfig,
+};
 
 /// Configuration for static file serving.
 #[derive(Debug, Clone)]
@@ -67,7 +80,7 @@ pub struct StaticFilesConfig {
     pub show_hidden: bool,
     /// Whether to follow symlinks.
     pub follow_symlinks: bool,
-    /// Whether to generate ETag headers.
+    /// Whether to generate weak ETags from file size and modification time.
     pub enable_etag: bool,
     /// Whether to add Last-Modified headers.
     pub enable_last_modified: bool,
@@ -76,6 +89,9 @@ pub struct StaticFilesConfig {
     /// Custom 404 page path (relative to directory).
     pub not_found_page: Option<String>,
     /// Additional headers to add to all responses.
+    ///
+    /// Framing, range, and validator headers are managed by the file server and
+    /// cannot be overridden here. Use this for cache policy or security headers.
     pub extra_headers: Vec<(String, String)>,
 }
 
@@ -109,7 +125,7 @@ impl StaticFilesConfig {
     /// Set the URL path prefix.
     #[must_use]
     pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.prefix = prefix.into();
+        self.prefix = normalize_prefix(&prefix.into());
         self
     }
 
@@ -199,14 +215,15 @@ impl StaticFiles {
 
     /// Create a static file server with full configuration.
     #[must_use]
-    pub fn with_config(config: StaticFilesConfig) -> Self {
+    pub fn with_config(mut config: StaticFilesConfig) -> Self {
+        config.prefix = normalize_prefix(&config.prefix);
         Self { config }
     }
 
     /// Set the URL path prefix.
     #[must_use]
     pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.config.prefix = prefix.into();
+        self.config.prefix = normalize_prefix(&prefix.into());
         self
     }
 
@@ -231,264 +248,456 @@ impl StaticFiles {
         self
     }
 
-    /// Serve a request for a static file.
+    /// Serve a GET for an encoded URL path, optionally including a query string.
     ///
-    /// # Arguments
-    ///
-    /// * `request_path` - The URL path of the request (e.g., "/static/css/style.css")
-    ///
-    /// # Returns
-    ///
-    /// A response containing the file contents, or an error response (404, 403, etc.)
+    /// Use [`Self::serve_request`] in a handler to honor request headers and
+    /// cancellation. Mount with [`crate::AppBuilder::static_files`] to also
+    /// participate in the application's routing and middleware.
+    #[must_use]
     pub fn serve(&self, request_path: &str) -> Response {
-        // Strip prefix from path
-        let path_without_prefix = self.strip_prefix(request_path);
-
-        // Security: prevent path traversal
-        if !is_safe_path(path_without_prefix) {
-            return Response::with_status(StatusCode::FORBIDDEN)
-                .header("content-type", b"text/plain".to_vec())
-                .body(ResponseBody::Bytes(b"Forbidden: Invalid path".to_vec()));
-        }
-
-        // Build the full file path
-        let file_path = self
-            .config
-            .directory
-            .join(path_without_prefix.trim_start_matches('/'));
-
-        // Canonicalize to resolve any remaining path tricks
-        let Some(canonical_path) = self.resolve_path(&file_path) else {
-            return self.not_found_response();
-        };
-
-        // Ensure the resolved path is within our directory
-        let Ok(canonical_dir) = self.config.directory.canonicalize() else {
-            return self.not_found_response();
-        };
-
-        if !canonical_path.starts_with(&canonical_dir) {
-            return Response::with_status(StatusCode::FORBIDDEN)
-                .header("content-type", b"text/plain".to_vec())
-                .body(ResponseBody::Bytes(
-                    b"Forbidden: Path traversal detected".to_vec(),
-                ));
-        }
-
-        // Check for hidden path components before serving
-        if !self.config.show_hidden && has_hidden_component(&canonical_path) {
-            return self.not_found_response();
-        }
-
-        // Check if it's a directory
-        if canonical_path.is_dir() {
-            return self.serve_directory(&canonical_path, request_path);
-        }
-
-        // Serve the file
-        self.serve_file(&canonical_path)
+        let (path, query) = request_path
+            .split_once('?')
+            .map_or((request_path, None), |(path, query)| (path, Some(query)));
+        let mut request = Request::new(Method::Get, path);
+        request.set_query(query.map(str::to_owned));
+        request.set_raw_target(request_path);
+        self.respond(None, &request)
     }
 
-    /// Strip the URL prefix from the request path.
-    fn strip_prefix<'a>(&self, path: &'a str) -> &'a str {
-        if self.config.prefix.is_empty() {
-            return path;
-        }
-
-        path.strip_prefix(&self.config.prefix).unwrap_or(path)
+    /// Serve a GET or HEAD using the real request method and conditional headers.
+    ///
+    /// Files are opened once and streamed in bounded chunks. Single ranges are
+    /// supported; valid disjoint multiple ranges are ignored and receive the
+    /// complete representation. HEAD ignores Range and never reads file data.
+    /// The original encoded request target is decoded exactly once when present;
+    /// direct requests without one should supply an encoded URL path.
+    #[must_use]
+    pub fn serve_request(&self, ctx: &RequestContext, request: &Request) -> Response {
+        self.respond(Some(ctx), request)
     }
 
-    /// Resolve the file path, handling symlinks according to config.
-    fn resolve_path(&self, path: &Path) -> Option<PathBuf> {
-        if self.config.follow_symlinks {
-            // Follow symlinks - use canonicalize which resolves all symlinks
-            path.canonicalize().ok()
+    pub(crate) fn mount_prefix(&self) -> &str {
+        &self.config.prefix
+    }
+
+    fn respond(&self, ctx: Option<&RequestContext>, request: &Request) -> Response {
+        let mut response = if matches!(request.method(), Method::Get | Method::Head) {
+            self.serve_path(ctx, request)
         } else {
-            // Don't follow symlinks - check each path component
-            if !path.exists() {
+            Response::with_status(StatusCode::METHOD_NOT_ALLOWED)
+                .header("allow", b"GET, HEAD".to_vec())
+        };
+
+        for (name, value) in &self.config.extra_headers {
+            if !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "content-length"
+                    | "transfer-encoding"
+                    | "content-range"
+                    | "accept-ranges"
+                    | "etag"
+                    | "last-modified"
+                    | "location"
+                    | "allow"
+            ) {
+                response = response
+                    .remove_header(name)
+                    .header(name.clone(), value.as_bytes().to_vec());
+            }
+        }
+        let (status, headers, body) = response.into_parts_for_method(request.method());
+        Response::with_status(status)
+            .rebuild_with_headers(headers)
+            .body(body.unwrap_or(ResponseBody::Empty))
+    }
+
+    fn serve_path(&self, ctx: Option<&RequestContext>, request: &Request) -> Response {
+        let encoded_path = request.raw_target().map_or(request.path(), |target| {
+            target.split_once('?').map_or(target, |(path, _)| path)
+        });
+        let Some(path) = decode_path(encoded_path) else {
+            return Response::with_status(StatusCode::FORBIDDEN)
+                .body_text("Forbidden: Invalid path");
+        };
+        if !path.starts_with('/') || path.starts_with("//") {
+            return Response::with_status(StatusCode::FORBIDDEN)
+                .body_text("Forbidden: Invalid path");
+        }
+        let Some(relative) = self.strip_prefix(&path) else {
+            return Response::with_status(StatusCode::NOT_FOUND).body_text("Not Found");
+        };
+        let Ok(root) = self.config.directory.canonicalize() else {
+            return Response::with_status(StatusCode::NOT_FOUND).body_text("Not Found");
+        };
+        if !root.is_dir() {
+            return Response::with_status(StatusCode::NOT_FOUND).body_text("Not Found");
+        }
+        let relative = Path::new(relative.trim_start_matches('/'));
+        let Some(resolved) = self.resolve_path(&root, relative) else {
+            return self.not_found_response(ctx, request, &root);
+        };
+        if resolved.is_dir() {
+            return self.serve_directory(ctx, request, &root, relative, &resolved, &path);
+        }
+        self.serve_file(ctx, request, &resolved, StatusCode::OK)
+            .unwrap_or_else(|| self.not_found_response(ctx, request, &root))
+    }
+
+    fn strip_prefix<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let rest = path.strip_prefix(&self.config.prefix)?;
+        (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+    }
+
+    /// Resolve every path through the same containment, hidden-file, and symlink policy.
+    fn resolve_path(&self, root: &Path, relative: &Path) -> Option<PathBuf> {
+        let relative_text = relative.to_str()?;
+        if relative.is_absolute()
+            || !is_safe_path(relative_text)
+            || (!self.config.show_hidden && has_hidden_component(relative))
+        {
+            return None;
+        }
+        let mut candidate = root.to_path_buf();
+        for component in relative.components() {
+            match component {
+                std::path::Component::Normal(name) => candidate.push(name),
+                std::path::Component::CurDir => continue,
+                _ => return None,
+            }
+            if !self.config.follow_symlinks
+                && std::fs::symlink_metadata(&candidate)
+                    .ok()?
+                    .file_type()
+                    .is_symlink()
+            {
                 return None;
             }
-
-            // Walk from the root directory to the target, checking for symlinks
-            let canonical_dir = self.config.directory.canonicalize().ok()?;
-            let relative_path = path.strip_prefix(&self.config.directory).ok()?;
-
-            let mut current = canonical_dir.clone();
-            for component in relative_path.components() {
-                current.push(component);
-
-                // Check if this component is a symlink
-                let metadata = std::fs::symlink_metadata(&current).ok()?;
-                if metadata.file_type().is_symlink() {
-                    return None; // Reject any symlink in the path
-                }
-            }
-
-            // Return the built path (without following symlinks)
-            Some(current)
         }
+        let canonical = candidate.canonicalize().ok()?;
+        let resolved_relative = canonical.strip_prefix(root).ok()?;
+        if !self.config.show_hidden && has_hidden_component(resolved_relative) {
+            return None;
+        }
+        Some(canonical)
     }
 
-    /// Serve a directory (index file or listing).
-    fn serve_directory(&self, dir_path: &Path, request_path: &str) -> Response {
-        // Try index files
-        for index_file in &self.config.index_files {
-            // Security: validate index file path to prevent traversal
-            if !is_safe_path(index_file) {
+    fn serve_directory(
+        &self,
+        ctx: Option<&RequestContext>,
+        request: &Request,
+        root: &Path,
+        relative: &Path,
+        directory: &Path,
+        request_path: &str,
+    ) -> Response {
+        for index in &self.config.index_files {
+            if Path::new(index).is_absolute() || !is_safe_path(index) {
                 continue;
             }
-            let index_path = dir_path.join(index_file);
-            // Verify the resolved path is still within the directory
-            if let Ok(canonical) = index_path.canonicalize() {
-                if !canonical.starts_with(dir_path) {
-                    continue;
-                }
-                if canonical.is_file() {
-                    return self.serve_file(&canonical);
-                }
+            let Some(path) = self.resolve_path(root, &relative.join(index)) else {
+                continue;
+            };
+            if !path.is_file() {
+                continue;
+            }
+            if !request_path.ends_with('/') {
+                return directory_redirect(request, request_path);
+            }
+            if let Some(response) = self.serve_file(ctx, request, &path, StatusCode::OK) {
+                return response;
             }
         }
-
-        // Directory listing if enabled
         if self.config.directory_listing {
-            return self.generate_directory_listing(dir_path, request_path);
+            if !request_path.ends_with('/') {
+                return directory_redirect(request, request_path);
+            }
+            return self.generate_directory_listing(
+                request,
+                root,
+                relative,
+                directory,
+                request_path,
+            );
         }
-
-        // No index file and no listing - return 404
-        self.not_found_response()
+        self.not_found_response(ctx, request, root)
     }
 
-    /// Serve a single file.
-    fn serve_file(&self, file_path: &Path) -> Response {
-        // Check for hidden files in any path component (not just the leaf)
-        if !self.config.show_hidden && has_hidden_component(file_path) {
-            return self.not_found_response();
+    fn serve_file(
+        &self,
+        ctx: Option<&RequestContext>,
+        request: &Request,
+        path: &Path,
+        status: StatusCode,
+    ) -> Option<Response> {
+        // Reject special files before opening: opening a FIFO could block forever.
+        if !std::fs::metadata(path).ok()?.is_file() {
+            return None;
         }
-
-        // Read file contents
-        let Ok(contents) = std::fs::read(file_path) else {
-            return self.not_found_response();
+        let file = File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let size = metadata.len();
+        let modified = metadata.modified().ok();
+        let etag = self
+            .config
+            .enable_etag
+            .then_some(modified)
+            .flatten()
+            .map(|modified| generate_etag(size, modified));
+        let last_modified = self
+            .config
+            .enable_last_modified
+            .then_some(modified)
+            .flatten()
+            .map(format_http_date);
+        let response_for = |status| {
+            let mut response = Response::with_status(status);
+            if let Some(etag) = &etag {
+                response = response.header("etag", etag.as_bytes().to_vec());
+            }
+            if let Some(last_modified) = &last_modified {
+                response = response.header("last-modified", last_modified.as_bytes().to_vec());
+            }
+            response
         };
 
-        // Get file metadata for caching headers
-        let metadata = std::fs::metadata(file_path).ok();
+        // Error pages retain their error status regardless of conditional headers.
+        if status == StatusCode::OK
+            && let Some(precondition) = precondition_status(request, etag.as_deref(), modified)
+        {
+            return Some(response_for(precondition));
+        }
 
-        // Determine content type
-        let content_type = file_path
+        let selected_range = if status == StatusCode::OK {
+            match requested_range(request, size, etag.as_deref(), last_modified.as_deref()) {
+                Ok(range) => range,
+                Err(_) => {
+                    return Some(
+                        response_for(StatusCode::RANGE_NOT_SATISFIABLE)
+                            .header("content-range", format!("bytes */{size}").into_bytes())
+                            .header("content-length", b"0".to_vec()),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let content_type = path
             .extension()
             .and_then(|ext| ext.to_str())
             .map(mime_type_for_extension)
             .unwrap_or("application/octet-stream");
-
-        let mut response = Response::ok()
-            .header("content-type", content_type.as_bytes().to_vec())
-            .header("accept-ranges", b"bytes".to_vec());
-
-        // Add ETag if enabled
-        if self.config.enable_etag {
-            let etag = generate_etag(&contents);
-            response = response.header("etag", etag.into_bytes());
+        let mut response = response_for(if selected_range.is_some() {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            status
+        })
+        .header("content-type", content_type.as_bytes().to_vec())
+        .header(
+            "content-length",
+            selected_range
+                .map_or(size, |range| range.len())
+                .to_string()
+                .into_bytes(),
+        );
+        if status == StatusCode::OK {
+            response = response.header("accept-ranges", b"bytes".to_vec());
         }
-
-        // Add Last-Modified if enabled
-        if self.config.enable_last_modified {
-            if let Some(ref meta) = metadata {
-                if let Ok(modified) = meta.modified() {
-                    let http_date = format_http_date(modified);
-                    response = response.header("last-modified", http_date.into_bytes());
-                }
-            }
+        if let Some(range) = selected_range {
+            response = response.header(
+                "content-range",
+                range.content_range_header(size).into_bytes(),
+            );
         }
-
-        // Add extra headers
-        for (name, value) in &self.config.extra_headers {
-            response = response.header(name.clone(), value.clone().into_bytes());
+        if request.method() == Method::Head || size == 0 {
+            return Some(response);
         }
-
-        response.body(ResponseBody::Bytes(contents))
+        let mut stream = FileStream::from_file(file, StreamConfig::default()).ok()?;
+        let (offset, length) = selected_range.map_or((0, size), |range| (range.start, range.len()));
+        stream.select_range(offset, length).ok()?;
+        if stream.remaining() != length {
+            return None;
+        }
+        if let Some(ctx) = ctx {
+            stream = stream.with_context(ctx.cx().clone());
+        }
+        Some(response.body(ResponseBody::try_stream(stream)))
     }
 
-    /// Generate a directory listing HTML page.
-    fn generate_directory_listing(&self, dir_path: &Path, request_path: &str) -> Response {
+    fn generate_directory_listing(
+        &self,
+        request: &Request,
+        root: &Path,
+        relative: &Path,
+        directory: &Path,
+        request_path: &str,
+    ) -> Response {
+        let Ok(read_dir) = std::fs::read_dir(directory) else {
+            return Response::with_status(StatusCode::NOT_FOUND).body_text("Not Found");
+        };
         let mut entries = Vec::new();
-
-        // Add parent directory link if not at root
-        if request_path != "/" && request_path != self.config.prefix {
+        if relative
+            .components()
+            .any(|part| matches!(part, std::path::Component::Normal(_)))
+        {
             entries.push(DirectoryEntry {
-                name: "..".to_string(),
+                name: "..".to_owned(),
                 is_dir: true,
                 size: 0,
                 modified: None,
             });
         }
-
-        // Read directory entries
-        if let Ok(read_dir) = std::fs::read_dir(dir_path) {
-            for entry in read_dir.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-
-                // Skip hidden files if not showing them
-                if !self.config.show_hidden && name.starts_with('.') {
-                    continue;
-                }
-
-                if let Ok(metadata) = entry.metadata() {
-                    entries.push(DirectoryEntry {
-                        name,
-                        is_dir: metadata.is_dir(),
-                        size: metadata.len(),
-                        modified: metadata.modified().ok(),
-                    });
-                }
+        for entry in read_dir.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Some(path) = self.resolve_path(root, &relative.join(&name)) else {
+                continue;
+            };
+            let Ok(metadata) = path.metadata() else {
+                continue;
+            };
+            if !metadata.is_file() && !metadata.is_dir() {
+                continue;
             }
+            entries.push(DirectoryEntry {
+                name,
+                is_dir: metadata.is_dir(),
+                size: metadata.len(),
+                modified: metadata.modified().ok(),
+            });
         }
-
-        // Sort: directories first, then by name
-        entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => a.name.cmp(&b.name),
-        });
-
-        // Generate HTML
-        let html = generate_listing_html(request_path, &entries);
-
+        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        let external = format!("{}{}", request.root_path(), encode_path(request_path));
         Response::ok()
             .header("content-type", b"text/html; charset=utf-8".to_vec())
-            .body(ResponseBody::Bytes(html.into_bytes()))
+            .body(ResponseBody::Bytes(
+                generate_listing_html(&external, &entries).into_bytes(),
+            ))
     }
 
-    /// Generate a 404 response, optionally using custom page.
-    fn not_found_response(&self) -> Response {
-        if let Some(ref not_found_path) = self.config.not_found_page {
-            // Security: validate path to prevent traversal
-            if is_safe_path(not_found_path) {
-                let path = self.config.directory.join(not_found_path);
-                // Verify the resolved path is within the configured directory
-                if let Ok(canonical) = path.canonicalize() {
-                    if let Ok(base_canonical) = self.config.directory.canonicalize() {
-                        if canonical.starts_with(&base_canonical) {
-                            if let Ok(contents) = std::fs::read(&canonical) {
-                                let content_type = canonical
-                                    .extension()
-                                    .and_then(|ext| ext.to_str())
-                                    .map(mime_type_for_extension)
-                                    .unwrap_or("text/html; charset=utf-8");
-
-                                return Response::with_status(StatusCode::NOT_FOUND)
-                                    .header("content-type", content_type.as_bytes().to_vec())
-                                    .body(ResponseBody::Bytes(contents));
-                            }
-                        }
-                    }
-                }
-            }
+    fn not_found_response(
+        &self,
+        ctx: Option<&RequestContext>,
+        request: &Request,
+        root: &Path,
+    ) -> Response {
+        if let Some(page) = &self.config.not_found_page
+            && let Some(path) = self.resolve_path(root, Path::new(page))
+            && let Some(response) = self.serve_file(ctx, request, &path, StatusCode::NOT_FOUND)
+        {
+            return response;
         }
-
-        Response::with_status(StatusCode::NOT_FOUND)
-            .header("content-type", b"text/plain".to_vec())
-            .body(ResponseBody::Bytes(b"Not Found".to_vec()))
+        Response::with_status(StatusCode::NOT_FOUND).body_text("Not Found")
     }
+}
+
+/// A mount prefix is a literal, absolute routing path, not a route pattern.
+fn normalize_prefix(prefix: &str) -> String {
+    let prefix = prefix.trim_end_matches('/');
+    assert!(
+        prefix.is_empty()
+            || (prefix.starts_with('/')
+                && !prefix.contains("//")
+                && !prefix.chars().any(|c| c.is_control()
+                    || matches!(c, '\\' | ':' | '?' | '#' | '%' | '{' | '}' | '*'))
+                && !prefix.split('/').any(|part| matches!(part, "." | ".."))),
+        "static file prefix must be a literal absolute URL path"
+    );
+    prefix.to_owned()
+}
+
+fn request_header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request
+        .headers()
+        .get(name)
+        .and_then(|value| std::str::from_utf8(value).ok())
+}
+
+/// Evaluate preconditions in order. Entity tags suppress their date fallbacks,
+/// even when the supplied tag does not match the current representation.
+fn precondition_status(
+    request: &Request,
+    etag: Option<&str>,
+    modified: Option<SystemTime>,
+) -> Option<StatusCode> {
+    if let Some(condition) = request_header(request, "if-match") {
+        if condition.trim() != "*" && !etag.is_some_and(|tag| check_if_match(condition, tag)) {
+            return Some(StatusCode::PRECONDITION_FAILED);
+        }
+    } else if modified_seconds(modified)
+        .zip(request_header(request, "if-unmodified-since").and_then(parse_http_date))
+        .is_some_and(|(modified, limit)| modified > limit)
+    {
+        return Some(StatusCode::PRECONDITION_FAILED);
+    }
+    if let Some(condition) = request_header(request, "if-none-match") {
+        if condition.trim() == "*" || etag.is_some_and(|tag| !check_if_none_match(condition, tag)) {
+            return Some(StatusCode::NOT_MODIFIED);
+        }
+    } else if modified_seconds(modified)
+        .zip(request_header(request, "if-modified-since").and_then(parse_http_date))
+        .is_some_and(|(modified, limit)| modified <= limit)
+    {
+        return Some(StatusCode::NOT_MODIFIED);
+    }
+    None
+}
+
+fn requested_range(
+    request: &Request,
+    size: u64,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> Result<Option<ByteRange>, RangeError> {
+    if request.method() != Method::Get {
+        return Ok(None);
+    }
+    let Some(range_header) = request_header(request, "range") else {
+        return Ok(None);
+    };
+    if request_header(request, "if-range").is_some_and(|condition| {
+        condition.trim().is_empty()
+            || check_if_range(condition, etag, last_modified) != IfRangeResult::ServePartial
+    }) {
+        return Ok(None);
+    }
+    match parse_range_header(range_header, size) {
+        Ok(ranges) if ranges.len() == 1 => Ok(Some(ranges[0])),
+        Err(
+            error @ (RangeError::NotSatisfiable { .. } | RangeError::MultipleRangesNotSupported),
+        ) => Err(error),
+        // Unsupported units, invalid syntax, and disjoint multiple ranges
+        // receive the complete representation.
+        _ => Ok(None),
+    }
+}
+
+fn directory_redirect(request: &Request, decoded_path: &str) -> Response {
+    let mut location = format!("{}{}/", request.root_path(), encode_path(decoded_path));
+    if let Some(query) = request.query() {
+        location.push('?');
+        location.push_str(query);
+    }
+    Response::with_status(StatusCode::TEMPORARY_REDIRECT).header("location", location.into_bytes())
+}
+
+/// Encode bytes using unreserved URI characters, retaining path separators.
+fn encode_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+    encoded
 }
 
 /// Check if any component of a path starts with `.` (hidden file/directory).
@@ -500,55 +709,38 @@ fn has_hidden_component(path: &Path) -> bool {
     })
 }
 
-/// Check if a path is safe (no path traversal attempts).
+/// Validate an already-decoded path, including Windows path syntax on Unix.
 fn is_safe_path(path: &str) -> bool {
-    // Reject paths with null bytes
-    if path.contains('\0') {
-        return false;
-    }
-
-    // Decode percent-encoded characters first to catch encoded traversal
-    let decoded = percent_decode(path);
-
-    // Reject paths with null bytes in decoded form
-    if decoded.contains('\0') {
-        return false;
-    }
-
-    // Reject paths with .. components (check decoded path)
-    for component in decoded.split('/') {
-        if component == ".." {
-            return false;
-        }
-    }
-
-    true
+    !path
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\\' | ':'))
+        && !path.split('/').any(|part| part == "..")
 }
 
-/// Simple percent-decoding for path safety checks.
-///
-/// Decodes percent-encoded bytes into a string. Invalid UTF-8 sequences
-/// are replaced with the Unicode replacement character.
-fn percent_decode(s: &str) -> String {
+fn decode_path(encoded: &str) -> Option<String> {
+    let decoded = percent_decode(encoded)?;
+    is_safe_path(&decoded).then_some(decoded)
+}
+
+/// Decode once, rejecting malformed percent escapes and invalid UTF-8.
+fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut decoded_bytes = Vec::with_capacity(bytes.len());
     let mut i = 0;
 
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = hex_val(bytes[i + 1]);
-            let lo = hex_val(bytes[i + 2]);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                decoded_bytes.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%' {
+            let hi = hex_val(*bytes.get(i + 1)?)?;
+            let lo = hex_val(*bytes.get(i + 2)?)?;
+            decoded_bytes.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         decoded_bytes.push(bytes[i]);
         i += 1;
     }
 
-    String::from_utf8_lossy(&decoded_bytes).into_owned()
+    String::from_utf8(decoded_bytes).ok()
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -560,18 +752,122 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Generate an ETag from file contents using FNV-1a hash.
-fn generate_etag(contents: &[u8]) -> String {
-    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x100000001b3;
+/// Metadata validators are weak: they do not claim a content hash or strong identity.
+fn generate_etag(size: u64, modified: SystemTime) -> String {
+    let (sign, duration) = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => ("", duration),
+        Err(error) => ("-", error.duration()),
+    };
+    format!(
+        "W/\"{size:x}-{sign}{:x}-{:x}\"",
+        duration.as_secs(),
+        duration.subsec_nanos()
+    )
+}
 
-    let mut hash = FNV_OFFSET_BASIS;
-    for &byte in contents {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
+fn modified_seconds(modified: Option<SystemTime>) -> Option<i64> {
+    let duration = modified?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(duration.as_secs()).ok()
+}
+
+/// Parse the three HTTP-date forms, ignoring invalid conditional dates.
+fn parse_http_date(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let (day, month, year, time) = if let Some((weekday, rest)) = value.split_once(',') {
+        if !matches!(
+            weekday,
+            "Mon"
+                | "Tue"
+                | "Wed"
+                | "Thu"
+                | "Fri"
+                | "Sat"
+                | "Sun"
+                | "Monday"
+                | "Tuesday"
+                | "Wednesday"
+                | "Thursday"
+                | "Friday"
+                | "Saturday"
+                | "Sunday"
+        ) {
+            return None;
+        }
+        let fields: Vec<_> = rest.split_ascii_whitespace().collect();
+        match fields.as_slice() {
+            [day, month, year, time, "GMT"] => (*day, *month, year.parse::<u64>().ok()?, *time),
+            [date, time, "GMT"] => {
+                let mut parts = date.split('-');
+                let day = parts.next()?;
+                let month = parts.next()?;
+                let short_year = parts.next()?;
+                if short_year.len() != 2 || parts.next().is_some() {
+                    return None;
+                }
+                let short_year = short_year.parse::<u64>().ok()?;
+                let current_days = SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_secs()
+                    / 86_400;
+                let current_year = days_to_date(current_days).0;
+                let mut year = (current_year / 100) * 100 + short_year;
+                if year > current_year + 50 {
+                    year -= 100;
+                }
+                (day, month, year, *time)
+            }
+            _ => return None,
+        }
+    } else {
+        let fields: Vec<_> = value.split_ascii_whitespace().collect();
+        match fields.as_slice() {
+            [weekday, month, day, time, year]
+                if matches!(
+                    *weekday,
+                    "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+                ) =>
+            {
+                (*day, *month, year.parse::<u64>().ok()?, *time)
+            }
+            _ => return None,
+        }
+    };
+    let month_index = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|name| *name == month)?;
+    let day = day.parse::<u64>().ok()?;
+    let month_lengths = [
+        31,
+        if is_leap_year(year) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if !(1601..=9999).contains(&year) || day == 0 || day > month_lengths[month_index] {
+        return None;
     }
-
-    format!("\"{:016x}\"", hash)
+    let mut clock = time.split(':');
+    let hour = clock.next()?.parse::<u64>().ok()?;
+    let minute = clock.next()?.parse::<u64>().ok()?;
+    let second = clock.next()?.parse::<u64>().ok()?;
+    if hour > 23 || minute > 59 || second > 59 || clock.next().is_some() {
+        return None;
+    }
+    let years_before = |year: u64| 365 * year + year / 4 - year / 100 + year / 400;
+    let days = i64::try_from(years_before(year - 1)).ok()?
+        - i64::try_from(years_before(1969)).ok()?
+        + i64::try_from(month_lengths[..month_index].iter().sum::<u64>() + day - 1).ok()?;
+    Some(days * 86_400 + i64::try_from(hour * 3600 + minute * 60 + second).ok()?)
 }
 
 /// Format a SystemTime as an HTTP date (RFC 7231).
@@ -682,9 +978,17 @@ fn generate_listing_html(path: &str, entries: &[DirectoryEntry]) -> String {
         let href = if entry.name == ".." {
             parent_path(path)
         } else if entry.is_dir {
-            format!("{}/{}/", path.trim_end_matches('/'), &entry.name)
+            format!(
+                "{}/{}/",
+                path.trim_end_matches('/'),
+                encode_path(&entry.name)
+            )
         } else {
-            format!("{}/{}", path.trim_end_matches('/'), &entry.name)
+            format!(
+                "{}/{}",
+                path.trim_end_matches('/'),
+                encode_path(&entry.name)
+            )
         };
 
         let class = if entry.is_dir { " class=\"dir\"" } else { "" };
@@ -702,7 +1006,7 @@ fn generate_listing_html(path: &str, entries: &[DirectoryEntry]) -> String {
 
         let modified_str = entry
             .modified
-            .map(|t| format_http_date(t))
+            .map(format_http_date)
             .unwrap_or_else(|| "-".to_string());
 
         html.push_str(&format!(
@@ -765,6 +1069,532 @@ fn format_size(size: u64) -> String {
 mod tests {
     use super::*;
 
+    fn fixture(label: &str) -> PathBuf {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nonce = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "fr-static-{label}-{}-{nonce:x}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn request(
+        files: &StaticFiles,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Response {
+        let context = RequestContext::new(asupersync::Cx::for_testing(), 1);
+        let mut request = Request::new(method, path);
+        for (name, value) in headers {
+            request
+                .headers_mut()
+                .insert(*name, value.as_bytes().to_vec());
+        }
+        files.serve_request(&context, &request)
+    }
+
+    fn header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
+        response
+            .headers()
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .and_then(|(_, value)| std::str::from_utf8(value).ok())
+    }
+
+    fn body_bytes(response: Response) -> Vec<u8> {
+        match response.into_parts().2 {
+            ResponseBody::Empty => Vec::new(),
+            ResponseBody::Bytes(bytes) => bytes,
+            ResponseBody::Stream(mut stream) => futures_executor::block_on(async move {
+                let mut bytes = Vec::new();
+                while let Some(chunk) =
+                    std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+                {
+                    bytes.extend(chunk.expect("file stream must finish successfully"));
+                }
+                bytes
+            }),
+        }
+    }
+
+    #[test]
+    fn files_stream_and_head_keeps_representation_headers_without_a_body() {
+        let root = fixture("stream");
+        let content: Vec<u8> = (0..150_003)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        std::fs::write(root.join("large.txt"), &content).unwrap();
+        std::fs::write(root.join("empty.txt"), []).unwrap();
+        let files = StaticFiles::new(&root).prefix("/assets/");
+        let response = files.serve("/assets/large.txt");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(matches!(response.body_ref(), ResponseBody::Stream(_)));
+        assert_eq!(header(&response, "content-length"), Some("150003"));
+        assert_eq!(header(&response, "accept-ranges"), Some("bytes"));
+        let etag = header(&response, "etag").unwrap().to_owned();
+        assert!(etag.starts_with("W/\""));
+        assert_eq!(body_bytes(response), content);
+
+        let head = request(
+            &files,
+            Method::Head,
+            "/assets/large.txt",
+            &[("range", "bytes=0-1")],
+        );
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(header(&head, "content-length"), Some("150003"));
+        assert_eq!(header(&head, "etag"), Some(etag.as_str()));
+        assert_eq!(header(&head, "content-range"), None);
+        assert!(matches!(head.body_ref(), ResponseBody::Empty));
+
+        let empty = files.serve("/assets/empty.txt");
+        assert_eq!(empty.status(), StatusCode::OK);
+        assert_eq!(header(&empty, "content-length"), Some("0"));
+        assert!(body_bytes(empty).is_empty());
+        let empty_range = request(
+            &files,
+            Method::Get,
+            "/assets/empty.txt",
+            &[("range", "bytes=0-")],
+        );
+        assert_eq!(empty_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(header(&empty_range, "content-range"), Some("bytes */0"));
+    }
+
+    #[test]
+    fn single_ranges_and_if_range_select_exact_file_bytes() {
+        let root = fixture("ranges");
+        std::fs::write(root.join("data.txt"), b"0123456789").unwrap();
+        let files = StaticFiles::new(&root);
+        for (range, expected, content_range) in [
+            ("bytes=0-2", "012", "bytes 0-2/10"),
+            ("bytes=7-", "789", "bytes 7-9/10"),
+            ("bytes=-3", "789", "bytes 7-9/10"),
+            ("bytes=8-999", "89", "bytes 8-9/10"),
+            ("bytes=0-1,2-3", "0123", "bytes 0-3/10"),
+        ] {
+            let response = request(&files, Method::Get, "/data.txt", &[("range", range)]);
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{range}");
+            assert_eq!(header(&response, "content-range"), Some(content_range));
+            assert_eq!(
+                header(&response, "content-length")
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap(),
+                expected.len()
+            );
+            assert_eq!(body_bytes(response), expected.as_bytes());
+        }
+        let invalid = request(&files, Method::Get, "/data.txt", &[("range", "bytes=99-")]);
+        assert_eq!(invalid.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(header(&invalid, "content-range"), Some("bytes */10"));
+        assert!(body_bytes(invalid).is_empty());
+        for range in ["items=0-1", "bytes=bad", "bytes=0-1,7-8"] {
+            let response = request(&files, Method::Get, "/data.txt", &[("range", range)]);
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(body_bytes(response), b"0123456789");
+        }
+        let base = files.serve("/data.txt");
+        let modified = header(&base, "last-modified").unwrap().to_owned();
+        let etag = header(&base, "etag").unwrap().to_owned();
+        for condition in ["", "\"different\"", etag.as_str()] {
+            let response = request(
+                &files,
+                Method::Get,
+                "/data.txt",
+                &[("range", "bytes=0-1"), ("if-range", condition)],
+            );
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(body_bytes(response), b"0123456789");
+        }
+        let response = request(
+            &files,
+            Method::Get,
+            "/data.txt",
+            &[("range", "bytes=0-1"), ("if-range", &modified)],
+        );
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body_bytes(response), b"01");
+    }
+
+    #[test]
+    fn conditional_requests_preserve_cache_headers_and_obey_precedence() {
+        let root = fixture("cache");
+        std::fs::write(root.join("file.txt"), b"cached").unwrap();
+        let files = StaticFiles::with_config(
+            StaticFilesConfig::new(&root)
+                .header("cache-control", "public, max-age=60")
+                .header("content-length", "999")
+                .header("etag", "\"incorrect\""),
+        );
+        let base = files.serve("/file.txt");
+        let etag = header(&base, "etag").unwrap().to_owned();
+        let modified = header(&base, "last-modified").unwrap().to_owned();
+        assert_eq!(header(&base, "content-length"), Some("6"));
+        assert_ne!(etag, "\"incorrect\"");
+        let etag_list = format!("\"other\", {}", etag.strip_prefix("W/").unwrap());
+        let cached = request(
+            &files,
+            Method::Get,
+            "/file.txt",
+            &[("if-none-match", &etag_list), ("range", "bytes=999-")],
+        );
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(header(&cached, "etag"), Some(etag.as_str()));
+        assert_eq!(header(&cached, "last-modified"), Some(modified.as_str()));
+        assert_eq!(header(&cached, "cache-control"), Some("public, max-age=60"));
+        assert!(body_bytes(cached).is_empty());
+        let unchanged = request(
+            &files,
+            Method::Head,
+            "/file.txt",
+            &[("if-modified-since", &modified)],
+        );
+        assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+        assert!(body_bytes(unchanged).is_empty());
+        let stale = "Thu, 01 Jan 1970 00:00:00 GMT";
+        let future = "Fri, 31 Dec 9999 23:59:59 GMT";
+        for headers in [
+            vec![
+                ("if-none-match", "\"other\""),
+                ("if-modified-since", future),
+            ],
+            vec![("if-match", "*"), ("if-unmodified-since", stale)],
+            vec![("if-modified-since", "Fri, 99 Dec 9999 23:59:59 GMT")],
+        ] {
+            let response = request(&files, Method::Get, "/file.txt", &headers);
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(body_bytes(response), b"cached");
+        }
+        for headers in [
+            vec![("if-match", etag.as_str())],
+            vec![("if-unmodified-since", stale)],
+        ] {
+            let response = request(&files, Method::Get, "/file.txt", &headers);
+            assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+            assert!(body_bytes(response).is_empty());
+        }
+        let disabled = StaticFiles::with_config(
+            StaticFilesConfig::new(&root)
+                .enable_etag(false)
+                .enable_last_modified(false),
+        );
+        let response = request(
+            &disabled,
+            Method::Get,
+            "/file.txt",
+            &[("if-none-match", "*")],
+        );
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(header(&response, "etag"), None);
+        assert_eq!(header(&response, "last-modified"), None);
+    }
+
+    #[test]
+    fn encoded_paths_are_decoded_once_and_mount_boundaries_are_enforced() {
+        let parent = fixture("paths");
+        let root = parent.join(".site");
+        std::fs::create_dir_all(root.join("%2e%2e")).unwrap();
+        std::fs::create_dir_all(root.join("public/.secret")).unwrap();
+        std::fs::write(root.join("hello world.txt"), b"hello").unwrap();
+        std::fs::write(root.join("%2e%2e/file.txt"), b"literal percent").unwrap();
+        std::fs::write(root.join("public/.secret/file.txt"), b"secret").unwrap();
+        std::fs::write(root.join(".hidden"), b"hidden").unwrap();
+        let files = StaticFiles::new(&root).prefix("/assets");
+        assert_eq!(
+            body_bytes(files.serve("/assets/hello%20world.txt")),
+            b"hello"
+        );
+        assert_eq!(
+            body_bytes(files.serve("/assets/%252e%252e/file.txt")),
+            b"literal percent"
+        );
+
+        // HTTP/1 gives a decoded routing path and retains the encoded target;
+        // HTTP/2 and direct callers can give the encoded path instead.
+        let ctx = RequestContext::new(asupersync::Cx::for_testing(), 1);
+        let mut req = Request::new(Method::Get, "/assets/%2e%2e/file.txt");
+        req.set_raw_target("/assets/%252e%252e/file.txt");
+        assert_eq!(
+            body_bytes(files.serve_request(&ctx, &req)),
+            b"literal percent"
+        );
+        for path in [
+            "/assets/../outside",
+            "/assets/%2e%2e/outside",
+            "/assets/..%2Foutside",
+            "/assets/%2e%2e%5coutside",
+            "/assets/C%3A/secret",
+            "/assets/file%00.txt",
+            "/assets/%FF",
+            "/assets/%2",
+            "/assets/%GG",
+            "//assets/hello%20world.txt",
+        ] {
+            assert_eq!(files.serve(path).status(), StatusCode::FORBIDDEN, "{path}");
+        }
+        for path in [
+            "/assets2/hello%20world.txt",
+            "/other/hello%20world.txt",
+            "/assets/.hidden",
+            "/assets/public/.secret/file.txt",
+        ] {
+            assert_eq!(files.serve(path).status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[test]
+    fn directories_and_custom_error_pages_use_the_same_path_policy() {
+        let root = fixture("pages");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/index.html"), b"<h1>Docs</h1>").unwrap();
+        std::fs::write(root.join("404.html"), b"custom missing").unwrap();
+        let files = StaticFiles::with_config(
+            StaticFilesConfig::new(&root)
+                .prefix("/assets")
+                .not_found_page("404.html")
+                .header("x-static", "yes"),
+        );
+        let redirect = files.serve("/assets/docs?next=a%26b");
+        assert_eq!(redirect.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            header(&redirect, "location"),
+            Some("/assets/docs/?next=a%26b")
+        );
+        assert_eq!(header(&redirect, "x-static"), Some("yes"));
+        assert_eq!(body_bytes(files.serve("/assets/docs/")), b"<h1>Docs</h1>");
+        let missing = request(
+            &files,
+            Method::Get,
+            "/assets/missing",
+            &[("if-none-match", "*"), ("range", "bytes=0-1")],
+        );
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_bytes(missing), b"custom missing");
+        let head = request(&files, Method::Head, "/assets/missing", &[]);
+        assert_eq!(head.status(), StatusCode::NOT_FOUND);
+        assert_eq!(header(&head, "content-length"), Some("14"));
+        assert!(body_bytes(head).is_empty());
+        let invalid = StaticFiles::with_config(
+            StaticFilesConfig::new(&root)
+                .not_found_page("../outside")
+                .index_files(vec!["../404.html".to_owned()]),
+        );
+        assert_eq!(body_bytes(invalid.serve("/docs/")), b"Not Found");
+        let unsupported = request(&files, Method::Post, "/assets/docs/", &[]);
+        assert_eq!(unsupported.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(header(&unsupported, "allow"), Some("GET, HEAD"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_listing_escapes_html_and_encodes_links_without_escaping_mount() {
+        let root = fixture("listing");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        for name in ["<img onerror=x>.txt", "a?b#c%.txt", "café.txt", ".hidden"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let files = StaticFiles::new(&root)
+            .prefix("/assets")
+            .enable_directory_listing();
+        let response = files.serve("/assets/");
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(body_bytes(response)).unwrap();
+        assert!(!html.contains("<img onerror=x>"));
+        assert!(html.contains("&lt;img onerror=x&gt;.txt"));
+        assert!(html.contains("href=\"/assets/%3Cimg%20onerror%3Dx%3E.txt\""));
+        assert!(html.contains("href=\"/assets/a%3Fb%23c%25.txt\""));
+        assert!(html.contains("href=\"/assets/caf%C3%A9.txt\""));
+        assert!(!html.contains(".hidden"));
+        assert!(!html.contains(">../</a>"));
+        assert_eq!(
+            body_bytes(files.serve("/assets/a%3Fb%23c%25.txt")),
+            b"a?b#c%.txt"
+        );
+        let sub = String::from_utf8(body_bytes(files.serve("/assets/sub/"))).unwrap();
+        assert!(sub.contains("href=\"/assets/\">../</a>"));
+        let head = request(&files, Method::Head, "/assets/", &[]);
+        assert_eq!(
+            header(&head, "content-length")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap(),
+            html.len()
+        );
+        assert!(body_bytes(head).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_policy_covers_parents_indexes_errors_and_listings() {
+        use std::os::unix::fs::symlink;
+        let parent = fixture("links");
+        let root = parent.join("site");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::create_dir_all(root.join("indexed")).unwrap();
+        std::fs::create_dir_all(root.join(".private")).unwrap();
+        std::fs::write(root.join("real/data.txt"), b"inside").unwrap();
+        std::fs::write(root.join(".private/data.txt"), b"hidden").unwrap();
+        std::fs::write(parent.join("outside.txt"), b"outside").unwrap();
+        symlink(root.join("real/data.txt"), root.join("alias.txt")).unwrap();
+        symlink(root.join("real"), root.join("alias-dir")).unwrap();
+        symlink(parent.join("outside.txt"), root.join("escape.txt")).unwrap();
+        symlink(
+            root.join(".private/data.txt"),
+            root.join("hidden-alias.txt"),
+        )
+        .unwrap();
+        symlink(root.join("real/data.txt"), root.join("indexed/index.html")).unwrap();
+        let files =
+            StaticFiles::with_config(StaticFilesConfig::new(&root).not_found_page("alias.txt"));
+        for path in [
+            "/alias.txt",
+            "/alias-dir/data.txt",
+            "/escape.txt",
+            "/indexed/",
+            "/missing",
+        ] {
+            let response = files.serve(path);
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(body_bytes(response), b"Not Found", "{path}");
+        }
+        let listing = StaticFiles::new(&root).enable_directory_listing();
+        let html = String::from_utf8(body_bytes(listing.serve("/"))).unwrap();
+        assert!(!html.contains("alias.txt"));
+        assert!(!html.contains("alias-dir"));
+        assert!(!html.contains("escape.txt"));
+        let follow = StaticFiles::new(&root).follow_symlinks();
+        assert_eq!(body_bytes(follow.serve("/alias.txt")), b"inside");
+        assert_eq!(body_bytes(follow.serve("/alias-dir/data.txt")), b"inside");
+        assert_eq!(body_bytes(follow.serve("/indexed/")), b"inside");
+        for path in ["/escape.txt", "/hidden-alias.txt"] {
+            assert_eq!(follow.serve(path).status(), StatusCode::NOT_FOUND);
+        }
+        let _socket = std::os::unix::net::UnixListener::bind(root.join("socket")).unwrap();
+        assert_eq!(follow.serve("/socket").status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn streamed_response_retains_the_opened_file_when_path_is_replaced() {
+        let root = fixture("handle");
+        let path = root.join("data.txt");
+        std::fs::write(&path, b"original").unwrap();
+        let files = StaticFiles::new(&root);
+        let response = files.serve("/data.txt");
+        assert!(matches!(response.body_ref(), ResponseBody::Stream(_)));
+        std::fs::rename(&path, root.join("previous.txt")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert_eq!(body_bytes(response), b"original");
+        assert_eq!(body_bytes(files.serve("/data.txt")), b"replacement");
+    }
+
+    #[test]
+    fn conditional_dates_validate_calendar_values_and_legacy_forms() {
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(
+            parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(
+            parse_http_date("Sun Nov  6 08:49:37 1994"),
+            Some(784_111_777)
+        );
+        for invalid in [
+            "Wed, 29 Feb 2023 00:00:00 GMT",
+            "Thu, 01 Jan 1970 25:00:00 GMT",
+            "Thu, 01 Jan 1970 00:00:00 GMT extra",
+            "Thu, 01 Jan 1970 00:00:00 UTC",
+        ] {
+            assert!(parse_http_date(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn app_mount_runs_middleware_preserves_route_priority_and_stays_out_of_openapi() {
+        use crate::testing::TestClient;
+        use crate::{App, AppConfig, OpenApiConfig};
+
+        let root = fixture("mount");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("hello world.txt"), b"mounted file").unwrap();
+        std::fs::write(root.join("health"), b"file shadowed by route").unwrap();
+        std::fs::write(root.join("docs/index.html"), b"index").unwrap();
+        let app = App::builder()
+            .config(AppConfig::default().root_path("/gateway"))
+            .openapi(OpenApiConfig::new())
+            .middleware(crate::middleware::RequestIdMiddleware::new())
+            .static_files(
+                StaticFiles::new(&root)
+                    .prefix("/assets")
+                    .enable_directory_listing(),
+            )
+            .get("/assets/health", |_, _| async {
+                Response::ok().body_text("route")
+            })
+            .get("/assets/api/{id}", |_, _| async {
+                Response::ok().body_text("parameter route")
+            })
+            .build();
+        let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+        assert!(spec["paths"].get("/assets").is_none());
+        assert!(
+            spec["paths"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|path| !path.contains("static_path"))
+        );
+        assert!(spec["paths"].get("/assets/health").is_some());
+        let client = TestClient::new(app);
+        let response = client.get("/assets/hello%20world.txt").send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text(), "mounted file");
+        assert!(response.header("x-request-id").is_some());
+        let listing = client.get("/assets/").send();
+        assert!(
+            listing
+                .text()
+                .contains("href=\"/gateway/assets/hello%20world.txt\"")
+        );
+        assert!(!listing.text().contains(">../</a>"));
+        let head = client.head("/assets/hello%20world.txt").send();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.header_str("content-length"), Some("12"));
+        assert!(head.bytes().is_empty());
+        assert_eq!(client.get("/assets/health").send().text(), "route");
+        assert_eq!(client.get("/assets/api/7").send().text(), "parameter route");
+        let redirect = client.get("/assets/docs?next=a%26b").send();
+        assert_eq!(redirect.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            redirect.header_str("location"),
+            Some("/gateway/assets/docs/?next=a%26b")
+        );
+        assert_eq!(client.get("/assets/docs/").send().text(), "index");
+        assert_eq!(
+            client.get("/assets2/hello%20world.txt").send().status(),
+            StatusCode::NOT_FOUND
+        );
+        let unsupported = client.post("/assets/hello%20world.txt").send();
+        assert_eq!(unsupported.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let allowed = unsupported.header_str("allow").unwrap();
+        assert!(allowed.contains("GET") && allowed.contains("HEAD"));
+        let options = client.options("/assets/hello%20world.txt").send();
+        assert_eq!(options.status(), StatusCode::NO_CONTENT);
+        assert!(options.header_str("allow").unwrap().contains("OPTIONS"));
+    }
+
     #[test]
     fn safe_path_normal() {
         assert!(is_safe_path("/static/css/style.css"));
@@ -783,8 +1613,8 @@ mod tests {
 
     #[test]
     fn safe_path_encoded_traversal_blocked() {
-        assert!(!is_safe_path("/%2e%2e/etc/passwd"));
-        assert!(!is_safe_path("/static/%2e%2e/%2e%2e/etc/passwd"));
+        assert!(decode_path("/%2e%2e/etc/passwd").is_none());
+        assert!(decode_path("/static/%2e%2e/%2e%2e/etc/passwd").is_none());
     }
 
     #[test]
@@ -802,34 +1632,44 @@ mod tests {
 
     #[test]
     fn percent_decode_works() {
-        assert_eq!(percent_decode("%2e%2e"), "..");
-        assert_eq!(percent_decode("%2F"), "/");
-        assert_eq!(percent_decode("hello%20world"), "hello world");
-        assert_eq!(percent_decode("normal"), "normal");
+        assert_eq!(percent_decode("%2e%2e").as_deref(), Some(".."));
+        assert_eq!(percent_decode("%2F").as_deref(), Some("/"));
+        assert_eq!(
+            percent_decode("hello%20world").as_deref(),
+            Some("hello world")
+        );
+        assert_eq!(percent_decode("normal").as_deref(), Some("normal"));
+        assert!(percent_decode("%FF").is_none());
+        assert!(percent_decode("%2").is_none());
+        assert!(percent_decode("%GG").is_none());
     }
 
     #[test]
     fn etag_generation() {
-        let contents = b"Hello, World!";
-        let etag = generate_etag(contents);
-        assert!(etag.starts_with('"'));
+        let etag = generate_etag(13, std::time::UNIX_EPOCH);
+        assert!(etag.starts_with("W/\""));
         assert!(etag.ends_with('"'));
-        assert_eq!(etag.len(), 18); // 16 hex chars + 2 quotes
+        assert_eq!(etag, "W/\"d-0-0\"");
     }
 
     #[test]
     fn etag_deterministic() {
-        let contents = b"test data";
-        let etag1 = generate_etag(contents);
-        let etag2 = generate_etag(contents);
+        let etag1 = generate_etag(9, std::time::UNIX_EPOCH);
+        let etag2 = generate_etag(9, std::time::UNIX_EPOCH);
         assert_eq!(etag1, etag2);
     }
 
     #[test]
-    fn etag_different_for_different_content() {
-        let etag1 = generate_etag(b"content 1");
-        let etag2 = generate_etag(b"content 2");
-        assert_ne!(etag1, etag2);
+    fn etag_changes_with_size_or_subsecond_modification() {
+        let original = generate_etag(9, std::time::UNIX_EPOCH);
+        assert_ne!(original, generate_etag(10, std::time::UNIX_EPOCH));
+        assert_ne!(
+            original,
+            generate_etag(
+                9,
+                std::time::UNIX_EPOCH + std::time::Duration::from_nanos(1)
+            )
+        );
     }
 
     #[test]

@@ -1524,6 +1524,43 @@ impl AppBuilder {
         self
     }
 
+    /// Mount static files at the prefix configured on the handler.
+    ///
+    /// The mount participates in ordinary middleware, HEAD fallback, automatic
+    /// OPTIONS, and request cleanup. Its routes are omitted from OpenAPI. Exact
+    /// static routes retain precedence over the mount's catch-all. Existing
+    /// conflict rules still apply, including duplicate mount roots and a named
+    /// parameter registered at the catch-all's position.
+    ///
+    /// ```
+    /// use fastapi_core::{App, StaticFiles};
+    ///
+    /// let app = App::builder()
+    ///     .static_files(StaticFiles::new("./public").prefix("/assets"))
+    ///     .build();
+    /// ```
+    #[must_use]
+    pub fn static_files(mut self, files: crate::static_files::StaticFiles) -> Self {
+        let prefix = files.mount_prefix().to_owned();
+        let root = if prefix.is_empty() {
+            "/".to_owned()
+        } else {
+            prefix.clone()
+        };
+        let wildcard = format!("{prefix}/{{*static_path}}");
+        let files = Arc::new(files);
+        for path in [root, wildcard] {
+            let files = Arc::clone(&files);
+            self.routes.push(
+                RouteEntry::new(Method::Get, path, move |ctx, request| {
+                    std::future::ready(files.serve_request(ctx, request))
+                })
+                .include_in_schema(false),
+            );
+        }
+        self
+    }
+
     /// Includes a group of routes, applying its prefix, dependencies and documentation.
     #[must_use]
     pub fn include_router(mut self, router: crate::api_router::APIRouter) -> Self {

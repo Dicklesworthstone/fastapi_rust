@@ -366,10 +366,16 @@ pub struct FileStream {
     buffer: Vec<u8>,
     cx: Option<asupersync::Cx>,
     config: StreamConfig,
-    started: bool,
-    finished: bool,
-    complete: bool,
+    state: FileStreamState,
     yield_before_read: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileStreamState {
+    Ready,
+    Streaming,
+    Complete,
+    Failed,
 }
 
 fn open_response_file(path: &std::path::Path) -> io::Result<std::fs::File> {
@@ -434,9 +440,7 @@ impl FileStream {
             buffer: Vec::new(),
             cx: None,
             config,
-            started: false,
-            finished: false,
-            complete: false,
+            state: FileStreamState::Ready,
             yield_before_read: false,
         })
     }
@@ -473,7 +477,7 @@ impl FileStream {
     ///
     /// Rejects an empty/out-of-bounds interval or a stream already being consumed.
     pub fn select_range(&mut self, start: u64, length: u64) -> io::Result<()> {
-        if self.started || self.finished || length == 0 || start >= self.file_size {
+        if self.state != FileStreamState::Ready || length == 0 || start >= self.file_size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "file range is empty, outside the file, or selected after streaming began",
@@ -499,11 +503,11 @@ impl FileStream {
     /// Whether the selected representation has completed successfully.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.complete
+        self.state == FileStreamState::Complete
     }
 
     fn fail(&mut self, error: StreamError) -> Poll<Option<Result<Vec<u8>, StreamError>>> {
-        self.finished = true;
+        self.state = FileStreamState::Failed;
         self.file = None;
         self.buffer = Vec::new();
         Poll::Ready(Some(Err(error)))
@@ -515,7 +519,10 @@ impl Stream for FileStream {
 
     fn poll_next(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        if this.finished {
+        if matches!(
+            this.state,
+            FileStreamState::Complete | FileStreamState::Failed
+        ) {
             return Poll::Ready(None);
         }
         if this
@@ -525,10 +532,9 @@ impl Stream for FileStream {
         {
             return this.fail(StreamError::Cancelled);
         }
-        this.started = true;
+        this.state = FileStreamState::Streaming;
         if this.remaining == 0 {
-            this.finished = true;
-            this.complete = true;
+            this.state = FileStreamState::Complete;
             this.file = None;
             return Poll::Ready(None);
         }

@@ -164,6 +164,58 @@ The canonical file stream and configuration live in `fastapi_core` and are also
 re-exported by `fastapi_http::streaming`. Range parsing and validation are shared
 through `fastapi_core::range` and `fastapi_http::range`.
 
+## Mounting Static Files
+
+Mount a directory through the ordinary application router:
+
+```rust
+use fastapi_rust::{App, StaticFiles, StaticFilesConfig};
+
+let app = App::builder()
+    .static_files(StaticFiles::with_config(
+        StaticFilesConfig::new("./public")
+            .prefix("/assets")
+            .header("cache-control", "public, max-age=300"),
+    ))
+    .build();
+```
+
+GET `/assets/app.js` streams the file. HEAD returns its headers without reading
+file contents. The mount uses normal middleware, HEAD fallback, automatic OPTIONS,
+and request cleanup, and its routes are omitted from OpenAPI. Exact routes take
+precedence over the mount catch-all; the router's existing duplicate and
+parameter/wildcard conflict checks still apply.
+
+Static responses support weak metadata ETags, Last-Modified, If-Match,
+If-None-Match, If-Modified-Since, and If-Unmodified-Since, with entity-tag
+preconditions taking precedence over date fallbacks. Matching cache conditions
+return 304; failed preconditions return 412. The ETag describes metadata and does
+not claim to be a content hash.
+
+A satisfiable single normalized byte range returns 206 with Content-Range.
+Suffix and open-ended ranges are supported; an unsatisfiable range returns 416.
+Overlapping/adjacent ranges are merged. Valid disjoint multiple ranges receive
+the complete representation. HEAD ignores Range. If-Range accepts a matching
+Last-Modified string; weak ETags cannot satisfy its strong entity-tag comparison.
+An unmatched or unusable If-Range falls back to a complete response.
+
+`index.html` is the default directory index. Enable directory listings or a
+custom error page explicitly with `StaticFilesConfig::directory_listing(true)`
+and `not_found_page("404.html")`. Redirects and listing links preserve the
+application root path. Filenames are escaped as HTML and encoded in URLs.
+
+Requested files, indexes, error pages, and listing entries share one path policy:
+decode the original request target once, reject traversal and invalid paths,
+hide dot-prefixed components by default, and constrain resolved paths to the
+canonical root. Symlinks are disabled by default; enabling them still requires
+the target to remain inside that root. The configured directory must be trusted:
+portable path checks do not provide an atomic sandbox against another process
+replacing directories or symlinks concurrently.
+
+For a custom handler, `StaticFiles::serve_request(ctx, request)` honors the actual
+request method, headers, and cancellation context. `serve(path)` is a GET-only
+convenience method for direct use.
+
 ## Next Steps
 
 - [Error Handling](error-handling.md) - Structured error responses

@@ -69,6 +69,7 @@ mod request;
 mod response;
 pub mod routing;
 pub mod shutdown;
+pub mod static_files;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod validation;
@@ -117,6 +118,7 @@ pub use response::{
     SetCookie, StatusCode, StreamConfig, StreamError, Text, ValidatedResponse, apply_conditional,
     check_if_match, check_if_none_match, exclude_fields, include_fields, mime_type_for_extension,
 };
+pub use static_files::{StaticFiles, StaticFilesConfig};
 pub use websocket::{
     Frame as WebSocketFrame, OpCode as WebSocketOpCode, WS_GUID, WebSocket, WebSocketError,
     WebSocketHandshakeError, websocket_accept_from_key,
