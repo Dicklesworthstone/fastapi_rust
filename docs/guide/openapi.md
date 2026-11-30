@@ -127,8 +127,8 @@ struct Product {
 ```
 
 Here the application's `decimal_string` module reads and writes a decimal ID
-as a JSON string. A codec for a whole model (for example, Serde's `from` and
-`into` conversions) can place the same annotation on the model. Validators run
+as a JSON string. A custom codec for a whole model can place the same annotation
+on the model. Validators run
 on decoded Rust values. Describe wire constraints on the wire type itself, or
 set an explicit `#[schema(format = "...")]` hint.
 
@@ -145,9 +145,12 @@ struct NormalizedId {
 }
 ```
 
-A one-sided Serde conversion needs only its corresponding override. For example,
-`#[serde(from = "u32")]` and `#[schema(input_type = u32)]` on a named struct
-describe integer input and retain its ordinary serialized object schema.
+For whole models, the derive reads the wire types directly from Serde's
+`from`, `try_from`, and `into` conversions. For example, `#[serde(from = "u32")]`
+on a named struct describes integer input and retains its ordinary serialized
+object schema. A fallible conversion can enforce further value restrictions in
+Rust. An explicit schema type can describe these restrictions and takes
+precedence for its direction.
 `#[serde(with = "codec")]` applies to both directions and needs either
 `value_type` or both directional types. An override always describes the entire
 wire value, including its nullability. Serde defaults and omission rules still

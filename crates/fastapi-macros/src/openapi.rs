@@ -87,6 +87,7 @@ struct SerdeSchemaAttrs {
     flatten: bool,
     transparent: bool,
     custom_deserializer: bool,
+    conversion_type: Option<Type>,
 }
 
 impl SerdeSchemaAttrs {
@@ -108,10 +109,7 @@ impl SerdeSchemaAttrs {
             && (self.custom_deserializer || unwrap_option_type(ty).is_none())
     }
 
-    fn from_attributes(
-        attributes: &[Attribute],
-        direction: SchemaDirection,
-    ) -> syn::Result<Self> {
+    fn from_attributes(attributes: &[Attribute], direction: SchemaDirection) -> syn::Result<Self> {
         let mut result = Self::default();
         for attribute in attributes
             .iter()
@@ -161,6 +159,20 @@ impl SerdeSchemaAttrs {
                     Meta::Path(path) if path.is_ident("untagged") => result.tagging.untagged = true,
                     Meta::Path(path) if path.is_ident("deny_unknown_fields") => {
                         result.deny_unknown_fields = true;
+                    }
+                    Meta::NameValue(value)
+                        if (direction == SchemaDirection::Input
+                            && (value.path.is_ident("from") || value.path.is_ident("try_from")))
+                            || (direction == SchemaDirection::Output
+                                && value.path.is_ident("into")) =>
+                    {
+                        let Expr::Lit(ExprLit { lit: Lit::Str(ty), .. }) = &value.value else {
+                            return Err(syn::Error::new_spanned(value, "expected a Serde conversion type string"));
+                        };
+                        if result.conversion_type.is_some() {
+                            return Err(syn::Error::new_spanned(value, "multiple Serde conversions for the same direction"));
+                        }
+                        result.conversion_type = Some(ty.parse()?);
                     }
                     Meta::NameValue(value) if value.path.is_ident("default") => {
                         result.default = true;
@@ -259,12 +271,17 @@ fn serde_directional_name(
 
 impl SchemaAttrs {
     fn wire_schema(&self) -> Option<TokenStream2> {
-        let wire_type = self.value_type.as_ref()?;
+        self.value_type
+            .as_ref()
+            .map(|ty| self.schema_for_wire_type(ty))
+    }
+
+    fn schema_for_wire_type(&self, wire_type: &Type) -> TokenStream2 {
         // Validators run after decoding. A codec may change type, units, or
         // length, so carry only explicit hints onto its declared wire schema.
         let format = self.format.as_ref().map(|s| quote! { .with_format(#s) });
         let nullable = self.nullable.then(|| quote! { .nullable() });
-        Some(quote! { __fastapi_schema_generator.subschema::<#wire_type>() #format #nullable })
+        quote! { __fastapi_schema_generator.subschema::<#wire_type>() #format #nullable }
     }
 
     fn from_attributes(
@@ -1247,6 +1264,10 @@ fn schema_body(
     if let Some(schema) = struct_attrs.wire_schema() {
         return Ok(schema);
     }
+    let representation = SerdeSchemaAttrs::from_attributes(&input.attrs, direction)?;
+    if let Some(wire_type) = representation.conversion_type {
+        return Ok(struct_attrs.schema_for_wire_type(&wire_type));
+    }
     let data = match &input.data {
         Data::Struct(data) => data,
         Data::Enum(data) => return generate_enum_schema(data, &input.attrs, direction),
@@ -1389,6 +1410,8 @@ mod enum_tests {
     fn invalid_wire_type_annotations_report_a_derive_error() {
         for source in [
             "struct S { #[schema(value_type = )] field: u32 }",
+            r#"#[serde(from = "u32", try_from = "String")] struct S(u32);"#,
+            r#"#[serde(into = "Vec<")] struct S(u32);"#,
             "struct S { #[schema(value_type = String, value_type = u32)] field: u32 }",
             r#"#[schema(bound = "")] #[schema(bound = "")] struct S<T>(T);"#,
             r#"#[schema(bound = "malformed constraint")] struct S<T>(T);"#,
@@ -1416,10 +1439,6 @@ mod enum_tests {
             (
                 r#"struct S { #[serde(with = "codec")] #[schema(output_type = u32)] id: Id }"#,
                 "input_type",
-            ),
-            (
-                r#"#[serde(from = "A", into = "B")] #[schema(input_type = A)] struct S(Id);"#,
-                "output_type",
             ),
         ] {
             let input = syn::parse_str(source).unwrap();
@@ -1635,7 +1654,6 @@ mod enum_tests {
             r#"struct S { #[serde(with = "codec")] value: String }"#,
             r#"struct S { #[serde(serialize_with = "encode")] value: String }"#,
             r#"struct S { #[serde(deserialize_with = "decode")] value: String }"#,
-            r#"#[serde(from = "Wire")] struct S { value: String }"#,
             r#"#[serde(tag = "type")] struct S { value: String }"#,
         ] {
             let input = syn::parse_str(source).unwrap();

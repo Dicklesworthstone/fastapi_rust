@@ -326,7 +326,6 @@ mod custom_codecs {
 
     #[derive(Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(from = "Vec<String>", into = "String")]
-    #[schema(input_type = Vec<String>, output_type = String)]
     struct Label(String);
 
     impl From<Vec<String>> for Label {
@@ -358,7 +357,6 @@ mod custom_codecs {
 
     #[derive(Serialize, Deserialize, JsonSchema)]
     #[serde(from = "u32")]
-    #[schema(input_type = u32)]
     struct Count {
         total: u32,
     }
@@ -378,6 +376,45 @@ mod custom_codecs {
         assert_eq!(input["type"], "integer");
         assert_eq!(output["properties"]["total"]["type"], "integer");
         assert_eq!(output["required"], json!(["total"]));
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(try_from = "Vec<TreeCode>")]
+    enum TreeCode {
+        Branch(Vec<Self>),
+    }
+
+    impl TryFrom<Vec<TreeCode>> for TreeCode {
+        type Error = &'static str;
+
+        fn try_from(nodes: Vec<Self>) -> Result<Self, Self::Error> {
+            if nodes.len() > 1 {
+                return Err("at most one child");
+            }
+            Ok(Self::Branch(nodes))
+        }
+    }
+
+    #[test]
+    fn recursive_fallible_conversion_keeps_the_input_graph_and_the_enum_output() {
+        let value: TreeCode = serde_json::from_value(json!([[]])).unwrap();
+        assert!(serde_json::from_value::<TreeCode>(json!([[], []])).is_err());
+        assert_eq!(
+            serde_json::to_value(value).unwrap(),
+            json!({"Branch":[{"Branch":[]}]})
+        );
+
+        let schema = serde_json::to_value(TreeCode::input_schema()).unwrap();
+        let child = schema["items"]["$ref"]
+            .as_str()
+            .unwrap()
+            .strip_prefix('#')
+            .unwrap();
+        assert_eq!(schema.pointer(child).unwrap()["type"], "array");
+        assert_local_references(&schema, &schema);
+        let output = serde_json::to_value(TreeCode::output_schema()).unwrap();
+        assert_eq!(output["oneOf"][0]["properties"]["Branch"]["type"], "array");
+        assert_local_references(&output, &output);
     }
 
     trait Family {
