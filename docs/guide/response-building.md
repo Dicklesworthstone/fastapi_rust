@@ -153,6 +153,18 @@ same fallible body contract:
   an unwinding panic does not prevent the remaining tasks or dependencies from
   being released.
 
+An explicit `Content-Length` on a stream is a contract: early EOF, excess bytes,
+and invalid or conflicting length declarations produce stream errors under the
+same rules. The producer is still checked for EOF after the declared byte count
+has arrived, so a late source error cannot become a successful transfer. Buffered
+responses use their actual byte length, and repeated equal length declarations
+are normalized to one decimal value. HTTP/1 still uses chunked framing for streams;
+the declared representation length is validated before successful termination.
+
+Empty chunks carry no bytes and do not end a response. A run of ready empty chunks
+yields back to the executor, allowing cancellation, shutdown, and other requests
+to progress.
+
 HEAD and statuses that forbid a body discard the stream without polling it.
 HEAD retains the selected representation length. HTTP transports and test
 clients share these body-suppression rules.

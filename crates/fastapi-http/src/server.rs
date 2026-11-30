@@ -1902,7 +1902,7 @@ async fn process_connection_http2_write_response(
         }
         fastapi_core::ResponseBody::Stream(mut s) => {
             loop {
-                let next = poll_fn(|cx| Pin::new(&mut s).poll_next(cx)).await;
+                let next = poll_fn(|cx| fastapi_core::response::poll_body_chunk(&mut s, cx)).await;
                 match next {
                     Some(Ok(chunk)) => {
                         let mut remaining = chunk.as_slice();
@@ -2570,6 +2570,26 @@ impl TcpServer {
             "Server listening on {local_addr} (with graceful shutdown)"
         ));
 
+        self.accept_loop_with_shutdown(cx, listener, handler, &mut shutdown)
+            .await
+    }
+
+    /// Runs the server on a caller-supplied listener with graceful shutdown.
+    ///
+    /// This has the same active-request drain and bounded dependency cleanup
+    /// behavior as [`Self::serve_with_shutdown`], while letting callers bind the
+    /// listener and inspect its local address before serving begins.
+    pub async fn serve_on_with_shutdown<H, Fut>(
+        &self,
+        cx: &Cx,
+        listener: TcpListener,
+        mut shutdown: ShutdownReceiver,
+        handler: H,
+    ) -> Result<GracefulOutcome<()>, ServerError>
+    where
+        H: Fn(RequestContext, &mut Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response> + Send + 'static,
+    {
         self.accept_loop_with_shutdown(cx, listener, handler, &mut shutdown)
             .await
     }
@@ -4272,7 +4292,8 @@ impl TcpServer {
             }
             fastapi_core::ResponseBody::Stream(mut s) => {
                 loop {
-                    let next = poll_fn(|cx| Pin::new(&mut s).poll_next(cx)).await;
+                    let next =
+                        poll_fn(|cx| fastapi_core::response::poll_body_chunk(&mut s, cx)).await;
                     match next {
                         Some(Ok(chunk)) => {
                             let mut remaining = chunk.as_slice();
@@ -8088,9 +8109,8 @@ mod tests {
 
             let fresh = Cx::current().expect("runtime Cx");
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-            let mut serving = std::pin::pin!(
-                server.serve_on(&fresh, listener, |_, _| async { Response::ok() })
-            );
+            let mut serving =
+                std::pin::pin!(server.serve_on(&fresh, listener, |_, _| async { Response::ok() }));
             std::future::poll_fn(|task| {
                 assert!(serving.as_mut().poll(task).is_pending());
                 Poll::Ready(())

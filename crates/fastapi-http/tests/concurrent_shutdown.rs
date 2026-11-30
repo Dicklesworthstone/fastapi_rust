@@ -5,7 +5,7 @@
 
 use asupersync::Cx;
 use asupersync::runtime::{RuntimeBuilder, reactor::create_reactor};
-use asupersync::signal::ShutdownController;
+use asupersync::signal::{ShutdownController, ShutdownReceiver};
 use asupersync::stream::Stream;
 use fastapi_core::{Request, RequestContext, Response, ResponseBody};
 use fastapi_http::{ServerConfig, TcpServer};
@@ -105,6 +105,18 @@ where
     H: Fn(RequestContext, &mut Request) -> F + Send + Sync + 'static,
     F: Future<Output = Response> + Send + 'static,
 {
+    spawn_server_with_signal(drain_timeout, None, handler)
+}
+
+fn spawn_server_with_signal<H, F>(
+    drain_timeout: Duration,
+    shutdown: Option<ShutdownReceiver>,
+    handler: H,
+) -> RunningServer
+where
+    H: Fn(RequestContext, &mut Request) -> F + Send + Sync + 'static,
+    F: Future<Output = Response> + Send + 'static,
+{
     let config = ServerConfig::new("127.0.0.1:0")
         .with_drain_timeout(drain_timeout)
         .with_request_timeout_secs(60)
@@ -125,13 +137,34 @@ where
             let listener = asupersync::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind");
-            address_tx
-                .send(listener.local_addr().expect("address"))
-                .expect("address receiver");
-            let result = thread_server
-                .serve_on_concurrent(&cx, listener, handler)
-                .await
-                .map_err(|error| error.to_string());
+            let address = listener.local_addr().expect("address");
+            let mut serving = Box::pin(async {
+                match shutdown {
+                    Some(shutdown) => thread_server
+                        .serve_on_with_shutdown(&cx, listener, shutdown, handler)
+                        .await
+                        .map(|outcome| {
+                            assert!(outcome.is_shutdown(), "expected a shutdown outcome");
+                        }),
+                    None => {
+                        thread_server
+                            .serve_on_concurrent(&cx, listener, handler)
+                            .await
+                    }
+                }
+                .map_err(|error| error.to_string())
+            });
+            let mut address_tx = Some(address_tx);
+            let result = std::future::poll_fn(|task| {
+                let result = serving.as_mut().poll(task);
+                // Expose the address only after the serving future has been
+                // polled: idle-listener probes must signal an active waiter.
+                if let Some(address_tx) = address_tx.take() {
+                    address_tx.send(address).expect("address receiver");
+                }
+                result
+            })
+            .await;
             ServingFinished {
                 result,
                 active_connections: thread_server.current_connections(),
@@ -220,7 +253,18 @@ fn read_response(stream: &mut TcpStream) -> Vec<u8> {
 
 #[test]
 fn concurrent_shutdown_closes_idle_keep_alive_before_return() {
-    let running = spawn_server(Duration::from_millis(80), |_, _| async {
+    idle_keep_alive_shutdown(false);
+}
+
+#[test]
+fn signaled_shutdown_closes_idle_keep_alive_before_return() {
+    idle_keep_alive_shutdown(true);
+}
+
+fn idle_keep_alive_shutdown(external_signal: bool) {
+    let shutdown = ShutdownController::new();
+    let receiver = external_signal.then(|| shutdown.subscribe());
+    let running = spawn_server_with_signal(Duration::from_millis(80), receiver, |_, _| async {
         Response::ok().body(ResponseBody::Bytes(b"ready".to_vec()))
     });
     let mut stream = running.connect();
@@ -228,26 +272,57 @@ fn concurrent_shutdown_closes_idle_keep_alive_before_return() {
     assert_eq!(read_response(&mut stream), b"ready");
     assert_eq!(running.server.current_connections(), 1);
 
-    running.server.shutdown();
+    if external_signal {
+        shutdown.shutdown();
+    } else {
+        running.server.shutdown();
+    }
     assert_retired(&running.finish());
     assert!(read_closed(&mut stream).is_empty());
 }
 
 #[test]
+fn signaled_shutdown_wakes_idle_listener_without_a_client() {
+    let shutdown = ShutdownController::new();
+    let running = spawn_server_with_signal(
+        Duration::from_millis(80),
+        Some(shutdown.subscribe()),
+        |_, _| async { panic!("idle listener must not invoke the handler") },
+    );
+
+    // The harness reports readiness after the serving future is first polled,
+    // so this signals an idle listener rather than a not-yet-started server.
+    shutdown.shutdown();
+    assert_retired(&running.finish());
+}
+
+#[test]
 fn concurrent_shutdown_drops_handler_before_exactly_once_cleanup() {
-    pending_handler_shutdown(false);
+    pending_handler_shutdown(false, false);
 }
 
 #[test]
 fn concurrent_shutdown_bounds_cleanup_that_never_finishes() {
-    pending_handler_shutdown(true);
+    pending_handler_shutdown(true, false);
 }
 
-fn pending_handler_shutdown(hang_cleanup: bool) {
+#[test]
+fn signaled_shutdown_drops_handler_before_exactly_once_cleanup() {
+    pending_handler_shutdown(false, true);
+}
+
+#[test]
+fn signaled_shutdown_bounds_cleanup_that_never_finishes() {
+    pending_handler_shutdown(true, true);
+}
+
+fn pending_handler_shutdown(hang_cleanup: bool, external_signal: bool) {
     let events = Events::default();
     let handler_events = Arc::clone(&events);
     let (started_tx, started_rx) = mpsc::sync_channel(1);
-    let running = spawn_server(Duration::from_millis(80), move |ctx, _| {
+    let shutdown = ShutdownController::new();
+    let receiver = external_signal.then(|| shutdown.subscribe());
+    let running = spawn_server_with_signal(Duration::from_millis(80), receiver, move |ctx, _| {
         let events = Arc::clone(&handler_events);
         let started = started_tx.clone();
         register_cleanup(&ctx, Arc::clone(&events), hang_cleanup);
@@ -267,7 +342,11 @@ fn pending_handler_shutdown(hang_cleanup: bool) {
         .expect("handler must be running");
 
     let shutdown_at = Instant::now();
-    running.server.shutdown();
+    if external_signal {
+        shutdown.shutdown();
+    } else {
+        running.server.shutdown();
+    }
     assert_retired(&running.finish());
     assert!(shutdown_at.elapsed() < Duration::from_secs(3));
     assert_eq!(
@@ -283,10 +362,21 @@ fn pending_handler_shutdown(hang_cleanup: bool) {
 
 #[test]
 fn concurrent_shutdown_drops_response_stream_before_cleanup() {
+    stalled_response_shutdown(false);
+}
+
+#[test]
+fn signaled_shutdown_drops_response_stream_before_cleanup() {
+    stalled_response_shutdown(true);
+}
+
+fn stalled_response_shutdown(external_signal: bool) {
     let events = Events::default();
     let handler_events = Arc::clone(&events);
     let (started_tx, started_rx) = mpsc::sync_channel(1);
-    let running = spawn_server(Duration::from_millis(80), move |ctx, _| {
+    let shutdown = ShutdownController::new();
+    let receiver = external_signal.then(|| shutdown.subscribe());
+    let running = spawn_server_with_signal(Duration::from_millis(80), receiver, move |ctx, _| {
         register_cleanup(&ctx, Arc::clone(&handler_events), false);
         std::future::ready(Response::ok().body(ResponseBody::stream(StalledBody {
             started: Some(started_tx.clone()),
@@ -299,7 +389,11 @@ fn concurrent_shutdown_drops_response_stream_before_cleanup() {
         .recv_timeout(Duration::from_secs(3))
         .expect("response stream must be running");
 
-    running.server.shutdown();
+    if external_signal {
+        shutdown.shutdown();
+    } else {
+        running.server.shutdown();
+    }
     assert_retired(&running.finish());
     assert_eq!(
         *events.lock().expect("events"),
@@ -347,12 +441,23 @@ fn concurrent_shutdown_drops_pending_background_before_cleanup() {
 
 #[test]
 fn concurrent_shutdown_preserves_in_grace_response_and_cleanup() {
+    in_grace_shutdown(false);
+}
+
+#[test]
+fn signaled_shutdown_preserves_in_grace_response_and_cleanup() {
+    in_grace_shutdown(true);
+}
+
+fn in_grace_shutdown(external_signal: bool) {
     let events = Events::default();
     let handler_events = Arc::clone(&events);
     let release = Arc::new(ShutdownController::new());
     let handler_release = Arc::clone(&release);
     let (started_tx, started_rx) = mpsc::sync_channel(1);
-    let running = spawn_server(Duration::from_secs(1), move |ctx, _| {
+    let shutdown = ShutdownController::new();
+    let receiver = external_signal.then(|| shutdown.subscribe());
+    let running = spawn_server_with_signal(Duration::from_secs(1), receiver, move |ctx, _| {
         register_cleanup(&ctx, Arc::clone(&handler_events), false);
         let mut receiver = handler_release.subscribe();
         let started = started_tx.clone();
@@ -368,7 +473,19 @@ fn concurrent_shutdown_preserves_in_grace_response_and_cleanup() {
         .recv_timeout(Duration::from_secs(3))
         .expect("handler must be running");
 
-    running.server.shutdown();
+    if external_signal {
+        shutdown.shutdown();
+    } else {
+        running.server.shutdown();
+    }
+    let drain_deadline = Instant::now() + Duration::from_secs(3);
+    while !running.server.is_draining() {
+        assert!(
+            Instant::now() < drain_deadline,
+            "shutdown signal was not observed"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     release.shutdown();
     assert_eq!(read_response(&mut stream), b"finished in grace");
     assert_retired(&running.finish());

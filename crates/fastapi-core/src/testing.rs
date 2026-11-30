@@ -7877,6 +7877,82 @@ mod test_server_tests {
     }
 
     #[test]
+    fn test_client_rejects_incomplete_response_lengths_before_success_work() {
+        struct DeclaredBody {
+            chunk: Option<Vec<u8>>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl asupersync::stream::Stream for DeclaredBody {
+            type Item = Result<Vec<u8>, StreamError>;
+
+            fn poll_next(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                self.events.lock().push("body poll");
+                std::task::Poll::Ready(self.chunk.take().map(Ok))
+            }
+        }
+
+        impl Drop for DeclaredBody {
+            fn drop(&mut self) {
+                self.events.lock().push("body drop");
+            }
+        }
+
+        for (length, expected_error) in [
+            ("20", std::io::ErrorKind::UnexpectedEof),
+            ("1", std::io::ErrorKind::InvalidData),
+            ("invalid", std::io::ErrorKind::InvalidInput),
+            ("3, 4", std::io::ErrorKind::InvalidInput),
+        ] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let handler_events = Arc::clone(&events);
+            let app = App::builder()
+                .get("/test", move |ctx: &RequestContext, req: &mut Request| {
+                    let cleanup_events = Arc::clone(&handler_events);
+                    ctx.cleanup_stack().push(Box::new(move || {
+                        Box::pin(async move { cleanup_events.lock().push("cleanup") })
+                    }));
+                    let tasks = crate::request::BackgroundTasks::new();
+                    tasks.add_async(DiscardedBackgroundTask {
+                        events: Arc::clone(&handler_events),
+                        name: "background drop",
+                        panic_on_drop: false,
+                    });
+                    req.insert_extension(tasks);
+                    std::future::ready(
+                        Response::ok()
+                            .header("content-length", length.as_bytes().to_vec())
+                            .header("set-cookie", b"incomplete=bad; Path=/".to_vec())
+                            .body(ResponseBody::try_stream(DeclaredBody {
+                                chunk: Some(b"abc".to_vec()),
+                                events: Arc::clone(&handler_events),
+                            })),
+                    )
+                })
+                .build();
+            let client = TestClient::new(app);
+            assert!(matches!(
+                client.get("/test").try_send(),
+                Err(StreamError::Io(error)) if error.kind() == expected_error
+            ));
+            assert_eq!(client.cookies().get("incomplete"), None);
+            let events = events.lock();
+            assert!(!events.contains(&"background polled"));
+            assert!(events.ends_with(&["body drop", "background drop", "cleanup"]));
+            assert_eq!(
+                events.iter().filter(|event| **event == "cleanup").count(),
+                1
+            );
+            if expected_error == std::io::ErrorKind::InvalidInput {
+                assert!(!events.contains(&"body poll"));
+            }
+        }
+    }
+
+    #[test]
     fn test_client_send_panics_only_after_failed_stream_cleanup() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let client = TestClient::new(failing_stream_app(

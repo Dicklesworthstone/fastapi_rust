@@ -117,6 +117,86 @@ fn head_and_bodyless_statuses_end_at_headers_on_http1_and_http2() {
 }
 
 #[test]
+fn http2_response_lengths_match_buffered_empty_and_streamed_representations() {
+    let app = App::builder()
+        .get("/buffered", |_, _| async {
+            Response::ok()
+                .header("content-length", b"99".to_vec())
+                .header("Content-Length", b"invalid".to_vec())
+                .body(ResponseBody::Bytes(b"body".to_vec()))
+        })
+        .get("/empty", |_, _| async {
+            Response::ok().header("content-length", b"99".to_vec())
+        })
+        .get("/stream", |_, _| async {
+            Response::ok()
+                .header("content-length", b"04, 4".to_vec())
+                .header("Content-Length", b"004".to_vec())
+                .body(ResponseBody::stream(asupersync::stream::iter(vec![
+                    Vec::new(),
+                    b"bo".to_vec(),
+                    Vec::new(),
+                    b"dy".to_vec(),
+                    Vec::new(),
+                ])))
+        })
+        .build();
+    let (server, addr, thread) = spawn_server(app);
+    let mut client = TcpStream::connect(addr).expect("connect HTTP/2");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    client.write_all(PREFACE).unwrap();
+    write_frame(&mut client, 0x4, 0, 0, &[]);
+    read_settings_handshake(&mut client);
+    write_frame(&mut client, 0x4, 1, 0, &[]);
+
+    for (id, path, expected) in [
+        (1, "/buffered", b"body".as_slice()),
+        (3, "/empty", b"".as_slice()),
+        (5, "/stream", b"body".as_slice()),
+    ] {
+        let mut request = Vec::new();
+        for (name, value) in [
+            (":method", "GET"),
+            (":path", path),
+            (":scheme", "http"),
+            (":authority", "localhost"),
+        ] {
+            fastapi_http::http2::hpack_encode_literal_without_indexing(
+                &mut request,
+                name.as_bytes(),
+                value.as_bytes(),
+            );
+        }
+        write_frame(&mut client, 0x1, 0x5, id, &request);
+        let (kind, flags, stream_id, head) = read_frame(&mut client);
+        assert_eq!((kind, flags & 0x4, stream_id), (0x1, 0x4, id));
+        let headers = fastapi_http::http2::HpackDecoder::new()
+            .decode(&head)
+            .unwrap();
+        let lengths: Vec<_> = headers
+            .iter()
+            .filter(|(name, _)| name == b"content-length")
+            .map(|(_, value)| value.as_slice())
+            .collect();
+        let length = expected.len().to_string();
+        assert_eq!(lengths, vec![length.as_bytes()]);
+        if expected.is_empty() {
+            assert_ne!(flags & 0x1, 0, "empty response ends with HEADERS");
+        } else {
+            assert_eq!(flags & 0x1, 0, "body must follow HEADERS");
+            assert_eq!(read_data_body(&mut client, id), expected);
+        }
+    }
+
+    client.shutdown(Shutdown::Both).unwrap();
+    server.shutdown();
+    drop(TcpStream::connect(addr));
+    thread.join().expect("join response length server");
+}
+
+#[test]
 fn all_dispatch_modes_enforce_handler_deadlines_on_http1_and_http2() {
     // The transport and application limits are independent ceilings. Exercise
     // both orderings through concrete App and erased Handler entry points;
@@ -634,6 +714,9 @@ mod stream_failures {
     enum Failure {
         Io,
         Cancelled,
+        Short,
+        Long,
+        ConflictingLength,
     }
 
     struct FailingBody {
@@ -656,6 +739,20 @@ mod stream_failures {
                     Poll::Ready(Some(Ok(b"prefix".to_vec())))
                 }
                 2 => {
+                    match self.failure {
+                        Failure::Short => {
+                            self.events.lock().expect("events").push("end");
+                            return Poll::Ready(None);
+                        }
+                        Failure::Long => {
+                            self.events.lock().expect("events").push("excess");
+                            return Poll::Ready(Some(Ok(b"excess".to_vec())));
+                        }
+                        Failure::ConflictingLength => {
+                            panic!("invalid length metadata must fail before polling the source");
+                        }
+                        Failure::Io | Failure::Cancelled => {}
+                    }
                     self.events.lock().expect("events").push("error");
                     let error = match self.failure {
                         Failure::Io => StreamError::Io(std::io::Error::new(
@@ -663,6 +760,9 @@ mod stream_failures {
                             "file truncated after prefix",
                         )),
                         Failure::Cancelled => StreamError::Cancelled,
+                        Failure::Short | Failure::Long | Failure::ConflictingLength => {
+                            unreachable!()
+                        }
                     };
                     Poll::Ready(Some(Err(error)))
                 }
@@ -757,13 +857,21 @@ mod stream_failures {
             });
         }
         req.insert_extension(tasks);
-        Response::ok().body(ResponseBody::try_stream(FailingBody {
+        let response = Response::ok().body(ResponseBody::try_stream(FailingBody {
             step: 0,
             failure,
             events,
             released,
             dropped,
-        }))
+        }));
+        match failure {
+            Failure::Io | Failure::Cancelled => response,
+            Failure::Short => response.header("content-length", b"8".to_vec()),
+            Failure::Long => response.header("content-length", b"6".to_vec()),
+            Failure::ConflictingLength => response
+                .header("content-length", b"6".to_vec())
+                .header("Content-Length", b"7".to_vec()),
+        }
     }
 
     fn spawn(
@@ -830,10 +938,32 @@ mod stream_failures {
         thread.join().expect("failed-stream server join");
     }
 
+    fn expected_events(failure: Failure) -> Vec<&'static str> {
+        let mut events = match failure {
+            Failure::Io | Failure::Cancelled => vec!["body", "error"],
+            Failure::Short => vec!["body", "end"],
+            Failure::Long => vec!["body", "excess"],
+            Failure::ConflictingLength => vec![],
+        };
+        events.extend([
+            "drop",
+            "background_drop_panic",
+            "background_drop",
+            "cleanup",
+        ]);
+        events
+    }
+
     #[test]
     fn http1_failure_never_terminates_chunked_body_or_reuses_connection() {
         for mode in 0..3 {
-            for failure in [Failure::Io, Failure::Cancelled] {
+            for failure in [
+                Failure::Io,
+                Failure::Cancelled,
+                Failure::Short,
+                Failure::Long,
+                Failure::ConflictingLength,
+            ] {
                 let events = Arc::new(Mutex::new(Vec::new()));
                 let calls = Arc::new(AtomicUsize::new(0));
                 let (server, addr, thread) =
@@ -864,22 +994,17 @@ mod stream_failures {
                 let (head, body) = wire.split_once("\r\n\r\n").expect("response headers");
                 assert!(head.starts_with("HTTP/1.1 200 OK"));
                 assert!(head.contains("transfer-encoding: chunked"));
+                let expected_body = if matches!(failure, Failure::ConflictingLength) {
+                    ""
+                } else {
+                    "6\r\nprefix\r\n"
+                };
                 assert_eq!(
-                    body, "6\r\nprefix\r\n",
+                    body, expected_body,
                     "failed transfer must contain neither a zero terminator nor a second response"
                 );
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
-                assert_eq!(
-                    *events.lock().expect("events"),
-                    [
-                        "body",
-                        "error",
-                        "drop",
-                        "background_drop_panic",
-                        "background_drop",
-                        "cleanup"
-                    ]
-                );
+                assert_eq!(*events.lock().expect("events"), expected_events(failure));
             }
         }
     }
@@ -887,7 +1012,13 @@ mod stream_failures {
     #[test]
     fn http2_failure_resets_stream_without_success_end_and_cleans_up() {
         for mode in 0..3 {
-            for failure in [Failure::Io, Failure::Cancelled] {
+            for failure in [
+                Failure::Io,
+                Failure::Cancelled,
+                Failure::Short,
+                Failure::Long,
+                Failure::ConflictingLength,
+            ] {
                 let events = Arc::new(Mutex::new(Vec::new()));
                 let calls = Arc::new(AtomicUsize::new(0));
                 let (server, addr, thread) =
@@ -914,9 +1045,22 @@ mod stream_failures {
                     .decode(&head)
                     .expect("response headers");
                 assert!(headers.contains(&(b":status".to_vec(), b"200".to_vec())));
-                let (kind, flags, stream_id, prefix) = read_frame(&mut client);
-                assert_eq!((kind, flags, stream_id), (0x0, 0, 1));
-                assert_eq!(prefix, b"prefix");
+                let expected_length = match failure {
+                    Failure::Short => Some(b"8".as_slice()),
+                    Failure::Long => Some(b"6".as_slice()),
+                    Failure::Io | Failure::Cancelled | Failure::ConflictingLength => None,
+                };
+                let lengths: Vec<_> = headers
+                    .iter()
+                    .filter(|(name, _)| name == b"content-length")
+                    .map(|(_, value)| value.as_slice())
+                    .collect();
+                assert_eq!(lengths, expected_length.into_iter().collect::<Vec<_>>());
+                if !matches!(failure, Failure::ConflictingLength) {
+                    let (kind, flags, stream_id, prefix) = read_frame(&mut client);
+                    assert_eq!((kind, flags, stream_id), (0x0, 0, 1));
+                    assert_eq!(prefix, b"prefix");
+                }
                 let (kind, flags, stream_id, reset) = read_frame(&mut client);
                 assert_eq!(
                     (kind, flags, stream_id),
@@ -924,25 +1068,17 @@ mod stream_failures {
                     "failed transfer must send RST_STREAM instead of DATA with END_STREAM"
                 );
                 let expected_code = match failure {
-                    Failure::Io => 0x2_u32,
                     Failure::Cancelled => 0x8_u32,
+                    Failure::Io | Failure::Short | Failure::Long | Failure::ConflictingLength => {
+                        0x2_u32
+                    }
                 };
                 assert_eq!(reset, expected_code.to_be_bytes());
                 assert_connection_closed(&mut client);
                 stop(&server, addr, thread);
 
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
-                assert_eq!(
-                    *events.lock().expect("events"),
-                    [
-                        "body",
-                        "error",
-                        "drop",
-                        "background_drop_panic",
-                        "background_drop",
-                        "cleanup"
-                    ]
-                );
+                assert_eq!(*events.lock().expect("events"), expected_events(failure));
             }
         }
     }

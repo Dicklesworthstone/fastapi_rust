@@ -235,6 +235,122 @@ pub fn poll_body_chunk(
     Poll::Pending
 }
 
+/// Enforce an advertised representation length before a transport can mark the
+/// response complete. In particular, reaching the declared length is not EOF:
+/// the producer may still report an error or try to send additional bytes.
+struct ContentLengthStream {
+    inner: Option<BodyStream>,
+    remaining: u64,
+    initial_error: Option<io::Error>,
+}
+
+impl ContentLengthStream {
+    fn new(inner: BodyStream, length: io::Result<u64>) -> Self {
+        let (remaining, initial_error) = match length {
+            Ok(length) => (length, None),
+            Err(error) => (0, Some(error)),
+        };
+        Self {
+            inner: Some(inner),
+            remaining,
+            initial_error,
+        }
+    }
+
+    fn fail(&mut self, error: StreamError) -> Poll<Option<Result<Vec<u8>, StreamError>>> {
+        drop(self.inner.take());
+        Poll::Ready(Some(Err(error)))
+    }
+}
+
+impl Stream for ContentLengthStream {
+    type Item = Result<Vec<u8>, StreamError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if let Some(error) = this.initial_error.take() {
+            return this.fail(error.into());
+        }
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match poll_body_chunk(inner, cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(chunk))) => {
+                if chunk.len() as u64 > this.remaining {
+                    return this.fail(
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "response stream exceeded its advertised content-length",
+                        )
+                        .into(),
+                    );
+                }
+                this.remaining -= chunk.len() as u64;
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(error))) => this.fail(error),
+            Poll::Ready(None) => {
+                if this.remaining != 0 {
+                    return this.fail(
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "response stream ended before its advertised content-length",
+                        )
+                        .into(),
+                    );
+                }
+                drop(this.inner.take());
+                Poll::Ready(None)
+            }
+        }
+    }
+}
+
+/// Accept repeated lengths only when every decimal value agrees. Do not pass
+/// malformed, conflicting, or overflowing lengths to a protocol encoder.
+fn response_content_length(headers: &[(String, Vec<u8>)]) -> io::Result<Option<u64>> {
+    let mut length = None;
+    for (_, value) in headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+    {
+        for mut part in value.split(|&byte| byte == b',') {
+            while matches!(part.first(), Some(b' ' | b'\t')) {
+                part = &part[1..];
+            }
+            while matches!(part.last(), Some(b' ' | b'\t')) {
+                part = &part[..part.len() - 1];
+            }
+            let parsed = (!part.is_empty())
+                .then(|| {
+                    part.iter().try_fold(0u64, |total, &byte| {
+                        if byte.is_ascii_digit() {
+                            total.checked_mul(10)?.checked_add(u64::from(byte - b'0'))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .flatten()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid response content-length",
+                    )
+                })?;
+            if length.is_some_and(|previous| previous != parsed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "conflicting response content-length values",
+                ));
+            }
+            length = Some(parsed);
+        }
+    }
+    Ok(length)
+}
+
 /// Response body.
 pub enum ResponseBody {
     /// Empty body.
@@ -1096,38 +1212,63 @@ impl Response {
     /// the selected representation length without polling a stream. Statuses
     /// that forbid a body also discard it without polling. All transports and
     /// test owners use this method so framing and resource lifetimes agree.
+    /// Buffered body lengths are recomputed. A streaming body's declared length
+    /// is checked while it is consumed, so truncation, excess data, and invalid
+    /// lengths cannot result in a successful response terminator.
     #[must_use]
     pub fn into_parts_for_method(
         self,
         method: crate::Method,
     ) -> (StatusCode, Vec<(String, Vec<u8>)>, Option<ResponseBody>) {
         let (status, mut headers, body) = self.into_parts();
-        if method != crate::Method::Head && status.allows_body() {
-            return (status, headers, Some(body));
-        }
-        let representation_length = || {
-            let mut values = headers
-                .iter()
-                .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
-            let (_, value) = values.next()?;
-            (values.next().is_none() && !value.is_empty() && value.iter().all(u8::is_ascii_digit))
-                .then(|| value.clone())
-        };
-        let length = match status.as_u16() {
-            100..=199 | 204 => None,
-            205 => Some(b"0".to_vec()),
-            304 => representation_length(),
-            _ => match &body {
-                ResponseBody::Bytes(bytes) => Some(bytes.len().to_string().into_bytes()),
-                ResponseBody::Empty | ResponseBody::Stream(_) => representation_length(),
-            },
-        };
+        let declared_length = response_content_length(&headers);
         headers.retain(|(name, _)| {
             !name.eq_ignore_ascii_case("content-length")
                 && !name.eq_ignore_ascii_case("transfer-encoding")
         });
+
+        if method != crate::Method::Head && status.allows_body() {
+            let (length, body) = match body {
+                ResponseBody::Empty => (Some(0), ResponseBody::Empty),
+                ResponseBody::Bytes(bytes) => {
+                    (Some(bytes.len() as u64), ResponseBody::Bytes(bytes))
+                }
+                ResponseBody::Stream(stream) => match declared_length {
+                    Ok(None) => (None, ResponseBody::Stream(stream)),
+                    Ok(Some(length)) => (
+                        Some(length),
+                        ResponseBody::Stream(Box::pin(ContentLengthStream::new(
+                            stream,
+                            Ok(length),
+                        ))),
+                    ),
+                    Err(error) => (
+                        None,
+                        ResponseBody::Stream(Box::pin(ContentLengthStream::new(
+                            stream,
+                            Err(error),
+                        ))),
+                    ),
+                },
+            };
+            if let Some(length) = length {
+                headers.push(("content-length".to_owned(), length.to_string().into_bytes()));
+            }
+            return (status, headers, Some(body));
+        }
+
+        let representation_length = declared_length.ok().flatten();
+        let length = match status.as_u16() {
+            100..=199 | 204 => None,
+            205 => Some(0),
+            304 => representation_length,
+            _ => match &body {
+                ResponseBody::Bytes(bytes) => Some(bytes.len() as u64),
+                ResponseBody::Empty | ResponseBody::Stream(_) => representation_length,
+            },
+        };
         if let Some(length) = length {
-            headers.push(("content-length".to_owned(), length));
+            headers.push(("content-length".to_owned(), length.to_string().into_bytes()));
         }
         drop(body);
         (status, headers, None)
@@ -2882,6 +3023,219 @@ mod tests {
     use super::*;
     use crate as fastapi_core;
     use crate::error::HttpError;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct ContentLengthProbe {
+        chunks: std::vec::IntoIter<Result<Vec<u8>, StreamError>>,
+        polls: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Stream for ContentLengthProbe {
+        type Item = Result<Vec<u8>, StreamError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            Poll::Ready(self.chunks.next())
+        }
+    }
+
+    impl Drop for ContentLengthProbe {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn buffered_response_lengths_replace_invalid_or_conflicting_declarations() {
+        for (body, expected) in [
+            (ResponseBody::Empty, b"0".as_slice()),
+            (ResponseBody::Bytes(b"body".to_vec()), b"4".as_slice()),
+        ] {
+            let response = Response::ok()
+                .header("Content-Length", b"invalid".to_vec())
+                .header("content-length", b"99".to_vec())
+                .header("transfer-encoding", b"chunked".to_vec())
+                .header("x-preserved", b"yes".to_vec())
+                .body(body);
+            let (_, headers, body) = response.into_parts_for_method(crate::Method::Get);
+            assert!(body.is_some());
+            assert_eq!(
+                headers,
+                vec![
+                    ("x-preserved".to_owned(), b"yes".to_vec()),
+                    ("content-length".to_owned(), expected.to_vec())
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn response_stream_lengths_reject_short_and_long_producers_and_fuse() {
+        for (chunks, expected_error) in [
+            (vec![Ok(b"ab".to_vec())], io::ErrorKind::UnexpectedEof),
+            (
+                vec![Ok(b"ab".to_vec()), Ok(b"cde".to_vec())],
+                io::ErrorKind::InvalidData,
+            ),
+        ] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let response = Response::ok().header("content-length", b"4".to_vec()).body(
+                ResponseBody::try_stream(ContentLengthProbe {
+                    chunks: chunks.into_iter(),
+                    polls: Arc::clone(&polls),
+                    dropped: Arc::clone(&dropped),
+                }),
+            );
+            let (_, _, Some(ResponseBody::Stream(mut stream))) =
+                response.into_parts_for_method(crate::Method::Get)
+            else {
+                panic!("expected a streaming response");
+            };
+            futures_executor::block_on(async {
+                let first = std::future::poll_fn(|cx| poll_body_chunk(&mut stream, cx))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(first, b"ab");
+                let error = std::future::poll_fn(|cx| poll_body_chunk(&mut stream, cx))
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert!(matches!(error, StreamError::Io(error) if error.kind() == expected_error));
+                assert!(
+                    dropped.load(Ordering::SeqCst),
+                    "drop before reporting failure"
+                );
+                let prior_polls = polls.load(Ordering::SeqCst);
+                assert!(
+                    std::future::poll_fn(|cx| poll_body_chunk(&mut stream, cx))
+                        .await
+                        .is_none()
+                );
+                assert_eq!(polls.load(Ordering::SeqCst), prior_polls);
+            });
+        }
+    }
+
+    #[test]
+    fn exact_response_stream_length_still_observes_eof_and_late_source_errors() {
+        for fail in [false, true] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let mut chunks = vec![Ok(b"body".to_vec())];
+            chunks.extend((0..129).map(|_| Ok(Vec::new())));
+            if fail {
+                chunks.push(Err(StreamError::Cancelled));
+            }
+            let response = Response::ok()
+                .header("content-length", b" 004,\t4 ".to_vec())
+                .header("Content-Length", b"04".to_vec())
+                .body(ResponseBody::try_stream(ContentLengthProbe {
+                    chunks: chunks.into_iter(),
+                    polls: Arc::clone(&polls),
+                    dropped: Arc::clone(&dropped),
+                }));
+            let (_, headers, Some(ResponseBody::Stream(mut stream))) =
+                response.into_parts_for_method(crate::Method::Get)
+            else {
+                panic!("expected a streaming response");
+            };
+            assert_eq!(headers, vec![("content-length".to_owned(), b"4".to_vec())]);
+            futures_executor::block_on(async {
+                let first = std::future::poll_fn(|cx| poll_body_chunk(&mut stream, cx))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(first, b"body");
+                assert!(!dropped.load(Ordering::SeqCst));
+                let end = std::future::poll_fn(|cx| poll_body_chunk(&mut stream, cx)).await;
+                if fail {
+                    assert!(matches!(end, Some(Err(StreamError::Cancelled))));
+                } else {
+                    assert!(end.is_none());
+                }
+                assert!(dropped.load(Ordering::SeqCst));
+            });
+        }
+    }
+
+    #[test]
+    fn invalid_stream_lengths_fail_without_polling_the_producer() {
+        for values in [
+            vec![""],
+            vec!["+4"],
+            vec!["4.0"],
+            vec!["4,"],
+            vec!["4,5"],
+            vec!["4", "5"],
+            vec!["18446744073709551616"],
+            vec!["\u{000b}4"],
+        ] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let mut response = Response::ok().body(ResponseBody::try_stream(ContentLengthProbe {
+                chunks: vec![Ok(b"body".to_vec())].into_iter(),
+                polls: Arc::clone(&polls),
+                dropped: Arc::clone(&dropped),
+            }));
+            for value in values {
+                response = response.header("Content-Length", value.as_bytes().to_vec());
+            }
+            let (_, headers, Some(ResponseBody::Stream(mut stream))) =
+                response.into_parts_for_method(crate::Method::Get)
+            else {
+                panic!("expected a streaming response");
+            };
+            assert!(headers.iter().all(|(name, _)| name != "content-length"));
+            let error = futures_executor::block_on(std::future::poll_fn(|cx| {
+                poll_body_chunk(&mut stream, cx)
+            }))
+            .unwrap()
+            .unwrap_err();
+            assert!(
+                matches!(error, StreamError::Io(error) if error.kind() == io::ErrorKind::InvalidInput)
+            );
+            assert_eq!(polls.load(Ordering::SeqCst), 0);
+            assert!(dropped.load(Ordering::SeqCst));
+        }
+    }
+
+    #[test]
+    fn suppressed_streams_keep_valid_metadata_without_polling() {
+        use crate::Method::{Get, Head};
+
+        for (method, status, declared, expected) in [
+            (Head, 200, "04, 4", Some("4")),
+            (Head, 200, "4, 5", None),
+            (Get, 304, "04, 4", Some("4")),
+            (Get, 304, "18446744073709551616", None),
+            (Head, 204, "4", None),
+            (Get, 205, "4", Some("0")),
+            (Get, 101, "4", None),
+        ] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let response = Response::with_status(StatusCode::from_u16(status))
+                .header("content-length", declared.as_bytes().to_vec())
+                .body(ResponseBody::try_stream(ContentLengthProbe {
+                    chunks: vec![Err(StreamError::Cancelled)].into_iter(),
+                    polls: Arc::clone(&polls),
+                    dropped: Arc::clone(&dropped),
+                }));
+            let (_, headers, body) = response.into_parts_for_method(method);
+            assert!(body.is_none());
+            assert_eq!(polls.load(Ordering::SeqCst), 0);
+            assert!(dropped.load(Ordering::SeqCst));
+            let length = headers
+                .iter()
+                .find(|(name, _)| name == "content-length")
+                .map(|(_, value)| value.as_slice());
+            assert_eq!(length, expected.map(str::as_bytes));
+        }
+    }
 
     #[test]
     fn response_chunk_polling_preserves_data_errors_and_eof_across_empty_runs() {

@@ -585,6 +585,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn chunked_encoder_rejects_declared_length_failures_without_a_final_chunk() {
+        use std::io::ErrorKind;
+
+        for (declared, excess, expected_error, expected_body) in [
+            (
+                "8",
+                false,
+                ErrorKind::UnexpectedEof,
+                b"6\r\nprefix\r\n".as_slice(),
+            ),
+            (
+                "6",
+                true,
+                ErrorKind::InvalidData,
+                b"6\r\nprefix\r\n".as_slice(),
+            ),
+            ("6, 7", false, ErrorKind::InvalidInput, b"".as_slice()),
+        ] {
+            let mut chunks = vec![Ok::<_, StreamError>(b"prefix".to_vec())];
+            if excess {
+                chunks.push(Ok(b"excess".to_vec()));
+            }
+            let response = Response::ok()
+                .header("content-length", declared.as_bytes().to_vec())
+                .body(ResponseBody::Stream(Box::pin(iter(chunks))));
+            let ResponseWrite::Stream(mut encoder) = ResponseWriter::new().write(response) else {
+                panic!("expected a streaming response");
+            };
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let Poll::Ready(Some(Ok(head))) = Pin::new(&mut encoder).poll_next(&mut cx) else {
+                panic!("expected response headers");
+            };
+            let head = std::str::from_utf8(&head).unwrap();
+            assert!(head.contains("transfer-encoding: chunked\r\n"));
+            assert!(!head.contains("content-length:"));
+
+            let mut body = Vec::new();
+            loop {
+                match Pin::new(&mut encoder).poll_next(&mut cx) {
+                    Poll::Ready(Some(Ok(chunk))) => body.extend_from_slice(&chunk),
+                    Poll::Ready(Some(Err(StreamError::Io(error)))) => {
+                        assert_eq!(error.kind(), expected_error);
+                        break;
+                    }
+                    other => panic!("expected a declared-length error, got {other:?}"),
+                }
+            }
+            assert_eq!(
+                body, expected_body,
+                "no successful final chunk or excess bytes"
+            );
+            assert!(matches!(
+                Pin::new(&mut encoder).poll_next(&mut cx),
+                Poll::Ready(None)
+            ));
+        }
+    }
+
     // ====================================================================
     // Trailer Tests
     // ====================================================================
