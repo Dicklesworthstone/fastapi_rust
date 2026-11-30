@@ -91,7 +91,14 @@ content type and spool backing. Per-file and total size limits come from
 `MultipartConfig` and the application body limit. Missing required fields and
 text supplied for a file produce 422 responses. The served OpenAPI operation
 describes the file fields and their requiredness under `multipart/form-data`.
-Use a `MultipartForm` argument to read text fields and files together.
+For typed text and files in one request, add a `Form<Metadata>` or
+`Valid<Form<Metadata>>` parameter alongside the files. Derive `Deserialize` and
+`JsonSchema` for the metadata object. Its input property names appear directly
+alongside the file names in the multipart body. Duplicate text values retain
+submission order for lists, and the last value wins for scalars. Text parts
+contain literal UTF-8, including any plus signs and percent escapes. A field
+name shared by the model and a file is rejected at route registration. Use
+`MultipartForm` for unstructured text and file parts.
 
 ## Next Steps
 

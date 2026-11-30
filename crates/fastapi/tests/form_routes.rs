@@ -612,4 +612,86 @@ mod file_parameters {
             "object"
         );
     }
+
+    #[derive(Deserialize, JsonSchema, Validate)]
+    #[serde(deny_unknown_fields)]
+    struct AttachmentMetadata {
+        #[serde(rename = "display-name")]
+        #[validate(length(min = 2))]
+        name: String,
+        copies: u16,
+        #[serde(default)]
+        tags: Vec<String>,
+    }
+
+    #[post("/annotated")]
+    async fn annotated(_cx: &Cx, meta: Valid<Form<AttachmentMetadata>>, file: UploadFile) -> Json<Value> {
+        Json(json!([meta.name, meta.copies, meta.tags, file.filename]))
+    }
+
+    #[post("/file-first")]
+    async fn file_first(_cx: &Cx, file: UploadFile, meta: Form<AttachmentMetadata>) -> Json<Value> {
+        Json(json!([meta.name, file.size()]))
+    }
+
+    fn mixed() -> TestClient<App> {
+        TestClient::new(App::builder().openapi(fastapi_rust::OpenApiConfig::new())
+            .route_entry(annotated_route()).route_entry(file_first_route()).build())
+    }
+
+    #[test]
+    fn multipart_model_and_file_share_the_request_regardless_of_argument_order() {
+        let client = mixed();
+        let parts: &[(&str,Option<&str>,&[u8])] = &[
+            ("copies",None,b"3"), ("tags[]",None,b"first"), ("file",Some("x"), &[0,255]),
+            ("display-name",None,b"A+%2B"), ("tags",None,b"last"), ("copies",None,b"12"),
+        ];
+        let resp = send(&client, "/annotated", parts);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.json::<Value>().unwrap(), json!(["A+%2B",12,["first","last"],"x"]));
+        assert_eq!(send(&client, "/file-first", parts).json::<Value>().unwrap(), json!(["A+%2B",2]));
+        // Omitting the declared text model's fields still runs typed form validation.
+        let resp = send(&client, "/file-first", &[("file",Some("x"), b"")]);
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn multipart_text_model_errors_preserve_validation_and_media_semantics() {
+        let client = mixed();
+        for (name, copies, loc) in [
+            ("x","12","display-name"), ("valid","oops","copies"),
+        ] {
+            let resp = send(&client, "/annotated",&[
+                ("file",Some("x"),b""),("display-name",None,name.as_bytes()),("copies",None,copies.as_bytes())
+            ]);
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(resp.json::<Value>().unwrap()["detail"][0]["loc"], json!(["body",loc]));
+        }
+        // File bytes can be arbitrary. Invalid UTF-8 in a text part is a read error.
+        assert_eq!(send(&client, "/annotated", &[("file",Some("x"), &[255]),("display-name",None,&[255]),("copies",None,b"2")]).status(), StatusCode::BAD_REQUEST);
+        assert_eq!(client.post("/annotated").header_str("content-type","application/x-www-form-urlencoded").body_str("copies=2").send().status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[test]
+    fn multipart_openapi_combines_input_properties_and_rejects_ambiguous_names() {
+        let doc: Value = mixed().get("/openapi.json").send().json().unwrap();
+        let body = &doc["paths"]["/annotated"]["post"]["requestBody"];
+        assert_eq!(body["required"],true);
+        let schema = &body["content"]["multipart/form-data"]["schema"];
+        assert_eq!(schema["additionalProperties"],false);
+        assert_eq!(schema["properties"]["display-name"]["type"],"string");
+        assert_eq!(schema["properties"]["file"]["format"],"binary");
+        assert_eq!(schema["properties"]["copies"]["type"],"integer");
+        assert_eq!(schema["properties"]["tags"]["type"],"array");
+        let required = schema["required"].as_array().unwrap();
+        assert_eq!(required.len(),3);
+        for name in ["display-name","copies","file"] { assert!(required.contains(&json!(name))); }
+
+        #[post("/collision")]
+        async fn collision(_cx: &Cx, _meta: Form<AttachmentMetadata>, copies: UploadFile) -> Json<usize> {
+            Json(copies.size())
+        }
+        assert!(std::panic::catch_unwind(collision_route).is_err());
+    }
+
 }

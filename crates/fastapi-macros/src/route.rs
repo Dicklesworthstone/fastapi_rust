@@ -709,12 +709,31 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         Ok(fields) => fields,
         Err(error) => return error.to_compile_error().into(),
     };
-    if !upload_fields.is_empty() && body_info.is_some() {
-        return syn::Error::new(fn_name.span(),
-            "named UploadFile parameters consume one multipart body; use MultipartForm to read files and ordinary fields together",
-        ).to_compile_error().into();
+    // A multipart request has one parser and at most one text form model.
+    let mut multipart_text = None;
+    if !upload_fields.is_empty() {
+        for (index, arg) in fn_inputs.iter().enumerate() {
+            let Some(ty) = extract_param_type(arg) else { continue };
+            if extract_body_info(ty).is_none() { continue; }
+            let extractor = generic_types(ty, "Valid")
+                .and_then(|types| types.first().copied()).unwrap_or(ty);
+            let model = generic_types(extractor, "Form").and_then(|types| types.first().copied());
+            let Some(model) = model else {
+                return syn::Error::new_spanned(ty,
+                    "named uploads can share a multipart body with Form<T> or Valid<Form<T>>",
+                ).to_compile_error().into();
+            };
+            if multipart_text.replace((index, model)).is_some() {
+                return syn::Error::new_spanned(ty,
+                    "use one Form model containing all the multipart text fields",
+                ).to_compile_error().into();
+            }
+        }
     }
-    let upload_body_required = upload_fields.iter().any(|file| file.required);
+    let allow_absent_form = multipart_text.is_none();
+    let first_multipart = upload_fields.first().map(|file|
+        multipart_text.map_or(file.index, |(index, _)| index.min(file.index)));
+    let upload_body_required = multipart_text.is_some() || upload_fields.iter().any(|file| file.required);
     let request_body_call = if upload_fields.is_empty() {
         body_info.as_ref().map(|info| {
             let schema = &info.type_name;
@@ -748,8 +767,10 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             let (name, multiple, required) = (&file.name, file.multiple, file.required);
             quote! { (#name, #multiple, #required) }
         });
-        Some(quote! {
-            let __entry = __entry.multipart_schema(&[#(#fields),*], #upload_body_required);
+        Some(if let Some((_, model)) = multipart_text {
+            quote! { let __entry = __entry.multipart_form_schema::<#model>(&[#(#fields),*]); }
+        } else {
+            quote! { let __entry = __entry.multipart_schema(&[#(#fields),*], #upload_body_required); }
         })
     };
 
@@ -941,10 +962,9 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         }
 
         let ident = syn::Ident::new(&format!("__fastapi_arg_{i}"), Span::call_site());
-        if let Some(field) = upload_fields.iter().find(|field| field.index == i) {
-            if upload_fields.first().is_some_and(|field| field.index == i) {
+        if first_multipart == Some(i) {
                 arg_extracts.push(quote! {
-                    let mut __multipart = if req.body().is_empty() && req.headers().get("content-type").is_none() {
+                    let mut __multipart = if #allow_absent_form && req.body().is_empty() && req.headers().get("content-type").is_none() {
                         fastapi_core::MultipartForm::new()
                     } else {
                         match __extract_or_response(
@@ -957,7 +977,24 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
                         }
                     };
                 });
-            }
+        }
+        if multipart_text.is_some_and(|(index, _)| index == i) {
+            let file_names = upload_fields.iter().map(|file| &file.name);
+            arg_extracts.push(quote! {
+                let #ident: #ty = match __extract_or_response(
+                    <#ty as fastapi_core::extract::MultipartTextFields>::from_multipart(
+                        &__multipart, &[#(#file_names),*]
+                    ),
+                    ctx, req,
+                ) {
+                    Ok(fields) => fields,
+                    Err(response) => return response,
+                };
+            });
+            call_args.push(quote! { #ident });
+            continue;
+        }
+        if let Some(field) = upload_fields.iter().find(|field| field.index == i) {
             let name = &field.name;
             let present_ty = field.present_ty;
             let select = if field.required { quote! { required } } else { quote! { optional } };

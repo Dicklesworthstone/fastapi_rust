@@ -6518,24 +6518,63 @@ impl IntoResponse for FormExtractError {
 /// submitted value, while sequence fields see every occurrence in submission order.
 fn deserialize_form<T: DeserializeOwned>(body: &str) -> Result<T, FormExtractError> {
     let pairs = QueryParams::parse(body);
+    deserialize_form_fields(pairs.pairs().iter().map(|(k, v)| Ok((k.as_str(), v.as_str()))))
+}
+
+fn deserialize_form_fields<'a, T: DeserializeOwned>(
+    pairs: impl Iterator<Item = Result<(&'a str, &'a str), FormExtractError>>,
+) -> Result<T, FormExtractError> {
     let mut fields = std::collections::BTreeMap::new();
-    for (name, value) in pairs.pairs() {
+    for entry in pairs {
+        let (name, value) = entry?;
         let (name, kind) = name
             .strip_suffix("[]")
-            .map_or((name.as_str(), FormFieldKind::Plain), |base| {
+            .map_or((name, FormFieldKind::Plain), |base| {
                 (base, FormFieldKind::Bracketed)
             });
         let field = fields
             .entry(name)
             .or_insert_with(|| QueryFieldDeserializer::new(name, Vec::new()));
         field.form = Some(kind);
-        field.values.push(value.as_str());
+        field.values.push(value);
     }
     T::deserialize(de::value::MapDeserializer::new(fields.into_iter())).map_err(|error| {
         FormExtractError {
             kind: FormExtractErrorKind::Validation(Box::new(error.into_validation_errors("body"))),
         }
     })
+}
+
+/// Extract the text model in a multipart route alongside separately bound files.
+#[doc(hidden)]
+pub trait MultipartTextFields: FromRequest {
+    fn from_multipart(
+        form: &multipart::MultipartForm,
+        file_names: &[&str],
+    ) -> Result<Self, Self::Error>;
+}
+
+impl<T: DeserializeOwned + Send + Sync + 'static> MultipartTextFields for Form<T> {
+    fn from_multipart(
+        form: &multipart::MultipartForm,
+        file_names: &[&str],
+    ) -> Result<Self, Self::Error> {
+        let text = form.parts().iter().filter(|part| {
+            part.is_field() && !file_names.contains(&part.name.as_str())
+        });
+        let mut text_bytes = 0usize;
+        deserialize_form_fields(text.map(|part| {
+            text_bytes = text_bytes.saturating_add(part.name.len()).saturating_add(part.size());
+            if text_bytes > DEFAULT_JSON_LIMIT {
+                return Err(FormExtractError::payload_too_large(text_bytes, DEFAULT_JSON_LIMIT));
+            }
+            std::str::from_utf8(&part.data)
+                .map(|value| (part.name.as_str(), value))
+                .map_err(|_| FormExtractError::read_error(format!(
+                    "Invalid UTF-8 in multipart field '{}'", part.name
+                )))
+        })).map(Form)
+    }
 }
 
 impl<T> FromRequest for Form<T>
@@ -6754,7 +6793,16 @@ where
             .await
             .map_err(ValidExtractError::Extract)?;
 
-        // Then validate it
+        Self::validate_value(inner)
+    }
+}
+
+impl<T> Valid<T>
+where
+    T: FromRequest + Deref,
+    T::Target: Validate,
+{
+    fn validate_value(inner: T) -> Result<Self, ValidExtractError<T::Error>> {
         inner.validate().map_err(|mut errors| {
             let prefix = T::validation_location();
             for error in &mut errors.errors {
@@ -6772,6 +6820,20 @@ where
         })?;
 
         Ok(Valid(inner))
+    }
+}
+
+impl<T> MultipartTextFields for Valid<T>
+where
+    T: MultipartTextFields + Deref,
+    T::Target: Validate,
+{
+    fn from_multipart(
+        form: &multipart::MultipartForm,
+        file_names: &[&str],
+    ) -> Result<Self, Self::Error> {
+        let value = T::from_multipart(form, file_names).map_err(ValidExtractError::Extract)?;
+        Self::validate_value(value)
     }
 }
 

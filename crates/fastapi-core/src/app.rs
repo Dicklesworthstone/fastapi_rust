@@ -604,19 +604,32 @@ impl RouteEntry {
     /// Describe multipart file fields by name, cardinality and requiredness.
     /// An empty field list describes a raw multipart form.
     #[must_use]
-    pub fn multipart_schema(mut self, fields: &[(&str, bool, bool)], body_required: bool) -> Self {
+    pub fn multipart_schema(self, fields: &[(&str, bool, bool)], body_required: bool) -> Self {
+        self.multipart_object_schema(fastapi_openapi::ObjectSchema::default(), fields, body_required)
+    }
+
+    /// Describe the named file fields and the flattened input properties of one text form model.
+    #[must_use]
+    pub fn multipart_form_schema<T: fastapi_openapi::JsonSchema>(
+        mut self,
+        files: &[(&str, bool, bool)],
+    ) -> Self {
+        let fastapi_openapi::Schema::Object(model) = self.openapi.inline_schema::<T>() else {
+            panic!("a multipart Form model must have an object input schema");
+        };
+        self.multipart_object_schema(model, files, true)
+    }
+
+    fn multipart_object_schema(
+        mut self, mut model: fastapi_openapi::ObjectSchema, fields: &[(&str, bool, bool)], body_required: bool,
+    ) -> Self {
         use fastapi_openapi::Schema;
-        let mut properties = HashMap::new();
-        let mut required = Vec::new();
         for &(name, multiple, mandatory) in fields {
+            assert!(!model.properties.contains_key(name),
+                "multipart field '{name}' is declared as both a file and a text property");
             let file = Schema::string().with_format("binary");
-            properties.insert(
-                name.to_owned(),
-                if multiple { Schema::array(file) } else { file },
-            );
-            if mandatory {
-                required.push(name.to_owned());
-            }
+            model.properties.insert(name.to_owned(), if multiple { Schema::array(file) } else { file });
+            if mandatory { model.required.push(name.to_owned()); }
         }
         if !fields.is_empty() {
             self.openapi
@@ -624,7 +637,7 @@ impl RouteEntry {
                 .push(TypeId::of::<crate::multipart::FileFieldError>());
         }
         self.with_body_schema(
-            Schema::object(properties, required),
+            Schema::Object(model),
             "multipart/form-data",
             body_required,
         )
