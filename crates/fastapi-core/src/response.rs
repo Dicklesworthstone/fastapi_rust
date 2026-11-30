@@ -2,9 +2,12 @@
 
 use serde::Serialize;
 use std::fmt;
+use std::io;
 use std::pin::Pin;
+use std::task::{Context, Poll};
 
-use asupersync::stream::Stream;
+use asupersync::io::{AsyncRead, AsyncSeek, ReadBuf};
+use asupersync::stream::{Stream, StreamExt};
 #[cfg(test)]
 use asupersync::types::PanicPayload;
 use asupersync::types::{CancelKind, CancelReason, Outcome};
@@ -153,8 +156,60 @@ impl StatusCode {
     }
 }
 
-/// Streamed response body type.
-pub type BodyStream = Pin<Box<dyn Stream<Item = Vec<u8>> + Send>>;
+/// A failure while producing a response body.
+///
+/// An error terminates the response without a successful protocol terminator.
+/// Once headers have been sent, the transport must close or reset the stream;
+/// it cannot replace the response with an HTTP error page.
+#[derive(Debug)]
+pub enum StreamError {
+    /// An I/O failure, including unexpected EOF in a file representation.
+    Io(io::Error),
+    /// The request or response stream was cancelled.
+    Cancelled,
+    /// The configured response buffer budget cannot accommodate a chunk.
+    BufferFull,
+}
+
+impl StreamError {
+    /// Convert a source failure into the transport's I/O error.
+    #[must_use]
+    pub fn into_io_error(self) -> io::Error {
+        match self {
+            Self::Io(error) => error,
+            Self::Cancelled => io::Error::new(io::ErrorKind::Interrupted, "stream cancelled"),
+            Self::BufferFull => io::Error::other("stream buffer full"),
+        }
+    }
+}
+
+impl fmt::Display for StreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "streaming I/O error: {error}"),
+            Self::Cancelled => f.write_str("stream cancelled"),
+            Self::BufferFull => f.write_str("stream buffer full"),
+        }
+    }
+}
+
+impl std::error::Error for StreamError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Cancelled | Self::BufferFull => None,
+        }
+    }
+}
+
+impl From<io::Error> for StreamError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// A streamed response body with explicit source failures.
+pub type BodyStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, StreamError>> + Send>>;
 
 /// Response body.
 pub enum ResponseBody {
@@ -167,13 +222,26 @@ pub enum ResponseBody {
 }
 
 impl ResponseBody {
-    /// Create a streaming response body.
+    /// Create a response body from an infallible stream of byte chunks.
     #[must_use]
     pub fn stream<S>(stream: S) -> Self
     where
         S: Stream<Item = Vec<u8>> + Send + 'static,
     {
-        Self::Stream(Box::pin(stream))
+        Self::try_stream(stream.map(Ok::<_, StreamError>))
+    }
+
+    /// Create a response body whose producer can fail.
+    ///
+    /// Transports propagate an error without writing a successful end marker.
+    /// Dependency cleanup still runs; success-dependent background work does not.
+    #[must_use]
+    pub fn try_stream<S, E>(stream: S) -> Self
+    where
+        S: Stream<Item = Result<Vec<u8>, E>> + Send + 'static,
+        E: Into<StreamError> + 'static,
+    {
+        Self::Stream(Box::pin(stream.map(|chunk| chunk.map_err(Into::into))))
     }
 
     /// Check if body is empty.
@@ -199,6 +267,322 @@ impl fmt::Debug for ResponseBody {
             Self::Empty => f.debug_tuple("Empty").finish(),
             Self::Bytes(bytes) => f.debug_tuple("Bytes").field(bytes).finish(),
             Self::Stream(_) => f.debug_tuple("Stream").finish(),
+        }
+    }
+}
+
+/// Default file response chunk size (64 KiB).
+pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Default upper bound on a file response chunk (4 MiB).
+pub const DEFAULT_MAX_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+
+/// Configuration shared by file responses and HTTP streaming helpers.
+#[derive(Debug, Clone)]
+pub struct StreamConfig {
+    chunk_size: usize,
+    max_buffer_size: usize,
+    checkpoint_enabled: bool,
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            max_buffer_size: DEFAULT_MAX_BUFFER_SIZE,
+            checkpoint_enabled: true,
+        }
+    }
+}
+
+impl StreamConfig {
+    /// Create the default configuration.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the preferred chunk size, with a minimum preference of 1 KiB.
+    ///
+    /// The actual chunk is also bounded by the maximum buffer size and the
+    /// remaining representation length.
+    #[must_use]
+    pub fn with_chunk_size(mut self, size: usize) -> Self {
+        self.chunk_size = size.max(1024);
+        self
+    }
+
+    /// Set the maximum size of each buffered file chunk.
+    ///
+    /// Zero is invalid and is rejected when constructing a file stream.
+    /// The runtime may additionally retain one bounded in-flight I/O buffer.
+    #[must_use]
+    pub fn with_max_buffer_size(mut self, size: usize) -> Self {
+        self.max_buffer_size = size;
+        self
+    }
+
+    /// Enable cooperative yielding between successive chunks.
+    #[must_use]
+    pub fn with_checkpoint(mut self, enabled: bool) -> Self {
+        self.checkpoint_enabled = enabled;
+        self
+    }
+
+    /// Return the preferred chunk size.
+    #[must_use]
+    pub fn chunk_size(&self) -> usize {
+        self.chunk_size
+    }
+
+    /// Return the maximum per-chunk buffer size.
+    #[must_use]
+    pub fn max_buffer_size(&self) -> usize {
+        self.max_buffer_size
+    }
+
+    /// Return whether cooperative yielding is enabled.
+    #[must_use]
+    pub fn checkpoint_enabled(&self) -> bool {
+        self.checkpoint_enabled
+    }
+}
+
+/// A bounded, fallible file response stream.
+///
+/// The representation length comes from the opened handle. Reads stop at that
+/// length, and premature EOF is an error rather than successful completion.
+/// File I/O uses asupersync's asynchronous poll traits and the serving runtime's
+/// blocking pool. Asupersync uses its synchronous fallback when polled outside
+/// a runtime or inside a runtime configured without a blocking pool.
+///
+/// This stream owns its file and at most one output chunk. It does not start
+/// another read until the consumer polls again, preserving backpressure.
+pub struct FileStream {
+    file: Option<asupersync::fs::File>,
+    file_size: u64,
+    remaining: u64,
+    seek_to: Option<u64>,
+    buffer: Vec<u8>,
+    cx: Option<asupersync::Cx>,
+    config: StreamConfig,
+    started: bool,
+    finished: bool,
+    complete: bool,
+    yield_before_read: bool,
+}
+
+fn open_response_file(path: &std::path::Path) -> io::Result<std::fs::File> {
+    // Reject known special files before open: opening a FIFO for reading can
+    // otherwise block before the handle-level regular-file check is reached.
+    // from_file still validates the opened handle and supplies its actual size.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file response requires a regular file",
+        ));
+    }
+    std::fs::File::open(path)
+}
+
+impl FileStream {
+    /// Open a regular file and stream it with request cancellation tracking.
+    ///
+    /// Opening and metadata inspection are synchronous; body reads are polled
+    /// through asupersync. No file contents are read by this constructor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an inaccessible/non-regular file or zero buffer budget.
+    pub fn open(
+        path: impl AsRef<std::path::Path>,
+        cx: asupersync::Cx,
+        config: StreamConfig,
+    ) -> io::Result<Self> {
+        Ok(Self::from_file(open_response_file(path.as_ref())?, config)?.with_context(cx))
+    }
+
+    /// Stream an already opened regular file, retaining the same handle.
+    ///
+    /// The initial cursor position is ignored; the first poll seeks to the
+    /// beginning or selected range before reading.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if metadata cannot be read, the file is not regular,
+    /// or the configured buffer budget is zero.
+    pub fn from_file(file: std::fs::File, config: StreamConfig) -> io::Result<Self> {
+        if config.max_buffer_size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file stream buffer budget must be greater than zero",
+            ));
+        }
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file response requires a regular file",
+            ));
+        }
+        let file_size = metadata.len();
+        Ok(Self {
+            file: Some(asupersync::fs::File::from_std(file)),
+            file_size,
+            remaining: file_size,
+            seek_to: Some(0),
+            buffer: Vec::new(),
+            cx: None,
+            config,
+            started: false,
+            finished: false,
+            complete: false,
+            yield_before_read: false,
+        })
+    }
+
+    /// Attach explicit request cancellation tracking.
+    #[must_use]
+    pub fn with_context(mut self, cx: asupersync::Cx) -> Self {
+        self.cx = Some(cx);
+        self
+    }
+
+    /// Open a file and select a nonempty byte interval.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid file or an interval outside its contents.
+    pub fn open_range(
+        path: impl AsRef<std::path::Path>,
+        start: u64,
+        length: u64,
+        cx: asupersync::Cx,
+        config: StreamConfig,
+    ) -> io::Result<Self> {
+        let mut stream = Self::open(path, cx, config)?;
+        stream.select_range(start, length)?;
+        Ok(stream)
+    }
+
+    /// Select an interval before the stream is first polled.
+    ///
+    /// Length is clamped against the opened file without addition overflow.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an empty/out-of-bounds interval or a stream already being consumed.
+    pub fn select_range(&mut self, start: u64, length: u64) -> io::Result<()> {
+        if self.started || self.finished || length == 0 || start >= self.file_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file range is empty, outside the file, or selected after streaming began",
+            ));
+        }
+        self.seek_to = Some(start);
+        self.remaining = length.min(self.file_size - start);
+        Ok(())
+    }
+
+    /// Size captured from metadata on the opened file.
+    #[must_use]
+    pub fn file_size(&self) -> u64 {
+        self.file_size
+    }
+
+    /// Bytes still owed by the selected representation.
+    #[must_use]
+    pub fn remaining(&self) -> u64 {
+        self.remaining
+    }
+
+    /// Whether the selected representation has completed successfully.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    fn fail(&mut self, error: StreamError) -> Poll<Option<Result<Vec<u8>, StreamError>>> {
+        self.finished = true;
+        self.file = None;
+        self.buffer = Vec::new();
+        Poll::Ready(Some(Err(error)))
+    }
+}
+
+impl Stream for FileStream {
+    type Item = Result<Vec<u8>, StreamError>;
+
+    fn poll_next(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.finished {
+            return Poll::Ready(None);
+        }
+        if this
+            .cx
+            .as_ref()
+            .is_some_and(asupersync::Cx::is_cancel_requested)
+        {
+            return this.fail(StreamError::Cancelled);
+        }
+        this.started = true;
+        if this.remaining == 0 {
+            this.finished = true;
+            this.complete = true;
+            this.file = None;
+            return Poll::Ready(None);
+        }
+        if std::mem::take(&mut this.yield_before_read) {
+            ctx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let file = this
+            .file
+            .as_mut()
+            .expect("unfinished file stream owns its file");
+        if let Some(position) = this.seek_to {
+            match Pin::new(&mut *file).poll_seek(ctx, io::SeekFrom::Start(position)) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return this.fail(error.into()),
+                Poll::Ready(Ok(_)) => this.seek_to = None,
+            }
+        }
+        let to_read = this.config.chunk_size.min(this.config.max_buffer_size);
+        let to_read = u64::try_from(to_read)
+            .unwrap_or(u64::MAX)
+            .min(this.remaining) as usize;
+        if this
+            .buffer
+            .try_reserve_exact(to_read.saturating_sub(this.buffer.len()))
+            .is_err()
+        {
+            return this.fail(StreamError::BufferFull);
+        }
+        this.buffer.resize(to_read, 0);
+        let mut read_buf = ReadBuf::new(&mut this.buffer);
+        match Pin::new(file).poll_read(ctx, &mut read_buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                ctx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Poll::Ready(Err(error)) => this.fail(error.into()),
+            Poll::Ready(Ok(())) => {
+                let read = read_buf.filled().len();
+                if read == 0 {
+                    return this.fail(
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "file ended before its advertised response length",
+                        )
+                        .into(),
+                    );
+                }
+                this.remaining -= read as u64;
+                this.buffer.truncate(read);
+                this.yield_before_read = this.config.checkpoint_enabled;
+                Poll::Ready(Some(Ok(std::mem::take(&mut this.buffer))))
+            }
         }
     }
 }
@@ -668,6 +1052,49 @@ impl Response {
     #[must_use]
     pub fn into_parts(self) -> (StatusCode, Vec<(String, Vec<u8>)>, ResponseBody) {
         (self.status, self.headers, self.body)
+    }
+
+    /// Decompose a response using the request method and HTTP body rules.
+    ///
+    /// A body of None means the response ends after its headers. HEAD retains
+    /// the selected representation length without polling a stream. Statuses
+    /// that forbid a body also discard it without polling. All transports and
+    /// test owners use this method so framing and resource lifetimes agree.
+    #[must_use]
+    pub fn into_parts_for_method(
+        self,
+        method: crate::Method,
+    ) -> (StatusCode, Vec<(String, Vec<u8>)>, Option<ResponseBody>) {
+        let (status, mut headers, body) = self.into_parts();
+        if method != crate::Method::Head && status.allows_body() {
+            return (status, headers, Some(body));
+        }
+        let representation_length = || {
+            let mut values = headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+            let (_, value) = values.next()?;
+            (values.next().is_none() && !value.is_empty() && value.iter().all(u8::is_ascii_digit))
+                .then(|| value.clone())
+        };
+        let length = match status.as_u16() {
+            100..=199 | 204 => None,
+            205 => Some(b"0".to_vec()),
+            304 => representation_length(),
+            _ => match &body {
+                ResponseBody::Bytes(bytes) => Some(bytes.len().to_string().into_bytes()),
+                ResponseBody::Empty | ResponseBody::Stream(_) => representation_length(),
+            },
+        };
+        headers.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case("content-length")
+                && !name.eq_ignore_ascii_case("transfer-encoding")
+        });
+        if let Some(length) = length {
+            headers.push(("content-length".to_owned(), length));
+        }
+        drop(body);
+        (status, headers, None)
     }
 
     /// Rebuilds this response with the given headers, preserving status and body.
@@ -1257,9 +1684,11 @@ impl IntoResponse for BinaryWithType {
 #[derive(Debug)]
 pub struct FileResponse {
     path: std::path::PathBuf,
+    file: Option<std::fs::File>,
     content_type: Option<String>,
     download_name: Option<String>,
     inline: bool,
+    stream_config: StreamConfig,
 }
 
 impl FileResponse {
@@ -1270,10 +1699,31 @@ impl FileResponse {
     pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
         Self {
             path: path.into(),
+            file: None,
             content_type: None,
             download_name: None,
             inline: true,
+            stream_config: StreamConfig::default(),
         }
+    }
+
+    /// Create a response from an already opened file.
+    ///
+    /// The logical path supplies the MIME type and download filename only;
+    /// contents and metadata always come from the supplied handle.
+    #[must_use]
+    pub fn from_file(file: std::fs::File, logical_path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            file: Some(file),
+            ..Self::new(logical_path)
+        }
+    }
+
+    /// Configure bounded file body reads.
+    #[must_use]
+    pub fn stream_config(mut self, config: StreamConfig) -> Self {
+        self.stream_config = config;
+        self
     }
 
     /// Override the content-type.
@@ -1336,15 +1786,25 @@ impl FileResponse {
         }
     }
 
-    /// Read file and create response.
+    /// Open the file and create a bounded streaming response.
+    ///
+    /// This performs synchronous open/metadata work but never reads the whole
+    /// file into memory. The body reads asynchronously through asupersync when
+    /// polled by a serving runtime. A later read failure or truncated file is
+    /// propagated through the response stream.
     ///
     /// # Errors
     ///
-    /// Returns an error response if the file cannot be read.
+    /// Returns 404 for a missing path, 403 for access denied, and 500 for other
+    /// opening or configuration errors. Directories cannot be file responses.
     #[must_use]
-    pub fn into_response_sync(self) -> Response {
-        match std::fs::read(&self.path) {
-            Ok(contents) => {
+    pub fn into_response_sync(mut self) -> Response {
+        let file = self
+            .file
+            .take()
+            .map_or_else(|| open_response_file(&self.path), Ok);
+        match file.and_then(|file| FileStream::from_file(file, self.stream_config.clone())) {
+            Ok(stream) => {
                 let content_type = self
                     .content_type
                     .as_deref()
@@ -1357,9 +1817,20 @@ impl FileResponse {
                         self.content_disposition().into_bytes(),
                     )
                     .header("accept-ranges", b"bytes".to_vec())
-                    .body(ResponseBody::Bytes(contents))
+                    .header(
+                        "content-length",
+                        stream.remaining().to_string().into_bytes(),
+                    )
+                    .body(ResponseBody::try_stream(stream))
             }
-            Err(_) => Response::with_status(StatusCode::NOT_FOUND),
+            Err(error) => {
+                let status = match error.kind() {
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => StatusCode::NOT_FOUND,
+                    io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                Response::with_status(status)
+            }
         }
     }
 }
@@ -2631,6 +3102,161 @@ mod tests {
         let file = FileResponse::new("/nonexistent/path/file.txt");
         let response = file.into_response();
         assert_eq!(response.status().as_u16(), 404);
+    }
+
+    fn file_stream_fixture(label: &str) -> std::path::PathBuf {
+        static NEXT_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "fastapi-file-body-{label}-{}-{timestamp}-{id}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn file_response_streams_large_file_with_bounded_chunks() {
+        use std::io::{Seek, Write};
+
+        let path = file_stream_fixture("bounded");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let length = 8 * 1024 * 1024 + 17;
+        file.set_len(length).unwrap();
+        file.write_all(b"begin").unwrap();
+        file.seek(io::SeekFrom::End(-3)).unwrap();
+        file.write_all(b"end").unwrap();
+        drop(file);
+
+        let response = FileResponse::new(&path)
+            .stream_config(StreamConfig::new().with_max_buffer_size(4096))
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .iter()
+                .find(|(name, _)| name == "content-length")
+                .unwrap()
+                .1,
+            length.to_string().as_bytes(),
+        );
+        let (_, _, body) = response.into_parts();
+        let ResponseBody::Stream(mut stream) = body else {
+            panic!("large files must not be buffered during response construction");
+        };
+        futures_executor::block_on(async {
+            let mut received = 0;
+            let mut last_chunk = Vec::new();
+            while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                let chunk = chunk.unwrap();
+                assert!(!chunk.is_empty() && chunk.len() <= 4096);
+                if received == 0 {
+                    assert!(chunk.starts_with(b"begin"));
+                }
+                received += chunk.len() as u64;
+                last_chunk = chunk;
+            }
+            assert_eq!(received, length);
+            assert!(last_chunk.ends_with(b"end"));
+        });
+    }
+
+    #[test]
+    fn file_response_reports_truncation_after_first_chunk_and_then_fuses() {
+        let path = file_stream_fixture("truncated");
+        std::fs::write(&path, vec![b'x'; 4096]).unwrap();
+        let response = FileResponse::new(&path)
+            .stream_config(StreamConfig::new().with_chunk_size(1024))
+            .into_response();
+        let (_, _, body) = response.into_parts();
+        let ResponseBody::Stream(mut stream) = body else {
+            panic!("expected file stream");
+        };
+        futures_executor::block_on(async {
+            let first = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first, vec![b'x'; 1024]);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+            let error = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                matches!(error, StreamError::Io(ref error) if error.kind() == io::ErrorKind::UnexpectedEof)
+            );
+            assert!(
+                std::future::poll_fn(|cx| stream.as_mut().poll_next(cx))
+                    .await
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn file_response_uses_opened_handle_and_does_not_read_appended_bytes() {
+        use std::io::Write;
+
+        let path = file_stream_fixture("opened-handle");
+        std::fs::write(&path, b"original").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let response = FileResponse::from_file(file, "/missing/logical/report.txt").into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut appended = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        appended
+            .write_all(b"more data written after metadata")
+            .unwrap();
+        let (_, _, body) = response.into_parts();
+        let ResponseBody::Stream(mut stream) = body else {
+            panic!("expected file stream");
+        };
+        let bytes = futures_executor::block_on(async {
+            let mut bytes = Vec::new();
+            while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                bytes.extend_from_slice(&chunk.unwrap());
+            }
+            bytes
+        });
+        assert_eq!(bytes, b"original");
+    }
+
+    #[test]
+    fn file_stream_reports_read_errors_and_rejects_zero_budget() {
+        use std::io::Write;
+
+        let path = file_stream_fixture("write-only");
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(b"not readable from a write-only descriptor")
+            .unwrap();
+        let mut stream = FileStream::from_file(file, StreamConfig::new()).unwrap();
+        futures_executor::block_on(async {
+            let error = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(error, StreamError::Io(_)));
+            assert!(!stream.is_complete());
+            assert!(
+                std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+                    .await
+                    .is_none()
+            );
+        });
+        let file = std::fs::File::open(&path).unwrap();
+        let result = FileStream::from_file(file, StreamConfig::new().with_max_buffer_size(0));
+        assert!(matches!(result, Err(ref error) if error.kind() == io::ErrorKind::InvalidInput));
     }
 
     // =========================================================================

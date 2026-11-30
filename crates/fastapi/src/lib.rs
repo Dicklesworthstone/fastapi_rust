@@ -294,11 +294,12 @@ pub use fastapi_router;
 pub use fastapi_core::{
     APIRouter, App, AppBuilder, AppConfig, CleanupFn, Cors, CorsConfig, Cx, DefaultConfig,
     DefaultDependencyConfig, DependencyOverrides, DependencyScope, Depends, DependsCleanup,
-    DependsConfig, FromDependency, FromDependencyWithCleanup, FromRequest, HttpError,
-    IncludeConfig, IntoResponse, Method, NoCache, OpenApiConfig, Request, RequestAuthority,
-    RequestId, RequestIdConfig, RequestIdMiddleware, Response, ResponseBody, ResponseDef,
-    ResponseModel, ResponseModelConfig, ResponseValidationError, RouterDependency, RouterRoute,
-    StateContainer, StatusCode, ValidatedResponse, ValidationError, ValidationErrors,
+    DependsConfig, FileResponse, FileStream, FromDependency, FromDependencyWithCleanup,
+    FromRequest, HttpError, IncludeConfig, IntoResponse, Method, NoCache, OpenApiConfig, Request,
+    RequestAuthority, RequestId, RequestIdConfig, RequestIdMiddleware, Response, ResponseBody,
+    ResponseDef, ResponseModel, ResponseModelConfig, ResponseValidationError, RouterDependency,
+    RouterRoute, StateContainer, StatusCode, StreamConfig, StreamError, ValidatedResponse,
+    ValidationError, ValidationErrors,
 };
 
 // Re-export extractors
@@ -413,6 +414,8 @@ pub mod prelude {
         Depends,
         DependsCleanup,
         DependsConfig,
+        FileResponse,
+        FileStream,
         Form,
         FormExtractError,
         FormExtractErrorKind,
@@ -455,6 +458,8 @@ pub mod prelude {
         ServerConfig,
         State,
         StatusCode,
+        StreamConfig,
+        StreamError,
         Valid,
         ValidExtractError,
         Validate,

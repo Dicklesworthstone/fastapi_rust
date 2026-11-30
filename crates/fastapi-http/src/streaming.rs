@@ -10,155 +10,50 @@
 //! # Example
 //!
 //! ```ignore
+//! use asupersync::Cx;
 //! use fastapi_http::streaming::{FileStream, StreamConfig};
 //! use fastapi_core::{Response, ResponseBody};
 //!
-//! async fn stream_file(cx: &Cx) -> Response {
+//! fn stream_file(cx: &Cx) -> std::io::Result<Response> {
 //!     let config = StreamConfig::default();
-//!     let stream = FileStream::open("large_file.bin", cx.clone(), config).await?;
-//!     Response::ok()
+//!     let stream = FileStream::open("large_file.bin", cx.clone(), config)?;
+//!     Ok(Response::ok()
 //!         .header("content-type", b"application/octet-stream".to_vec())
-//!         .body(ResponseBody::stream(stream))
+//!         .body(ResponseBody::try_stream(stream)))
 //! }
 //! ```
 
 use asupersync::Cx;
 use asupersync::stream::Stream;
-use std::io::{self, Read, Seek, SeekFrom};
+pub use fastapi_core::{
+    DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BUFFER_SIZE, FileStream, StreamConfig, StreamError,
+};
+use std::io;
 use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-/// Default chunk size for streaming (64KB).
-pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
-
-/// Default maximum buffer size (4MB).
-pub const DEFAULT_MAX_BUFFER_SIZE: usize = 4 * 1024 * 1024;
-
-/// Configuration for streaming responses.
-#[derive(Debug, Clone)]
-pub struct StreamConfig {
-    /// Size of each chunk when reading/writing.
-    chunk_size: usize,
-    /// Maximum buffer size for backpressure.
-    max_buffer_size: usize,
-    /// Whether to call checkpoint() between chunks.
-    checkpoint_enabled: bool,
-}
-
-impl Default for StreamConfig {
-    fn default() -> Self {
-        Self {
-            chunk_size: DEFAULT_CHUNK_SIZE,
-            max_buffer_size: DEFAULT_MAX_BUFFER_SIZE,
-            checkpoint_enabled: true,
-        }
-    }
-}
-
-impl StreamConfig {
-    /// Create a new stream configuration with default settings.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Set the chunk size for reading.
-    #[must_use]
-    pub fn with_chunk_size(mut self, size: usize) -> Self {
-        self.chunk_size = size.max(1024); // Minimum 1KB
-        self
-    }
-
-    /// Set the maximum buffer size for backpressure.
-    #[must_use]
-    pub fn with_max_buffer_size(mut self, size: usize) -> Self {
-        self.max_buffer_size = size;
-        self
-    }
-
-    /// Enable or disable checkpoint calls between chunks.
-    #[must_use]
-    pub fn with_checkpoint(mut self, enabled: bool) -> Self {
-        self.checkpoint_enabled = enabled;
-        self
-    }
-
-    /// Returns the chunk size.
-    #[must_use]
-    pub fn chunk_size(&self) -> usize {
-        self.chunk_size
-    }
-
-    /// Returns the maximum buffer size.
-    #[must_use]
-    pub fn max_buffer_size(&self) -> usize {
-        self.max_buffer_size
-    }
-
-    /// Returns whether checkpoints are enabled.
-    #[must_use]
-    pub fn checkpoint_enabled(&self) -> bool {
-        self.checkpoint_enabled
-    }
-}
-
-/// Error types for streaming operations.
-#[derive(Debug)]
-pub enum StreamError {
-    /// IO error during streaming.
-    Io(io::Error),
-    /// Stream was cancelled (client disconnect, timeout, etc.).
-    Cancelled,
-    /// Stream reached configured buffer limit.
-    BufferFull,
-}
-
-impl std::fmt::Display for StreamError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "streaming I/O error: {e}"),
-            Self::Cancelled => write!(f, "stream cancelled"),
-            Self::BufferFull => write!(f, "stream buffer full"),
-        }
-    }
-}
-
-impl std::error::Error for StreamError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for StreamError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-/// A stream that wraps another stream and respects cancellation via Cx.
+/// A fallible stream that respects cancellation via Cx.
 ///
-/// On each poll, this stream checks if cancellation has been requested
-/// via the capability context. If so, it returns `None` to stop the stream.
+/// Cancellation and source failures are returned once before the stream ends.
+/// The wrapped stream is dropped before that failure is observed by the caller,
+/// and it is never polled again after a failure or normal completion.
 ///
-/// This enables graceful handling of:
+/// This enables handling of:
 /// - Client disconnects
 /// - Request timeouts (budget exhaustion)
 /// - Server shutdown
 pub struct CancelAwareStream<S> {
-    inner: S,
+    inner: Option<S>,
     cx: Cx,
     cancelled: bool,
 }
 
 impl<S> CancelAwareStream<S> {
-    /// Create a new cancel-aware stream wrapper.
+    /// Create a cancel-aware wrapper around a fallible stream.
     pub fn new(inner: S, cx: Cx) -> Self {
         Self {
-            inner,
+            inner: Some(inner),
             cx,
             cancelled: false,
         }
@@ -171,244 +66,38 @@ impl<S> CancelAwareStream<S> {
     }
 }
 
-impl<S> Stream for CancelAwareStream<S>
+impl<S, T> Stream for CancelAwareStream<S>
 where
-    S: Stream + Unpin,
+    S: Stream<Item = Result<T, StreamError>> + Unpin,
 {
-    type Item = S::Item;
+    type Item = Result<T, StreamError>;
 
     fn poll_next(mut self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // Check for cancellation
+        if self.inner.is_none() {
+            return Poll::Ready(None);
+        }
+
         if self.cx.is_cancel_requested() {
             self.cancelled = true;
-            return Poll::Ready(None);
+            drop(self.inner.take());
+            return Poll::Ready(Some(Err(StreamError::Cancelled)));
         }
 
-        // Poll the inner stream
-        Pin::new(&mut self.inner).poll_next(ctx)
-    }
-}
-
-/// State for file streaming.
-enum FileStreamState {
-    /// Stream is active with a file handle.
-    Active {
-        file: std::fs::File,
-        buffer: Vec<u8>,
-        remaining: u64,
-    },
-    /// Stream is complete.
-    Complete,
-    /// Stream encountered an error.
-    Error,
-}
-
-/// A stream that reads a file in chunks.
-///
-/// This stream reads files incrementally, yielding chunks of configurable
-/// size. It integrates with asupersync's Cx for:
-///
-/// - Cancellation detection (client disconnect)
-/// - Checkpoint calls between chunks for cooperative yielding
-///
-/// # Memory Efficiency
-///
-/// Only one chunk is buffered at a time, making this suitable for
-/// streaming large files without excessive memory usage.
-///
-/// # Example
-///
-/// ```ignore
-/// use fastapi_http::streaming::{FileStream, StreamConfig};
-///
-/// let config = StreamConfig::default().with_chunk_size(32 * 1024);
-/// let stream = FileStream::open("video.mp4", cx.clone(), config).await?;
-/// ```
-pub struct FileStream {
-    state: FileStreamState,
-    /// Size captured from the opened handle, before selecting any byte range.
-    file_size: u64,
-    cx: Cx,
-    config: StreamConfig,
-}
-
-impl FileStream {
-    /// Open a file for streaming.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - Path to the file to stream
-    /// * `cx` - Capability context for cancellation
-    /// * `config` - Streaming configuration
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the file cannot be opened.
-    pub fn open<P: AsRef<Path>>(path: P, cx: Cx, config: StreamConfig) -> io::Result<Self> {
-        let mut file = std::fs::File::open(path)?;
-        let metadata = file.metadata()?;
-        let file_size = metadata.len();
-
-        // Seek to beginning (defensive)
-        file.seek(SeekFrom::Start(0))?;
-
-        let buffer = Vec::with_capacity(config.chunk_size);
-
-        Ok(Self {
-            state: FileStreamState::Active {
-                file,
-                buffer,
-                remaining: file_size,
-            },
-            file_size,
-            cx,
-            config,
-        })
-    }
-
-    /// Open a file for streaming with a byte range.
-    ///
-    /// Useful for HTTP Range requests. The requested length is clamped to the
-    /// bytes available after `start` in the opened file. An empty interval or a
-    /// start at or beyond the end of the file is rejected.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - Path to the file
-    /// * `start` - Start byte offset
-    /// * `length` - Number of bytes to stream
-    /// * `cx` - Capability context
-    /// * `config` - Streaming configuration
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the file cannot be opened or seeked, or if the
-    /// requested interval is empty or starts outside the opened file.
-    pub fn open_range<P: AsRef<Path>>(
-        path: P,
-        start: u64,
-        length: u64,
-        cx: Cx,
-        config: StreamConfig,
-    ) -> io::Result<Self> {
-        let mut stream = Self::open(path, cx, config)?;
-        stream.select_range(start, length)?;
-        Ok(stream)
-    }
-
-    /// Select an interval on the same handle whose metadata determined its size.
-    fn select_range(&mut self, start: u64, length: u64) -> io::Result<()> {
-        if length == 0 || start >= self.file_size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "file range is empty or starts beyond the available bytes",
-            ));
-        }
-        // Subtract before clamping: start + length can overflow for otherwise
-        // valid requests extending through EOF (for example, length = u64::MAX).
-        let length = length.min(self.file_size - start);
-        let FileStreamState::Active {
-            file, remaining, ..
-        } = &mut self.state
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot select a range on a finished file stream",
-            ));
-        };
-        file.seek(SeekFrom::Start(start))?;
-        *remaining = length;
-        Ok(())
-    }
-
-    /// Get the remaining bytes to be read.
-    #[must_use]
-    pub fn remaining(&self) -> u64 {
-        match &self.state {
-            FileStreamState::Active { remaining, .. } => *remaining,
-            _ => 0,
-        }
-    }
-
-    /// Check if the stream is complete.
-    #[must_use]
-    pub fn is_complete(&self) -> bool {
-        matches!(self.state, FileStreamState::Complete)
-    }
-}
-
-impl Stream for FileStream {
-    type Item = Vec<u8>;
-
-    fn poll_next(mut self: Pin<&mut Self>, _ctx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // Check for cancellation first
-        if self.cx.is_cancel_requested() {
-            self.state = FileStreamState::Complete;
-            return Poll::Ready(None);
-        }
-
-        // Read chunk_size before the match to avoid borrow conflicts
-        let chunk_size = self.config.chunk_size;
-
-        match &mut self.state {
-            FileStreamState::Active {
-                file,
-                buffer,
-                remaining,
-            } => {
-                if *remaining == 0 {
-                    self.state = FileStreamState::Complete;
-                    return Poll::Ready(None);
-                }
-
-                // Determine chunk size
-                let to_read = (chunk_size as u64).min(*remaining) as usize;
-
-                // Resize buffer for this chunk
-                buffer.clear();
-                buffer.resize(to_read, 0);
-
-                // Read from file
-                match file.read(&mut buffer[..to_read]) {
-                    Ok(0) => {
-                        // EOF reached
-                        self.state = FileStreamState::Complete;
-                        Poll::Ready(None)
-                    }
-                    Ok(n) => {
-                        *remaining -= n as u64;
-                        buffer.truncate(n);
-
-                        // Take the buffer and prepare next
-                        let chunk = std::mem::take(buffer);
-                        *buffer = Vec::with_capacity(chunk_size);
-
-                        Poll::Ready(Some(chunk))
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        // Retry on EINTR
-                        _ctx.waker().wake_by_ref();
-                        Poll::Pending
-                    }
-                    Err(_) => {
-                        self.state = FileStreamState::Error;
-                        Poll::Ready(None)
-                    }
-                }
+        match Pin::new(self.inner.as_mut().expect("active stream owns its source")).poll_next(ctx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(item))) => Poll::Ready(Some(Ok(item))),
+            Poll::Ready(Some(Err(error))) => {
+                self.cancelled = matches!(&error, StreamError::Cancelled);
+                drop(self.inner.take());
+                Poll::Ready(Some(Err(error)))
             }
-            FileStreamState::Complete | FileStreamState::Error => Poll::Ready(None),
+            Poll::Ready(None) => {
+                drop(self.inner.take());
+                Poll::Ready(None)
+            }
         }
     }
 }
-
-// Safety: FileStream is Send because it only contains:
-// - std::fs::File (Send)
-// - Cx (Send + Sync)
-// - StreamConfig (Send + Sync)
-// - Vec<u8> (Send)
-// The file handle is only accessed from poll_next, which requires &mut self.
-#[allow(unsafe_code)]
-unsafe impl Send for FileStream {}
 
 /// A stream that yields chunks from an in-memory buffer.
 ///
@@ -556,8 +245,11 @@ impl StreamingResponseExt for fastapi_core::Response {
         Ok(fastapi_core::Response::ok()
             .header("content-type", content_type.to_vec())
             .header("accept-ranges", b"bytes".to_vec())
-            .header("content-length", stream.file_size.to_string().into_bytes())
-            .body(fastapi_core::ResponseBody::stream(stream)))
+            .header(
+                "content-length",
+                stream.file_size().to_string().into_bytes(),
+            )
+            .body(fastapi_core::ResponseBody::try_stream(stream)))
     }
 
     fn stream_file_range<P: AsRef<Path>>(
@@ -586,12 +278,12 @@ impl StreamingResponseExt for fastapi_core::Response {
         config: StreamConfig,
     ) -> io::Result<fastapi_core::Response> {
         let mut stream = FileStream::open(path, cx, config)?;
-        if total_size != stream.file_size {
+        if total_size != stream.file_size() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
                     "expected file size {total_size}, opened file has {} bytes",
-                    stream.file_size
+                    stream.file_size()
                 ),
             ));
         }
@@ -599,7 +291,7 @@ impl StreamingResponseExt for fastapi_core::Response {
             start: range.start,
             end: range.end,
         }
-        .resolve(stream.file_size)
+        .resolve(stream.file_size())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         stream.select_range(range.start, range.len())?;
 
@@ -608,13 +300,13 @@ impl StreamingResponseExt for fastapi_core::Response {
             .header("accept-ranges", b"bytes".to_vec())
             .header(
                 "content-range",
-                range.content_range_header(stream.file_size).into_bytes(),
+                range.content_range_header(stream.file_size()).into_bytes(),
             )
             .header(
                 "content-length",
                 stream.remaining().to_string().into_bytes(),
             )
-            .body(fastapi_core::ResponseBody::stream(stream)))
+            .body(fastapi_core::ResponseBody::try_stream(stream)))
     }
 }
 
@@ -658,7 +350,7 @@ mod tests {
         let mut bytes = Vec::new();
         loop {
             match stream.as_mut().poll_next(&mut ctx) {
-                Poll::Ready(Some(chunk)) => {
+                Poll::Ready(Some(Ok(chunk))) => {
                     assert!(!chunk.is_empty());
                     assert!(
                         chunk.len() <= max_chunk_size,
@@ -666,6 +358,7 @@ mod tests {
                     );
                     bytes.extend_from_slice(&chunk);
                 }
+                Poll::Ready(Some(Err(error))) => panic!("unexpected file stream failure: {error}"),
                 Poll::Ready(None) => return bytes,
                 Poll::Pending => {}
             }
@@ -756,29 +449,98 @@ mod tests {
     }
 
     #[test]
-    fn cancel_aware_stream_propagates_items() {
-        let inner = asupersync::stream::iter(vec![1, 2, 3]);
+    fn cancel_aware_stream_propagates_items_and_stays_complete() {
+        let inner = asupersync::stream::iter(vec![Ok::<_, StreamError>(1), Ok(2), Ok(3)]);
         let cx = Cx::for_testing();
-        let mut stream = CancelAwareStream::new(inner, cx);
+        let mut stream = CancelAwareStream::new(inner, cx.clone());
 
         let waker = noop_waker();
         let mut ctx = Context::from_waker(&waker);
+        for expected in [1, 2, 3] {
+            let Poll::Ready(Some(Ok(item))) = Pin::new(&mut stream).poll_next(&mut ctx) else {
+                panic!("expected the next source item");
+            };
+            assert_eq!(item, expected);
+        }
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut ctx),
+            Poll::Ready(None)
+        ));
 
-        assert_eq!(
+        // A completed stream must not produce a new error after cancellation.
+        cx.set_cancel_requested(true);
+        assert!(matches!(
             Pin::new(&mut stream).poll_next(&mut ctx),
-            Poll::Ready(Some(1))
-        );
-        assert_eq!(
-            Pin::new(&mut stream).poll_next(&mut ctx),
-            Poll::Ready(Some(2))
-        );
-        assert_eq!(
-            Pin::new(&mut stream).poll_next(&mut ctx),
-            Poll::Ready(Some(3))
-        );
-        assert_eq!(Pin::new(&mut stream).poll_next(&mut ctx), Poll::Ready(None));
-
+            Poll::Ready(None)
+        ));
         assert!(!stream.is_cancelled());
+    }
+
+    struct TrackedSource {
+        step: usize,
+        fail: bool,
+        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Stream for TrackedSource {
+        type Item = Result<Vec<u8>, StreamError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.step += 1;
+            match self.step {
+                1 => Poll::Ready(Some(Ok(b"prefix".to_vec()))),
+                2 if self.fail => Poll::Ready(Some(Err(StreamError::BufferFull))),
+                _ => panic!("cancelled or failed source must not be polled again"),
+            }
+        }
+    }
+
+    impl Drop for TrackedSource {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn cancel_aware_stream_drops_source_and_fuses_after_failure_or_cancellation() {
+        for cancel in [false, true] {
+            let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cx = Cx::for_testing();
+            let mut stream = CancelAwareStream::new(
+                TrackedSource {
+                    step: 0,
+                    fail: !cancel,
+                    dropped: std::sync::Arc::clone(&dropped),
+                },
+                cx.clone(),
+            );
+            let waker = noop_waker();
+            let mut ctx = Context::from_waker(&waker);
+            let Poll::Ready(Some(Ok(prefix))) = Pin::new(&mut stream).poll_next(&mut ctx) else {
+                panic!("expected the prefix before failure");
+            };
+            assert_eq!(prefix, b"prefix");
+            if cancel {
+                cx.set_cancel_requested(true);
+            }
+            let Poll::Ready(Some(Err(error))) = Pin::new(&mut stream).poll_next(&mut ctx) else {
+                panic!("failure must be explicit instead of a successful EOF");
+            };
+            if cancel {
+                assert!(matches!(error, StreamError::Cancelled));
+            } else {
+                assert!(matches!(error, StreamError::BufferFull));
+            }
+            assert_eq!(stream.is_cancelled(), cancel);
+            assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+            for _ in 0..2 {
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_next(&mut ctx),
+                    Poll::Ready(None)
+                ));
+            }
+        }
     }
 
     #[test]
@@ -1006,7 +768,7 @@ mod tests {
             .expect("range clamped to available bytes");
             assert_eq!(stream.remaining(), u64::try_from(expected.len()).unwrap());
             let response =
-                fastapi_core::Response::ok().body(fastapi_core::ResponseBody::stream(stream));
+                fastapi_core::Response::ok().body(fastapi_core::ResponseBody::try_stream(stream));
             assert_eq!(collect_file_response(response, 1024), expected);
         }
         for (start, length) in [(0, 0), (16, 1), (u64::MAX, u64::MAX)] {
@@ -1037,7 +799,7 @@ mod tests {
         .expect("large range clamped to EOF");
         assert_eq!(stream.remaining(), 3073);
         let response =
-            fastapi_core::Response::ok().body(fastapi_core::ResponseBody::stream(stream));
+            fastapi_core::Response::ok().body(fastapi_core::ResponseBody::try_stream(stream));
         assert_eq!(collect_file_response(response, 1024), &contents[1023..]);
         let _ = std::fs::remove_file(test_file);
     }
@@ -1114,7 +876,7 @@ mod tests {
     #[test]
     fn cancel_aware_stream_stops_on_cancellation() {
         // Test that stream stops when cancellation is requested
-        let data = vec![1, 2, 3, 4, 5];
+        let data = vec![Ok::<_, StreamError>(1), Ok(2), Ok(3), Ok(4), Ok(5)];
         let inner = asupersync::stream::iter(data);
         let cx = Cx::for_testing();
 
@@ -1126,8 +888,15 @@ mod tests {
         let waker = noop_waker();
         let mut ctx = Context::from_waker(&waker);
 
-        // First poll should detect cancellation and return None
-        assert_eq!(Pin::new(&mut stream).poll_next(&mut ctx), Poll::Ready(None));
+        // Cancellation is an explicit failure, followed by a fused end.
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut ctx),
+            Poll::Ready(Some(Err(StreamError::Cancelled)))
+        ));
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut ctx),
+            Poll::Ready(None)
+        ));
         assert!(
             stream.is_cancelled(),
             "Stream should be marked as cancelled"
@@ -1157,10 +926,11 @@ mod tests {
 
         loop {
             match Pin::new(&mut stream).poll_next(&mut ctx) {
-                Poll::Ready(Some(chunk)) => {
+                Poll::Ready(Some(Ok(chunk))) => {
                     total_received += chunk.len();
                     received_data.extend(chunk);
                 }
+                Poll::Ready(Some(Err(error))) => panic!("unexpected file stream failure: {error}"),
                 Poll::Ready(None) => break,
                 Poll::Pending => {
                     // FileStream may return Pending; for sync test just continue
@@ -1172,6 +942,80 @@ mod tests {
         assert_eq!(received_data, data, "Data should match original");
 
         // Cleanup
+        let _ = std::fs::remove_file(test_file);
+    }
+
+    #[test]
+    fn file_stream_cancellation_after_prefix_is_an_error_and_stays_fused() {
+        let test_file = file_fixture("cancel-after-prefix", &vec![b'x'; 3072]);
+        let cx = Cx::for_testing();
+        let mut stream = FileStream::open(
+            &test_file,
+            cx.clone(),
+            StreamConfig::new().with_chunk_size(1024),
+        )
+        .expect("open file");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("file runtime");
+        runtime.block_on(async {
+            let prefix = std::future::poll_fn(|ctx| Pin::new(&mut stream).poll_next(ctx))
+                .await
+                .expect("first chunk")
+                .expect("successful prefix");
+            assert_eq!(prefix, vec![b'x'; 1024]);
+            assert_eq!(stream.remaining(), 2048);
+
+            cx.set_cancel_requested(true);
+            let error = std::future::poll_fn(|ctx| Pin::new(&mut stream).poll_next(ctx))
+                .await
+                .expect("cancellation must not become a successful EOF")
+                .expect_err("cancelled file read");
+            assert!(matches!(error, StreamError::Cancelled));
+            assert!(!stream.is_complete());
+            cx.set_cancel_requested(false);
+            for _ in 0..2 {
+                assert!(
+                    std::future::poll_fn(|ctx| Pin::new(&mut stream).poll_next(ctx))
+                        .await
+                        .is_none()
+                );
+            }
+        });
+        let _ = std::fs::remove_file(test_file);
+    }
+
+    #[test]
+    fn file_stream_from_file_resets_cursor_for_full_and_selected_ranges() {
+        use std::io::Seek;
+
+        let test_file = file_fixture("existing-cursor", b"0123456789");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("file runtime");
+        runtime.block_on(async {
+            for (selection, expected) in [
+                (None, b"0123456789".as_slice()),
+                (Some((3, 4)), b"3456".as_slice()),
+            ] {
+                let mut file = std::fs::File::open(&test_file).expect("open file");
+                file.seek(io::SeekFrom::Start(8)).expect("move cursor");
+                let mut stream =
+                    FileStream::from_file(file, StreamConfig::new()).expect("wrap opened file");
+                if let Some((start, length)) = selection {
+                    stream.select_range(start, length).expect("select range");
+                }
+                let mut bytes = Vec::new();
+                while let Some(chunk) =
+                    std::future::poll_fn(|ctx| Pin::new(&mut stream).poll_next(ctx)).await
+                {
+                    bytes.extend_from_slice(&chunk.expect("file chunk"));
+                }
+                assert_eq!(bytes, expected);
+                assert_eq!(stream.remaining(), 0);
+                assert!(stream.is_complete());
+            }
+        });
         let _ = std::fs::remove_file(test_file);
     }
 

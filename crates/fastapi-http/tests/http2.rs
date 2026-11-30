@@ -488,6 +488,268 @@ fn spawn_cleanup_closure(
     )
 }
 
+mod stream_failures {
+    use super::*;
+    use asupersync::stream::Stream;
+    use fastapi_core::StreamError;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    #[derive(Clone, Copy)]
+    enum Failure {
+        Io,
+        Cancelled,
+    }
+
+    struct FailingBody {
+        step: usize,
+        failure: Failure,
+        events: Arc<Mutex<Vec<&'static str>>>,
+        released: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Stream for FailingBody {
+        type Item = Result<Vec<u8>, StreamError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            assert!(!self.released.load(Ordering::SeqCst));
+            self.step += 1;
+            match self.step {
+                1 => {
+                    self.events.lock().expect("events").push("body");
+                    Poll::Ready(Some(Ok(b"prefix".to_vec())))
+                }
+                2 => {
+                    self.events.lock().expect("events").push("error");
+                    let error = match self.failure {
+                        Failure::Io => StreamError::Io(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "file truncated after prefix",
+                        )),
+                        Failure::Cancelled => StreamError::Cancelled,
+                    };
+                    Poll::Ready(Some(Err(error)))
+                }
+                _ => panic!("failed source must not be polled again"),
+            }
+        }
+    }
+
+    impl Drop for FailingBody {
+        fn drop(&mut self) {
+            assert!(!self.released.load(Ordering::SeqCst));
+            self.events.lock().expect("events").push("drop");
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn response(
+        ctx: &RequestContext,
+        req: &mut Request,
+        failure: Failure,
+        events: Arc<Mutex<Vec<&'static str>>>,
+        calls: &AtomicUsize,
+    ) -> Response {
+        calls.fetch_add(1, Ordering::SeqCst);
+        let released = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let cleanup_released = Arc::clone(&released);
+        let cleanup_dropped = Arc::clone(&dropped);
+        let cleanup_events = Arc::clone(&events);
+        ctx.cleanup_stack().push(Box::new(move || {
+            Box::pin(async move {
+                assert!(
+                    cleanup_dropped.load(Ordering::SeqCst),
+                    "source must drop before dependency cleanup"
+                );
+                assert!(!cleanup_released.swap(true, Ordering::SeqCst));
+                cleanup_events.lock().expect("events").push("cleanup");
+            })
+        }));
+        let background_events = Arc::clone(&events);
+        let tasks = fastapi_core::BackgroundTasks::new();
+        tasks.add(move || background_events.lock().expect("events").push("background"));
+        req.insert_extension(tasks);
+        Response::ok().body(ResponseBody::try_stream(FailingBody {
+            step: 0,
+            failure,
+            events,
+            released,
+            dropped,
+        }))
+    }
+
+    fn spawn(
+        mode: u8,
+        failure: Failure,
+        events: Arc<Mutex<Vec<&'static str>>>,
+        calls: Arc<AtomicUsize>,
+    ) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
+        if mode < 2 {
+            let app = App::builder()
+                .get("/", move |ctx: &RequestContext, req: &mut Request| {
+                    std::future::ready(response(ctx, req, failure, Arc::clone(&events), &calls))
+                })
+                .build();
+            return if mode == 0 {
+                spawn_server(app)
+            } else {
+                spawn_server_handler(&(Arc::new(app) as Arc<dyn fastapi_core::Handler>))
+            };
+        }
+
+        let server = Arc::new(TcpServer::new(ServerConfig::new("127.0.0.1:0")));
+        let thread_server = Arc::clone(&server);
+        let (addr_tx, addr_rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let runtime = http2_test_runtime();
+            runtime.block_on(async move {
+                let cx = runtime_cx();
+                let listener = asupersync::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                addr_tx
+                    .send(listener.local_addr().expect("address"))
+                    .expect("send address");
+                let result = thread_server
+                    .serve_on(&cx, listener, move |ctx, req| {
+                        std::future::ready(response(
+                            &ctx,
+                            req,
+                            failure,
+                            Arc::clone(&events),
+                            &calls,
+                        ))
+                    })
+                    .await;
+                assert!(
+                    matches!(result, Err(fastapi_http::ServerError::Shutdown)),
+                    "explicit drain must return Shutdown: {result:?}"
+                );
+            });
+        });
+        (
+            server,
+            addr_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("address"),
+            thread,
+        )
+    }
+
+    fn stop(server: &TcpServer, addr: SocketAddr, thread: std::thread::JoinHandle<()>) {
+        server.shutdown();
+        drop(TcpStream::connect(addr));
+        thread.join().expect("failed-stream server join");
+    }
+
+    #[test]
+    fn http1_failure_never_terminates_chunked_body_or_reuses_connection() {
+        for mode in 0..3 {
+            for failure in [Failure::Io, Failure::Cancelled] {
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let calls = Arc::new(AtomicUsize::new(0));
+                let (server, addr, thread) =
+                    spawn(mode, failure, Arc::clone(&events), Arc::clone(&calls));
+                let mut client = TcpStream::connect(addr).expect("connect");
+                client
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("read timeout");
+                client
+                    .write_all(
+                        b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\nGET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .expect("pipelined requests");
+                let mut wire = Vec::new();
+                match client.read_to_end(&mut wire) {
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) => {}
+                    Err(error) => panic!("failed stream must close its connection: {error}"),
+                }
+                stop(&server, addr, thread);
+
+                let wire = std::str::from_utf8(&wire).expect("ASCII response");
+                let (head, body) = wire.split_once("\r\n\r\n").expect("response headers");
+                assert!(head.starts_with("HTTP/1.1 200 OK"));
+                assert!(head.contains("transfer-encoding: chunked"));
+                assert_eq!(
+                    body, "6\r\nprefix\r\n",
+                    "failed transfer must contain neither a zero terminator nor a second response"
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    *events.lock().expect("events"),
+                    ["body", "error", "drop", "cleanup"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn http2_failure_resets_stream_without_success_end_and_cleans_up() {
+        for mode in 0..3 {
+            for failure in [Failure::Io, Failure::Cancelled] {
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let calls = Arc::new(AtomicUsize::new(0));
+                let (server, addr, thread) =
+                    spawn(mode, failure, Arc::clone(&events), Arc::clone(&calls));
+                let mut client = TcpStream::connect(addr).expect("connect");
+                client
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("read timeout");
+                client.write_all(PREFACE).expect("preface");
+                write_frame(&mut client, 0x4, 0, 0, &[]);
+                read_settings_handshake(&mut client);
+                write_frame(&mut client, 0x4, 1, 0, &[]);
+                let mut request = vec![0x82, 0x86, 0x84];
+                fastapi_http::http2::hpack_encode_literal_without_indexing(
+                    &mut request,
+                    b":authority",
+                    b"localhost",
+                );
+                write_frame(&mut client, 0x1, 0x5, 1, &request);
+
+                let (kind, flags, stream_id, head) = read_frame(&mut client);
+                assert_eq!((kind, flags & 0x5, stream_id), (0x1, 0x4, 1));
+                let headers = fastapi_http::http2::HpackDecoder::new()
+                    .decode(&head)
+                    .expect("response headers");
+                assert!(headers.contains(&(b":status".to_vec(), b"200".to_vec())));
+                let (kind, flags, stream_id, prefix) = read_frame(&mut client);
+                assert_eq!((kind, flags, stream_id), (0x0, 0, 1));
+                assert_eq!(prefix, b"prefix");
+                let (kind, flags, stream_id, reset) = read_frame(&mut client);
+                assert_eq!(
+                    (kind, flags, stream_id),
+                    (0x3, 0, 1),
+                    "failed transfer must send RST_STREAM instead of DATA with END_STREAM"
+                );
+                let expected_code = match failure {
+                    Failure::Io => 0x2_u32,
+                    Failure::Cancelled => 0x8_u32,
+                };
+                assert_eq!(reset, expected_code.to_be_bytes());
+                assert_connection_closed(&mut client);
+                stop(&server, addr, thread);
+
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    *events.lock().expect("events"),
+                    ["body", "error", "drop", "cleanup"]
+                );
+            }
+        }
+    }
+}
+
 mod receive_limits {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};

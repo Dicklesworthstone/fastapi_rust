@@ -64,6 +64,7 @@ pub mod logging;
 pub mod middleware;
 pub mod multipart;
 mod password;
+pub mod range;
 mod request;
 mod response;
 pub mod routing;
@@ -110,9 +111,10 @@ pub use request::{
     RequestAuthority, RequestBodyStream, RequestBodyStreamError,
 };
 pub use response::{
-    Binary, BodyStream, FileResponse, Html, IntoResponse, Link, LinkHeader, LinkRel, NoContent,
-    Redirect, Response, ResponseBody, ResponseModel, ResponseModelAliases, ResponseModelConfig,
-    ResponseProduces, SameSite, SetCookie, StatusCode, Text, ValidatedResponse, apply_conditional,
+    Binary, BodyStream, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BUFFER_SIZE, FileResponse, FileStream,
+    Html, IntoResponse, Link, LinkHeader, LinkRel, NoContent, Redirect, Response, ResponseBody,
+    ResponseModel, ResponseModelAliases, ResponseModelConfig, ResponseProduces, SameSite,
+    SetCookie, StatusCode, StreamConfig, StreamError, Text, ValidatedResponse, apply_conditional,
     check_if_match, check_if_none_match, exclude_fields, include_fields, mime_type_for_extension,
 };
 pub use websocket::{

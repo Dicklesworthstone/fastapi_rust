@@ -1,7 +1,7 @@
 //! HTTP response writer.
 
 use asupersync::stream::Stream;
-use fastapi_core::{BodyStream, Method, Response, ResponseBody, StatusCode};
+use fastapi_core::{BodyStream, Method, Response, ResponseBody, StatusCode, StreamError};
 use std::borrow::Cow;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -78,9 +78,12 @@ impl Trailers {
 }
 
 /// Streaming chunked response encoder.
+///
+/// A body failure is emitted once and terminates the encoder without a final
+/// zero chunk or trailers. The transport must close the incomplete response.
 pub struct ChunkedEncoder {
     head: Option<Vec<u8>>,
-    body: BodyStream,
+    body: Option<BodyStream>,
     finished: bool,
     trailers: Option<Trailers>,
 }
@@ -89,7 +92,7 @@ impl ChunkedEncoder {
     fn new(head: Vec<u8>, body: BodyStream) -> Self {
         Self {
             head: Some(head),
-            body,
+            body: Some(body),
             finished: false,
             trailers: None,
         }
@@ -130,11 +133,11 @@ impl ChunkedEncoder {
 }
 
 impl Stream for ChunkedEncoder {
-    type Item = Vec<u8>;
+    type Item = Result<Vec<u8>, StreamError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if let Some(head) = self.head.take() {
-            return Poll::Ready(Some(head));
+            return Poll::Ready(Some(Ok(head)));
         }
 
         if self.finished {
@@ -142,17 +145,28 @@ impl Stream for ChunkedEncoder {
         }
 
         loop {
-            match self.body.as_mut().poll_next(cx) {
+            let Some(body) = self.body.as_mut() else {
+                return Poll::Ready(None);
+            };
+            match body.as_mut().poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(chunk)) => {
+                Poll::Ready(Some(Ok(chunk))) => {
                     if chunk.is_empty() {
                         continue;
                     }
-                    return Poll::Ready(Some(Self::encode_chunk(&chunk)));
+                    return Poll::Ready(Some(Ok(Self::encode_chunk(&chunk))));
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    self.finished = true;
+                    // Release the failed producer before the transport begins
+                    // connection teardown and request dependency cleanup.
+                    drop(self.body.take());
+                    return Poll::Ready(Some(Err(error)));
                 }
                 Poll::Ready(None) => {
                     self.finished = true;
-                    return Poll::Ready(Some(self.encode_final_chunk()));
+                    drop(self.body.take());
+                    return Poll::Ready(Some(Ok(self.encode_final_chunk())));
                 }
             }
         }
@@ -168,44 +182,13 @@ pub(crate) struct WireResponse {
 
 impl WireResponse {
     pub(crate) fn new(method: Method, response: Response) -> Self {
-        let (status, mut headers, body) = response.into_parts();
-        if method != Method::Head && status.allows_body() {
-            return Self {
-                status,
-                headers,
-                body: Some(body),
-            };
-        }
-
-        // HEAD and 304 can describe the size of the selected representation.
-        // A 304 without an explicit length has no such metadata. Never poll a
-        // stream to measure it, or add any chunk framing to a header-only reply.
-        let length = match status.as_u16() {
-            100..=199 | 204 => None,
-            205 => Some(b"0".to_vec()),
-            304 => representation_length(&headers),
-            _ => match body {
-                ResponseBody::Bytes(bytes) => Some(bytes.len().to_string().into_bytes()),
-                ResponseBody::Empty | ResponseBody::Stream(_) => representation_length(&headers),
-            },
-        };
-        headers.retain(|(name, _)| !is_content_length(name) && !is_transfer_encoding(name));
-        if let Some(length) = length {
-            headers.push(("content-length".to_owned(), length));
-        }
+        let (status, headers, body) = response.into_parts_for_method(method);
         Self {
             status,
             headers,
-            body: None,
+            body,
         }
     }
-}
-
-fn representation_length(headers: &[(String, Vec<u8>)]) -> Option<Vec<u8>> {
-    let mut values = headers.iter().filter(|(name, _)| is_content_length(name));
-    let (_, value) = values.next()?;
-    (values.next().is_none() && !value.is_empty() && value.iter().all(u8::is_ascii_digit))
-        .then(|| value.clone())
 }
 
 /// Writes HTTP responses to a buffer.
@@ -411,14 +394,17 @@ mod tests {
         Waker::noop().clone()
     }
 
-    fn collect_stream<S: Stream<Item = Vec<u8>> + Unpin>(mut stream: S) -> Vec<u8> {
+    fn collect_stream<S: Stream<Item = Result<Vec<u8>, StreamError>> + Unpin>(
+        mut stream: S,
+    ) -> Vec<u8> {
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         let mut out = Vec::new();
 
         loop {
             match Pin::new(&mut stream).poll_next(&mut cx) {
-                Poll::Ready(Some(chunk)) => out.extend_from_slice(&chunk),
+                Poll::Ready(Some(Ok(chunk))) => out.extend_from_slice(&chunk),
+                Poll::Ready(Some(Err(error))) => panic!("unexpected stream failure: {error}"),
                 Poll::Ready(None) => break,
                 Poll::Pending => panic!("unexpected pending stream"),
             }
@@ -459,6 +445,71 @@ mod tests {
         assert_eq!(bytes, expected);
     }
 
+    struct FailingBody {
+        polls: usize,
+        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Stream for FailingBody {
+        type Item = Result<Vec<u8>, StreamError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.polls += 1;
+            match self.polls {
+                1 => Poll::Ready(Some(Ok(b"prefix".to_vec()))),
+                2 => Poll::Ready(Some(Err(StreamError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "file truncated while streaming",
+                ))))),
+                _ => panic!("failed body must not be polled again"),
+            }
+        }
+    }
+
+    impl Drop for FailingBody {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn chunked_encoder_failure_drops_body_and_never_sends_success_terminator() {
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let response = Response::ok().body(ResponseBody::try_stream(FailingBody {
+            polls: 0,
+            dropped: std::sync::Arc::clone(&dropped),
+        }));
+        let ResponseWrite::Stream(encoder) = ResponseWriter::new().write(response) else {
+            panic!("expected a streaming response");
+        };
+        let mut encoder = encoder.with_trailers(Trailers::new().add("Checksum", "complete"));
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let Poll::Ready(Some(Ok(head))) = Pin::new(&mut encoder).poll_next(&mut cx) else {
+            panic!("expected response headers");
+        };
+        assert!(head.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        let Poll::Ready(Some(Ok(chunk))) = Pin::new(&mut encoder).poll_next(&mut cx) else {
+            panic!("expected body prefix");
+        };
+        assert_eq!(chunk, b"6\r\nprefix\r\n");
+        let Poll::Ready(Some(Err(StreamError::Io(error)))) =
+            Pin::new(&mut encoder).poll_next(&mut cx)
+        else {
+            panic!("expected the source error instead of a successful final chunk");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        for _ in 0..2 {
+            assert!(matches!(
+                Pin::new(&mut encoder).poll_next(&mut cx),
+                Poll::Ready(None)
+            ));
+        }
+    }
+
     // ====================================================================
     // Trailer Tests
     // ====================================================================
@@ -485,7 +536,7 @@ mod tests {
 
     #[test]
     fn chunked_encoder_with_trailers() {
-        let stream = iter(vec![b"data".to_vec()]);
+        let stream = iter(vec![Ok::<_, StreamError>(b"data".to_vec())]);
         let body = Box::pin(stream) as BodyStream;
         let head = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
         let trailers = Trailers::new().add("Checksum", "deadbeef");
@@ -498,7 +549,7 @@ mod tests {
 
     #[test]
     fn chunked_encoder_without_trailers_unchanged() {
-        let stream = iter(vec![b"hi".to_vec()]);
+        let stream = iter(vec![Ok::<_, StreamError>(b"hi".to_vec())]);
         let body = Box::pin(stream) as BodyStream;
         let head = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
         let encoder = ChunkedEncoder::new(head, body);
@@ -513,7 +564,7 @@ mod tests {
             .add("Signature", "sig123");
         let encoder = ChunkedEncoder {
             head: None,
-            body: Box::pin(iter(Vec::<Vec<u8>>::new())),
+            body: Some(Box::pin(iter(Vec::<Result<Vec<u8>, StreamError>>::new()))),
             finished: false,
             trailers: Some(t),
         };

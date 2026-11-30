@@ -53,7 +53,7 @@ use crate::context::RequestContext;
 use crate::dependency::{DependencyOverrides, FromDependency};
 use crate::middleware::Handler;
 use crate::request::{Body, Method, Request};
-use crate::response::{Response, ResponseBody, StatusCode};
+use crate::response::{Response, ResponseBody, StatusCode, StreamError};
 
 /// Run a future to completion on the current thread, parking between polls.
 ///
@@ -96,33 +96,45 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 /// Collect finite response streams before synchronous test owners release resources.
-async fn collect_response(_cx: &Cx, response: Response) -> Response {
-    if !matches!(response.body_ref(), ResponseBody::Stream(_)) {
-        return response;
-    }
-    let (status, headers, body) = response.into_parts();
+async fn collect_response(
+    cx: &Cx,
+    method: Method,
+    response: Response,
+) -> Result<Response, StreamError> {
+    let (status, headers, body) = response.into_parts_for_method(method);
     let body = match body {
-        ResponseBody::Stream(mut stream) => {
+        Some(ResponseBody::Stream(mut stream)) => {
             let mut bytes = Vec::new();
-            while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-                bytes.extend_from_slice(&chunk);
+            while let Some(chunk) = std::future::poll_fn(|poll_cx| {
+                if cx.is_cancel_requested() {
+                    std::task::Poll::Ready(Some(Err(StreamError::Cancelled)))
+                } else {
+                    stream.as_mut().poll_next(poll_cx)
+                }
+            })
+            .await
+            {
+                bytes.extend_from_slice(&chunk?);
             }
             ResponseBody::Bytes(bytes)
         }
-        body => body,
+        Some(body) => body,
+        None => ResponseBody::Empty,
     };
-    Response::with_status(status)
+    Ok(Response::with_status(status)
         .body(body)
-        .rebuild_with_headers(headers)
+        .rebuild_with_headers(headers))
 }
 
 async fn finish_test_request(
     ctx: &RequestContext,
     request: &mut Request,
     response: Response,
-) -> Response {
-    let response = collect_response(ctx.cx(), response).await;
-    if let Some(tasks) = crate::app::App::take_background_tasks(request) {
+) -> Result<Response, StreamError> {
+    let response = collect_response(ctx.cx(), request.method(), response).await;
+    if let Some(tasks) = crate::app::App::take_background_tasks(request)
+        && response.is_ok()
+    {
         tasks.execute_all().await;
     }
     ctx.cleanup_stack().run_cleanups().await;
@@ -871,8 +883,8 @@ impl<H: Handler + 'static> TestClient<H> {
 
     /// Executes a request and returns the response.
     ///
-    /// This is called internally by `RequestBuilder::send()`.
-    fn execute(&self, mut request: Request) -> TestResponse {
+    /// This is called internally by `RequestBuilder::try_send()`.
+    fn execute(&self, mut request: Request) -> Result<TestResponse, StreamError> {
         // Many features (cookies, redirects, absolute URL building) require a host.
         // In tests, default to a stable host if one wasn't provided.
         if !request.headers().contains("host") {
@@ -905,7 +917,7 @@ impl<H: Handler + 'static> TestClient<H> {
         let response = block_on(async {
             let response = self.handler.call(&ctx, &mut request).await;
             finish_test_request(&ctx, &mut request, response).await
-        });
+        })?;
 
         // Extract cookies from response
         {
@@ -917,7 +929,7 @@ impl<H: Handler + 'static> TestClient<H> {
             }
         }
 
-        TestResponse::new(response, request_id)
+        Ok(TestResponse::new(response, request_id))
     }
 }
 
@@ -1069,6 +1081,11 @@ impl<'a, H: Handler + 'static> RequestBuilder<'a, H> {
     /// cleanup run. This synchronous call waits for stream completion; use a live
     /// async client for infinite streams such as long-lived SSE subscriptions.
     ///
+    /// # Panics
+    ///
+    /// Panics after dependency cleanup if the response stream fails. Use
+    /// [`try_send`](Self::try_send) to inspect a stream error explicitly.
+    ///
     /// # Example
     ///
     /// ```ignore
@@ -1076,6 +1093,17 @@ impl<'a, H: Handler + 'static> RequestBuilder<'a, H> {
     /// ```
     #[must_use]
     pub fn send(self) -> TestResponse {
+        self.try_send()
+            .expect("test response stream failed after dependency cleanup")
+    }
+
+    /// Sends the request, returning a response stream failure instead of panicking.
+    ///
+    /// A failed stream is dropped before dependency cleanup, and its partial body
+    /// is never returned as a successful response. Background tasks run only after
+    /// successful body completion. HEAD and body-forbidden statuses do not poll
+    /// the response stream.
+    pub fn try_send(self) -> Result<TestResponse, StreamError> {
         let mut request = Request::new(self.method, self.path);
         request.set_query(self.query);
         request.set_body(self.body);
@@ -2181,17 +2209,41 @@ impl MockTime {
 /// Contains information about how the handler responded to cancellation.
 #[derive(Debug)]
 pub struct CancellationTestResult {
-    /// Whether the handler completed before cancellation.
+    /// Whether the handler and its response body completed successfully.
     pub completed: bool,
     /// Whether the handler detected cancellation via checkpoint.
     pub cancelled_at_checkpoint: bool,
-    /// Response returned (if handler completed).
+    /// Response returned after successful body completion.
     pub response: Option<Response>,
+    /// Response body failure, including cancellation while collecting a stream.
+    pub stream_error: Option<StreamError>,
     /// The await point at which cancellation was detected.
     pub cancellation_point: Option<String>,
 }
 
 impl CancellationTestResult {
+    fn from_response(response: Result<Response, StreamError>) -> Self {
+        match response {
+            Ok(response) => Self {
+                completed: true,
+                cancelled_at_checkpoint: false,
+                response: Some(response),
+                stream_error: None,
+                cancellation_point: None,
+            },
+            Err(error) => {
+                let cancelled = matches!(&error, StreamError::Cancelled);
+                Self {
+                    completed: false,
+                    cancelled_at_checkpoint: cancelled,
+                    response: None,
+                    stream_error: Some(error),
+                    cancellation_point: cancelled.then(|| "response body".to_string()),
+                }
+            }
+        }
+    }
+
     /// Returns true if cancellation was handled gracefully.
     #[must_use]
     pub fn gracefully_cancelled(&self) -> bool {
@@ -2255,17 +2307,11 @@ impl<H: Handler + 'static> CancellationTest<H> {
             finish_test_request(&ctx, &mut request, response).await
         });
 
-        // Check if handler returned a cancellation-related status
-        let is_cancelled_response = response.status().as_u16() == 499
-            || response.status().as_u16() == 504
-            || response.status().as_u16() == 503;
-
-        CancellationTestResult {
-            completed: true,
-            cancelled_at_checkpoint: is_cancelled_response,
-            response: Some(response),
-            cancellation_point: None,
+        let mut result = CancellationTestResult::from_response(response);
+        if let Some(response) = &result.response {
+            result.cancelled_at_checkpoint = matches!(response.status().as_u16(), 499 | 503 | 504);
         }
+        result
     }
 
     /// Tests that the handler completes normally without cancellation.
@@ -2279,12 +2325,7 @@ impl<H: Handler + 'static> CancellationTest<H> {
             finish_test_request(&ctx, &mut request, response).await
         });
 
-        CancellationTestResult {
-            completed: true,
-            cancelled_at_checkpoint: false,
-            response: Some(response),
-            cancellation_point: None,
-        }
+        CancellationTestResult::from_response(response)
     }
 
     /// Tests handler behavior with a custom cancellation callback.
@@ -2313,16 +2354,12 @@ impl<H: Handler + 'static> CancellationTest<H> {
             finish_test_request(&ctx, &mut request, response).await
         });
 
-        let is_cancelled = ctx.is_cancelled();
-        let is_cancelled_response =
-            response.status().as_u16() == 499 || response.status().as_u16() == 504;
-
-        CancellationTestResult {
-            completed: true,
-            cancelled_at_checkpoint: is_cancelled && is_cancelled_response,
-            response: Some(response),
-            cancellation_point: None,
+        let mut result = CancellationTestResult::from_response(response);
+        if let Some(response) = &result.response {
+            result.cancelled_at_checkpoint =
+                ctx.is_cancelled() && matches!(response.status().as_u16(), 499 | 504);
         }
+        result
     }
 }
 
@@ -2491,7 +2528,10 @@ mod tests {
         assert!(client.delete("/").send().text().contains("Delete"));
         assert!(client.patch("/").send().text().contains("Patch"));
         assert!(client.options("/").send().text().contains("Options"));
-        assert!(client.head("/").send().text().contains("Head"));
+        let head = client.head("/").send();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(head.bytes().is_empty());
+        assert_eq!(head.header_str("content-length"), Some("21"));
     }
 
     #[test]
@@ -3346,6 +3386,7 @@ mod tests {
             completed: false,
             cancelled_at_checkpoint: true,
             response: None,
+            stream_error: None,
             cancellation_point: None,
         };
         assert!(graceful.gracefully_cancelled());
@@ -3355,6 +3396,7 @@ mod tests {
             completed: true,
             cancelled_at_checkpoint: false,
             response: Some(Response::ok()),
+            stream_error: None,
             cancellation_point: None,
         };
         assert!(!completed.gracefully_cancelled());
@@ -4612,8 +4654,17 @@ impl TestServer {
         // Consume finite streams while their dependency resources are still live.
         let response = block_on(async {
             let response = app.handle(&ctx, &mut request).await;
-            collect_response(ctx.cx(), response).await
+            collect_response(ctx.cx(), method, response).await
         });
+
+        let Ok(response) = response else {
+            // No bytes have been sent yet. A failed source must close the
+            // connection instead of publishing a successful partial body.
+            drop(crate::app::App::take_background_tasks(&mut request));
+            block_on(ctx.cleanup_stack().run_cleanups());
+            graceful_close(&stream);
+            return;
+        };
 
         let duration = start_time.elapsed();
         let status_code = response.status().as_u16();
@@ -4631,13 +4682,13 @@ impl TestServer {
         }
 
         // Serialize the Response to HTTP/1.1 bytes and send
-        let response_bytes = Self::serialize_response(response);
+        let response_bytes = Self::serialize_response(method, response);
         let written = stream
             .write_all(&response_bytes)
             .and_then(|()| stream.flush());
         block_on(async {
-            if written.is_ok()
-                && let Some(tasks) = crate::app::App::take_background_tasks(&mut request)
+            if let Some(tasks) = crate::app::App::take_background_tasks(&mut request)
+                && written.is_ok()
             {
                 tasks.execute_all().await;
             }
@@ -4721,13 +4772,14 @@ impl TestServer {
     }
 
     /// Serializes a Response to HTTP/1.1 wire format bytes.
-    fn serialize_response(response: Response) -> Vec<u8> {
-        let (status, headers, body) = response.into_parts();
+    fn serialize_response(method: Method, response: Response) -> Vec<u8> {
+        let (status, headers, body) = response.into_parts_for_method(method);
+        let header_only = body.is_none();
 
         let body_bytes = match body {
-            ResponseBody::Empty => Vec::new(),
-            ResponseBody::Bytes(b) => b,
-            ResponseBody::Stream(_) => {
+            None | Some(ResponseBody::Empty) => Vec::new(),
+            Some(ResponseBody::Bytes(b)) => b,
+            Some(ResponseBody::Stream(_)) => {
                 unreachable!("TestServer collects response streams before serialization")
             }
         };
@@ -4741,10 +4793,11 @@ impl TestServer {
         buf.extend_from_slice(status.canonical_reason().as_bytes());
         buf.extend_from_slice(b"\r\n");
 
-        // Headers (skip content-length and transfer-encoding; we'll add our own)
+        // Header-only replies retain the normalized representation length;
+        // ordinary replies use the number of bytes actually collected.
         for (name, value) in &headers {
-            if name.eq_ignore_ascii_case("content-length")
-                || name.eq_ignore_ascii_case("transfer-encoding")
+            if name.eq_ignore_ascii_case("transfer-encoding")
+                || (!header_only && name.eq_ignore_ascii_case("content-length"))
             {
                 continue;
             }
@@ -4754,10 +4807,11 @@ impl TestServer {
             buf.extend_from_slice(b"\r\n");
         }
 
-        // Content-Length
-        buf.extend_from_slice(b"content-length: ");
-        buf.extend_from_slice(body_bytes.len().to_string().as_bytes());
-        buf.extend_from_slice(b"\r\n");
+        if !header_only {
+            buf.extend_from_slice(b"content-length: ");
+            buf.extend_from_slice(body_bytes.len().to_string().as_bytes());
+            buf.extend_from_slice(b"\r\n");
+        }
 
         // End of headers
         buf.extend_from_slice(b"\r\n");
@@ -7392,6 +7446,268 @@ mod test_server_tests {
     use serial_test::serial;
     use std::net::TcpStream as StdTcpStreamAlias;
     use std::sync::atomic::Ordering;
+
+    struct FailingResponseStream {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        yielded: bool,
+        failed: bool,
+        cancel_after_chunk: Option<Cx>,
+    }
+
+    impl asupersync::stream::Stream for FailingResponseStream {
+        type Item = Result<Vec<u8>, StreamError>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            assert!(!self.failed, "failed response body was polled again");
+            if !self.yielded {
+                self.yielded = true;
+                self.events.lock().push("first chunk");
+                if let Some(cx) = self.cancel_after_chunk.take() {
+                    cx.set_cancel_requested(true);
+                }
+                return std::task::Poll::Ready(Some(Ok(b"incomplete".to_vec())));
+            }
+
+            self.failed = true;
+            self.events.lock().push("source error");
+            std::task::Poll::Ready(Some(Err(StreamError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "file source failed after the first chunk",
+            )))))
+        }
+    }
+
+    impl Drop for FailingResponseStream {
+        fn drop(&mut self) {
+            self.events.lock().push("body drop");
+        }
+    }
+
+    fn failing_stream_app(
+        events: Arc<Mutex<Vec<&'static str>>>,
+        cancel_after_chunk: bool,
+        status: StatusCode,
+    ) -> App {
+        App::builder()
+            .get("/test", move |ctx: &RequestContext, req: &mut Request| {
+                let cleanup_events = Arc::clone(&events);
+                ctx.cleanup_stack().push(Box::new(move || {
+                    Box::pin(async move {
+                        cleanup_events.lock().push("cleanup");
+                    })
+                }));
+                let tasks = crate::request::BackgroundTasks::new();
+                let background_events = Arc::clone(&events);
+                tasks.add(move || background_events.lock().push("background"));
+                req.insert_extension(tasks);
+
+                let body = FailingResponseStream {
+                    events: Arc::clone(&events),
+                    yielded: false,
+                    failed: false,
+                    cancel_after_chunk: cancel_after_chunk.then(|| ctx.cx().clone()),
+                };
+                std::future::ready(
+                    Response::with_status(status)
+                        .header("content-length", b"128".to_vec())
+                        .header("transfer-encoding", b"chunked".to_vec())
+                        .header("set-cookie", b"incomplete=bad; Path=/".to_vec())
+                        .body(ResponseBody::try_stream(body)),
+                )
+            })
+            .get("/health", |_ctx: &RequestContext, _req: &mut Request| {
+                std::future::ready(Response::ok().body_text("healthy"))
+            })
+            .build()
+    }
+
+    #[test]
+    fn test_client_stream_failure_discards_partial_body_before_cleanup() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let client = TestClient::new(failing_stream_app(
+            Arc::clone(&events),
+            false,
+            StatusCode::OK,
+        ));
+        let error = client.get("/test").try_send().unwrap_err();
+        assert!(matches!(
+            error,
+            StreamError::Io(ref error) if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        let expected = ["first chunk", "source error", "body drop", "cleanup"];
+        assert_eq!(*events.lock(), expected);
+        assert_eq!(client.cookies().get("incomplete"), None);
+
+        assert_eq!(client.get("/health").send().text(), "healthy");
+        assert_eq!(*events.lock(), expected, "cleanup must run exactly once");
+    }
+
+    #[test]
+    fn test_client_send_panics_only_after_failed_stream_cleanup() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let client = TestClient::new(failing_stream_app(
+            Arc::clone(&events),
+            false,
+            StatusCode::OK,
+        ));
+        let failed =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| client.get("/test").send()));
+        assert!(failed.is_err());
+        assert_eq!(
+            *events.lock(),
+            ["first chunk", "source error", "body drop", "cleanup"]
+        );
+    }
+
+    #[test]
+    fn test_client_cancellation_between_chunks_is_a_stream_error() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let client = TestClient::new(failing_stream_app(
+            Arc::clone(&events),
+            true,
+            StatusCode::OK,
+        ));
+        let error = client.get("/test").try_send().unwrap_err();
+        assert!(matches!(error, StreamError::Cancelled));
+        assert_eq!(*events.lock(), ["first chunk", "body drop", "cleanup"]);
+        assert_eq!(client.cookies().get("incomplete"), None);
+    }
+
+    #[test]
+    fn cancellation_test_reports_body_failure_without_a_partial_response() {
+        for cancelled in [false, true] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let test = CancellationTest::new(failing_stream_app(
+                Arc::clone(&events),
+                cancelled,
+                StatusCode::OK,
+            ));
+            let result = test.complete_normally();
+            assert!(!result.completed);
+            assert!(result.response.is_none());
+            assert_eq!(result.gracefully_cancelled(), cancelled);
+            if cancelled {
+                assert!(matches!(result.stream_error, Some(StreamError::Cancelled)));
+                assert_eq!(result.cancellation_point.as_deref(), Some("response body"));
+                assert_eq!(*events.lock(), ["first chunk", "body drop", "cleanup"]);
+            } else {
+                assert!(matches!(result.stream_error, Some(StreamError::Io(_))));
+                assert!(result.cancellation_point.is_none());
+                assert_eq!(
+                    *events.lock(),
+                    ["first chunk", "source error", "body drop", "cleanup"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_test_drops_an_unpolled_body_when_already_cancelled() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let test = CancellationTest::new(failing_stream_app(
+            Arc::clone(&events),
+            false,
+            StatusCode::OK,
+        ));
+        let result = test.test_respects_cancellation();
+        assert!(result.gracefully_cancelled());
+        assert!(result.response.is_none());
+        assert!(matches!(result.stream_error, Some(StreamError::Cancelled)));
+        assert_eq!(*events.lock(), ["body drop", "cleanup"]);
+    }
+
+    #[test]
+    #[serial(testing_network)]
+    fn test_server_stream_failure_closes_without_success_and_still_cleans_up() {
+        for cancelled in [false, true] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let server = TestServer::start(failing_stream_app(
+                Arc::clone(&events),
+                cancelled,
+                StatusCode::OK,
+            ));
+            let response = send_request(
+                server.addr(),
+                b"GET /test HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+            assert!(response.is_empty(), "failed body published {response:?}");
+            let expected = if cancelled {
+                vec!["first chunk", "body drop", "cleanup"]
+            } else {
+                vec!["first chunk", "source error", "body drop", "cleanup"]
+            };
+            assert_eq!(*events.lock(), expected);
+
+            let health = send_request(
+                server.addr(),
+                b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+            assert!(health.starts_with("HTTP/1.1 200"));
+            assert!(health.ends_with("healthy"));
+            assert_eq!(*events.lock(), expected, "cleanup must run exactly once");
+        }
+    }
+
+    #[test]
+    fn test_client_header_only_replies_never_poll_a_failing_stream() {
+        for (method, status, length) in [
+            (Method::Head, 200, Some("128")),
+            (Method::Get, 103, None),
+            (Method::Get, 204, None),
+            (Method::Get, 205, Some("0")),
+            (Method::Get, 304, Some("128")),
+        ] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let client = TestClient::new(failing_stream_app(
+                Arc::clone(&events),
+                false,
+                StatusCode::from_u16(status),
+            ));
+            let response = client.request(method, "/test").try_send().unwrap();
+            assert_eq!(response.status_code(), status);
+            assert!(response.bytes().is_empty());
+            assert_eq!(response.header_str("content-length"), length);
+            assert_eq!(response.header("transfer-encoding"), None);
+            assert_eq!(*events.lock(), ["body drop", "background", "cleanup"]);
+        }
+    }
+
+    #[test]
+    #[serial(testing_network)]
+    fn test_server_header_only_replies_preserve_representation_lengths() {
+        for (method, status, length) in [
+            ("HEAD", 200, Some("128")),
+            ("GET", 103, None),
+            ("GET", 204, None),
+            ("GET", 205, Some("0")),
+            ("GET", 304, Some("128")),
+        ] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let server = TestServer::start(failing_stream_app(
+                Arc::clone(&events),
+                false,
+                StatusCode::from_u16(status),
+            ));
+            let request =
+                format!("{method} /test HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let response = send_request(server.addr(), request.as_bytes());
+            assert!(response.starts_with(&format!("HTTP/1.1 {status} ")));
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            assert!(body.is_empty());
+            let headers = headers.to_ascii_lowercase();
+            assert_eq!(
+                headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: ")),
+                length
+            );
+            assert!(!headers.contains("transfer-encoding:"));
+            assert_eq!(*events.lock(), ["body drop", "background", "cleanup"]);
+        }
+    }
 
     fn background_failure_app(events: Arc<Mutex<Vec<&'static str>>>) -> App {
         App::builder()

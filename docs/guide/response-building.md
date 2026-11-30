@@ -114,7 +114,55 @@ The core response type includes built-in helpers (examples):
 - `Response::json(&value)` to create a JSON response (sets `Content-Type`)
 - `ResponseFactory::*` helpers in testing/fixtures for common statuses
 
-Some higher-level convenience response types (file serving, advanced streaming primitives, etc.) are still being expanded.
+## File Responses and Fallible Streams
+
+`FileResponse` opens a regular file and streams bounded chunks instead of reading
+the entire file into memory:
+
+```rust
+use fastapi_rust::{FileResponse, IntoResponse, Response, StreamConfig};
+
+fn download() -> Response {
+    FileResponse::new("exports/report.csv")
+        .download_as("report.csv")
+        .stream_config(StreamConfig::new().with_chunk_size(32 * 1024))
+        .into_response()
+}
+```
+
+The opened handle determines the representation length. Appended bytes do not
+extend an in-progress response, and premature EOF is reported as a stream error.
+`FileResponse::from_file(file, logical_path)` retains an already opened handle;
+the logical path supplies only the content type and download filename.
+
+Opening the file and reading metadata are synchronous. Body reads use
+asupersync's asynchronous file traits and the serving runtime's blocking pool;
+asupersync retains its synchronous fallback outside a runtime or when that pool
+is disabled. No separate executor or runtime is created by the response.
+
+Use `ResponseBody::stream` for an infallible stream of byte chunks, and
+`ResponseBody::try_stream` for a stream of `Result<Vec<u8>, E>` where `E` converts
+to `StreamError` (including `std::io::Error`). All response transports consume the
+same fallible body contract:
+
+- HTTP/1 closes an incomplete response without a final zero chunk or trailers.
+- HTTP/2 resets a failed stream instead of sending a successful `END_STREAM`.
+- Request dependency cleanup still runs after the body producer is dropped.
+- Background tasks that depend on successful response delivery are skipped.
+
+HEAD and statuses that forbid a body discard the stream without polling it.
+HEAD retains the selected representation length. HTTP transports and test
+clients share these body-suppression rules.
+
+`TestClient` collects finite streams before dependency cleanup. Use
+`client.get("/download").try_send()` to inspect a body-production error;
+`send()` fails the test on such an error after cleanup has run. These synchronous
+helpers collect the body for assertions, so use a live async client to test
+unbounded streams or client backpressure.
+
+The canonical file stream and configuration live in `fastapi_core` and are also
+re-exported by `fastapi_http::streaming`. Range parsing and validation are shared
+through `fastapi_core::range` and `fastapi_http::range`.
 
 ## Next Steps
 

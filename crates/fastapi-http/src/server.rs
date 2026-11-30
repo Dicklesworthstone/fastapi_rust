@@ -60,7 +60,9 @@ use asupersync::stream::Stream;
 use asupersync::time::{timeout, timeout_at};
 use asupersync::{Budget, Cx, Time};
 use fastapi_core::app::App;
-use fastapi_core::{Method, Request, RequestAuthority, RequestContext, Response, StatusCode};
+use fastapi_core::{
+    Method, Request, RequestAuthority, RequestContext, Response, StatusCode, StreamError,
+};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -1916,7 +1918,7 @@ async fn process_connection_http2_write_response(
             loop {
                 let next = poll_fn(|cx| Pin::new(&mut s).poll_next(cx)).await;
                 match next {
-                    Some(chunk) => {
+                    Some(Ok(chunk)) => {
                         let mut remaining = chunk.as_slice();
                         while !remaining.is_empty() {
                             let max = usize::try_from(peer_max_frame_size).unwrap_or(16 * 1024);
@@ -1939,6 +1941,11 @@ async fn process_connection_http2_write_response(
                             remaining = r;
                         }
                     }
+                    Some(Err(error)) => {
+                        // Release the producer before reset I/O and request cleanup.
+                        drop(s);
+                        return Err(reset_h2_after_stream_error(framed, stream_id, error).await);
+                    }
                     None => {
                         framed
                             .write_frame(http2::FrameType::Data, FLAG_END_STREAM, stream_id, &[])
@@ -1950,6 +1957,30 @@ async fn process_connection_http2_write_response(
             Ok(())
         }
     }
+}
+
+/// A source failure must not be serialized as a successful END_STREAM.
+/// The request owner will finalize cleanup and close the connection on this error.
+async fn reset_h2_after_stream_error(
+    framed: &mut http2::FramedH2,
+    stream_id: u32,
+    error: StreamError,
+) -> ServerError {
+    let code = if matches!(&error, StreamError::Cancelled) {
+        h2_error_code::CANCEL
+    } else {
+        h2_error_code::INTERNAL_ERROR
+    };
+    // Keep the original producer failure even if the peer has already gone away.
+    let _ = framed
+        .write_frame(
+            http2::FrameType::RstStream,
+            0,
+            stream_id,
+            &code.to_be_bytes(),
+        )
+        .await;
+    ServerError::Io(error.into_io_error())
 }
 
 /// Clamp `desired` bytes against the send-side flow control windows. If windows
@@ -4313,7 +4344,7 @@ impl TcpServer {
                 loop {
                     let next = poll_fn(|cx| Pin::new(&mut s).poll_next(cx)).await;
                     match next {
-                        Some(chunk) => {
+                        Some(Ok(chunk)) => {
                             let mut remaining = chunk.as_slice();
                             while !remaining.is_empty() {
                                 let max = usize::try_from(peer_max_frame_size).unwrap_or(16 * 1024);
@@ -4336,6 +4367,11 @@ impl TcpServer {
                                 self.record_bytes_out((http2::FrameHeader::LEN + c.len()) as u64);
                                 remaining = r;
                             }
+                        }
+                        Some(Err(error)) => {
+                            // The body must release its dependencies before cleanup.
+                            drop(s);
+                            return Err(reset_h2_after_stream_error(framed, stream_id, error).await);
                         }
                         None => {
                             framed
@@ -5619,6 +5655,7 @@ async fn send_window_updates(
 mod h2_error_code {
     pub const NO_ERROR: u32 = 0x0;
     pub const PROTOCOL_ERROR: u32 = 0x1;
+    pub const INTERNAL_ERROR: u32 = 0x2;
     pub const FLOW_CONTROL_ERROR: u32 = 0x3;
     pub const SETTINGS_TIMEOUT: u32 = 0x4;
     pub const STREAM_CLOSED: u32 = 0x5;
@@ -6162,9 +6199,10 @@ pub async fn write_response(stream: &mut TcpStream, response: ResponseWrite) -> 
             loop {
                 let chunk = poll_fn(|cx| Pin::new(&mut encoder).poll_next(cx)).await;
                 match chunk {
-                    Some(bytes) => {
+                    Some(Ok(bytes)) => {
                         write_all(stream, &bytes).await?;
                     }
+                    Some(Err(error)) => return Err(error.into_io_error()),
                     None => break,
                 }
             }
