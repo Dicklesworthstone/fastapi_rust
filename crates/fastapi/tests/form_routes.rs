@@ -219,3 +219,195 @@ fn form_bodies_in_served_openapi_match_the_handler_contract() {
         .send();
     assert_eq!(response.text(), "hello");
 }
+
+
+mod oauth2_password_forms {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[post("/oauth2/token")]
+    async fn password_form(form: OAuth2PasswordRequestForm) -> Json<Value> {
+        Json(json!({
+            "username": form.username,
+            "password_decoded": form.password == "p+&=word",
+            "grant_type": form.grant_type,
+            "scopes": form.scopes,
+            "client_id": form.client_id,
+            "client_secret_decoded": form.client_secret.as_deref() == Some("client+secret"),
+        }))
+    }
+
+    #[post("/oauth2/token-strict")]
+    async fn strict_password_form(
+        form: fastapi_rust::OAuth2PasswordRequestFormStrict,
+    ) -> Json<Value> {
+        Json(json!({
+            "username": form.username,
+            "grant_type": form.grant_type,
+            "scopes": form.scopes,
+        }))
+    }
+
+    #[post("/oauth2/token-optional")]
+    async fn optional_password_form(form: Option<OAuth2PasswordRequestForm>) -> Json<bool> {
+        Json(form.is_some())
+    }
+
+    fn client() -> TestClient<App> {
+        TestClient::new(
+            App::builder()
+                .openapi(fastapi_rust::OpenApiConfig::new())
+                .route_entry(password_form_route())
+                .route_entry(strict_password_form_route())
+                .route_entry(optional_password_form_route())
+                .build(),
+        )
+    }
+
+    #[test]
+    fn token_routes_decode_form_credentials_and_scope_strings() {
+        let client = client();
+        let response = client
+            .post("/oauth2/token")
+            .header_str("content-type", "application/x-www-form-urlencoded; charset=utf-8")
+            .body_str(
+                "username=ada%2Blovelace&password=p%2B%26%3Dword&scope=read++write%09admin&client_id=console&client_secret=client%2Bsecret",
+            )
+            .send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!({
+                "username": "ada+lovelace",
+                "password_decoded": true,
+                "grant_type": null,
+                "scopes": ["read", "write", "admin"],
+                "client_id": "console",
+                "client_secret_decoded": true,
+            })
+        );
+
+        let response = client
+            .post("/oauth2/token-strict")
+            .header_str("content-type", "application/x-www-form-urlencoded")
+            .body_str("grant_type=password&username=ada&password=opaque")
+            .send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!({"username":"ada", "grant_type":"password", "scopes":[]})
+        );
+    }
+
+    #[test]
+    fn token_routes_return_field_errors_for_missing_or_invalid_grants() {
+        let client = client();
+        for (path, body, field) in [
+            (
+                "/oauth2/token-strict",
+                "username=ada&password=opaque",
+                "grant_type",
+            ),
+            (
+                "/oauth2/token-strict",
+                "grant_type=client_credentials&username=ada&password=opaque",
+                "grant_type",
+            ),
+            (
+                "/oauth2/token",
+                "grant_type=PASSWORD&username=ada&password=opaque",
+                "grant_type",
+            ),
+            ("/oauth2/token", "password=opaque", "username"),
+            ("/oauth2/token", "username=ada", "password"),
+        ] {
+            let response = client
+                .post(path)
+                .header_str("content-type", "application/x-www-form-urlencoded")
+                .body_str(body)
+                .send();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let errors = response.json::<Value>().unwrap();
+            assert!(
+                errors["detail"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|error| error["loc"] == json!(["body", field])),
+                "{errors}"
+            );
+            assert!(!response.text().contains("opaque"));
+        }
+    }
+
+    #[test]
+    fn token_routes_inherit_form_media_limits_and_optional_extraction() {
+        let client = client();
+        let response = client
+            .post("/oauth2/token")
+            .json(&json!({"username":"ada","password":"opaque"}))
+            .send();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let response = client.post("/oauth2/token-optional").send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.json::<bool>().unwrap());
+
+        let limited = TestClient::new(
+            App::builder()
+                .config(AppConfig::new().max_body_size(8))
+                .route_entry(password_form_route())
+                .build(),
+        );
+        let response = limited
+            .post("/oauth2/token")
+            .header_str("content-type", "application/x-www-form-urlencoded")
+            .body_str("username=ada&password=opaque")
+            .send();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn token_openapi_describes_wire_fields_and_strict_requiredness() {
+        let doc = client()
+            .get("/openapi.json")
+            .send()
+            .json::<Value>()
+            .unwrap();
+        for (path, name, strict, body_required) in [
+            ("/oauth2/token", "OAuth2PasswordRequestForm", false, true),
+            (
+                "/oauth2/token-strict",
+                "OAuth2PasswordRequestFormStrict",
+                true,
+                true,
+            ),
+            (
+                "/oauth2/token-optional",
+                "OAuth2PasswordRequestForm",
+                false,
+                false,
+            ),
+        ] {
+            let operation = &doc["paths"][path]["post"];
+            let body = &operation["requestBody"];
+            assert_eq!(body["required"], body_required);
+            assert_eq!(body["content"].as_object().unwrap().len(), 1);
+            let reference = &body["content"]["application/x-www-form-urlencoded"]["schema"]["$ref"];
+            assert_eq!(reference, &json!(format!("#/components/schemas/{name}")));
+            let schema = doc.pointer(reference.as_str().unwrap().trim_start_matches('#')).unwrap();
+            let required = schema["required"].as_array().unwrap();
+            assert!(required.contains(&json!("username")));
+            assert!(required.contains(&json!("password")));
+            assert_eq!(required.contains(&json!("grant_type")), strict);
+            assert!(!required.contains(&json!("scope")));
+            assert_eq!(schema["properties"]["scope"]["type"], "string");
+            assert_eq!(schema["properties"]["grant_type"]["enum"], json!(["password"]));
+            assert!(schema["properties"].get("scopes").is_none());
+            assert!(operation.get("security").is_none());
+            if body_required {
+                assert!(operation["responses"].get("422").is_some());
+            }
+        }
+    }
+}

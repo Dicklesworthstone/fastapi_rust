@@ -92,9 +92,10 @@ pub use extract::{
     Form, FormExtractError, FormExtractErrorKind, FromHeaderValue, FromRequest, Header,
     HeaderExtractError, HeaderName, HeaderValues, Host, Json, JsonConfig, JsonExtractError,
     MAX_PER_PAGE, MultipartExtractError, NamedHeader, OAuth2BearerError, OAuth2BearerErrorKind,
-    OAuth2PasswordBearer, OAuth2PasswordBearerConfig, Page, Pagination, PaginationConfig, Path,
-    PathExtractError, PathParams, Query, QueryExtractError, QueryParams, SessionId, State,
-    StateExtractError, UserAgent, Valid, ValidExtractError, Validate, XRequestId,
+    OAuth2PasswordBearer, OAuth2PasswordBearerConfig, OAuth2PasswordRequestForm,
+    OAuth2PasswordRequestFormStrict, Page, Pagination, PaginationConfig, Path, PathExtractError,
+    PathParams, Query, QueryExtractError, QueryParams, SessionId, State, StateExtractError,
+    UserAgent, Valid, ValidExtractError, Validate, XRequestId,
     snake_to_header_case,
 };
 pub use middleware::{

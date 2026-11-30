@@ -86,6 +86,54 @@ let app = App::builder()
     .build();
 ```
 
+## OAuth2 Password Forms
+
+Token endpoints can extract URL-encoded OAuth2 password credentials directly:
+
+```rust
+use fastapi_rust::prelude::*;
+
+#[post("/token")]
+async fn token(form: OAuth2PasswordRequestFormStrict) -> Result<Json<String>, HttpError> {
+    // Authenticate form.username and form.password, authorize form.scopes,
+    // and issue a token using the application's authentication service.
+    let _credentials = form;
+    Err(HttpError::unauthorized())
+}
+
+let app = App::builder()
+    .openapi(fastapi_rust::OpenApiConfig::new())
+    .route_entry(token_route())
+    .build();
+```
+
+Both form extractors require `username` and `password` fields. They expose the
+submitted `grant_type`, a vector of whitespace-separated `scopes`, and optional
+`client_id` and `client_secret`. The request uses a single string field named
+`scope`; URL decoding runs once through the ordinary form parser.
+
+| Extractor | `grant_type` |
+|---|---|
+| `OAuth2PasswordRequestForm` | Optional; when supplied, must equal `password`. |
+| `OAuth2PasswordRequestFormStrict` | Required and must equal `password`. |
+
+For example, a strict request body is:
+
+```text
+grant_type=password&username=ada&password=opaque&scope=read+write
+```
+
+Use `Content-Type: application/x-www-form-urlencoded`. Missing fields and invalid
+grant types produce structured 422 errors located under `body`. Media-type errors
+and configured request-body limits follow ordinary `Form<T>` behavior. Debug
+formatting redacts passwords and client secrets.
+
+Route macros recognize these extractors, including qualified names and optional
+wrappers, and describe the form fields and requiredness in the served OpenAPI
+document. As with ordinary typed forms, aliases that hide the extractor name
+need explicit route metadata. The framework extracts credentials; the
+application authenticates them, authorizes scopes, and issues tokens.
+
 ## Authentication Middleware
 
 Create an authentication middleware:

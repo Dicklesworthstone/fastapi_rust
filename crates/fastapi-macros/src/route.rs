@@ -330,9 +330,29 @@ const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
 fn extract_body_info(ty: &Type) -> Option<BodyExtractorInfo> {
     let (extractor, required) = unwrap_extractor(ty);
     let mut info = extract_json_info(extractor)
-        .or_else(|| extract_model_info(extractor, "Form", FORM_CONTENT_TYPE))?;
+        .or_else(|| extract_model_info(extractor, "Form", FORM_CONTENT_TYPE))
+        .or_else(|| extract_oauth2_form_info(extractor))?;
     info.required = required;
     Some(info)
+}
+
+/// OAuth2 token forms are themselves extractors and describe their wire fields.
+fn extract_oauth2_form_info(ty: &Type) -> Option<BodyExtractorInfo> {
+    let Type::Path(path) = ty else { return None };
+    let segment = path.path.segments.last()?;
+    if !matches!(
+        segment.ident.to_string().as_str(),
+        "OAuth2PasswordRequestForm" | "OAuth2PasswordRequestFormStrict"
+    ) || !matches!(segment.arguments, PathArguments::None)
+    {
+        return None;
+    }
+    Some(BodyExtractorInfo {
+        type_name: extract_type_name(ty),
+        ty: ty.clone(),
+        content_type: FORM_CONTENT_TYPE,
+        required: true,
+    })
 }
 
 fn extract_json_info(ty: &Type) -> Option<BodyExtractorInfo> {
@@ -948,6 +968,30 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn oauth2_token_forms_describe_their_wire_body() {
+        for ty in [
+            syn::parse_quote! { OAuth2PasswordRequestForm },
+            syn::parse_quote! { fastapi_rust::OAuth2PasswordRequestFormStrict },
+        ] {
+            let info = extract_body_info(&ty).expect("OAuth2 form body metadata");
+            assert_eq!(info.content_type, FORM_CONTENT_TYPE);
+            assert!(info.required);
+            assert_eq!(quote! { #ty }.to_string(), {
+                let model = info.ty;
+                quote! { #model }.to_string()
+            });
+        }
+        let ty = syn::parse_quote! { Option<fastapi_rust::OAuth2PasswordRequestForm> };
+        let info = extract_body_info(&ty).expect("optional OAuth2 form metadata");
+        assert!(!info.required);
+        assert_eq!(info.type_name, "OAuth2PasswordRequestForm");
+        assert_eq!(info.content_type, FORM_CONTENT_TYPE);
+
+        let unrelated = syn::parse_quote! { OAuth2PasswordBearer };
+        assert!(extract_body_info(&unrelated).is_none());
+    }
     use super::*;
 
     #[test]

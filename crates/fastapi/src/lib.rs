@@ -338,6 +338,8 @@ pub use fastapi_core::{
     OAuth2BearerError,
     OAuth2PasswordBearer,
     OAuth2PasswordBearerConfig,
+    OAuth2PasswordRequestForm,
+    OAuth2PasswordRequestFormStrict,
     Page,
     // Pagination
     Pagination,
@@ -433,6 +435,8 @@ pub mod prelude {
         Method,
         NoCache,
         OAuth2PasswordBearer,
+        OAuth2PasswordRequestForm,
+        OAuth2PasswordRequestFormStrict,
         // OpenAPI
         OpenApi,
         OpenApiBuilder,
@@ -494,8 +498,9 @@ pub mod extractors {
     pub use fastapi_core::{
         Accept, AppState, Authorization, BackgroundTasks, BasicAuth, BearerToken, ContentType,
         Cookie, Form, FormExtractError, FormExtractErrorKind, Header, HeaderValues, Host, Json,
-        JsonConfig, NamedHeader, OAuth2PasswordBearer, Page, Pagination, PaginationConfig, Path,
-        PathParams, Query, QueryParams, State, UserAgent, Valid, ValidExtractError, XRequestId,
+        JsonConfig, NamedHeader, OAuth2PasswordBearer, OAuth2PasswordRequestForm,
+        OAuth2PasswordRequestFormStrict, Page, Pagination, PaginationConfig, Path, PathParams,
+        Query, QueryParams, State, UserAgent, Valid, ValidExtractError, XRequestId,
     };
 }
 
@@ -505,8 +510,9 @@ pub mod extract {
         Accept, AppState, Authorization, ContentType, Form, FormExtractError, FormExtractErrorKind,
         FromHeaderValue, Header, HeaderExtractError, HeaderName, HeaderValues, Host, Json,
         JsonConfig, JsonExtractError, NamedHeader, OAuth2BearerError, OAuth2BearerErrorKind,
-        OAuth2PasswordBearer, OAuth2PasswordBearerConfig, Path, PathExtractError, PathParams,
-        Query, QueryExtractError, QueryParams, State, StateExtractError, UserAgent, Valid,
+        OAuth2PasswordBearer, OAuth2PasswordBearerConfig, OAuth2PasswordRequestForm,
+        OAuth2PasswordRequestFormStrict, Path, PathExtractError, PathParams, Query,
+        QueryExtractError, QueryParams, State, StateExtractError, UserAgent, Valid,
         ValidExtractError, XRequestId,
     };
 }

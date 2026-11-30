@@ -5110,6 +5110,214 @@ impl FromRequest for OAuth2PasswordBearer {
 }
 
 // ============================================================================
+// OAuth2 Password Request Forms
+// ============================================================================
+
+/// Credentials submitted to an OAuth2 password token endpoint.
+///
+/// Extracts an `application/x-www-form-urlencoded` body with required
+/// `username` and `password` fields. `grant_type` may be omitted, but when
+/// supplied it must be exactly `password`. Use
+/// [`OAuth2PasswordRequestFormStrict`] to require it.
+///
+/// The incoming `scope` string is split on whitespace into [`Self::scopes`].
+/// Parsing uses [`Form`], including its body limits, decoding, repeated-field
+/// handling, and error responses. This extracts credentials; the application
+/// remains responsible for validating them and issuing a token.
+///
+/// `Debug` redacts the password and client secret.
+pub struct OAuth2PasswordRequestForm {
+    /// The submitted grant type, if present; always `password` after extraction.
+    pub grant_type: Option<String>,
+    /// The required resource owner's username.
+    pub username: String,
+    /// The required resource owner's password.
+    pub password: String,
+    /// Scopes requested by the client, in submission order.
+    pub scopes: Vec<String>,
+    /// Optional client identifier.
+    pub client_id: Option<String>,
+    /// Optional client secret.
+    pub client_secret: Option<String>,
+}
+
+impl fmt::Debug for OAuth2PasswordRequestForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuth2PasswordRequestForm")
+            .field("grant_type", &self.grant_type)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("scopes", &self.scopes)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl FromRequest for OAuth2PasswordRequestForm {
+    type Error = FormExtractError;
+    const HAS_VALIDATION_RESPONSE: bool = true;
+
+    async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
+        let Form(mut fields) =
+            Form::<std::collections::BTreeMap<String, String>>::from_request(ctx, req).await?;
+        let mut errors = ValidationErrors::new();
+        let username = fields.remove("username").unwrap_or_else(|| {
+            errors.push(ValidationError::missing(crate::error::loc::body_field(
+                "username",
+            )));
+            String::new()
+        });
+        let password = fields.remove("password").unwrap_or_else(|| {
+            errors.push(ValidationError::missing(crate::error::loc::body_field(
+                "password",
+            )));
+            String::new()
+        });
+        let grant_type = fields.remove("grant_type");
+        if let Some(grant_type) = &grant_type
+            && grant_type != "password"
+        {
+            errors.push(
+                ValidationError::pattern_mismatch(
+                    crate::error::loc::body_field("grant_type"),
+                    "^password$",
+                )
+                .with_input(serde_json::Value::String(grant_type.clone())),
+            );
+        }
+        if !errors.is_empty() {
+            return Err(FormExtractError {
+                kind: FormExtractErrorKind::Validation(Box::new(errors)),
+            });
+        }
+
+        let scopes = fields
+            .remove("scope")
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        Ok(Self {
+            grant_type,
+            username,
+            password,
+            scopes,
+            client_id: fields.remove("client_id"),
+            client_secret: fields.remove("client_secret"),
+        })
+    }
+}
+
+/// OAuth2 password token form that requires `grant_type=password`.
+///
+/// All other fields and extraction behavior match [`OAuth2PasswordRequestForm`].
+/// The validated grant type is available as a `String`, and `Debug` redacts
+/// the password and client secret.
+pub struct OAuth2PasswordRequestFormStrict {
+    /// The required grant type; always `password` after extraction.
+    pub grant_type: String,
+    /// The required resource owner's username.
+    pub username: String,
+    /// The required resource owner's password.
+    pub password: String,
+    /// Scopes requested by the client, in submission order.
+    pub scopes: Vec<String>,
+    /// Optional client identifier.
+    pub client_id: Option<String>,
+    /// Optional client secret.
+    pub client_secret: Option<String>,
+}
+
+impl fmt::Debug for OAuth2PasswordRequestFormStrict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuth2PasswordRequestFormStrict")
+            .field("grant_type", &self.grant_type)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("scopes", &self.scopes)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl FromRequest for OAuth2PasswordRequestFormStrict {
+    type Error = FormExtractError;
+    const HAS_VALIDATION_RESPONSE: bool = true;
+
+    async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
+        let form = OAuth2PasswordRequestForm::from_request(ctx, req).await?;
+        let grant_type = form.grant_type.ok_or_else(|| FormExtractError {
+            kind: FormExtractErrorKind::Validation(Box::new(ValidationErrors::single(
+                ValidationError::missing(crate::error::loc::body_field("grant_type")),
+            ))),
+        })?;
+        Ok(Self {
+            grant_type,
+            username: form.username,
+            password: form.password,
+            scopes: form.scopes,
+            client_id: form.client_id,
+            client_secret: form.client_secret,
+        })
+    }
+}
+
+fn oauth2_password_form_schema(strict: bool) -> fastapi_openapi::Schema {
+    use fastapi_openapi::Schema;
+
+    let properties = std::collections::HashMap::from([
+        (
+            "grant_type".to_owned(),
+            Schema::string_enum(vec!["password".to_owned()]),
+        ),
+        ("username".to_owned(), Schema::string()),
+        (
+            "password".to_owned(),
+            Schema::string().with_format("password"),
+        ),
+        ("scope".to_owned(), Schema::string()),
+        ("client_id".to_owned(), Schema::string()),
+        (
+            "client_secret".to_owned(),
+            Schema::string().with_format("password"),
+        ),
+    ]);
+    let mut required = vec!["username".to_owned(), "password".to_owned()];
+    if strict {
+        required.insert(0, "grant_type".to_owned());
+    }
+    Schema::object(properties, required)
+}
+
+impl fastapi_openapi::JsonSchema for OAuth2PasswordRequestForm {
+    fn schema() -> fastapi_openapi::Schema {
+        oauth2_password_form_schema(false)
+    }
+
+    fn schema_name() -> Option<&'static str> {
+        Some("OAuth2PasswordRequestForm")
+    }
+}
+
+impl fastapi_openapi::JsonSchema for OAuth2PasswordRequestFormStrict {
+    fn schema() -> fastapi_openapi::Schema {
+        oauth2_password_form_schema(true)
+    }
+
+    fn schema_name() -> Option<&'static str> {
+        Some("OAuth2PasswordRequestFormStrict")
+    }
+}
+
+// ============================================================================
 // HTTP Basic Auth Extractor
 // ============================================================================
 
@@ -6834,6 +7042,339 @@ mod oauth2_tests {
         let bearer = OAuth2PasswordBearer::new("test_token");
         assert_eq!(bearer.token(), "test_token");
         assert_eq!(bearer.into_token(), "test_token");
+    }
+
+    fn password_form_request(body: Body) -> Request {
+        let mut req = Request::new(Method::Post, "/token");
+        req.headers_mut().insert(
+            "content-type",
+            b"application/x-www-form-urlencoded; charset=utf-8".to_vec(),
+        );
+        req.set_body(body);
+        req
+    }
+
+    async fn extract_password_form(
+        strict: bool,
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<(), FormExtractError> {
+        if strict {
+            OAuth2PasswordRequestFormStrict::from_request(ctx, req)
+                .await
+                .map(|_| ())
+        } else {
+            OAuth2PasswordRequestForm::from_request(ctx, req)
+                .await
+                .map(|_| ())
+        }
+    }
+
+    fn password_form_validation(error: FormExtractError) -> serde_json::Value {
+        let response = error.into_response();
+        assert_eq!(
+            response.status(),
+            crate::response::StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let crate::response::ResponseBody::Bytes(body) = response.body_ref() else {
+            panic!("expected JSON validation response");
+        };
+        serde_json::from_slice(body).unwrap()
+    }
+
+    #[test]
+    fn oauth2_password_form_defaults_and_required_credentials() {
+        let ctx = test_context();
+        let mut req =
+            password_form_request(Body::Bytes(b"username=alice&password=secret".to_vec()));
+        let form =
+            futures_executor::block_on(OAuth2PasswordRequestForm::from_request(&ctx, &mut req))
+                .unwrap();
+        assert_eq!(form.username, "alice");
+        assert_eq!(form.password, "secret");
+        assert_eq!(form.grant_type, None);
+        assert!(form.scopes.is_empty());
+        assert_eq!(form.client_id, None);
+        assert_eq!(form.client_secret, None);
+        assert!(matches!(req.take_body(), Body::Empty));
+
+        for (body, fields) in [
+            ("password=private", vec!["username"]),
+            ("username=alice", vec!["password"]),
+            ("grant_type=password", vec!["username", "password"]),
+        ] {
+            let mut req = password_form_request(Body::Bytes(body.as_bytes().to_vec()));
+            let error = futures_executor::block_on(OAuth2PasswordRequestForm::from_request(
+                &ctx, &mut req,
+            ))
+            .unwrap_err();
+            let value = password_form_validation(error);
+            let details = value["detail"].as_array().unwrap();
+            assert_eq!(details.len(), fields.len());
+            for (detail, field) in details.iter().zip(fields) {
+                assert_eq!(detail["type"], "missing");
+                assert_eq!(detail["loc"], serde_json::json!(["body", field]));
+            }
+            assert!(!value.to_string().contains("private"));
+        }
+    }
+
+    #[test]
+    fn oauth2_password_form_decodes_streamed_credentials_once_and_splits_scopes() {
+        let wire = "grant_type=password&username=first&username=alice%2Bbob&password=p%2B%26%3D%252B&scope=read%3Aitems++write%3Aitems%09read%3Aitems%0Aadmin%E2%80%83final&client_id=client%2Bid&client_secret=s%2B%26%3D%2526";
+        let split = wire.find("%2B").unwrap() + 2;
+        let mut req = password_form_request(Body::streaming(asupersync::stream::iter(vec![
+            Ok(wire.as_bytes()[..split].to_vec()),
+            Ok(wire.as_bytes()[split..].to_vec()),
+        ])));
+        let ctx = test_context();
+        let form = futures_executor::block_on(OAuth2PasswordRequestFormStrict::from_request(
+            &ctx, &mut req,
+        ))
+        .unwrap();
+
+        assert_eq!(form.grant_type, "password");
+        assert_eq!(form.username, "alice+bob");
+        assert_eq!(form.password, "p+&=%2B");
+        assert_eq!(
+            form.scopes,
+            ["read:items", "write:items", "read:items", "admin", "final"]
+        );
+        assert_eq!(form.client_id.as_deref(), Some("client+id"));
+        assert_eq!(form.client_secret.as_deref(), Some("s+&=%26"));
+        assert!(matches!(req.take_body(), Body::Empty));
+    }
+
+    #[test]
+    fn oauth2_strict_password_form_requires_grant_type() {
+        let mut req =
+            password_form_request(Body::Bytes(b"username=alice&password=secret".to_vec()));
+        let error = futures_executor::block_on(OAuth2PasswordRequestFormStrict::from_request(
+            &test_context(),
+            &mut req,
+        ))
+        .unwrap_err();
+        let value = password_form_validation(error);
+        assert_eq!(value["detail"][0]["type"], "missing");
+        assert_eq!(
+            value["detail"][0]["loc"],
+            serde_json::json!(["body", "grant_type"])
+        );
+        assert!(!value.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn oauth2_password_forms_reject_non_password_grants_at_the_field() {
+        for strict in [false, true] {
+            for grant in [
+                "",
+                "PASSWORD",
+                "client_credentials",
+                "password123",
+                "xpassword",
+                "password%20",
+                "%20password",
+                "password%0A",
+                "password%00",
+                "password&grant_type=other",
+            ] {
+                let wire = format!(
+                    "username=alice&password=private-password&client_secret=private-client&grant_type={grant}"
+                );
+                let mut req = password_form_request(Body::Bytes(wire.into_bytes()));
+                let error = futures_executor::block_on(extract_password_form(
+                    strict,
+                    &test_context(),
+                    &mut req,
+                ))
+                .unwrap_err();
+                let value = password_form_validation(error);
+                assert_eq!(value["detail"][0]["type"], "string_pattern_mismatch");
+                assert_eq!(
+                    value["detail"][0]["loc"],
+                    serde_json::json!(["body", "grant_type"])
+                );
+                assert_eq!(value["detail"][0]["ctx"]["pattern"], "^password$");
+                let serialized = value.to_string();
+                assert!(!serialized.contains("private-password"));
+                assert!(!serialized.contains("private-client"));
+            }
+
+            let mut req = password_form_request(Body::Bytes(
+                b"username=alice&password=p&grant_type=other&grant_type=password".to_vec(),
+            ));
+            futures_executor::block_on(extract_password_form(
+                strict,
+                &test_context(),
+                &mut req,
+            ))
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn oauth2_password_forms_preserve_form_transport_errors_and_limits() {
+        let wire = b"grant_type=password&username=alice&password=private";
+        for strict in [false, true] {
+            for limit in [wire.len() - 1, wire.len()] {
+                for body in [
+                    Body::Bytes(wire.to_vec()),
+                    Body::streaming(asupersync::stream::iter(vec![
+                        Ok(wire[..12].to_vec()),
+                        Ok(wire[12..].to_vec()),
+                    ])),
+                ] {
+                    let ctx =
+                        RequestContext::with_body_limit(asupersync::Cx::for_testing(), 1, limit);
+                    let mut req = password_form_request(body);
+                    let result =
+                        futures_executor::block_on(extract_password_form(strict, &ctx, &mut req));
+                    if limit == wire.len() {
+                        result.unwrap();
+                    } else {
+                        assert_eq!(
+                            result.unwrap_err().into_response().status(),
+                            crate::response::StatusCode::PAYLOAD_TOO_LARGE
+                        );
+                    }
+                }
+            }
+
+            let mut req = password_form_request(Body::Bytes(wire.to_vec()));
+            req.headers_mut()
+                .insert("content-type", b"application/json".to_vec());
+            let error = futures_executor::block_on(extract_password_form(
+                strict,
+                &test_context(),
+                &mut req,
+            ))
+            .unwrap_err();
+            assert_eq!(
+                error.into_response().status(),
+                crate::response::StatusCode::UNSUPPORTED_MEDIA_TYPE
+            );
+
+            for body in [
+                Body::Bytes(vec![0xff]),
+                Body::streaming(asupersync::stream::iter(vec![
+                    Ok(b"username=alice&".to_vec()),
+                    Err(RequestBodyStreamError::ConnectionClosed),
+                ])),
+            ] {
+                let mut req = password_form_request(body);
+                let error = futures_executor::block_on(extract_password_form(
+                    strict,
+                    &test_context(),
+                    &mut req,
+                ))
+                .unwrap_err();
+                assert_eq!(
+                    error.into_response().status(),
+                    crate::response::StatusCode::BAD_REQUEST
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oauth2_password_forms_release_pending_body_when_extraction_is_dropped() {
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Poll;
+
+        struct PendingBody(Arc<AtomicBool>);
+
+        impl asupersync::stream::Stream for PendingBody {
+            type Item = Result<Vec<u8>, RequestBodyStreamError>;
+
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+
+        impl Drop for PendingBody {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        for strict in [false, true] {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let mut req =
+                password_form_request(Body::streaming(PendingBody(Arc::clone(&dropped))));
+            let ctx = test_context();
+            let mut extraction = Box::pin(extract_password_form(strict, &ctx, &mut req));
+            let mut task_cx = Context::from_waker(std::task::Waker::noop());
+            assert!(extraction.as_mut().poll(&mut task_cx).is_pending());
+            assert!(!dropped.load(Ordering::SeqCst));
+            drop(extraction);
+            assert!(dropped.load(Ordering::SeqCst));
+            assert!(matches!(req.take_body(), Body::Empty));
+        }
+    }
+
+    #[test]
+    fn oauth2_password_form_debug_redacts_both_secrets() {
+        let wire = b"grant_type=password&username=alice&password=private-password&client_secret=private-client";
+        let ctx = test_context();
+        let mut req = password_form_request(Body::Bytes(wire.to_vec()));
+        let normal =
+            futures_executor::block_on(OAuth2PasswordRequestForm::from_request(&ctx, &mut req))
+                .unwrap();
+        let mut req = password_form_request(Body::Bytes(wire.to_vec()));
+        let strict = futures_executor::block_on(OAuth2PasswordRequestFormStrict::from_request(
+            &ctx, &mut req,
+        ))
+        .unwrap();
+        for debug in [
+            format!("{normal:?}"),
+            format!("{normal:#?}"),
+            format!("{strict:?}"),
+            format!("{strict:#?}"),
+        ] {
+            assert!(debug.contains("alice"));
+            assert!(debug.contains("[REDACTED]"));
+            assert!(!debug.contains("private-password"));
+            assert!(!debug.contains("private-client"));
+        }
+    }
+
+    #[test]
+    fn oauth2_password_form_schemas_describe_the_wire_fields() {
+        use fastapi_openapi::JsonSchema as _;
+
+        for (schema, strict) in [
+            (OAuth2PasswordRequestForm::schema(), false),
+            (OAuth2PasswordRequestFormStrict::schema(), true),
+        ] {
+            let value = serde_json::to_value(schema).unwrap();
+            assert_eq!(value["type"], "object");
+            assert_eq!(value["properties"]["scope"]["type"], "string");
+            assert!(value["properties"].get("scopes").is_none());
+            assert_eq!(
+                value["properties"]["grant_type"]["enum"],
+                serde_json::json!(["password"])
+            );
+            assert_eq!(value["properties"]["password"]["format"], "password");
+            assert_eq!(value["properties"]["client_secret"]["format"], "password");
+            assert_eq!(
+                value["required"],
+                if strict {
+                    serde_json::json!(["grant_type", "username", "password"])
+                } else {
+                    serde_json::json!(["username", "password"])
+                }
+            );
+        }
+        assert_eq!(
+            OAuth2PasswordRequestForm::schema_name(),
+            Some("OAuth2PasswordRequestForm")
+        );
+        assert_eq!(
+            OAuth2PasswordRequestFormStrict::schema_name(),
+            Some("OAuth2PasswordRequestFormStrict")
+        );
     }
 }
 
