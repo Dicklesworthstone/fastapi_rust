@@ -23,6 +23,7 @@
 //! - `#[schema(format = "...")]` - Override format (e.g., "email", "date-time")
 //! - `#[schema(value_type = WireType)]` - Declare a shared wire type for a Serde codec
 //! - `#[schema(input_type = ReadType, output_type = WriteType)]` - Declare wire types per direction
+//! - `#[schema(bound = "...")]` - Supply model-specific `JsonSchema` predicates
 //! - `#[schema(nullable)]` - Mark field as nullable
 //! - `#[schema(skip)]` - Skip field in schema generation
 //!
@@ -40,6 +41,8 @@ use syn::{
     MetaNameValue, PathArguments, Type, parse_macro_input,
 };
 
+type SchemaBounds = syn::punctuated::Punctuated<syn::WherePredicate, syn::Token![,]>;
+
 /// Schema attributes parsed from `#[schema(...)]`.
 #[derive(Default)]
 struct SchemaAttrs {
@@ -47,6 +50,7 @@ struct SchemaAttrs {
     description: Option<String>,
     format: Option<String>,
     value_type: Option<Type>,
+    bounds: Option<SchemaBounds>,
     nullable: bool,
     skip: bool,
 }
@@ -263,7 +267,11 @@ impl SchemaAttrs {
         Some(quote! { __fastapi_schema_generator.subschema::<#wire_type>() #format #nullable })
     }
 
-    fn from_attributes(attrs: &[Attribute], direction: SchemaDirection) -> syn::Result<Self> {
+    fn from_attributes(
+        attrs: &[Attribute],
+        direction: SchemaDirection,
+        on_model: bool,
+    ) -> syn::Result<Self> {
         let mut result = Self::default();
         let mut input_type = None;
         let mut output_type = None;
@@ -285,6 +293,15 @@ impl SchemaAttrs {
                         return Err(meta.error("duplicate wire type for this schema direction"));
                     }
                     *slot = Some(meta.value()?.parse()?);
+                } else if meta.path.is_ident("bound") {
+                    if !on_model {
+                        return Err(meta.error("schema bounds belong on the model"));
+                    }
+                    if result.bounds.is_some() {
+                        return Err(meta.error("duplicate schema bound"));
+                    }
+                    let value: syn::LitStr = meta.value()?.parse()?;
+                    result.bounds = Some(value.parse_with(SchemaBounds::parse_terminated)?);
                 } else if meta.path.is_ident("title") {
                     result.title = Some(meta.value()?.parse::<syn::LitStr>()?.value());
                 } else if meta.path.is_ident("description") {
@@ -695,7 +712,7 @@ fn generate_struct_representation(
     let mut fields = Vec::new();
     for field in &data.fields {
         let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
-        let attrs = SchemaAttrs::from_attributes(&field.attrs, direction)?;
+        let attrs = SchemaAttrs::from_attributes(&field.attrs, direction, false)?;
         if !serde.skip && !attrs.skip {
             serde_representation_attrs(
                 &field.attrs,
@@ -806,7 +823,7 @@ fn generate_struct_representation(
             required.push(name);
         }
     }
-    let attrs = SchemaAttrs::from_attributes(&input.attrs, direction)?;
+    let attrs = SchemaAttrs::from_attributes(&input.attrs, direction, true)?;
     let title = attrs.title.unwrap_or_else(|| input.ident.to_string());
     let description = attrs.description.map_or_else(
         || quote! { None },
@@ -872,7 +889,7 @@ fn enum_named_payload(
     let mut required = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for field in &fields.named {
-        let attrs = SchemaAttrs::from_attributes(&field.attrs, direction)?;
+        let attrs = SchemaAttrs::from_attributes(&field.attrs, direction, false)?;
         let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
         if attrs.skip || serde.skip {
             continue;
@@ -945,7 +962,7 @@ fn enum_payload(
         Fields::Unnamed(fields) => {
             let mut schemas = Vec::new();
             for field in &fields.unnamed {
-                let attrs = SchemaAttrs::from_attributes(&field.attrs, direction)?;
+                let attrs = SchemaAttrs::from_attributes(&field.attrs, direction, false)?;
                 let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
                 if !attrs.skip && !serde.skip {
                     serde_representation_attrs(
@@ -1032,7 +1049,7 @@ fn generate_enum_schema(
     let mut seen_names = std::collections::HashSet::new();
     for variant in &data.variants {
         let attrs = enum_serde_attrs(&variant.attrs, direction)?;
-        let variant_schema = SchemaAttrs::from_attributes(&variant.attrs, direction)?;
+        let variant_schema = SchemaAttrs::from_attributes(&variant.attrs, direction, false)?;
         if variant_schema.value_type.is_some() {
             return Err(syn::Error::new_spanned(
                 variant,
@@ -1146,14 +1163,29 @@ fn generate_enum_schema(
     }
 }
 
-fn schema_impl(input: &DeriveInput, body: &TokenStream2) -> TokenStream2 {
+fn schema_impl(
+    input: &DeriveInput,
+    body: &TokenStream2,
+    bounds: Option<&SchemaBounds>,
+) -> TokenStream2 {
     let name = &input.ident;
     let name_str = name.to_string();
     let mut generics = input.generics.clone();
-    for param in generics.type_params_mut() {
-        param
-            .bounds
-            .push(syn::parse_quote!(fastapi_openapi::JsonSchema));
+    if let Some(bounds) = bounds {
+        // Keep predicates on the original type. An explicit bound replaces only
+        // the additional constraints inferred by this derive.
+        for predicate in bounds {
+            generics
+                .make_where_clause()
+                .predicates
+                .push(predicate.clone());
+        }
+    } else {
+        for param in generics.type_params_mut() {
+            param
+                .bounds
+                .push(syn::parse_quote!(fastapi_openapi::JsonSchema));
+        }
     }
     // A single component named Page would conflate Page<User> and Page<u64>.
     // Inline each concrete instantiation in the enclosing operation or model.
@@ -1189,8 +1221,10 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
 }
 
 fn expand_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
-    let input_schema = schema_body(input, SchemaDirection::Input)?;
-    let output_schema = schema_body(input, SchemaDirection::Output)?;
+    let input_attrs = SchemaAttrs::from_attributes(&input.attrs, SchemaDirection::Input, true)?;
+    let output_attrs = SchemaAttrs::from_attributes(&input.attrs, SchemaDirection::Output, true)?;
+    let input_schema = schema_body(input, SchemaDirection::Input, &input_attrs)?;
+    let output_schema = schema_body(input, SchemaDirection::Output, &output_attrs)?;
     Ok(schema_impl(
         input,
         &quote! {
@@ -1199,6 +1233,7 @@ fn expand_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 fastapi_openapi::SchemaMode::Output => { #output_schema }
             }
         },
+        input_attrs.bounds.as_ref(),
     ))
 }
 
@@ -1206,9 +1241,9 @@ fn expand_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
 fn schema_body(
     input: &DeriveInput,
     direction: SchemaDirection,
+    struct_attrs: &SchemaAttrs,
 ) -> syn::Result<TokenStream2> {
     let name_str = input.ident.to_string();
-    let struct_attrs = SchemaAttrs::from_attributes(&input.attrs, direction)?;
     if let Some(schema) = struct_attrs.wire_schema() {
         return Ok(schema);
     }
@@ -1237,7 +1272,7 @@ fn schema_body(
     let mut has_flatten = false;
     for field in &data.fields {
         let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
-        let attrs = SchemaAttrs::from_attributes(&field.attrs, direction)?;
+        let attrs = SchemaAttrs::from_attributes(&field.attrs, direction, false)?;
         has_flatten |= serde.flatten && !serde.skip && !attrs.skip;
     }
     if serde_attrs.transparent || has_flatten {
@@ -1249,7 +1284,7 @@ fn schema_body(
             let mut result = Vec::new();
             let mut names = std::collections::HashSet::new();
             for field in &fields.named {
-                let attrs = SchemaAttrs::from_attributes(&field.attrs, direction)?;
+                let attrs = SchemaAttrs::from_attributes(&field.attrs, direction, false)?;
                 let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
                 if attrs.skip || serde.skip {
                     continue;
@@ -1292,7 +1327,7 @@ fn schema_body(
             {
                 let field = fields.unnamed.first().expect("one newtype field");
                 let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
-                let attrs = SchemaAttrs::from_attributes(&field.attrs, direction)?;
+                let attrs = SchemaAttrs::from_attributes(&field.attrs, direction, false)?;
                 // Serde newtype structs delegate to their field even when a
                 // skip attribute would omit an ordinary tuple element.
                 if serde.skip || attrs.skip {
@@ -1355,6 +1390,10 @@ mod enum_tests {
         for source in [
             "struct S { #[schema(value_type = )] field: u32 }",
             "struct S { #[schema(value_type = String, value_type = u32)] field: u32 }",
+            r#"#[schema(bound = "")] #[schema(bound = "")] struct S<T>(T);"#,
+            r#"#[schema(bound = "malformed constraint")] struct S<T>(T);"#,
+            r#"struct S { #[schema(bound = "")] value: u32 }"#,
+            r#"enum E { #[schema(bound = "")] Item }"#,
             "enum E { #[schema(value_type = String)] Variant }",
             "enum E { #[schema(output_type = u32)] Variant }",
             "#[schema(value_type = String, input_type = u32)] struct S(u32);",

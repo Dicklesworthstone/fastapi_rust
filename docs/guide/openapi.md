@@ -153,6 +153,14 @@ describe integer input and retain its ordinary serialized object schema.
 wire value, including its nullability. Serde defaults and omission rules still
 determine whether an enclosing property is required.
 
+Generic models normally require each type argument to implement `JsonSchema`.
+When a codec hides a marker or domain type in both wire forms, place
+`#[schema(bound = "")]` on the model to omit the derive's additional bounds.
+For a model whose visible field has type `F::Value`, use
+`#[schema(bound = "F::Value: fastapi_openapi::JsonSchema")]`. The model's
+existing generic bounds and `where` predicates still apply. The Rust compiler
+checks the declared predicates against the generated input and output schemas.
+
 ## Recursive Models
 
 Derived schemas support tree models, recursive enums, mutually recursive types,

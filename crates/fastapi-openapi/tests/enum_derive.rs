@@ -380,6 +380,94 @@ mod custom_codecs {
         assert_eq!(output["required"], json!(["total"]));
     }
 
+    trait Family {
+        type Value;
+        const NAME: &'static str;
+        const CODE: u32;
+    }
+
+    // The domain marker deliberately has neither Serde nor JsonSchema impls.
+    struct PrivateFamily;
+
+    impl Family for PrivateFamily {
+        type Value = String;
+        const NAME: &'static str = "private";
+        const CODE: u32 = 7;
+    }
+
+    mod family_codec {
+        use super::Family;
+        use serde::{Deserialize, Deserializer, Serializer, de::Error};
+        use std::marker::PhantomData;
+
+        pub(super) fn deserialize<'de, T: Family, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<PhantomData<T>, D::Error> {
+            if String::deserialize(deserializer)? == T::NAME {
+                Ok(PhantomData)
+            } else {
+                Err(D::Error::custom("unknown family"))
+            }
+        }
+
+        pub(super) fn serialize<T: Family, S: Serializer>(
+            _: &PhantomData<T>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            serializer.serialize_u32(T::CODE)
+        }
+    }
+
+    #[derive(Deserialize, Serialize, JsonSchema)]
+    #[serde(bound = "")]
+    #[schema(bound = "")]
+    struct FamilyToken<T>
+    where
+        T: Family,
+    {
+        #[serde(with = "family_codec")]
+        #[schema(input_type = String, output_type = u32)]
+        family: std::marker::PhantomData<T>,
+    }
+
+    #[derive(JsonSchema)]
+    #[schema(bound = "F::Value: fastapi_openapi::JsonSchema")]
+    struct TreeByFamily<F>
+    where
+        F: Family,
+    {
+        value: F::Value,
+        children: Vec<Self>,
+    }
+
+    #[test]
+    fn opaque_generic_markers_need_only_their_declared_wire_schema_bounds() {
+        let value: FamilyToken<PrivateFamily> =
+            serde_json::from_value(json!({"family":"private"})).unwrap();
+        assert_eq!(serde_json::to_value(value).unwrap(), json!({"family":7}));
+        for (schema, expected) in [
+            (FamilyToken::<PrivateFamily>::input_schema(), "string"),
+            (FamilyToken::<PrivateFamily>::output_schema(), "integer"),
+        ] {
+            let schema = serde_json::to_value(schema).unwrap();
+            assert_eq!(schema["properties"]["family"]["type"], expected);
+        }
+    }
+
+    #[test]
+    fn explicit_associated_type_predicates_preserve_recursive_schema_resolution() {
+        let tree = TreeByFamily::<PrivateFamily> {
+            value: String::from("root"),
+            children: vec![],
+        };
+        assert_eq!(tree.value, "root");
+        assert!(tree.children.is_empty());
+        let schema = serde_json::to_value(TreeByFamily::<PrivateFamily>::schema()).unwrap();
+        assert_eq!(schema["properties"]["value"]["type"], "string");
+        assert!(schema["properties"]["children"]["items"]["$ref"].is_string());
+        assert_local_references(&schema, &schema);
+    }
+
     fn decode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
         Option::<String>::deserialize(d)?
             .map(|s| s.parse().map_err(serde::de::Error::custom))
