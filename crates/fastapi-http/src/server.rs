@@ -1979,17 +1979,14 @@ where
                 if let Some(state) = state {
                     state.retain_request(&ctx);
                 }
-                let response = match timeout_at(deadline, handler(ctx.clone(), &mut request)).await
-                {
-                    Ok(response) => response,
-                    Err(_elapsed) => request_timeout_response(),
-                };
-                let written = write_h2_response(
+                let written = dispatch_h2_response(
                     &mut framed,
-                    WireResponse::new(request_method, response),
+                    &mut peer,
                     stream_id,
                     &mut peer_max_frame_size,
-                    &mut peer,
+                    request_method,
+                    deadline,
+                    handler(ctx.clone(), &mut request),
                 )
                 .await;
                 finish_owned_request(state, &ctx, &mut request, written).await?;
@@ -2011,6 +2008,88 @@ where
             }
         }
     }
+}
+
+/// Poll the admitted stream's application work while continuing to service its
+/// connection. Dropping this future on reset also drops the in-flight work.
+async fn h2_wait_for_work<F: Future>(
+    framed: &mut http2::FramedH2,
+    peer: &mut H2PeerStreams<'_>,
+    stream_id: u32,
+    peer_max_frame_size: &mut u32,
+    work: F,
+    mut prefer_peer: bool,
+) -> Result<Option<F::Output>, ServerError> {
+    enum Event<T> {
+        Application(T),
+        Peer(Result<(http2::Frame, Option<u64>), ServerError>),
+    }
+    let mut work = std::pin::pin!(work);
+    loop {
+        let event = {
+            let mut incoming = std::pin::pin!(peer.response_frame(framed, stream_id));
+            std::future::poll_fn(|cx| {
+                if prefer_peer && let Poll::Ready(frame) = incoming.as_mut().poll(cx) {
+                    return Poll::Ready(Event::Peer(frame));
+                }
+                if let Poll::Ready(value) = work.as_mut().poll(cx) {
+                    return Poll::Ready(Event::Application(value));
+                }
+                if prefer_peer {
+                    Poll::Pending
+                } else {
+                    incoming.as_mut().poll(cx).map(Event::Peer)
+                }
+            })
+            .await
+        };
+        match event {
+            Event::Application(value) => return Ok(Some(value)),
+            Event::Peer(result) => {
+                let (frame, started) = result?;
+                if !handle_h2_active_frame(
+                    framed, peer, stream_id, peer_max_frame_size, &frame, started,
+                )
+                .await?
+                {
+                    return Ok(None);
+                }
+                prefer_peer = false;
+            }
+        }
+    }
+}
+
+async fn dispatch_h2_response(
+    framed: &mut http2::FramedH2,
+    peer: &mut H2PeerStreams<'_>,
+    stream_id: u32,
+    peer_max_frame_size: &mut u32,
+    method: Method,
+    deadline: Time,
+    handler: impl Future<Output = Response>,
+) -> Result<ResponseDelivery, ServerError> {
+    let Some(result) = h2_wait_for_work(
+        framed,
+        peer,
+        stream_id,
+        peer_max_frame_size,
+        timeout_at(deadline, handler),
+        false,
+    )
+    .await?
+    else {
+        return Ok(ResponseDelivery::PeerReset);
+    };
+    let response = result.unwrap_or_else(|_| request_timeout_response());
+    write_h2_response(
+        framed,
+        WireResponse::new(method, response),
+        stream_id,
+        peer_max_frame_size,
+        peer,
+    )
+    .await
 }
 
 async fn write_h2_response(
@@ -2134,43 +2213,21 @@ async fn write_h2_response(
             Ok(ResponseDelivery::Complete)
         }
         fastapi_core::ResponseBody::Stream(mut s) => {
-            enum Event {
-                Body(Option<Result<Vec<u8>, StreamError>>),
-                Peer(Result<(http2::Frame, Option<u64>), ServerError>),
-            }
-
             let mut prefer_peer = false;
             loop {
-                let event = {
-                    let mut incoming = std::pin::pin!(peer.response_frame(framed, stream_id));
-                    poll_fn(|cx| {
-                        if prefer_peer && let Poll::Ready(frame) = incoming.as_mut().poll(cx) {
-                            return Poll::Ready(Event::Peer(frame));
-                        }
-                        if let Poll::Ready(body) = fastapi_core::response::poll_body_chunk(&mut s, cx) {
-                            return Poll::Ready(Event::Body(body));
-                        }
-                        if prefer_peer {
-                            Poll::Pending
-                        } else {
-                            incoming.as_mut().poll(cx).map(Event::Peer)
-                        }
-                    }).await
+                let Some(next) = h2_wait_for_work(
+                    framed,
+                    peer,
+                    stream_id,
+                    peer_max_frame_size,
+                    poll_fn(|cx| fastapi_core::response::poll_body_chunk(&mut s, cx)),
+                    prefer_peer,
+                )
+                .await?
+                else {
+                    return Ok(ResponseDelivery::PeerReset);
                 };
-                let next = match event {
-                    Event::Body(body) => {
-                        prefer_peer = true;
-                        body
-                    }
-                    Event::Peer(result) => {
-                        prefer_peer = false;
-                        let (frame, started) = result?;
-                        if !handle_h2_response_frame(framed, peer, stream_id, peer_max_frame_size, &frame, started).await? {
-                            return Ok(ResponseDelivery::PeerReset);
-                        }
-                        continue;
-                    }
-                };
+                prefer_peer = true;
                 match next {
                     Some(Ok(chunk)) => {
                         let mut remaining = chunk.as_slice();
@@ -2271,15 +2328,15 @@ async fn h2_fc_clamp_send(
         }
 
         let (frame, started) = peer.response_frame(framed, stream_id).await?;
-        if !handle_h2_response_frame(framed, peer, stream_id, peer_max_frame_size, &frame, started).await? {
+        if !handle_h2_active_frame(framed, peer, stream_id, peer_max_frame_size, &frame, started).await? {
             return Ok(None);
         }
     }
 }
 
-/// Process one complete peer frame while writing a response. A reset of this
+/// Process a peer frame while a handler or its response body is pending. A reset of this
 /// stream stops delivery without closing the connection.
-async fn handle_h2_response_frame(
+async fn handle_h2_active_frame(
     framed: &mut http2::FramedH2,
     peer: &mut H2PeerStreams<'_>,
     stream_id: u32,
@@ -4343,7 +4400,6 @@ impl TcpServer {
                         app.config().max_body_size,
                     )
                     .with_deadline(deadline);
-                    self.retain_request(&ctx);
 
                     // Preserve the completed-body validator pass, as on HTTP/1.1.
                     if !end_stream
@@ -4361,19 +4417,15 @@ impl TcpServer {
                         continue;
                     }
 
-                    let response = match timeout_at(deadline, app.handle(&ctx, &mut request)).await
-                    {
-                        Ok(response) => response,
-                        Err(_elapsed) => request_timeout_response(),
-                    };
-
-                    // Send response on the same stream.
-                    let written = write_h2_response(
+                    self.retain_request(&ctx);
+                    let written = dispatch_h2_response(
                         &mut framed,
-                        WireResponse::new(request_method, response),
+                        &mut peer,
                         stream_id,
                         &mut peer_max_frame_size,
-                        &mut peer,
+                        request_method,
+                        deadline,
+                        app.handle(&ctx, &mut request),
                     )
                     .await;
                     finish_owned_request(
@@ -4754,17 +4806,14 @@ impl TcpServer {
                     }
 
                     self.retain_request(&ctx);
-                    let response =
-                        match timeout_at(deadline, handler.call(&ctx, &mut request)).await {
-                            Ok(response) => response,
-                            Err(_elapsed) => request_timeout_response(),
-                        };
-                    let written = write_h2_response(
+                    let written = dispatch_h2_response(
                         &mut framed,
-                        WireResponse::new(request_method, response),
+                        &mut peer,
                         stream_id,
                         &mut peer_max_frame_size,
-                        &mut peer,
+                        request_method,
+                        deadline,
+                        handler.call(&ctx, &mut request),
                     )
                     .await;
                     finish_owned_request(

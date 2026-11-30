@@ -303,6 +303,52 @@ fn all_dispatch_modes_enforce_handler_deadlines_on_http1_and_http2() {
     }
 }
 
+#[test]
+fn http2_pending_handler_processes_peer_reset_before_its_deadline() {
+    fn request(path: &str) -> Vec<u8> {
+        let mut headers = vec![0x82, 0x86];
+        for (name, value) in [(":path", path), (":authority", "localhost")] {
+            fastapi_http::http2::hpack_encode_literal_without_indexing(&mut headers, name.as_bytes(), value.as_bytes());
+        }
+        headers
+    }
+
+    for mode in 0..3 {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (server, addr, thread) = spawn_deadline_server(mode, Arc::clone(&events), 30_000, 30_000);
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        h2_handshake_with_window(&mut stream, 65_535);
+        let mut stuck = request("/stuck");
+        fastapi_http::http2::hpack_encode_literal_without_indexing(&mut stuck, b"x-cancel-test", b"yes");
+        write_frame(&mut stream, 1, 5, 1, &stuck);
+        write_frame(&mut stream, 6, 0, 0, b"waiting!");
+        assert_eq!(read_frame(&mut stream), (6, 1, 0, b"waiting!".to_vec()));
+        assert_eq!(*events.lock().unwrap(), ["deadline"]);
+
+        let mut other = request("/fast");
+        other.extend_from_slice(b"\x40\x07x-proof\x03");
+        write_frame(&mut stream, 1, 1, 3, &other);
+        write_frame(&mut stream, 9, 4, 3, b"yes");
+        assert_eq!(read_frame(&mut stream), (3, 0, 3, rst_stream_payload(7).to_vec()));
+        write_frame(&mut stream, 3, 0, 1, &rst_stream_payload(8));
+        write_frame(&mut stream, 6, 0, 0, b"cleaned!");
+        assert_eq!(read_frame(&mut stream), (6, 1, 0, b"cleaned!".to_vec()));
+        assert_eq!(*events.lock().unwrap(), ["deadline", "dropped", "cleanup"]);
+
+        let mut fast = request("/fast");
+        fast.push(0xbe);
+        write_frame(&mut stream, 1, 5, 5, &fast);
+        let _ = read_header_block(&mut stream, 5);
+        assert_eq!(read_data_body(&mut stream, 5), b"deadline-ok");
+        stream.shutdown(Shutdown::Both).unwrap();
+        server.shutdown();
+        drop(TcpStream::connect(addr));
+        thread.join().unwrap();
+        assert_eq!(*events.lock().unwrap(), ["deadline", "dropped", "cleanup"]);
+    }
+}
+
 struct HandlerDropProbe(Arc<std::sync::Mutex<Vec<&'static str>>>);
 
 impl Drop for HandlerDropProbe {
@@ -313,11 +359,17 @@ impl Drop for HandlerDropProbe {
 
 fn deadline_test_response(
     ctx: &RequestContext,
-    req: &Request,
+    req: &mut Request,
     events: Arc<std::sync::Mutex<Vec<&'static str>>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>> {
     let deadline_visible = ctx.deadline().is_some() && !ctx.deadline_exceeded();
     if req.path() == "/stuck" {
+        if req.headers().get("x-cancel-test").is_some() {
+            let tasks = fastapi_core::BackgroundTasks::new();
+            let skipped = Arc::clone(&events);
+            tasks.add(move || skipped.lock().unwrap().push("background"));
+            req.insert_extension(tasks);
+        }
         events.lock().expect("events").push(if deadline_visible {
             "deadline"
         } else {
