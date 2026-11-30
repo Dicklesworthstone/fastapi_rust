@@ -450,7 +450,7 @@ fn http2_handler_uses_the_apps_request_body_limit() {
 fn http2_dispatch_modes_finalize_stream_and_background_resources() {
     for mode in 0..3 {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (server, addr, server_thread) = spawn_cleanup_server(mode, &events);
+        let (server, addr, server_thread) = spawn_cleanup_server(mode, &events, None);
         let mut stream = TcpStream::connect(addr).expect("connect");
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -495,7 +495,7 @@ fn http2_dispatch_modes_finalize_stream_and_background_resources() {
 fn http2_peer_reset_during_response_discards_background_and_reuses_connection() {
     for mode in 0..3 {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (server, addr, thread) = spawn_cleanup_server(mode, &events);
+        let (server, addr, thread) = spawn_cleanup_server(mode, &events, None);
         let mut stream = TcpStream::connect(addr).expect("connect");
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -555,20 +555,146 @@ fn http2_peer_reset_during_response_discards_background_and_reuses_connection() 
     }
 }
 
+#[derive(Default)]
+struct BodyGate {
+    state: std::sync::Mutex<GateState>,
+    polled: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    next: Option<Vec<u8>>,
+    finish: bool,
+    waker: Option<std::task::Waker>,
+    polls: usize,
+}
+
+impl BodyGate {
+    fn advance(&self, next: Option<&[u8]>) {
+        let mut state = self.state.lock().unwrap();
+        state.next = next.map(<[u8]>::to_vec);
+        state.finish = next.is_none();
+        if let Some(waker) = state.waker.take() {
+            waker.wake();
+        }
+    }
+}
+
+struct GatedBody {
+    gate: Arc<BodyGate>,
+    events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl asupersync::stream::Stream for GatedBody {
+    type Item = Vec<u8>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Vec<u8>>> {
+        let mut state = self.gate.state.lock().unwrap();
+        state.polls += 1;
+        self.gate.polled.notify_all();
+        if let Some(chunk) = state.next.take() {
+            return std::task::Poll::Ready(Some(chunk));
+        }
+        if state.finish {
+            return std::task::Poll::Ready(None);
+        }
+        state.waker = Some(cx.waker().clone());
+        std::task::Poll::Pending
+    }
+}
+
+impl Drop for GatedBody {
+    fn drop(&mut self) {
+        self.events.lock().unwrap().push("gated drop");
+    }
+}
+
+#[test]
+fn pending_response_services_peer_and_preserves_partial_reads_across_body_progress() {
+    for mode in 0..3 {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gate = Arc::new(BodyGate::default());
+        let (server, addr, thread) = spawn_cleanup_server(mode, &events, Some(Arc::clone(&gate)));
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        h2_handshake_with_window(&mut stream, 65_535);
+        let request = [0x82, 0x86, 0x84, 0x01, 1, b'x'];
+        let mut gated = request.to_vec();
+        fastapi_http::http2::hpack_encode_literal_without_indexing(&mut gated, b"x-gated-body", b"yes");
+
+        write_frame(&mut stream, 0x1, 0x5, 1, &gated);
+        let _ = read_header_block(&mut stream, 1);
+        write_frame(&mut stream, 0x6, 0, 0, b"idlebody");
+        assert_eq!(read_frame(&mut stream), (0x6, 1, 0, b"idlebody".to_vec()));
+        write_frame(&mut stream, 0x3, 0, 1, &rst_stream_payload(0x8));
+
+        write_frame(&mut stream, 0x1, 0x5, 3, &gated);
+        let _ = read_header_block(&mut stream, 3);
+        assert_eq!(*events.lock().unwrap(), ["gated drop", "cleanup"]);
+
+        // Leave three bytes of a PING payload outstanding, then wake the producer.
+        stream.write_all(&[0, 0, 8, 6, 0, 0, 0, 0, 0]).unwrap();
+        stream.write_all(b"split").unwrap();
+        gate.advance(Some(b"first"));
+        assert_eq!(read_frame(&mut stream), (0, 0, 3, b"first".to_vec()));
+        stream.write_all(b"123").unwrap();
+        assert_eq!(read_frame(&mut stream), (6, 1, 0, b"split123".to_vec()));
+
+        // Start a refused request and split the next wire frame inside its header.
+        // Two pending polls cover the first HEADERS and the continuation wait.
+        let polls = gate.state.lock().unwrap().polls;
+        let mut other = request.to_vec();
+        other.extend_from_slice(b"\x40\x07x-proof\x03");
+        write_frame(&mut stream, 1, 1, 5, &other);
+        stream.write_all(&[0, 0, 3, 9, 4]).unwrap();
+        let (state, _) = gate.polled.wait_timeout_while(
+            gate.state.lock().unwrap(), Duration::from_secs(5), |state| state.polls < polls + 2,
+        ).unwrap();
+        assert!(state.polls >= polls + 2, "producer was starved by partial CONTINUATION");
+        drop(state);
+        gate.advance(Some(b"second"));
+        assert_eq!(read_frame(&mut stream), (0, 0, 3, b"second".to_vec()));
+        gate.advance(None);
+        assert_eq!(read_frame(&mut stream), (0, 1, 3, Vec::new()));
+
+        // The old stream owner and the header bytes must survive response completion.
+        stream.write_all(&[0, 0, 0, 5]).unwrap();
+        stream.write_all(b"yes").unwrap();
+        assert_eq!(read_frame(&mut stream), (3, 0, 5, rst_stream_payload(7).to_vec()));
+        let mut next = request.to_vec();
+        next.push(0xbe); // dynamic index inserted on the refused stream
+        write_frame(&mut stream, 1, 5, 7, &next);
+        let _ = read_header_block(&mut stream, 7);
+        assert_eq!(read_data_body(&mut stream, 7), b"live h2 resource");
+        stream.shutdown(Shutdown::Both).unwrap();
+        server.shutdown();
+        drop(TcpStream::connect(addr));
+        thread.join().unwrap();
+        assert_eq!(*events.lock().unwrap(), [
+            "gated drop", "cleanup", "gated drop", "background", "cleanup", "body", "background", "cleanup",
+        ]);
+    }
+}
+
 fn spawn_cleanup_server(
     mode: u8,
     events: &Arc<std::sync::Mutex<Vec<&'static str>>>,
+    gate: Option<Arc<BodyGate>>,
 ) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
     let handler_events = Arc::clone(events);
+    let app_gate = gate.clone();
     let app = App::builder()
         .get("/", move |ctx: &RequestContext, req: &mut Request| {
-            std::future::ready(cleanup_response(ctx, req, Arc::clone(&handler_events)))
+            std::future::ready(cleanup_response(ctx, req, Arc::clone(&handler_events), app_gate.as_ref()))
         })
         .build();
     match mode {
         0 => spawn_server(app),
         1 => spawn_server_handler(&(Arc::new(app) as Arc<dyn fastapi_core::Handler>)),
-        _ => spawn_cleanup_closure(Arc::clone(events)),
+        _ => spawn_cleanup_closure(Arc::clone(events), gate),
     }
 }
 
@@ -576,7 +702,7 @@ fn spawn_cleanup_server(
 fn pending_h2_response_handles_peer_controls_and_releases_request_on_reset() {
     for mode in 0..3 {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (server, addr, thread) = spawn_cleanup_server(mode, &events);
+        let (server, addr, thread) = spawn_cleanup_server(mode, &events, None);
         let mut client = TcpStream::connect(addr).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -639,6 +765,7 @@ fn cleanup_response(
     ctx: &RequestContext,
     req: &mut Request,
     events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    gate: Option<&Arc<BodyGate>>,
 ) -> Response {
     use std::sync::atomic::{AtomicBool, Ordering};
     let released = Arc::new(AtomicBool::new(false));
@@ -661,6 +788,10 @@ fn cleanup_response(
     if req.headers().get("x-pending").is_some() {
         return Response::ok().body(ResponseBody::stream(PendingBody(events)));
     }
+    if req.headers().get("x-gated-body").is_some() {
+        let stream = GatedBody { gate: Arc::clone(gate.expect("configured gate")), events };
+        return Response::ok().body(ResponseBody::stream(stream));
+    }
     let body = asupersync::stream::iter(std::iter::once_with(move || {
         assert!(!released.load(Ordering::SeqCst));
         events.lock().expect("events").push("body");
@@ -671,6 +802,7 @@ fn cleanup_response(
 
 fn spawn_cleanup_closure(
     events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    gate: Option<Arc<BodyGate>>,
 ) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
     let server = Arc::new(TcpServer::new(ServerConfig::new("127.0.0.1:0")));
     let thread_server = Arc::clone(&server);
@@ -687,7 +819,7 @@ fn spawn_cleanup_closure(
                 .expect("send address");
             let result = thread_server
                 .serve_on(&cx, listener, move |ctx, req| {
-                    std::future::ready(cleanup_response(&ctx, req, Arc::clone(&events)))
+                    std::future::ready(cleanup_response(&ctx, req, Arc::clone(&events), gate.as_ref()))
                 })
                 .await;
             assert!(

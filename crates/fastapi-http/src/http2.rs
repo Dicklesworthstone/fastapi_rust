@@ -128,6 +128,7 @@ impl From<HpackError> for Http2Error {
 pub struct FramedH2 {
     stream: TcpStream,
     rx: Vec<u8>,
+    read_buffer: Box<[u8]>,
 }
 
 impl FramedH2 {
@@ -136,6 +137,7 @@ impl FramedH2 {
         Self {
             stream,
             rx: buffered,
+            read_buffer: vec![0; 8192].into_boxed_slice(),
         }
     }
 
@@ -150,9 +152,11 @@ impl FramedH2 {
         Ok(())
     }
 
-    /// Read the next HTTP/2 frame.
+    /// Read the next HTTP/2 frame. Dropping a pending read leaves every byte
+    /// buffered for the next poll, including a fully received frame header.
     pub async fn read_frame(&mut self, max_frame_size: u32) -> Result<Frame, Http2Error> {
-        let header_bytes = self.read_exact(FrameHeader::LEN).await?;
+        self.fill(FrameHeader::LEN).await?;
+        let header_bytes = &self.rx[..FrameHeader::LEN];
         let length = ((u32::from(header_bytes[0])) << 16)
             | ((u32::from(header_bytes[1])) << 8)
             | u32::from(header_bytes[2]);
@@ -169,7 +173,10 @@ impl FramedH2 {
             return Err(Http2Error::Protocol("frame length exceeds max_frame_size"));
         }
 
-        let payload = self.read_exact(length as usize).await?;
+        let end = FrameHeader::LEN + length as usize;
+        self.fill(end).await?;
+        let payload = self.rx[FrameHeader::LEN..end].to_vec();
+        self.rx.drain(..end);
         Ok(Frame {
             header: FrameHeader {
                 length,
@@ -212,20 +219,19 @@ impl FramedH2 {
         Ok(())
     }
 
-    async fn read_exact(&mut self, n: usize) -> io::Result<Vec<u8>> {
+    async fn fill(&mut self, n: usize) -> io::Result<()> {
         while self.rx.len() < n {
             self.read_more().await?;
         }
-        Ok(self.rx.drain(..n).collect())
+        Ok(())
     }
 
     async fn read_more(&mut self) -> io::Result<()> {
-        let mut tmp = vec![0u8; 8192];
-        let read = read_once(&mut self.stream, &mut tmp).await?;
+        let read = read_once(&mut self.stream, &mut self.read_buffer).await?;
         if read == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"));
         }
-        self.rx.extend_from_slice(&tmp[..read]);
+        self.rx.extend_from_slice(&self.read_buffer[..read]);
         Ok(())
     }
 }
