@@ -8077,7 +8077,7 @@ mod tests {
             .expect("runtime");
         runtime.block_on(async {
             let server = TcpServer::default();
-            let cancelled = Cx::detached_cancel_context();
+            let cancelled = Cx::for_testing();
             cancelled.cancel_fast(asupersync::types::CancelKind::User);
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
             server
