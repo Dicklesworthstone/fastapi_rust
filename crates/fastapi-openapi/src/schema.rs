@@ -702,6 +702,13 @@ pub struct AllOfSchema {
 /// JSON type, so they do not reject null in an optional field.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SchemaConstraints {
+    /// Positive divisor of a numeric instance.
+    #[serde(
+        rename = "multipleOf",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub multiple_of: Option<serde_json::Number>,
     /// Inclusive numeric lower bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimum: Option<f64>,
@@ -762,7 +769,8 @@ pub struct SchemaConstraints {
 
 impl SchemaConstraints {
     fn is_empty(&self) -> bool {
-        self.minimum.is_none()
+        self.multiple_of.is_none()
+            && self.minimum.is_none()
             && self.maximum.is_none()
             && self.exclusive_minimum.is_none()
             && self.exclusive_maximum.is_none()
@@ -792,6 +800,7 @@ impl SchemaConstraints {
             };
         }
         merge_fields!(
+            multiple_of,
             minimum,
             maximum,
             exclusive_minimum,

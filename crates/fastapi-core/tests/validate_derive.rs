@@ -445,6 +445,74 @@ fn test_multiple_of_invalid() {
     assert!(invalid.validate().is_err());
 }
 
+#[test]
+fn decimal_multiples_match_decimal_json_values_at_the_field_precision() {
+    #[derive(Validate)]
+    struct Generic<T> {
+        #[validate(multiple_of = 2)]
+        value: Option<T>,
+    }
+    assert!(Generic { value: Some(6u64) }.validate().is_ok());
+    assert!(Generic { value: Some(5.5f32) }.validate().is_err());
+    #[derive(Validate)]
+    struct Prices {
+        #[validate(multiple_of = 0.1)]
+        price: Option<f64>,
+        #[validate(multiple_of = 0.1f32)]
+        single: f32,
+        #[validate(multiple_of = 2.5)]
+        whole: i64,
+    }
+    let mut prices = Prices {
+        price: None,
+        single: -0.3,
+        whole: 5,
+    };
+    assert!(prices.validate().is_ok());
+    prices.price = Some(0.3);
+    assert!(prices.validate().is_ok());
+    for invalid in [0.3f64.next_up(), 1e-300, f64::NAN, f64::INFINITY] {
+        prices.price = Some(invalid);
+        assert!(prices.validate().is_err(), "{invalid}");
+    }
+    prices.price = Some(-0.0);
+    prices.whole = 6;
+    assert!(prices.validate().is_err());
+}
+
+#[test]
+fn multiple_of_keeps_large_integers_exact_and_checks_expression_divisors_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn divisor() -> i64 {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+    const NEGATIVE: i64 = -1;
+    #[derive(Validate)]
+    struct Amount {
+        #[validate(multiple_of = 18446744073709551617)]
+        count: u128,
+        #[validate(multiple_of = divisor())]
+        dynamic: Option<i64>,
+        #[validate(multiple_of = NEGATIVE)]
+        invalid_divisor: Option<i64>,
+    }
+    let mut amount = Amount {
+        count: 18446744073709551617,
+        dynamic: None,
+        invalid_divisor: None,
+    };
+    assert!(amount.validate().is_ok());
+    amount.count = u128::MAX - 1;
+    assert!(amount.validate().is_err());
+    assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+    amount.dynamic = Some(i64::MIN);
+    amount.invalid_divisor = Some(i64::MIN);
+    assert!(amount.validate().is_err());
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+}
+
 // ============================================================================
 // NESTED VALIDATION TESTS
 // ============================================================================
@@ -1211,25 +1279,13 @@ fn test_unicode_length_by_chars() {
 }
 
 #[test]
-fn test_emoji_length() {
-    // Emoji: Note that String.len() counts bytes, not characters
-    // This tests the behavior of the current implementation
-    let emoji = UnicodeTest {
-        text: "👋🌍".to_string(), // 2 emoji = 8 bytes
-    };
-    // len() returns 8 (bytes), which is >= 2 and <= 10, so should pass
-    // This documents that validation uses byte length, not char count
-    assert!(emoji.validate().is_ok());
-}
-
-#[test]
-fn test_emoji_exceeds_max_bytes() {
-    // 3 emojis = 12 bytes, exceeds max of 10
-    let emoji = UnicodeTest {
-        text: "👋🌍🚀".to_string(), // 3 emoji = 12 bytes
-    };
-    // len() returns 12, which > 10, so should fail
-    assert!(emoji.validate().is_err());
+fn unicode_length_enforces_both_limits_in_scalar_values() {
+    for (count, valid) in [(1, false), (2, true), (3, true), (10, true), (11, false)] {
+        let value = UnicodeTest {
+            text: "🚀".repeat(count),
+        };
+        assert_eq!(value.validate().is_ok(), valid, "{count} scalar values");
+    }
 }
 
 // ============================================================================

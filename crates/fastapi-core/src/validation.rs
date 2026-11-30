@@ -46,6 +46,96 @@ pub trait Validate {
     fn validate(&self) -> Result<(), Box<ValidationErrors>>;
 }
 
+/// Primitive numeric values accepted by the `multiple_of` validator.
+#[doc(hidden)]
+pub trait ValidationNumber: Copy + Default + PartialOrd {
+    /// Absolute decimal coefficient and power of ten, or None for non-finite values.
+    fn decimal_parts(self) -> Option<(u128, i32)>;
+}
+
+macro_rules! integer_parts {
+    ($($ty:ty => $abs:expr),+ $(,)?) => {$(
+        impl ValidationNumber for $ty {
+            fn decimal_parts(self) -> Option<(u128, i32)> {
+                Some((($abs)(self) as u128, 0))
+            }
+        }
+    )+};
+}
+
+integer_parts!(
+    u8 => |v| v, u16 => |v| v, u32 => |v| v, u64 => |v| v,
+    u128 => |v| v, usize => |v| v, i8 => i8::unsigned_abs, i16 => i16::unsigned_abs,
+    i32 => i32::unsigned_abs, i64 => i64::unsigned_abs, i128 => i128::unsigned_abs,
+    isize => isize::unsigned_abs,
+);
+
+macro_rules! float_parts {
+    ($ty:ty) => {
+        impl ValidationNumber for $ty {
+            fn decimal_parts(self) -> Option<(u128, i32)> {
+                if !self.is_finite() {
+                    return None;
+                }
+                // Use the shortest round-tripping decimal at the source precision.
+                // Promoting f32 to f64 first would change its JSON decimal value.
+                let text = format!("{:e}", self.abs());
+                let (digits, exponent) = text.split_once('e')?;
+                let fraction = digits.split_once('.').map_or(0, |(_, frac)| frac.len());
+                let coefficient = digits
+                    .bytes()
+                    .filter(u8::is_ascii_digit)
+                    .fold(0u128, |n, digit| n * 10 + u128::from(digit - b'0'));
+                Some((
+                    coefficient,
+                    exponent.parse::<i32>().ok()? - i32::try_from(fraction).ok()?,
+                ))
+            }
+        }
+    };
+}
+float_parts!(f32);
+float_parts!(f64);
+
+/// Test exact divisibility of the two JSON decimal values, without forming a
+/// floating quotient or expanding a large decimal exponent into an integer.
+#[doc(hidden)]
+pub fn is_validation_multiple<T: ValidationNumber, D: ValidationNumber>(
+    value: T,
+    divisor: D,
+) -> bool {
+    if divisor <= D::default() {
+        return false;
+    }
+    let (Some((mut n, e)), Some((mut d, f))) = (value.decimal_parts(), divisor.decimal_parts())
+    else {
+        return false;
+    };
+    if d == 0 || n == 0 {
+        return d != 0;
+    }
+    if e < f {
+        for _ in e..f {
+            if !n.is_multiple_of(10) {
+                return false;
+            }
+            n /= 10;
+        }
+    } else {
+        // Cancel the divisor against the available factors of 10 before
+        // testing the remaining integer divisibility. No multiplication can overflow.
+        for prime in [2, 5] {
+            for _ in f..e {
+                if !d.is_multiple_of(prime) {
+                    break;
+                }
+                d /= prime;
+            }
+        }
+    }
+    n.is_multiple_of(d)
+}
+
 /// The length used by `#[validate(length(...))]` constraints.
 ///
 /// Strings count Unicode scalar values, matching JSON Schema `minLength` and

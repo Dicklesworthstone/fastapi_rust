@@ -56,11 +56,111 @@ pub(crate) struct FieldValidation {
     /// Value must end with suffix.
     ends_with: Option<String>,
     /// Divisibility constraint.
-    multiple_of: Option<Expr>,
+    pub(crate) multiple_of: Option<MultipleOf>,
     /// Nested struct validation (delegates to `Validate`).
     nested: bool,
     /// Custom validation function.
     custom: Option<syn::Path>,
+}
+
+pub(crate) enum MultipleOf {
+    Integer(u128, TokenStream2),
+    Decimal(f64),
+    Expression(Expr),
+}
+
+impl MultipleOf {
+    fn parse(expr: Expr) -> syn::Result<Self> {
+        let invalid =
+            || syn::Error::new_spanned(&expr, "multiple_of must be a positive finite number");
+        match &expr {
+            Expr::Paren(paren) => Self::parse((*paren.expr).clone()),
+            Expr::Group(group) => Self::parse((*group.expr).clone()),
+            Expr::Unary(unary)
+                if matches!(unary.op, syn::UnOp::Neg(_)) && matches!(*unary.expr, Expr::Lit(_)) =>
+            {
+                Err(invalid())
+            }
+            Expr::Lit(literal) => match &literal.lit {
+                Lit::Int(integer) => {
+                    let n = integer.base10_parse::<u128>()?;
+                    let suffix = integer.suffix();
+                    let tokens = if suffix.is_empty() {
+                        quote! { #n }
+                    } else {
+                        let bits = match suffix.strip_prefix(['u', 'i']) {
+                            Some("8") => 8,
+                            Some("16") => 16,
+                            Some("32") => 32,
+                            Some("64" | "size") => 64,
+                            Some("128") => 128,
+                            _ => {
+                                return Err(syn::Error::new_spanned(
+                                    integer,
+                                    "invalid multiple_of integer suffix",
+                                ));
+                            }
+                        };
+                        let magnitude_bits = bits - u32::from(suffix.starts_with('i'));
+                        if 128 - n.leading_zeros() > magnitude_bits {
+                            return Err(syn::Error::new_spanned(
+                                integer,
+                                "multiple_of integer exceeds its suffix width",
+                            ));
+                        }
+                        // Retain the Rust suffix so rustc also checks the target
+                        // pointer width when cross-compiling usize/isize literals.
+                        quote! { #integer }
+                    };
+                    if n == 0 {
+                        Err(invalid())
+                    } else {
+                        Ok(Self::Integer(n, tokens))
+                    }
+                }
+                Lit::Float(float) => {
+                    if !matches!(float.suffix(), "" | "f32" | "f64") {
+                        return Err(syn::Error::new_spanned(
+                            float,
+                            "invalid multiple_of float suffix",
+                        ));
+                    }
+                    let n = if float.suffix() == "f32" {
+                        float
+                            .base10_parse::<f32>()?
+                            .to_string()
+                            .parse::<f64>()
+                            .map_err(|_| invalid())?
+                    } else {
+                        float.base10_parse::<f64>()?
+                    };
+                    if n.is_finite() && n > 0.0 {
+                        Ok(Self::Decimal(n))
+                    } else {
+                        Err(invalid())
+                    }
+                }
+                _ => Err(invalid()),
+            },
+            _ => Ok(Self::Expression(expr)),
+        }
+    }
+
+    /// Preserve the full integer literal without rounding it to binary64. Only
+    /// emit divisors that fit the supported serde_json Number representation.
+    pub(crate) fn schema_tokens(&self) -> TokenStream2 {
+        match self {
+            Self::Integer(n, tokens) => u64::try_from(*n).map_or_else(
+                |_| quote! { None },
+                |n| quote! {{ let _ = #tokens; Some(#n.into()) }},
+            ),
+            Self::Decimal(n) => {
+                let decimal = n.to_string();
+                quote! { #decimal.parse().ok() }
+            }
+            Self::Expression(_) => quote! { None },
+        }
+    }
 }
 
 pub fn derive_validate_impl(input: TokenStream) -> TokenStream {
@@ -95,6 +195,11 @@ pub fn derive_validate_impl(input: TokenStream) -> TokenStream {
                     .push(syn::parse_quote!(
                         #ty: fastapi_core::validation::ValidationLength + serde::Serialize
                     ));
+            }
+            if validation.multiple_of.is_some() {
+                generics.make_where_clause().predicates.push(syn::parse_quote!(
+                    #ty: fastapi_core::validation::ValidationNumber + ::core::fmt::Display + serde::Serialize
+                ));
             }
         }
     }
@@ -331,7 +436,7 @@ pub(crate) fn parse_validation_attrs(attrs: &[Attribute]) -> Result<FieldValidat
                 validation.ends_with = Some(value.value());
             } else if meta.path.is_ident("multiple_of") {
                 let value: Expr = meta.value()?.parse()?;
-                validation.multiple_of = Some(value);
+                validation.multiple_of = Some(MultipleOf::parse(value)?);
             } else if meta.path.is_ident("custom") {
                 let value: syn::Path = meta.value()?.parse()?;
                 validation.custom = Some(value);
@@ -607,24 +712,28 @@ fn generate_field_validation(
 
     // multiple_of
     if let Some(ref multiple_of) = validation.multiple_of {
-        let check = if is_optional {
-            quote! {
-                if let Some(ref val) = self.#member {
-                    if *val % (#multiple_of) != 0 {
-                        errors.push(ValidationError::value_error(#loc, format!("Input should be a multiple of {}", #multiple_of))
-                            .with_input(serde_json::json!(val)));
-                    }
-                }
-            }
-        } else {
-            quote! {
-                if self.#member % (#multiple_of) != 0 {
-                    errors.push(ValidationError::value_error(#loc, format!("Input should be a multiple of {}", #multiple_of))
-                        .with_input(serde_json::json!(self.#member)));
-                }
+        let divisor = match multiple_of {
+            MultipleOf::Integer(_, tokens) => tokens.clone(),
+            MultipleOf::Decimal(n) => quote! { #n },
+            MultipleOf::Expression(expr) => {
+                // Retain the field's type context for existing constants and expressions.
+                let ty = extract_option_inner(field_type).1.unwrap_or(field_type);
+                quote! {{ let typed: #ty = #expr; typed }}
             }
         };
-        checks.push(check);
+        let check = quote! {
+            let divisor = #divisor;
+            if !fastapi_core::validation::is_validation_multiple(*val, divisor) {
+                let input = serde_json::to_value(val).unwrap_or_else(|_| serde_json::Value::String(val.to_string()));
+                errors.push(ValidationError::value_error(#loc, format!("Input should be a multiple of {}", divisor))
+                    .with_input(input));
+            }
+        };
+        checks.push(if is_optional {
+            quote! { if let Some(ref val) = self.#member { #check } }
+        } else {
+            quote! {{ let val = &self.#member; #check }}
+        });
     }
 
     // nested

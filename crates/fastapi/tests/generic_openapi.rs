@@ -173,7 +173,7 @@ struct ConstrainedInput {
     display_name: String,
     #[validate(range(ge = 1, lt = 10))]
     quantity: u32,
-    #[validate(range(gt = -1.0, le = 1.0))]
+    #[validate(range(gt = -1.0, le = 1.0), multiple_of = 0.1)]
     score: Option<f64>,
     #[validate(regex = "^[A-Z][A-Z][0-9]+$")]
     code: String,
@@ -233,6 +233,7 @@ fn served_validation_constraints_match_request_behavior_and_response_models() {
     assert_eq!(fields["quantity"]["exclusiveMaximum"], 10.0);
     assert_eq!(fields["score"]["anyOf"][0]["exclusiveMinimum"], -1.0);
     assert_eq!(fields["score"]["anyOf"][0]["maximum"], 1.0);
+    assert_eq!(fields["score"]["anyOf"][0]["multipleOf"], 0.1);
     assert_eq!(fields["score"]["anyOf"][1], json!({"type":"null"}));
     assert_eq!(fields["contact"]["anyOf"][0]["format"], "email");
     assert_eq!(fields["code"]["pattern"], r"^[A-Z][A-Z][0-9]+(?![\s\S])");
@@ -254,6 +255,7 @@ fn served_validation_constraints_match_request_behavior_and_response_models() {
         ("quantity", json!(10)),
         ("score", json!(-1.0)),
         ("score", json!(1.1)),
+        ("score", json!(0.31)),
         ("code", json!("AB123\n")),
         ("contact", json!("invalid")),
         ("tags", json!([])),

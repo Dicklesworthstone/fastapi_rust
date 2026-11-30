@@ -435,6 +435,10 @@ fn generate_field_schema(
     let maximum = option_tokens(validation.range_le);
     let exclusive_minimum = option_tokens(validation.range_gt);
     let exclusive_maximum = option_tokens(validation.range_lt);
+    let multiple_of = validation
+        .multiple_of
+        .as_ref()
+        .map_or_else(|| quote! { None }, crate::validate::MultipleOf::schema_tokens);
     let min_length = option_tokens(validation.length_min);
     let max_length = option_tokens(validation.length_max);
     let (pattern, validation_pattern) = validation.regex.as_ref().map_or_else(
@@ -462,6 +466,7 @@ fn generate_field_schema(
         (#schema)
             #format
             .with_constraints(fastapi_openapi::SchemaConstraints {
+                multiple_of: #multiple_of,
                 minimum: #minimum,
                 maximum: #maximum,
                 exclusive_minimum: #exclusive_minimum,
@@ -631,6 +636,7 @@ fn generate_struct_representation(input: &DeriveInput) -> syn::Result<TokenStrea
             }
             if validation.length_min.is_some()
                 || validation.length_max.is_some()
+                || validation.multiple_of.is_some()
                 || validation.range_ge.is_some()
                 || validation.range_gt.is_some()
                 || validation.range_le.is_some()
@@ -1260,6 +1266,30 @@ mod enum_tests {
     #[test]
     fn schema_derivation_uses_the_shared_validator_diagnostics() {
         for (source, message) in [
+            (
+                r"struct Invalid { #[validate(multiple_of = 1foo)] value: u16 }",
+                "integer suffix",
+            ),
+            (
+                r"struct Invalid { #[validate(multiple_of = 0.2typo)] value: f32 }",
+                "float suffix",
+            ),
+            (
+                r"struct Invalid { #[validate(multiple_of = 256u8)] value: u16 }",
+                "suffix width",
+            ),
+            (
+                r"struct Invalid { #[validate(multiple_of = 0)] value: u16 }",
+                "positive finite",
+            ),
+            (
+                r"struct Invalid { #[validate(multiple_of = -2.5)] value: f32 }",
+                "positive finite",
+            ),
+            (
+                r"struct Invalid { #[validate(multiple_of = 1e999)] value: f64 }",
+                "positive finite",
+            ),
             (
                 r"struct Invalid { #[validate(range(ge = 1e999))] value: f64 }",
                 "finite",
