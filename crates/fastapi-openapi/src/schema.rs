@@ -914,6 +914,10 @@ pub enum SchemaMode {
 
 /// Trait for types that can generate JSON Schema.
 pub trait JsonSchema {
+    /// Whether an ordinary Serde field of this type can be omitted without a default.
+    /// This is independent of whether an explicit JSON null is a valid value.
+    const ACCEPTS_MISSING: bool = false;
+
     /// Generate the default JSON Schema for this type.
     ///
     /// Derived implementations use input mode. Existing manual implementations
@@ -1366,9 +1370,21 @@ impl JsonSchema for f32 {
     }
 }
 
-impl JsonSchema for &str {
+impl JsonSchema for str {
     fn schema() -> Schema {
         Schema::string()
+    }
+}
+
+impl<T: JsonSchema + ?Sized> JsonSchema for &T {
+    const ACCEPTS_MISSING: bool = T::ACCEPTS_MISSING;
+
+    fn schema() -> Schema {
+        T::schema()
+    }
+
+    fn schema_with(generator: &SchemaGenerator) -> Schema {
+        generator.subschema::<T>()
     }
 }
 
@@ -1389,7 +1405,7 @@ impl JsonSchema for serde_json::Value {
     }
 }
 
-impl<T: JsonSchema, S: std::hash::BuildHasher> JsonSchema for HashMap<String, T, S> {
+impl<K, T: JsonSchema, S: std::hash::BuildHasher> JsonSchema for HashMap<K, T, S> {
     fn schema() -> Schema {
         SchemaGenerator::json_schema::<Self>()
     }
@@ -1402,7 +1418,7 @@ impl<T: JsonSchema, S: std::hash::BuildHasher> JsonSchema for HashMap<String, T,
     }
 }
 
-impl<T: JsonSchema> JsonSchema for std::collections::BTreeMap<String, T> {
+impl<K, T: JsonSchema> JsonSchema for std::collections::BTreeMap<K, T> {
     fn schema() -> Schema {
         SchemaGenerator::json_schema::<Self>()
     }
@@ -1413,6 +1429,8 @@ impl<T: JsonSchema> JsonSchema for std::collections::BTreeMap<String, T> {
 }
 
 impl<T: JsonSchema> JsonSchema for Option<T> {
+    const ACCEPTS_MISSING: bool = true;
+
     fn schema() -> Schema {
         SchemaGenerator::json_schema::<Self>()
     }
@@ -1423,6 +1441,8 @@ impl<T: JsonSchema> JsonSchema for Option<T> {
 }
 
 impl<T: JsonSchema + ?Sized> JsonSchema for Box<T> {
+    const ACCEPTS_MISSING: bool = T::ACCEPTS_MISSING;
+
     fn schema() -> Schema {
         SchemaGenerator::json_schema::<Self>()
     }

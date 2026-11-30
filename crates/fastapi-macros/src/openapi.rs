@@ -88,25 +88,34 @@ struct SerdeSchemaAttrs {
     transparent: bool,
     custom_deserializer: bool,
     conversion_type: Option<Type>,
+    infallible_from: bool,
 }
 
 impl SerdeSchemaAttrs {
-    fn is_required(
+    fn required_property(
         &self,
+        name: &str,
         ty: &Type,
+        explicit_wire_type: bool,
         container_default: bool,
         direction: SchemaDirection,
-    ) -> bool {
-        if direction == SchemaDirection::Output {
-            // Option and defaults affect decoding, not whether Serialize emits
-            // a key. Only a conditional skip makes an emitted field optional.
-            return !self.skip_serializing_if;
-        }
-        // A custom deserializer also handles Option fields. Serde then
-        // requires presence unless a field or container default is available.
-        !self.default
-            && !container_default
-            && (self.custom_deserializer || unwrap_option_type(ty).is_none())
+    ) -> TokenStream2 {
+        let required = if direction == SchemaDirection::Output {
+            !self.skip_serializing_if
+        } else if self.default || container_default {
+            false
+        } else if self.custom_deserializer {
+            // Serde cannot synthesize a missing value for a field adapter.
+            true
+        } else if explicit_wire_type {
+            // The model may intentionally hide a domain type without JsonSchema.
+            unwrap_option_type(ty).is_none()
+        } else {
+            return quote! {
+                (!<#ty as fastapi_openapi::JsonSchema>::ACCEPTS_MISSING).then_some(#name)
+            };
+        };
+        quote! { (#required).then_some(#name) }
     }
 
     fn from_attributes(attributes: &[Attribute], direction: SchemaDirection) -> syn::Result<Self> {
@@ -172,6 +181,7 @@ impl SerdeSchemaAttrs {
                         if result.conversion_type.is_some() {
                             return Err(syn::Error::new_spanned(value, "multiple Serde conversions for the same direction"));
                         }
+                        result.infallible_from = value.path.is_ident("from");
                         result.conversion_type = Some(ty.parse()?);
                     }
                     Meta::NameValue(value) if value.path.is_ident("default") => {
@@ -385,7 +395,7 @@ struct FieldInfo {
     ty: Type,
     attrs: SchemaAttrs,
     validation: crate::validate::FieldValidation,
-    is_optional: bool,
+    required: TokenStream2,
 }
 
 /// Analyze a type to determine if it's Option<T> and extract T if so.
@@ -401,124 +411,13 @@ fn unwrap_option_type(ty: &Type) -> Option<&Type> {
     None
 }
 
-/// Generate schema code for a type.
-#[allow(clippy::too_many_lines)]
-fn generate_type_schema(ty: &Type) -> TokenStream2 {
-    // Check if it's Option<T>
-    if let Some(inner) = unwrap_option_type(ty) {
-        let inner_schema = generate_type_schema(inner);
-        return quote! {
-            {
-                let schema = #inner_schema;
-                schema.nullable()
-            }
-        };
-    }
-
-    // Check for known types
-    if let Type::Path(type_path) = ty
-        && let Some(segment) = type_path.path.segments.last()
-    {
-        let ident_str = segment.ident.to_string();
-
-        return match ident_str.as_str() {
-            // String types
-            "String" | "str" => quote! {
-                fastapi_openapi::Schema::string()
-            },
-
-            // Integer types
-            "i8" => quote! {
-                fastapi_openapi::Schema::integer(Some("int8"))
-            },
-            "i16" => quote! {
-                fastapi_openapi::Schema::integer(Some("int16"))
-            },
-            "i32" => quote! {
-                fastapi_openapi::Schema::integer(Some("int32"))
-            },
-            "i64" | "isize" => quote! {
-                fastapi_openapi::Schema::integer(Some("int64"))
-            },
-            "u8" => quote! {
-                fastapi_openapi::Schema::integer(Some("uint8"))
-            },
-            "u16" => quote! {
-                fastapi_openapi::Schema::integer(Some("uint16"))
-            },
-            "u32" => quote! {
-                fastapi_openapi::Schema::integer(Some("uint32"))
-            },
-            "u64" | "usize" => quote! {
-                fastapi_openapi::Schema::integer(Some("uint64"))
-            },
-
-            // Float types
-            "f32" => quote! {
-                fastapi_openapi::Schema::number(Some("float"))
-            },
-            "f64" => quote! {
-                fastapi_openapi::Schema::number(Some("double"))
-            },
-
-            // Boolean
-            "bool" => quote! {
-                fastapi_openapi::Schema::boolean()
-            },
-
-            // Vec<T>
-            "Vec" => {
-                if let PathArguments::AngleBracketed(args) = &segment.arguments
-                    && let Some(GenericArgument::Type(inner)) = args.args.first()
-                {
-                    let inner_schema = generate_type_schema(inner);
-                    return quote! {
-                        fastapi_openapi::Schema::array(#inner_schema)
-                    };
-                }
-                // Fallback for Vec without type args
-                quote! {
-                    fastapi_openapi::Schema::array(fastapi_openapi::Schema::Boolean(true))
-                }
-            }
-
-            // HashMap<K, V>
-            "HashMap" | "BTreeMap" => {
-                if let PathArguments::AngleBracketed(args) = &segment.arguments {
-                    let mut args_iter = args.args.iter();
-                    let _key = args_iter.next(); // Skip key type (assumed to be string)
-                    if let Some(GenericArgument::Type(value_ty)) = args_iter.next() {
-                        let value_schema = generate_type_schema(value_ty);
-                        return quote! {
-                            fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
-                                title: None,
-                                description: None,
-                                properties: std::collections::HashMap::new(),
-                                required: Vec::new(),
-                                additional_properties: Some(Box::new(#value_schema)),
-                            })
-                        };
-                    }
-                }
-                // Fallback
-                quote! {
-                    fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema::default())
-                }
-            }
-
-            // Other types - use JsonSchema trait if implemented, otherwise reference
-            _ => {
-                // For custom types, try to call their JsonSchema implementation
-                quote! {
-                    __fastapi_schema_generator.subschema::<#ty>()
-                }
-            }
-        };
-    }
-
-    // Fallback: preserve the shared graph for custom and compound types.
+/// Build the required list after Rust has resolved aliases and type parameters.
+fn required_names<'a>(properties: impl IntoIterator<Item = &'a TokenStream2>) -> TokenStream2 {
+    let properties = properties.into_iter();
     quote! {
-        __fastapi_schema_generator.subschema::<#ty>()
+        [#(#properties),*].into_iter()
+            .filter_map(|name: ::core::option::Option<&str>| name.map(str::to_owned))
+            .collect()
     }
 }
 
@@ -596,7 +495,7 @@ fn generate_field_schema(
     if let Some(schema) = attrs.wire_schema() {
         return schema;
     }
-    let schema = generate_type_schema(ty);
+    let schema = quote! { __fastapi_schema_generator.subschema::<#ty>() };
     let minimum = option_tokens(validation.range_ge);
     let maximum = option_tokens(validation.range_le);
     let exclusive_minimum = option_tokens(validation.range_gt);
@@ -821,8 +720,7 @@ fn generate_struct_representation(
             ));
         };
         let rust_name = ident.unraw().to_string();
-        let field_required = serde.is_required(&field.ty, container.default, direction);
-        let name = serde.rename.unwrap_or_else(|| {
+        let name = serde.rename.clone().unwrap_or_else(|| {
             container.rename_all.as_ref().map_or_else(
                 || rust_name.clone(),
                 |rule| crate::response_model::apply_rename_all(rule, &rust_name),
@@ -836,10 +734,9 @@ fn generate_struct_representation(
         }
         let schema = generate_field_schema(&field.ty, &attrs, &validation);
         properties.push(quote! { (#name.to_string(), #schema) });
-        if field_required {
-            required.push(name);
-        }
+        required.push(serde.required_property(&name, &field.ty, attrs.value_type.is_some(), container.default, direction));
     }
+    let required = required_names(&required);
     let attrs = SchemaAttrs::from_attributes(&input.attrs, direction, true)?;
     let title = attrs.title.unwrap_or_else(|| input.ident.to_string());
     let description = attrs.description.map_or_else(
@@ -851,7 +748,7 @@ fn generate_struct_representation(
             title: Some(#title.to_string()),
             description: #description,
             properties: std::collections::HashMap::from([#(#properties),*]),
-            required: vec![#(#required.to_string()),*],
+            required: #required,
             additional_properties: None,
         })
         .with_flattened_fields(vec![#(#flattened),*])
@@ -914,8 +811,7 @@ fn enum_named_payload(
         serde_representation_attrs(&field.attrs, false, attrs.value_type.is_some(), direction)?;
         let ident = field.ident.as_ref().expect("named field");
         let rust_name = ident.unraw().to_string();
-        let field_required = serde.is_required(&field.ty, false, direction);
-        let name = serde.rename.unwrap_or_else(|| {
+        let name = serde.rename.clone().unwrap_or_else(|| {
             rename_all.map_or_else(
                 || rust_name.clone(),
                 |rule| crate::response_model::apply_rename_all(rule, &rust_name),
@@ -936,10 +832,9 @@ fn enum_named_payload(
         let validation = crate::validate::parse_validation_attrs(&field.attrs)?;
         let schema = generate_field_schema(&field.ty, &attrs, &validation);
         insertions.push(quote! { properties.insert(#name.to_string(), #schema); });
-        if field_required {
-            required.push(name);
-        }
+        required.push(serde.required_property(&name, &field.ty, attrs.value_type.is_some(), false, direction));
     }
+    let required = required_names(&required);
     let additional = if deny_unknown_fields {
         quote! { Some(Box::new(fastapi_openapi::Schema::Boolean(false))) }
     } else {
@@ -952,7 +847,7 @@ fn enum_named_payload(
                 #(#insertions)*
                 properties
             },
-            required: vec![#(#required.to_string()),*],
+            required: #required,
             additional_properties: #additional,
             ..fastapi_openapi::ObjectSchema::default()
         })
@@ -1183,6 +1078,7 @@ fn generate_enum_schema(
 fn schema_impl(
     input: &DeriveInput,
     body: &TokenStream2,
+    missing_source: Option<&Type>,
     bounds: Option<&SchemaBounds>,
 ) -> TokenStream2 {
     let name = &input.ident;
@@ -1213,8 +1109,15 @@ fn schema_impl(
             quote! { Some(#name_str) }
         };
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let missing = missing_source.map(|ty| {
+        quote! {
+            const ACCEPTS_MISSING: bool = <#ty as fastapi_openapi::JsonSchema>::ACCEPTS_MISSING;
+        }
+    });
     quote! {
         impl #impl_generics fastapi_openapi::JsonSchema for #name #ty_generics #where_clause {
+            #missing
+
             fn schema() -> fastapi_openapi::Schema {
                 fastapi_openapi::SchemaGenerator::json_schema::<Self>()
             }
@@ -1225,7 +1128,7 @@ fn schema_impl(
                 #body
             }
 
-            fn schema_name() -> Option<&'static str> { #component_name }
+            fn schema_name() -> ::core::option::Option<&'static str> { #component_name }
         }
     }
 }
@@ -1235,6 +1138,36 @@ pub fn derive_json_schema_impl(input: TokenStream) -> TokenStream {
     expand_schema(&input)
         .unwrap_or_else(|error| error.to_compile_error())
         .into()
+}
+
+/// Serde transparent models and infallible conversions delegate missing-field
+/// deserialization to their input type. Field adapters and fallible conversions
+/// run user code, so their behavior cannot be inferred from the wire shape.
+fn missing_input_source(input: &DeriveInput, attrs: &SchemaAttrs) -> syn::Result<Option<Type>> {
+    if attrs.value_type.is_some() {
+        return Ok(None);
+    }
+    let direction = SchemaDirection::Input;
+    let serde = SerdeSchemaAttrs::from_attributes(&input.attrs, direction)?;
+    if serde.infallible_from {
+        return Ok(serde.conversion_type);
+    }
+    if serde.transparent
+        && let Data::Struct(data) = &input.data
+    {
+        for field in &data.fields {
+            let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
+            let attrs = SchemaAttrs::from_attributes(&field.attrs, direction, false)?;
+            if !serde.skip
+                && !attrs.skip
+                && !serde.custom_deserializer
+                && attrs.value_type.is_none()
+            {
+                return Ok(Some(field.ty.clone()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn expand_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
@@ -1250,6 +1183,7 @@ fn expand_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 fastapi_openapi::SchemaMode::Output => { #output_schema }
             }
         },
+        missing_input_source(input, &input_attrs)?.as_ref(),
         input_attrs.bounds.as_ref(),
     ))
 }
@@ -1318,9 +1252,7 @@ fn schema_body(
                 )?;
                 let validation = crate::validate::parse_validation_attrs(&field.attrs)?;
                 let rust_name = field.ident.as_ref().expect("named field").unraw().to_string();
-                let is_optional =
-                    !serde.is_required(&field.ty, serde_attrs.default, direction);
-                let field_name = serde.rename.unwrap_or_else(|| {
+                let field_name = serde.rename.clone().unwrap_or_else(|| {
                     serde_attrs.rename_all.as_ref().map_or_else(
                         || rust_name.clone(),
                         |rule| crate::response_model::apply_rename_all(rule, &rust_name),
@@ -1332,12 +1264,15 @@ fn schema_body(
                         "duplicate serialized field name in struct",
                     ));
                 }
+                let required = serde.required_property(
+                    &field_name, &field.ty, attrs.value_type.is_some(), serde_attrs.default, direction,
+                );
                 result.push(FieldInfo {
                     name: field_name,
                     ty: field.ty.clone(),
                     attrs,
                     validation,
-                    is_optional,
+                    required,
                 });
             }
             result
@@ -1379,11 +1314,7 @@ fn schema_body(
             }
         })
         .collect();
-    let required_fields: Vec<&str> = fields
-        .iter()
-        .filter(|field| !field.is_optional)
-        .map(|field| field.name.as_str())
-        .collect();
+    let required = required_names(fields.iter().map(|field| &field.required));
     let additional = if serde_attrs.deny_unknown_fields {
         quote! { Some(Box::new(fastapi_openapi::Schema::Boolean(false))) }
     } else {
@@ -1396,7 +1327,7 @@ fn schema_body(
             title: #title,
             description: #description,
             properties,
-            required: vec![#(#required_fields.to_string()),*],
+            required: #required,
             additional_properties: #additional,
         })
     })

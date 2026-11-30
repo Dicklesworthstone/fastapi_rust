@@ -104,6 +104,14 @@ implementations that need direction-specific behavior can inspect
 generator. A legacy manual `schema()` continues to describe the explicitly
 supplied shape in either direction.
 
+Ordinary fields use the Rust type's `JsonSchema` implementation, including type
+aliases and concrete generic arguments. An alias for `Option<T>` can be omitted
+from input, as can a `Box<Option<T>>`. Both are required output properties unless
+Serde conditionally skips them. Custom manual schemas for types that accept
+an omitted field can declare `const ACCEPTS_MISSING: bool = true;` on their
+`JsonSchema` implementation. A field-level Serde deserializer still requires the
+field to be present unless it has a default.
+
 Some Serde compositions still require an explicit schema: conditionally omitted
 tuple fields, direction-dependent transparent-wrapper fields, optional flattened
 objects, recursive flattening, and custom codecs without a declared wire type.
