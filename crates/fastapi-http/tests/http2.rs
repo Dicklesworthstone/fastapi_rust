@@ -572,6 +572,69 @@ fn spawn_cleanup_server(
     }
 }
 
+#[test]
+fn pending_h2_response_handles_peer_controls_and_releases_request_on_reset() {
+    for mode in 0..3 {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (server, addr, thread) = spawn_cleanup_server(mode, &events);
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        h2_handshake_with_window(&mut client, 65_535);
+
+        let request = [0x82, 0x86, 0x84, 0x01, 1, b'x'];
+        let mut pending = request.to_vec();
+        fastapi_http::http2::hpack_encode_literal_without_indexing(
+            &mut pending,
+            b"x-pending",
+            b"yes",
+        );
+        write_frame(&mut client, 0x1, 0x5, 1, &pending);
+        read_header_block(&mut client, 1);
+
+        write_frame(&mut client, 0x6, 0, 0, b"pending!");
+        assert_eq!(read_frame(&mut client), (0x6, 1, 0, b"pending!".to_vec()));
+        write_frame(&mut client, 0x1, 0x5, 3, &request);
+        assert_eq!(
+            read_frame(&mut client),
+            (0x3, 0, 3, rst_stream_payload(0x7).to_vec())
+        );
+        write_frame(&mut client, 0x3, 0, 1, &rst_stream_payload(0x8));
+        write_frame(&mut client, 0x1, 0x5, 5, &request);
+        read_header_block(&mut client, 5);
+        assert_eq!(read_data_body(&mut client, 5), b"live h2 resource");
+
+        client.shutdown(Shutdown::Both).unwrap();
+        server.shutdown();
+        drop(TcpStream::connect(addr));
+        thread.join().expect("server join");
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["drop pending", "cleanup", "body", "background", "cleanup"]
+        );
+    }
+}
+
+struct PendingBody(Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+impl asupersync::stream::Stream for PendingBody {
+    type Item = Vec<u8>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::task::Poll::Pending
+    }
+}
+
+impl Drop for PendingBody {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().push("drop pending");
+    }
+}
+
 fn cleanup_response(
     ctx: &RequestContext,
     req: &mut Request,
@@ -595,6 +658,9 @@ fn cleanup_response(
         background_events.lock().expect("events").push("background");
     });
     req.insert_extension(tasks);
+    if req.headers().get("x-pending").is_some() {
+        return Response::ok().body(ResponseBody::stream(PendingBody(events)));
+    }
     let body = asupersync::stream::iter(std::iter::once_with(move || {
         assert!(!released.load(Ordering::SeqCst));
         events.lock().expect("events").push("body");

@@ -2097,8 +2097,28 @@ async fn write_h2_response(
         }
         fastapi_core::ResponseBody::Stream(mut s) => {
             loop {
-                let next =
-                    poll_fn(|cx| fastapi_core::response::poll_body_chunk(&mut s, cx)).await;
+                // A producer such as an SSE subscription can sleep indefinitely
+                // with a positive send window. Race only first-byte readiness:
+                // dropping a partial read_frame future would lose its header.
+                let event = {
+                    let mut readable = std::pin::pin!(framed.wait_for_data());
+                    poll_fn(|cx| {
+                        if let Poll::Ready(item) = fastapi_core::response::poll_body_chunk(&mut s, cx)
+                        {
+                            return Poll::Ready(Ok(Some(item)));
+                        }
+                        readable.as_mut().poll(cx).map(|r| r.map(|()| None))
+                    })
+                    .await?
+                };
+                let Some(next) = event else {
+                    if !handle_h2_response_frame(framed, peer, stream_id, peer_max_frame_size)
+                        .await?
+                    {
+                        return Ok(ResponseDelivery::PeerReset);
+                    }
+                    continue;
+                };
                 match next {
                     Some(Ok(chunk)) => {
                         let mut remaining = chunk.as_slice();
@@ -2198,78 +2218,94 @@ async fn h2_fc_clamp_send(
             return Ok(Some(send));
         }
 
-        // Waiting for new response credit is allowed to outlast a request read.
-        // Once a frame arrives, its bytes and continuations share a read deadline.
+        // A flow-control wait can outlast a request read deadline.
         framed.wait_for_data().await?;
-        let mut started = Some(current_time().as_nanos());
-        let frame = read_h2_frame(framed, H2_RECV_FRAME_SIZE, peer.config, &mut started).await?;
-        peer.record_frame(&frame);
-        if peer
-            .consume_refused(framed, &frame, Some(stream_id), started)
-            .await?
-        {
-            continue;
-        }
-        match frame.header.frame_type() {
-            http2::FrameType::WindowUpdate => {
-                apply_peer_window_update_for_send(
-                    &mut peer.flow_control,
-                    &mut peer.send_window,
-                    stream_id,
-                    frame.header.stream_id,
-                    &frame.payload,
-                )?;
-            }
-            http2::FrameType::Ping => {
-                if frame.header.stream_id != 0 || frame.payload.len() != 8 {
-                    return Err(ServerError::Http2(http2::Http2Error::Protocol(
-                        "invalid PING frame",
-                    )));
-                }
-                if frame.header.flags & 0x1 == 0 {
-                    framed
-                        .write_frame(http2::FrameType::Ping, 0x1, 0, &frame.payload)
-                        .await?;
-                }
-            }
-            http2::FrameType::Settings => {
-                let is_ack = validate_settings_frame(
-                    frame.header.stream_id,
-                    frame.header.flags,
-                    &frame.payload,
-                )?;
-                if !is_ack {
-                    apply_peer_settings(
-                        &mut peer.flow_control,
-                        Some(&mut peer.send_window),
-                        peer_max_frame_size,
-                        &frame.payload,
-                    )?;
-                    // ACK the peer's SETTINGS.
-                    framed
-                        .write_frame(http2::FrameType::Settings, 0x1, 0, &[])
-                        .await?;
-                }
-            }
-            http2::FrameType::Goaway => {
-                validate_goaway_payload(&frame.payload)?;
-                return Err(ServerError::Http2(http2::Http2Error::Protocol(
-                    "received GOAWAY while writing response",
-                )));
-            }
-            http2::FrameType::RstStream => {
-                validate_rst_stream_payload(frame.header.stream_id, &frame.payload)?;
-                if frame.header.stream_id == stream_id {
-                    return Ok(None);
-                }
-            }
-            http2::FrameType::Priority => {
-                validate_priority_payload(frame.header.stream_id, &frame.payload)?;
-            }
-            http2::FrameType::Unknown => {}
-            _ => return Err(http2::Http2Error::Protocol("unexpected frame during response").into()),
+        if !handle_h2_response_frame(framed, peer, stream_id, peer_max_frame_size).await? {
+            return Ok(None);
         }
     }
+}
+
+/// Process one incoming frame while sending a response. The first byte is
+/// buffered; finish the frame, continuations and control replies under one
+/// deadline. A reset of the active stream interrupts its producer and writer.
+async fn handle_h2_response_frame(
+    framed: &mut http2::FramedH2,
+    peer: &mut H2PeerStreams<'_>,
+    stream_id: u32,
+    peer_max_frame_size: &mut u32,
+) -> Result<bool, ServerError> {
+    let mut started = Some(current_time().as_nanos());
+    let frame = read_h2_frame(framed, H2_RECV_FRAME_SIZE, peer.config, &mut started).await?;
+    peer.record_frame(&frame);
+    if peer
+        .consume_refused(framed, &frame, Some(stream_id), started)
+        .await?
+    {
+        return Ok(true);
+    }
+    match frame.header.frame_type() {
+        http2::FrameType::WindowUpdate => {
+            apply_peer_window_update_for_send(
+                &mut peer.flow_control,
+                &mut peer.send_window,
+                stream_id,
+                frame.header.stream_id,
+                &frame.payload,
+            )?;
+        }
+        http2::FrameType::Ping => {
+            if frame.header.stream_id != 0 || frame.payload.len() != 8 {
+                return Err(http2::Http2Error::Protocol("invalid PING frame").into());
+            }
+            if frame.header.flags & 0x1 == 0 {
+                h2_receive_io(
+                    peer.config,
+                    started,
+                    framed.write_frame(http2::FrameType::Ping, 0x1, 0, &frame.payload),
+                )
+                .await?;
+                peer.record_frame_out(frame.payload.len());
+            }
+        }
+        http2::FrameType::Settings => {
+            let is_ack =
+                validate_settings_frame(frame.header.stream_id, frame.header.flags, &frame.payload)?;
+            if !is_ack {
+                apply_peer_settings(
+                    &mut peer.flow_control,
+                    Some(&mut peer.send_window),
+                    peer_max_frame_size,
+                    &frame.payload,
+                )?;
+                h2_receive_io(
+                    peer.config,
+                    started,
+                    framed.write_frame(http2::FrameType::Settings, 0x1, 0, &[]),
+                )
+                .await?;
+                peer.record_frame_out(0);
+            }
+        }
+        http2::FrameType::Goaway => {
+            validate_goaway_payload(&frame.payload)?;
+            return Err(
+                http2::Http2Error::Protocol("received GOAWAY while writing response").into(),
+            );
+        }
+        http2::FrameType::RstStream => {
+            validate_rst_stream_payload(frame.header.stream_id, &frame.payload)?;
+            if frame.header.stream_id == stream_id {
+                return Ok(false);
+            }
+        }
+        http2::FrameType::Priority => {
+            validate_priority_payload(frame.header.stream_id, &frame.payload)?;
+        }
+        http2::FrameType::Unknown => {}
+        _ => return Err(http2::Http2Error::Protocol("unexpected frame during response").into()),
+    }
+    Ok(true)
 }
 
 /// TCP server with asupersync integration.
