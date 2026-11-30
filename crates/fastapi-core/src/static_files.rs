@@ -44,8 +44,8 @@
 //!
 //! This module implements several security measures:
 //!
-//! - **Path traversal prevention**: Requests containing `..` or attempting to
-//!   escape the root directory are rejected with 403 Forbidden.
+//! - **Path traversal prevention**: Requests containing `.` or `..` components,
+//!   repeated slashes, or attempts to escape the root are rejected with 403.
 //! - **Hidden file exclusion**: Files starting with `.` are not served by default.
 //! - **Symlink protection**: Symlinks are not followed by default to prevent
 //!   serving files outside the intended directory.
@@ -255,13 +255,13 @@ impl StaticFiles {
     /// participate in the application's routing and middleware.
     #[must_use]
     pub fn serve(&self, request_path: &str) -> Response {
-        let (path, query) = request_path
-            .split_once('?')
-            .map_or((request_path, None), |(path, query)| (path, Some(query)));
-        let mut request = Request::new(Method::Get, path);
-        request.set_query(query.map(str::to_owned));
-        request.set_raw_target(request_path);
-        self.respond(None, &request)
+        match Request::from_target(Method::Get, request_path) {
+            Ok(request) => self.respond(None, &request),
+            Err(_) => self.finish_response(
+                Method::Get,
+                Response::with_status(StatusCode::FORBIDDEN).body_text("Forbidden: Invalid path"),
+            ),
+        }
     }
 
     /// Serve a GET or HEAD using the real request method and conditional headers.
@@ -269,8 +269,9 @@ impl StaticFiles {
     /// Files are opened once and streamed in bounded chunks. Single ranges are
     /// supported; valid disjoint multiple ranges are ignored and receive the
     /// complete representation. HEAD ignores Range and never reads file data.
-    /// The original encoded request target is decoded exactly once when present;
-    /// direct requests without one should supply an encoded URL path.
+    /// Uses the already-decoded routing path. An original request target, when
+    /// present, must decode to that same path. Construct encoded requests with
+    /// [`Request::from_target`]; [`Request::new`] accepts a decoded path.
     #[must_use]
     pub fn serve_request(&self, ctx: &RequestContext, request: &Request) -> Response {
         self.respond(Some(ctx), request)
@@ -281,13 +282,16 @@ impl StaticFiles {
     }
 
     fn respond(&self, ctx: Option<&RequestContext>, request: &Request) -> Response {
-        let mut response = if matches!(request.method(), Method::Get | Method::Head) {
+        let response = if matches!(request.method(), Method::Get | Method::Head) {
             self.serve_path(ctx, request)
         } else {
             Response::with_status(StatusCode::METHOD_NOT_ALLOWED)
                 .header("allow", b"GET, HEAD".to_vec())
         };
+        self.finish_response(request.method(), response)
+    }
 
+    fn finish_response(&self, method: Method, mut response: Response) -> Response {
         for (name, value) in &self.config.extra_headers {
             if !matches!(
                 name.to_ascii_lowercase().as_str(),
@@ -305,25 +309,25 @@ impl StaticFiles {
                     .header(name.clone(), value.as_bytes().to_vec());
             }
         }
-        let (status, headers, body) = response.into_parts_for_method(request.method());
+        let (status, headers, body) = response.into_parts_for_method(method);
         Response::with_status(status)
             .rebuild_with_headers(headers)
             .body(body.unwrap_or(ResponseBody::Empty))
     }
 
     fn serve_path(&self, ctx: Option<&RequestContext>, request: &Request) -> Response {
-        let encoded_path = request.raw_target().map_or(request.path(), |target| {
-            target.split_once('?').map_or(target, |(path, _)| path)
+        let path = request.path();
+        // Route lookup and file selection must use the same decoded path. Raw
+        // target validation does not decode a literal '%' in that path again.
+        let target_agrees = request.raw_target().is_none_or(|target| {
+            let encoded_path = target.split_once('?').map_or(target, |(path, _)| path);
+            decode_path(encoded_path).is_some_and(|decoded| decoded == path)
         });
-        let Some(path) = decode_path(encoded_path) else {
-            return Response::with_status(StatusCode::FORBIDDEN)
-                .body_text("Forbidden: Invalid path");
-        };
-        if !path.starts_with('/') || path.starts_with("//") {
+        if !target_agrees || !is_safe_path(path) || !path.starts_with('/') {
             return Response::with_status(StatusCode::FORBIDDEN)
                 .body_text("Forbidden: Invalid path");
         }
-        let Some(relative) = self.strip_prefix(&path) else {
+        let Some(relative) = self.strip_prefix(path) else {
             return Response::with_status(StatusCode::NOT_FOUND).body_text("Not Found");
         };
         let Ok(root) = self.config.directory.canonicalize() else {
@@ -337,7 +341,7 @@ impl StaticFiles {
             return self.not_found_response(ctx, request, &root);
         };
         if resolved.is_dir() {
-            return self.serve_directory(ctx, request, &root, relative, &resolved, &path);
+            return self.serve_directory(ctx, request, &root, relative, &resolved, path);
         }
         self.serve_file(ctx, request, &resolved, StatusCode::OK)
             .unwrap_or_else(|| self.not_found_response(ctx, request, &root))
@@ -714,7 +718,8 @@ fn is_safe_path(path: &str) -> bool {
     !path
         .chars()
         .any(|c| c.is_control() || matches!(c, '\\' | ':'))
-        && !path.split('/').any(|part| part == "..")
+        && !path.contains("//")
+        && !path.split('/').any(|part| matches!(part, "." | ".."))
 }
 
 fn decode_path(encoded: &str) -> Option<String> {
@@ -1091,7 +1096,7 @@ mod tests {
         headers: &[(&str, &str)],
     ) -> Response {
         let context = RequestContext::new(asupersync::Cx::for_testing(), 1);
-        let mut request = Request::new(method, path);
+        let mut request = Request::from_target(method, path).unwrap();
         for (name, value) in headers {
             request
                 .headers_mut()
@@ -1317,10 +1322,14 @@ mod tests {
             b"literal percent"
         );
 
-        // HTTP/1 gives a decoded routing path and retains the encoded target;
-        // HTTP/2 and direct callers can give the encoded path instead.
+        // Both HTTP transports retain the encoded target alongside the decoded
+        // routing path. Direct callers can supply a decoded path without one.
         let ctx = RequestContext::new(asupersync::Cx::for_testing(), 1);
         let mut req = Request::new(Method::Get, "/assets/%2e%2e/file.txt");
+        assert_eq!(
+            body_bytes(files.serve_request(&ctx, &req)),
+            b"literal percent"
+        );
         req.set_raw_target("/assets/%252e%252e/file.txt");
         assert_eq!(
             body_bytes(files.serve_request(&ctx, &req)),
@@ -1328,6 +1337,9 @@ mod tests {
         );
         for path in [
             "/assets/../outside",
+            "/assets/./hello%20world.txt",
+            "/assets/%2e/hello%20world.txt",
+            "/assets//hello%20world.txt",
             "/assets/%2e%2e/outside",
             "/assets/..%2Foutside",
             "/assets/%2e%2e%5coutside",
@@ -1530,6 +1542,7 @@ mod tests {
         std::fs::create_dir_all(root.join("docs")).unwrap();
         std::fs::write(root.join("hello world.txt"), b"mounted file").unwrap();
         std::fs::write(root.join("health"), b"file shadowed by route").unwrap();
+        std::fs::write(root.join("private.txt"), b"must never be served").unwrap();
         std::fs::write(root.join("docs/index.html"), b"index").unwrap();
         let app = App::builder()
             .config(AppConfig::default().root_path("/gateway"))
@@ -1542,6 +1555,9 @@ mod tests {
             )
             .get("/assets/health", |_, _| async {
                 Response::ok().body_text("route")
+            })
+            .get("/assets/private.txt", |_, _| async {
+                Response::with_status(StatusCode::FORBIDDEN).body_text("blocked")
             })
             .get("/assets/api/{id}", |_, _| async {
                 Response::ok().body_text("parameter route")
@@ -1574,6 +1590,27 @@ mod tests {
         assert_eq!(head.header_str("content-length"), Some("12"));
         assert!(head.bytes().is_empty());
         assert_eq!(client.get("/assets/health").send().text(), "route");
+        for target in [
+            "/assets/private.txt",
+            "/assets/private%2Etxt",
+            "/assets/%70rivate.txt",
+            "/assets%2Fprivate.txt",
+        ] {
+            let denied = client.get(target).send();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{target}");
+            assert_eq!(denied.text(), "blocked", "{target}");
+        }
+        for target in [
+            "/assets/./private.txt",
+            "/assets/%2e/private.txt",
+            "/assets//private.txt",
+        ] {
+            assert_eq!(
+                client.get(target).send().status(),
+                StatusCode::FORBIDDEN,
+                "{target}"
+            );
+        }
         assert_eq!(client.get("/assets/api/7").send().text(), "parameter route");
         let redirect = client.get("/assets/docs?next=a%26b").send();
         assert_eq!(redirect.status(), StatusCode::TEMPORARY_REDIRECT);

@@ -148,7 +148,10 @@ same fallible body contract:
 - HTTP/1 closes an incomplete response without a final zero chunk or trailers.
 - HTTP/2 resets a failed stream instead of sending a successful `END_STREAM`.
 - Request dependency cleanup still runs after the body producer is dropped.
-- Background tasks that depend on successful response delivery are skipped.
+- Background tasks that depend on successful response delivery are discarded
+  before dependency cleanup. Each discarded future's destructor is isolated so
+  an unwinding panic does not prevent the remaining tasks or dependencies from
+  being released.
 
 HEAD and statuses that forbid a body discard the stream without polling it.
 HEAD retains the selected representation length. HTTP transports and test
@@ -185,6 +188,13 @@ file contents. The mount uses normal middleware, HEAD fallback, automatic OPTION
 and request cleanup, and its routes are omitted from OpenAPI. Exact routes take
 precedence over the mount catch-all; the router's existing duplicate and
 parameter/wildcard conflict checks still apply.
+
+HTTP/1, HTTP/2, and the test clients decode the routing path before selecting a
+route, so an encoded filename cannot bypass an exact route in favor of the
+static mount. `Request::from_target(method, target)` provides the same boundary
+for custom request adapters: it decodes the path once, keeps the query encoded,
+and preserves the original target. `Request::new` and `with_version` accept an
+already decoded path; the static handler does not decode that path again.
 
 Static responses support weak metadata ETags, Last-Modified, If-Match,
 If-None-Match, If-Modified-Since, and If-Unmodified-Since, with entity-tag

@@ -488,6 +488,139 @@ fn spawn_cleanup_closure(
     )
 }
 
+#[test]
+fn encoded_and_aliased_static_paths_cannot_bypass_explicit_route_denials() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "fastapi-static-route-denial-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).expect("static fixture directory");
+    std::fs::write(directory.join("private.txt"), b"private file contents")
+        .expect("private fixture");
+    let cases = [
+        ("/assets/private%2Etxt?tag=a&tag=b&next=%2F", true),
+        ("/ass%65ts/private.txt?tag=a&tag=b&next=%2F", true),
+        ("/assets%2Fprivate.txt?tag=a&tag=b&next=%2F", true),
+        ("/assets/%2E/private.txt", false),
+        ("/assets/./private.txt", false),
+        ("/assets//private.txt", false),
+    ];
+
+    for handler_mode in [false, true] {
+        let app = App::builder()
+            .get(
+                "/assets/private.txt",
+                |_: &RequestContext, request: &mut Request| {
+                    let body = format!(
+                        "denied|{}|{}|{}",
+                        request.path(),
+                        request.query().unwrap_or("<no query>"),
+                        request.raw_target().unwrap_or("<no target>"),
+                    );
+                    std::future::ready(
+                        Response::with_status(fastapi_core::StatusCode::FORBIDDEN).body_text(body),
+                    )
+                },
+            )
+            .static_files(fastapi_core::StaticFiles::new(&directory).prefix("/assets"))
+            .build();
+        let (server, addr, thread) = if handler_mode {
+            spawn_server_handler(&(Arc::new(app) as Arc<dyn fastapi_core::Handler>))
+        } else {
+            spawn_server(app)
+        };
+        let mut observed = Vec::new();
+        for (target, explicit_override) in cases {
+            let mut client = TcpStream::connect(addr).expect("connect HTTP/1");
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                client,
+                "GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .expect("HTTP/1 request");
+            let mut wire = String::new();
+            client.read_to_string(&mut wire).expect("HTTP/1 response");
+            let (head, body) = wire.split_once("\r\n\r\n").expect("HTTP/1 headers");
+            let status = head.split_whitespace().nth(1).expect("status").to_owned();
+            observed.push(("HTTP/1", target, explicit_override, status, body.to_owned()));
+        }
+
+        let mut client = TcpStream::connect(addr).expect("connect HTTP/2");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(PREFACE).expect("preface");
+        write_frame(&mut client, 0x4, 0, 0, &[]);
+        read_settings_handshake(&mut client);
+        write_frame(&mut client, 0x4, 1, 0, &[]);
+        for (stream_id, (target, explicit_override)) in (1..).step_by(2).zip(cases) {
+            let mut request = Vec::new();
+            for (name, value) in [
+                (":method", "GET"),
+                (":path", target),
+                (":scheme", "http"),
+                (":authority", "localhost"),
+            ] {
+                fastapi_http::http2::hpack_encode_literal_without_indexing(
+                    &mut request,
+                    name.as_bytes(),
+                    value.as_bytes(),
+                );
+            }
+            write_frame(&mut client, 0x1, 0x5, stream_id, &request);
+            let (kind, flags, response_stream, block) = read_frame(&mut client);
+            assert_eq!((kind, flags & 0x4, response_stream), (0x1, 0x4, stream_id));
+            let headers = fastapi_http::http2::HpackDecoder::new()
+                .decode(&block)
+                .expect("response headers");
+            let status = headers
+                .iter()
+                .find(|(name, _)| name == b":status")
+                .map(|(_, value)| String::from_utf8(value.clone()).expect("status"))
+                .expect("status header");
+            let body = if flags & 0x1 == 0 {
+                read_data_body(&mut client, stream_id)
+            } else {
+                Vec::new()
+            };
+            observed.push((
+                "HTTP/2",
+                target,
+                explicit_override,
+                status,
+                String::from_utf8(body).expect("text response"),
+            ));
+        }
+        client
+            .shutdown(Shutdown::Both)
+            .expect("close HTTP/2 client");
+        server.shutdown();
+        drop(TcpStream::connect(addr));
+        thread.join().expect("static route denial server join");
+
+        for (protocol, target, explicit_override, status, body) in observed {
+            assert_eq!(status, "403", "{protocol}: {target}");
+            assert!(
+                !body.contains("private file contents"),
+                "{protocol}: {target}"
+            );
+            if explicit_override {
+                assert_eq!(
+                    body,
+                    format!("denied|/assets/private.txt|tag=a&tag=b&next=%2F|{target}"),
+                    "{protocol} must decode routing once while retaining the query and raw target"
+                );
+            }
+        }
+    }
+}
+
 mod stream_failures {
     use super::*;
     use asupersync::stream::Stream;
@@ -546,6 +679,42 @@ mod stream_failures {
         }
     }
 
+    struct SkippedBackground {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        released: Arc<AtomicBool>,
+        discarded: Arc<AtomicUsize>,
+        panic_on_drop: bool,
+    }
+
+    impl std::future::Future for SkippedBackground {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            self.events
+                .lock()
+                .expect("events")
+                .push("background_polled");
+            Poll::Ready(())
+        }
+    }
+
+    impl Drop for SkippedBackground {
+        fn drop(&mut self) {
+            let event = if self.released.load(Ordering::SeqCst) {
+                "background_drop_after_cleanup"
+            } else if self.panic_on_drop {
+                "background_drop_panic"
+            } else {
+                "background_drop"
+            };
+            self.events.lock().expect("events").push(event);
+            self.discarded.fetch_add(1, Ordering::SeqCst);
+            if self.panic_on_drop {
+                panic!("intentional skipped background destructor failure");
+            }
+        }
+    }
+
     fn response(
         ctx: &RequestContext,
         req: &mut Request,
@@ -556,14 +725,21 @@ mod stream_failures {
         calls.fetch_add(1, Ordering::SeqCst);
         let released = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicBool::new(false));
+        let discarded = Arc::new(AtomicUsize::new(0));
         let cleanup_released = Arc::clone(&released);
         let cleanup_dropped = Arc::clone(&dropped);
+        let cleanup_discarded = Arc::clone(&discarded);
         let cleanup_events = Arc::clone(&events);
         ctx.cleanup_stack().push(Box::new(move || {
             Box::pin(async move {
                 assert!(
                     cleanup_dropped.load(Ordering::SeqCst),
                     "source must drop before dependency cleanup"
+                );
+                assert_eq!(
+                    cleanup_discarded.load(Ordering::SeqCst),
+                    2,
+                    "all skipped jobs must drop before dependency cleanup"
                 );
                 assert!(!cleanup_released.swap(true, Ordering::SeqCst));
                 cleanup_events.lock().expect("events").push("cleanup");
@@ -572,6 +748,14 @@ mod stream_failures {
         let background_events = Arc::clone(&events);
         let tasks = fastapi_core::BackgroundTasks::new();
         tasks.add(move || background_events.lock().expect("events").push("background"));
+        for panic_on_drop in [true, false] {
+            tasks.add_async(SkippedBackground {
+                events: Arc::clone(&events),
+                released: Arc::clone(&released),
+                discarded: Arc::clone(&discarded),
+                panic_on_drop,
+            });
+        }
         req.insert_extension(tasks);
         Response::ok().body(ResponseBody::try_stream(FailingBody {
             step: 0,
@@ -687,7 +871,14 @@ mod stream_failures {
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
                 assert_eq!(
                     *events.lock().expect("events"),
-                    ["body", "error", "drop", "cleanup"]
+                    [
+                        "body",
+                        "error",
+                        "drop",
+                        "background_drop_panic",
+                        "background_drop",
+                        "cleanup"
+                    ]
                 );
             }
         }
@@ -743,7 +934,14 @@ mod stream_failures {
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
                 assert_eq!(
                     *events.lock().expect("events"),
-                    ["body", "error", "drop", "cleanup"]
+                    [
+                        "body",
+                        "error",
+                        "drop",
+                        "background_drop_panic",
+                        "background_drop",
+                        "cleanup"
+                    ]
                 );
             }
         }

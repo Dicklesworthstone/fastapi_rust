@@ -26,7 +26,6 @@
 
 use crate::body::{BodyConfig, BodyError, parse_body_with_consumed};
 use fastapi_core::{Body, HttpVersion, Method, Request};
-use std::borrow::Cow;
 
 /// HTTP parsing error.
 #[derive(Debug)]
@@ -1115,72 +1114,10 @@ fn parse_request_line(line: &[u8]) -> Result<Request, ParseError> {
         return Err(ParseError::InvalidRequestLine);
     }
 
-    // Split path and query
-    let (path, query) = if let Some(q_pos) = uri.find('?') {
-        (
-            percent_decode_path(&uri[..q_pos])?,
-            Some(uri[q_pos + 1..].to_string()),
-        )
-    } else {
-        (percent_decode_path(uri)?, None)
-    };
-
-    let path = match path {
-        Cow::Borrowed(borrowed) => borrowed.to_string(),
-        Cow::Owned(owned) => owned,
-    };
-
-    let mut request = Request::with_version(method, path, http_version);
-    request.set_query(query);
-    request.set_raw_target(uri);
+    let mut request =
+        Request::from_target(method, uri).map_err(|_| ParseError::InvalidRequestLine)?;
+    request.set_version(http_version);
     Ok(request)
-}
-
-/// Percent-decode a path segment.
-///
-/// Returns `Cow::Borrowed` if no decoding was needed, or `Cow::Owned` if
-/// percent sequences were decoded. Plus signs are preserved (no space decoding).
-///
-/// Invalid percent sequences are left as-is.
-fn percent_decode_path(s: &str) -> Result<Cow<'_, str>, ParseError> {
-    if !s.contains('%') {
-        return Ok(Cow::Borrowed(s));
-    }
-
-    let mut result = Vec::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(hi), Some(lo)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2])) {
-                    result.push(hi << 4 | lo);
-                    i += 3;
-                } else {
-                    result.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                result.push(b);
-                i += 1;
-            }
-        }
-    }
-
-    String::from_utf8(result)
-        .map(Cow::Owned)
-        .map_err(|_| ParseError::InvalidRequestLine)
-}
-
-fn hex_digit(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -1192,35 +1129,27 @@ mod tests {
     // ========================================================================
 
     #[test]
-    fn percent_decode_path_no_encoding() {
-        let decoded = percent_decode_path("/simple/path").unwrap();
-        assert!(matches!(decoded, Cow::Borrowed(_)));
-        assert_eq!(&*decoded, "/simple/path");
+    fn parse_request_line_preserves_percent_decoding_semantics() {
+        for (target, expected) in [
+            ("/simple/path", "/simple/path"),
+            ("/hello%20world", "/hello world"),
+            ("%2F", "/"),
+            ("/caf%C3%A9", "/café"),
+            ("/a+b", "/a+b"),
+            ("/bad%2x", "/bad%2x"),
+            ("/encoded%252E", "/encoded%2E"),
+        ] {
+            let line = format!("GET {target} HTTP/1.1");
+            let request = parse_request_line(line.as_bytes()).expect("valid path");
+            assert_eq!(request.path(), expected);
+            assert_eq!(request.raw_target(), Some(target));
+        }
     }
 
     #[test]
-    fn percent_decode_path_simple() {
-        assert_eq!(
-            &*percent_decode_path("/hello%20world").unwrap(),
-            "/hello world"
-        );
-        assert_eq!(&*percent_decode_path("%2F").unwrap(), "/");
-    }
-
-    #[test]
-    fn percent_decode_path_utf8() {
-        assert_eq!(&*percent_decode_path("/caf%C3%A9").unwrap(), "/café");
-    }
-
-    #[test]
-    fn percent_decode_path_plus_preserved() {
-        assert_eq!(&*percent_decode_path("/a+b").unwrap(), "/a+b");
-    }
-
-    #[test]
-    fn percent_decode_path_rejects_invalid_utf8() {
+    fn parse_request_line_rejects_percent_encoded_invalid_utf8() {
         // %C0%AF is an overlong encoding of '/' — produces invalid UTF-8
-        assert!(percent_decode_path("/%C0%AF").is_err());
+        assert!(parse_request_line(b"GET /%C0%AF HTTP/1.1").is_err());
     }
 
     #[test]

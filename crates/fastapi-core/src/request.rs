@@ -389,6 +389,24 @@ impl BackgroundTasks {
         guard.push(Box::pin(fut));
     }
 
+    /// Discard queued work without polling it after an unsuccessful response.
+    ///
+    /// Each future is dropped separately so an unwinding destructor panic cannot
+    /// skip later task drops or request dependency cleanup. Call this before
+    /// releasing the resources captured by these tasks. Aborting panics are not
+    /// caught, and the normal panic hook still reports unwinding failures.
+    pub fn discard_all(self) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let tasks = self
+            .tasks
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for task in tasks {
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(task)));
+        }
+    }
+
     /// Execute all background tasks sequentially.
     ///
     /// An unwinding panic in one task does not prevent subsequent tasks or
@@ -439,7 +457,11 @@ pub struct Request {
 }
 
 impl Request {
-    /// Create a new request.
+    /// Create a request from an already-decoded routing path.
+    ///
+    /// This low-level constructor preserves the path verbatim and does not
+    /// split a query string. Use [`Self::from_target`] for an encoded HTTP
+    /// request target, including in transports and test clients.
     #[must_use]
     pub fn new(method: Method, path: impl Into<String>) -> Self {
         Self {
@@ -455,7 +477,44 @@ impl Request {
         }
     }
 
-    /// Create a new request with an explicit HTTP version.
+    /// Create a request from an encoded target, decoding its routing path once.
+    ///
+    /// The query string remains encoded, including an explicitly empty query.
+    /// [`Self::raw_target`] retains the exact original target. Plus signs in
+    /// the path remain literal; malformed percent escapes are retained to
+    /// preserve the HTTP/1 parser's existing behavior. Transport-specific
+    /// request-target and authority validation remain the caller's responsibility.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if percent-decoding the path produces invalid UTF-8.
+    ///
+    /// ```
+    /// use fastapi_core::{Method, Request};
+    ///
+    /// let request = Request::from_target(Method::Get, "/files/a%20b.txt?tag=a%2Fb").unwrap();
+    /// assert_eq!(request.path(), "/files/a b.txt");
+    /// assert_eq!(request.query(), Some("tag=a%2Fb"));
+    /// assert_eq!(request.raw_target(), Some("/files/a%20b.txt?tag=a%2Fb"));
+    /// ```
+    pub fn from_target(
+        method: Method,
+        target: impl Into<String>,
+    ) -> Result<Self, std::string::FromUtf8Error> {
+        let target = target.into();
+        let (encoded_path, query) = target
+            .split_once('?')
+            .map_or((target.as_str(), None), |(path, query)| (path, Some(query)));
+        let mut request = Self::new(method, decode_target_path(encoded_path)?);
+        request.query = query.map(str::to_owned);
+        request.raw_target = Some(target);
+        Ok(request)
+    }
+
+    /// Create a request from an already-decoded path and explicit HTTP version.
+    ///
+    /// Like [`Self::new`], this preserves the path verbatim. For encoded input,
+    /// use [`Self::from_target`] followed by [`Self::set_version`].
     #[must_use]
     pub fn with_version(method: Method, path: impl Into<String>, version: HttpVersion) -> Self {
         let mut req = Self::new(method, path);
@@ -619,6 +678,110 @@ impl Request {
     }
 }
 
+/// Shared decoding boundary for transports and in-process test clients.
+fn decode_target_path(path: &str) -> Result<String, std::string::FromUtf8Error> {
+    if !path.contains('%') {
+        return Ok(path.to_owned());
+    }
+    let hex = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let (Some(high), Some(low)) = (bytes.get(index + 1), bytes.get(index + 2))
+            && let (Some(high), Some(low)) = (hex(*high), hex(*low))
+        {
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded)
+}
+
+#[cfg(test)]
+mod request_target_tests {
+    use super::{HttpVersion, Method, Request};
+
+    #[test]
+    fn encoded_target_normalizes_path_and_preserves_original_query() {
+        let target = "/assets/private%2Etxt?tag=a%2Fb&next=%2F";
+        let request = Request::from_target(Method::Get, target).unwrap();
+        assert_eq!(request.path(), "/assets/private.txt");
+        assert_eq!(request.query(), Some("tag=a%2Fb&next=%2F"));
+        assert_eq!(request.raw_target(), Some(target));
+        assert_eq!(request.version(), HttpVersion::Http11);
+    }
+
+    #[test]
+    fn encoded_path_delimiters_do_not_split_the_decoded_path_again() {
+        let request = Request::from_target(Method::Get, "/a%3Fb%23c?query=%3F").unwrap();
+        assert_eq!(request.path(), "/a?b#c");
+        assert_eq!(request.query(), Some("query=%3F"));
+    }
+
+    #[test]
+    fn target_decoding_is_single_pass_and_plus_is_literal() {
+        let request = Request::from_target(Method::Get, "/%252e%252e/%253F/%2B+").unwrap();
+        assert_eq!(request.path(), "/%2e%2e/%3F/++");
+        assert_eq!(request.raw_target(), Some("/%252e%252e/%253F/%2B+"));
+    }
+
+    #[test]
+    fn target_decoding_preserves_legacy_malformed_escapes_and_rejects_invalid_utf8() {
+        for path in ["/%", "/%2", "/bad%GG", "/a+b"] {
+            assert_eq!(
+                Request::from_target(Method::Get, path).unwrap().path(),
+                path
+            );
+        }
+        for path in ["/%FF", "/%C0%AF", "/%E2%82"] {
+            assert!(Request::from_target(Method::Get, path).is_err(), "{path}");
+        }
+        assert_eq!(
+            Request::from_target(Method::Get, "/caf%C3%A9")
+                .unwrap()
+                .path(),
+            "/café"
+        );
+    }
+
+    #[test]
+    fn target_distinguishes_empty_and_absent_query() {
+        assert_eq!(
+            Request::from_target(Method::Get, "/assets?")
+                .unwrap()
+                .query(),
+            Some("")
+        );
+        assert_eq!(
+            Request::from_target(Method::Get, "/assets")
+                .unwrap()
+                .query(),
+            None
+        );
+    }
+
+    #[test]
+    fn decoded_path_constructors_do_not_decode_literal_percent_names() {
+        let decoded = "/literal%2e%2e.txt";
+        let request = Request::new(Method::Get, decoded);
+        assert_eq!(request.path(), decoded);
+        assert_eq!(request.raw_target(), None);
+        let versioned = Request::with_version(Method::Get, decoded, HttpVersion::Http2);
+        assert_eq!(versioned.path(), decoded);
+        assert_eq!(versioned.version(), HttpVersion::Http2);
+    }
+}
+
 #[cfg(test)]
 mod authority_tests {
     use super::*;
@@ -704,6 +867,48 @@ mod background_task_tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
+
+    #[test]
+    fn discard_isolates_every_destructor_and_never_polls_work() {
+        struct QueuedTask {
+            index: usize,
+            panic_on_drop: bool,
+            polls: Arc<AtomicUsize>,
+            drops: Arc<Mutex<Vec<usize>>>,
+        }
+
+        impl Future for QueuedTask {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                Poll::Ready(())
+            }
+        }
+
+        impl Drop for QueuedTask {
+            fn drop(&mut self) {
+                self.drops.lock().unwrap().push(self.index);
+                assert!(!self.panic_on_drop, "queued task destructor failed");
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let tasks = BackgroundTasks::new();
+        for (index, panic_on_drop) in [false, true, true, false].into_iter().enumerate() {
+            tasks.add_async(QueuedTask {
+                index,
+                panic_on_drop,
+                polls: Arc::clone(&polls),
+                drops: Arc::clone(&drops),
+            });
+        }
+
+        tasks.discard_all();
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        assert_eq!(*drops.lock().unwrap(), [0, 1, 2, 3]);
+    }
 
     #[test]
     fn synchronous_task_panic_preserves_remaining_fifo_work() {

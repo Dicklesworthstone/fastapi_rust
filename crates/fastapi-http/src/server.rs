@@ -1351,10 +1351,14 @@ async fn finish_owned_request(
     request: &mut Request,
     written: Result<(), ServerError>,
 ) -> Result<(), ServerError> {
-    if written.is_ok()
-        && let Some(tasks) = App::take_background_tasks(request)
-    {
-        tasks.execute_all().await;
+    if let Some(tasks) = App::take_background_tasks(request) {
+        if written.is_ok() {
+            tasks.execute_all().await;
+        } else {
+            // Skipped jobs can still own dependency resources and run user code
+            // in Drop. Dispose of every job before cleaning up those resources.
+            tasks.discard_all();
+        }
     }
 
     if let Some(state) = state {
@@ -5972,14 +5976,11 @@ fn request_from_h2_headers(headers: http2::HeaderList) -> Result<H2RequestHead, 
     {
         return Err(http2::Http2Error::Protocol("Host and :authority disagree"));
     }
-    let (path_only, query) = match raw_path.split_once('?') {
-        Some((p, q)) => (p.to_string(), Some(q.to_string())),
-        None => (raw_path.clone(), None),
-    };
-
-    let mut req = Request::with_version(method, path_only, fastapi_core::HttpVersion::Http2);
-    req.set_query(query);
-    req.set_raw_target(raw_path);
+    // Routing must see the same once-decoded path as HTTP/1. Keep the original
+    // target separately for redirects and consumers that need its exact bytes.
+    let mut req = Request::from_target(method, raw_path)
+        .map_err(|_| http2::Http2Error::Protocol("invalid UTF-8 in decoded :path"))?;
+    req.set_version(fastapi_core::HttpVersion::Http2);
 
     // :authority is authoritative even when an equivalent Host was supplied.
     // Host-only requests are valid when translated from HTTP/1.x.
@@ -7003,7 +7004,7 @@ mod tests {
     }
 
     #[test]
-    fn h2_request_validates_scheme_and_origin_form_without_decoding_target() {
+    fn h2_request_validates_target_then_decodes_routing_path_once() {
         for scheme in ["", "1http", "http:", "http/", "h ttp", "h\u{e9}tp"] {
             let mut headers = h2_request_head(b"GET", b"/");
             headers[1].1 = scheme.as_bytes().to_vec();
@@ -7029,6 +7030,8 @@ mod tests {
             b"/a b",
             b"/bad%",
             b"/bad%2x",
+            b"/bad%C0%AF",
+            b"/bad%FF",
             b"/raw\xff",
             b"/back\\slash",
         ] {
@@ -7052,7 +7055,7 @@ mod tests {
             b"/a%2Fb:part@site?tag=a&tag=b&next=%2F%3F",
         ))
         .expect("encoded URI");
-        assert_eq!(head.request.path(), "/a%2Fb:part@site");
+        assert_eq!(head.request.path(), "/a/b:part@site");
         assert_eq!(head.request.query(), Some("tag=a&tag=b&next=%2F%3F"));
         assert_eq!(
             head.request.raw_target(),
@@ -7349,7 +7352,7 @@ mod tests {
         ])
         .expect("valid HTTP/2 headers");
         let request = head.request;
-        assert_eq!(request.path(), "/a%3Fpart");
+        assert_eq!(request.path(), "/a?part");
         assert_eq!(request.query(), Some("tag=a&tag=b"));
         assert_eq!(request.raw_target(), Some("/a%3Fpart?tag=a&tag=b"));
     }
