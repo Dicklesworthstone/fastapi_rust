@@ -886,6 +886,184 @@ async fn read_h2_frame(
     h2_receive_io(config, *request_started, framed.read_frame(max_frame_size)).await
 }
 
+/// HTTP/2 uses one header decoder per connection, including for streams that
+/// are refused while the advertised concurrency limit of one is in effect.
+struct H2PeerStreams<'a> {
+    config: &'a ServerConfig,
+    server: Option<&'a TcpServer>,
+    decoder: http2::HpackDecoder,
+    flow_control: http2::H2FlowControl,
+    highest_opened: u32,
+    // Only refused streams for which the peer may still send a body.
+    refused: Vec<u32>,
+}
+
+const H2_RECV_FRAME_SIZE: u32 = 16 * 1024;
+const MAX_RECENT_REFUSALS: usize = 64;
+
+impl<'a> H2PeerStreams<'a> {
+    fn new(config: &'a ServerConfig, server: Option<&'a TcpServer>) -> Self {
+        Self {
+            config,
+            server,
+            decoder: http2::HpackDecoder::new(),
+            flow_control: http2::H2FlowControl::new(),
+            highest_opened: 0,
+            refused: Vec::new(),
+        }
+    }
+
+    fn open(&mut self, id: u32) -> Result<(), http2::Http2Error> {
+        if id.is_multiple_of(2) || id <= self.highest_opened {
+            return Err(http2::Http2Error::Protocol(
+                "client stream IDs must be odd and strictly increasing",
+            ));
+        }
+        self.highest_opened = id;
+        Ok(())
+    }
+
+    fn record_frame(&self, frame: &http2::Frame) {
+        if let Some(server) = self.server {
+            server.record_bytes_in((http2::FrameHeader::LEN + frame.payload.len()) as u64);
+        }
+    }
+
+    async fn headers(
+        &mut self,
+        framed: &mut http2::FramedH2,
+        first: &http2::Frame,
+        mut started: Option<u64>,
+    ) -> Result<(bool, http2::HeaderList), ServerError> {
+        const END_HEADERS: u8 = 0x4;
+        let (end_stream, mut block) =
+            extract_header_block_fragment(first.header.flags, &first.payload)?;
+        let mut flags = first.header.flags;
+        while flags & END_HEADERS == 0 {
+            let frame = read_h2_frame(framed, H2_RECV_FRAME_SIZE, self.config, &mut started).await?;
+            self.record_frame(&frame);
+            if frame.header.frame_type() != http2::FrameType::Continuation
+                || frame.header.stream_id != first.header.stream_id
+            {
+                return Err(
+                    http2::Http2Error::Protocol("expected CONTINUATION for header block").into(),
+                );
+            }
+            if frame.payload.len() > MAX_HEADER_BLOCK_SIZE - block.len() {
+                return Err(http2::Http2Error::Protocol("header block exceeds maximum size").into());
+            }
+            block.extend_from_slice(&frame.payload);
+            flags = frame.header.flags;
+        }
+        let headers = self
+            .decoder
+            .decode(&block)
+            .map_err(http2::Http2Error::from)?;
+        Ok((end_stream, headers))
+    }
+
+    /// Consume frames belonging to refused streams at their wire position.
+    /// No handler, body buffer, or stream-level credit is allocated for them.
+    async fn consume_refused(
+        &mut self,
+        framed: &mut http2::FramedH2,
+        frame: &http2::Frame,
+        active: Option<u32>,
+        started: Option<u64>,
+    ) -> Result<bool, ServerError> {
+        let id = frame.header.stream_id;
+        let kind = frame.header.frame_type();
+        if let Some(pos) = self.refused.iter().position(|&refused| refused == id) {
+            let done = match kind {
+                http2::FrameType::Data => {
+                    let (_, done) = extract_data_payload(frame.header.flags, &frame.payload)?;
+                    let increment = self
+                        .flow_control
+                        .data_received_connection(frame.header.length);
+                    if increment != 0 {
+                        h2_receive_io(
+                            self.config,
+                            started,
+                            send_window_updates(framed, increment, id, 0),
+                        )
+                        .await?;
+                        if let Some(server) = self.server {
+                            server.record_bytes_out((http2::FrameHeader::LEN + 4) as u64);
+                        }
+                    }
+                    done
+                }
+                http2::FrameType::Headers => {
+                    let (end_stream, _) = self.headers(framed, frame, started).await?;
+                    if !end_stream {
+                        return Err(http2::Http2Error::Protocol("trailers must end the stream").into());
+                    }
+                    true
+                }
+                http2::FrameType::RstStream => {
+                    validate_rst_stream_payload(id, &frame.payload)?;
+                    true
+                }
+                _ => return Ok(false),
+            };
+            if done {
+                self.refused.remove(pos);
+            }
+            return Ok(true);
+        }
+
+        if kind != http2::FrameType::Headers || active.is_none() || active == Some(id) {
+            return Ok(false);
+        }
+        self.open(id)?;
+        let (end_stream, _) = self.headers(framed, frame, started).await?;
+        if !end_stream {
+            // A peer that honors our reset owes no acknowledgement or END_STREAM.
+            if self.refused.len() == MAX_RECENT_REFUSALS {
+                self.refused.remove(0);
+            }
+            self.refused.push(id);
+        }
+        h2_receive_io(
+            self.config,
+            started,
+            framed.write_frame(
+                http2::FrameType::RstStream,
+                0,
+                id,
+                &h2_error_code::REFUSED_STREAM.to_be_bytes(),
+            ),
+        )
+        .await?;
+        if let Some(server) = self.server {
+            server.record_bytes_out((http2::FrameHeader::LEN + 4) as u64);
+        }
+        Ok(true)
+    }
+
+    async fn next_request_frame(
+        &mut self,
+        framed: &mut http2::FramedH2,
+        active: Option<u32>,
+        started: &mut Option<u64>,
+    ) -> Result<http2::Frame, ServerError> {
+        loop {
+            let frame = read_h2_frame(framed, H2_RECV_FRAME_SIZE, self.config, started).await?;
+            self.record_frame(&frame);
+            if !self
+                .consume_refused(framed, &frame, active, *started)
+                .await?
+            {
+                return Ok(frame);
+            }
+            if active.is_none() {
+                // Refused body bytes do not start the next admitted request's deadline.
+                *started = None;
+            }
+        }
+    }
+}
+
 fn check_h2_body_length(
     content_length: Option<usize>,
     received: usize,
@@ -1375,19 +1553,16 @@ where
     H: Fn(RequestContext, &mut Request) -> Fut,
     Fut: Future<Output = Response>,
 {
-    const FLAG_END_HEADERS: u8 = 0x4;
     const FLAG_ACK: u8 = 0x1;
 
     let mut framed = http2::FramedH2::new(stream, Vec::new());
-    let mut hpack = http2::HpackDecoder::new();
-    let recv_max_frame_size: u32 = 16 * 1024;
+    let mut peer = H2PeerStreams::new(config, None);
     let mut peer_max_frame_size: u32 = 16 * 1024;
-    let mut flow_control = http2::H2FlowControl::new();
 
     let mut handshake_started = preface_started;
     let first = read_h2_frame(
         &mut framed,
-        recv_max_frame_size,
+        H2_RECV_FRAME_SIZE,
         config,
         &mut handshake_started,
     )
@@ -1400,7 +1575,7 @@ where
     }
     apply_http2_settings_with_fc(
         &mut peer_max_frame_size,
-        Some(&mut flow_control),
+        Some(&mut peer.flow_control),
         &first.payload,
     )?;
 
@@ -1427,13 +1602,9 @@ where
         }
 
         let mut request_started = None;
-        let frame = read_h2_frame(
-            &mut framed,
-            recv_max_frame_size,
-            config,
-            &mut request_started,
-        )
-        .await?;
+        let frame = peer
+            .next_request_frame(&mut framed, None, &mut request_started)
+            .await?;
         match frame.header.frame_type() {
             http2::FrameType::Settings => {
                 let is_ack = validate_settings_frame(
@@ -1446,7 +1617,7 @@ where
                 }
                 apply_http2_settings_with_fc(
                     &mut peer_max_frame_size,
-                    Some(&mut flow_control),
+                    Some(&mut peer.flow_control),
                     &frame.payload,
                 )?;
                 h2_receive_io(
@@ -1480,60 +1651,9 @@ where
             }
             http2::FrameType::Headers => {
                 let stream_id = frame.header.stream_id;
-                if stream_id == 0 {
-                    return Err(
-                        http2::Http2Error::Protocol("HEADERS must not be on stream 0").into(),
-                    );
-                }
-                if stream_id % 2 == 0 {
-                    return Err(http2::Http2Error::Protocol(
-                        "client-initiated stream ID must be odd",
-                    )
-                    .into());
-                }
-                if stream_id <= last_stream_id {
-                    return Err(http2::Http2Error::Protocol(
-                        "stream ID must be greater than previous",
-                    )
-                    .into());
-                }
+                peer.open(stream_id)?;
                 last_stream_id = stream_id;
-                let (end_stream, mut header_block) =
-                    extract_header_block_fragment(frame.header.flags, &frame.payload)?;
-
-                if (frame.header.flags & FLAG_END_HEADERS) == 0 {
-                    loop {
-                        let cont = read_h2_frame(
-                            &mut framed,
-                            recv_max_frame_size,
-                            config,
-                            &mut request_started,
-                        )
-                        .await?;
-                        if cont.header.frame_type() != http2::FrameType::Continuation
-                            || cont.header.stream_id != stream_id
-                        {
-                            return Err(http2::Http2Error::Protocol(
-                                "expected CONTINUATION for header block",
-                            )
-                            .into());
-                        }
-                        header_block.extend_from_slice(&cont.payload);
-                        if header_block.len() > MAX_HEADER_BLOCK_SIZE {
-                            return Err(http2::Http2Error::Protocol(
-                                "header block exceeds maximum size",
-                            )
-                            .into());
-                        }
-                        if (cont.header.flags & FLAG_END_HEADERS) != 0 {
-                            break;
-                        }
-                    }
-                }
-
-                let headers = hpack
-                    .decode(&header_block)
-                    .map_err(http2::Http2Error::from)?;
+                let (end_stream, headers) = peer.headers(&mut framed, &frame, request_started).await?;
                 let H2RequestHead {
                     mut request,
                     content_length,
@@ -1552,8 +1672,7 @@ where
                             WireResponse::new(request_method, response),
                             stream_id,
                             &mut peer_max_frame_size,
-                            recv_max_frame_size,
-                            Some(&mut flow_control),
+                            &mut peer,
                         ),
                     )
                     .await;
@@ -1564,13 +1683,9 @@ where
                     let mut stream_reset = false;
                     let mut stream_received: u32 = 0;
                     loop {
-                        let f = read_h2_frame(
-                            &mut framed,
-                            recv_max_frame_size,
-                            config,
-                            &mut request_started,
-                        )
-                        .await?;
+                        let f = peer
+                            .next_request_frame(&mut framed, Some(stream_id), &mut request_started)
+                            .await?;
                         match f.header.frame_type() {
                             http2::FrameType::Data if f.header.stream_id == 0 => {
                                 return Err(http2::Http2Error::Protocol(
@@ -1594,8 +1709,8 @@ where
                                 // Padding counts toward flow control, but not Content-Length.
                                 let data_len = f.header.length;
                                 stream_received += data_len;
-                                let conn_inc = flow_control.data_received_connection(data_len);
-                                let stream_inc = flow_control.stream_window_update(stream_received);
+                                let conn_inc = peer.flow_control.data_received_connection(data_len);
+                                let stream_inc = peer.flow_control.stream_window_update(stream_received);
                                 if stream_inc > 0 {
                                     stream_received = 0;
                                 }
@@ -1651,7 +1766,7 @@ where
                                     ]) & 0x7FFF_FFFF;
                                     if f.header.stream_id == 0 {
                                         apply_send_conn_window_update(
-                                            &mut flow_control,
+                                            &mut peer.flow_control,
                                             increment,
                                         )?;
                                     }
@@ -1686,7 +1801,7 @@ where
                                     if !is_ack {
                                         apply_http2_settings_with_fc(
                                             &mut peer_max_frame_size,
-                                            Some(&mut flow_control),
+                                            Some(&mut peer.flow_control),
                                             &f.payload,
                                         )?;
                                         h2_receive_io(
@@ -1732,8 +1847,7 @@ where
                         WireResponse::new(request_method, response),
                         stream_id,
                         &mut peer_max_frame_size,
-                        recv_max_frame_size,
-                        Some(&mut flow_control),
+                        &mut peer,
                     )
                     .await?;
                     continue;
@@ -1756,8 +1870,7 @@ where
                     WireResponse::new(request_method, response),
                     stream_id,
                     &mut peer_max_frame_size,
-                    recv_max_frame_size,
-                    Some(&mut flow_control),
+                    &mut peer,
                 )
                 .await;
                 finish_owned_request(state, &ctx, &mut request, written).await?;
@@ -1771,7 +1884,7 @@ where
                     frame.payload[3],
                 ]) & 0x7FFF_FFFF;
                 if frame.header.stream_id == 0 {
-                    apply_send_conn_window_update(&mut flow_control, increment)?;
+                    apply_send_conn_window_update(&mut peer.flow_control, increment)?;
                 }
             }
             _ => {
@@ -1786,8 +1899,7 @@ async fn process_connection_http2_write_response(
     response: WireResponse,
     stream_id: u32,
     peer_max_frame_size: &mut u32,
-    recv_max_frame_size: u32,
-    mut flow_control: Option<&mut http2::H2FlowControl>,
+    peer: &mut H2PeerStreams<'_>,
 ) -> Result<(), ServerError> {
     use std::future::poll_fn;
 
@@ -1865,9 +1977,7 @@ async fn process_connection_http2_write_response(
     }
 
     // Track per-stream send window (peer's receive window for this stream).
-    let mut stream_send_window: i64 = flow_control
-        .as_ref()
-        .map_or(i64::MAX, |fc| i64::from(fc.peer_initial_window_size()));
+    let mut stream_send_window = i64::from(peer.flow_control.peer_initial_window_size());
 
     match body {
         fastapi_core::ResponseBody::Empty => Ok(()),
@@ -1882,12 +1992,11 @@ async fn process_connection_http2_write_response(
 
                 let send_len = h2_fc_clamp_send(
                     framed,
-                    &mut flow_control,
+                    peer,
                     &mut stream_send_window,
                     stream_id,
                     send_len,
                     peer_max_frame_size,
-                    recv_max_frame_size,
                 )
                 .await?;
 
@@ -1911,12 +2020,11 @@ async fn process_connection_http2_write_response(
                             let send_len = remaining.len().min(max);
                             let send_len = h2_fc_clamp_send(
                                 framed,
-                                &mut flow_control,
+                                peer,
                                 &mut stream_send_window,
                                 stream_id,
                                 send_len,
                                 peer_max_frame_size,
-                                recv_max_frame_size,
                             )
                             .await?;
 
@@ -1975,37 +2083,38 @@ async fn reset_h2_after_stream_error(
 /// that can be sent now (always > 0 on success).
 async fn h2_fc_clamp_send(
     framed: &mut http2::FramedH2,
-    flow_control: &mut Option<&mut http2::H2FlowControl>,
+    peer: &mut H2PeerStreams<'_>,
     stream_send_window: &mut i64,
     stream_id: u32,
     desired: usize,
     peer_max_frame_size: &mut u32,
-    recv_max_frame_size: u32,
 ) -> Result<usize, ServerError> {
-    let fc = match flow_control.as_mut() {
-        Some(fc) => fc,
-        None => return Ok(desired),
-    };
-
     loop {
-        let conn_avail = usize::try_from(fc.send_conn_window().max(0)).unwrap_or(0);
+        let conn_avail = usize::try_from(peer.flow_control.send_conn_window().max(0)).unwrap_or(0);
         let stream_avail = usize::try_from((*stream_send_window).max(0)).unwrap_or(0);
         let peer_max = usize::try_from(*peer_max_frame_size).unwrap_or(16 * 1024);
         let allowed = desired.min(conn_avail).min(stream_avail).min(peer_max);
 
         if allowed > 0 {
             let send = allowed;
-            fc.consume_send_conn_window(u32::try_from(send).unwrap_or(u32::MAX));
+            peer.flow_control.consume_send_conn_window(u32::try_from(send).unwrap_or(u32::MAX));
             *stream_send_window -= i64::try_from(send).unwrap_or(i64::MAX);
             return Ok(send);
         }
 
         // Window exhausted -- read peer frames until we get a WINDOW_UPDATE.
-        let frame = framed.read_frame(recv_max_frame_size).await?;
+        let frame = framed.read_frame(H2_RECV_FRAME_SIZE).await?;
+        peer.record_frame(&frame);
+        if peer
+            .consume_refused(framed, &frame, Some(stream_id), Some(current_time().as_nanos()))
+            .await?
+        {
+            continue;
+        }
         match frame.header.frame_type() {
             http2::FrameType::WindowUpdate => {
                 apply_peer_window_update_for_send(
-                    fc,
+                    &mut peer.flow_control,
                     stream_send_window,
                     stream_id,
                     frame.header.stream_id,
@@ -2032,7 +2141,7 @@ async fn h2_fc_clamp_send(
                 )?;
                 if !is_ack {
                     apply_peer_settings_for_send(
-                        fc,
+                        &mut peer.flow_control,
                         stream_send_window,
                         peer_max_frame_size,
                         &frame.payload,
@@ -2057,7 +2166,11 @@ async fn h2_fc_clamp_send(
                     )));
                 }
             }
-            _ => { /* ignore unknown/irrelevant frames */ }
+            http2::FrameType::Priority => {
+                validate_priority_payload(frame.header.stream_id, &frame.payload)?;
+            }
+            http2::FrameType::Unknown => {}
+            _ => return Err(http2::Http2Error::Protocol("unexpected frame during response").into()),
         }
     }
 }
@@ -3713,20 +3826,16 @@ impl TcpServer {
         preface_started: Option<u64>,
         app: &App,
     ) -> Result<(), ServerError> {
-        const FLAG_END_STREAM: u8 = 0x1;
-        const FLAG_END_HEADERS: u8 = 0x4;
         const FLAG_ACK: u8 = 0x1;
 
         let mut framed = http2::FramedH2::new(stream, Vec::new());
-        let mut hpack = http2::HpackDecoder::new();
-        let recv_max_frame_size: u32 = 16 * 1024; // RFC 7540 default receive limit.
+        let mut peer = H2PeerStreams::new(&self.config, Some(self));
         let mut peer_max_frame_size: u32 = 16 * 1024;
-        let mut flow_control = http2::H2FlowControl::new();
 
         let mut handshake_started = preface_started;
         let first = read_h2_frame(
             &mut framed,
-            recv_max_frame_size,
+            H2_RECV_FRAME_SIZE,
             &self.config,
             &mut handshake_started,
         )
@@ -3744,7 +3853,7 @@ impl TcpServer {
 
         apply_http2_settings_with_fc(
             &mut peer_max_frame_size,
-            Some(&mut flow_control),
+            Some(&mut peer.flow_control),
             &first.payload,
         )?;
 
@@ -3773,14 +3882,9 @@ impl TcpServer {
             }
 
             let mut request_started = None;
-            let frame = read_h2_frame(
-                &mut framed,
-                recv_max_frame_size,
-                &self.config,
-                &mut request_started,
-            )
-            .await?;
-            self.record_bytes_in((http2::FrameHeader::LEN + frame.payload.len()) as u64);
+            let frame = peer
+                .next_request_frame(&mut framed, None, &mut request_started)
+                .await?;
 
             match frame.header.frame_type() {
                 http2::FrameType::Settings => {
@@ -3795,7 +3899,7 @@ impl TcpServer {
                     }
                     apply_http2_settings_with_fc(
                         &mut peer_max_frame_size,
-                        Some(&mut flow_control),
+                        Some(&mut peer.flow_control),
                         &frame.payload,
                     )?;
                     // ACK peer SETTINGS.
@@ -3834,64 +3938,9 @@ impl TcpServer {
                 }
                 http2::FrameType::Headers => {
                     let stream_id = frame.header.stream_id;
-                    if stream_id == 0 {
-                        return Err(
-                            http2::Http2Error::Protocol("HEADERS must not be on stream 0").into(),
-                        );
-                    }
-                    if stream_id % 2 == 0 {
-                        return Err(http2::Http2Error::Protocol(
-                            "client-initiated stream ID must be odd",
-                        )
-                        .into());
-                    }
-                    if stream_id <= last_stream_id {
-                        return Err(http2::Http2Error::Protocol(
-                            "stream ID must be greater than previous",
-                        )
-                        .into());
-                    }
+                    peer.open(stream_id)?;
                     last_stream_id = stream_id;
-                    let (end_stream, mut header_block) =
-                        extract_header_block_fragment(frame.header.flags, &frame.payload)?;
-
-                    // CONTINUATION frames until END_HEADERS.
-                    if (frame.header.flags & FLAG_END_HEADERS) == 0 {
-                        loop {
-                            let cont = read_h2_frame(
-                                &mut framed,
-                                recv_max_frame_size,
-                                &self.config,
-                                &mut request_started,
-                            )
-                            .await?;
-                            self.record_bytes_in(
-                                (http2::FrameHeader::LEN + cont.payload.len()) as u64,
-                            );
-                            if cont.header.frame_type() != http2::FrameType::Continuation
-                                || cont.header.stream_id != stream_id
-                            {
-                                return Err(http2::Http2Error::Protocol(
-                                    "expected CONTINUATION for header block",
-                                )
-                                .into());
-                            }
-                            header_block.extend_from_slice(&cont.payload);
-                            if header_block.len() > MAX_HEADER_BLOCK_SIZE {
-                                return Err(http2::Http2Error::Protocol(
-                                    "header block exceeds maximum size",
-                                )
-                                .into());
-                            }
-                            if (cont.header.flags & FLAG_END_HEADERS) != 0 {
-                                break;
-                            }
-                        }
-                    }
-
-                    let headers = hpack
-                        .decode(&header_block)
-                        .map_err(http2::Http2Error::from)?;
+                    let (end_stream, headers) = peer.headers(&mut framed, &frame, request_started).await?;
                     let H2RequestHead {
                         mut request,
                         content_length,
@@ -3914,8 +3963,7 @@ impl TcpServer {
                                 WireResponse::new(request_method, response),
                                 stream_id,
                                 &mut peer_max_frame_size,
-                                recv_max_frame_size,
-                                Some(&mut flow_control),
+                                &mut peer,
                             ),
                         )
                         .await;
@@ -3926,16 +3974,9 @@ impl TcpServer {
                         let mut stream_reset = false;
                         let mut stream_received: u32 = 0;
                         loop {
-                            let f = read_h2_frame(
-                                &mut framed,
-                                recv_max_frame_size,
-                                &self.config,
-                                &mut request_started,
-                            )
-                            .await?;
-                            self.record_bytes_in(
-                                (http2::FrameHeader::LEN + f.payload.len()) as u64,
-                            );
+                            let f = peer
+                                .next_request_frame(&mut framed, Some(stream_id), &mut request_started)
+                                .await?;
                             match f.header.frame_type() {
                                 http2::FrameType::Data if f.header.stream_id == 0 => {
                                     return Err(http2::Http2Error::Protocol(
@@ -3959,9 +4000,9 @@ impl TcpServer {
                                     // Padding counts toward flow control, not Content-Length.
                                     let data_len = f.header.length;
                                     stream_received += data_len;
-                                    let conn_inc = flow_control.data_received_connection(data_len);
+                                    let conn_inc = peer.flow_control.data_received_connection(data_len);
                                     let stream_inc =
-                                        flow_control.stream_window_update(stream_received);
+                                        peer.flow_control.stream_window_update(stream_received);
                                     if stream_inc > 0 {
                                         stream_received = 0;
                                     }
@@ -4017,7 +4058,7 @@ impl TcpServer {
                                         ]) & 0x7FFF_FFFF;
                                         if f.header.stream_id == 0 {
                                             apply_send_conn_window_update(
-                                                &mut flow_control,
+                                                &mut peer.flow_control,
                                                 increment,
                                             )?;
                                         }
@@ -4055,7 +4096,7 @@ impl TcpServer {
                                         if !is_ack {
                                             apply_http2_settings_with_fc(
                                                 &mut peer_max_frame_size,
-                                                Some(&mut flow_control),
+                                                Some(&mut peer.flow_control),
                                                 &f.payload,
                                             )?;
                                             h2_receive_io(
@@ -4115,8 +4156,7 @@ impl TcpServer {
                             WireResponse::new(request_method, response),
                             stream_id,
                             &mut peer_max_frame_size,
-                            recv_max_frame_size,
-                            Some(&mut flow_control),
+                            &mut peer,
                         )
                         .await?;
                         continue;
@@ -4135,8 +4175,7 @@ impl TcpServer {
                             WireResponse::new(request_method, response),
                             stream_id,
                             &mut peer_max_frame_size,
-                            recv_max_frame_size,
-                            Some(&mut flow_control),
+                            &mut peer,
                         )
                         .await;
                     self.finish_retained_request(&ctx, &mut request, written)
@@ -4154,7 +4193,7 @@ impl TcpServer {
                         frame.payload[3],
                     ]) & 0x7FFF_FFFF;
                     if frame.header.stream_id == 0 {
-                        apply_send_conn_window_update(&mut flow_control, increment)?;
+                        apply_send_conn_window_update(&mut peer.flow_control, increment)?;
                     }
                 }
                 _ => {
@@ -4170,8 +4209,7 @@ impl TcpServer {
         response: WireResponse,
         stream_id: u32,
         peer_max_frame_size: &mut u32,
-        recv_max_frame_size: u32,
-        mut flow_control: Option<&mut http2::H2FlowControl>,
+        peer: &mut H2PeerStreams<'_>,
     ) -> Result<(), ServerError> {
         use std::future::poll_fn;
 
@@ -4254,9 +4292,7 @@ impl TcpServer {
         }
 
         // Track per-stream send window (peer's receive window for this stream).
-        let mut stream_send_window: i64 = flow_control
-            .as_ref()
-            .map_or(i64::MAX, |fc| i64::from(fc.peer_initial_window_size()));
+        let mut stream_send_window = i64::from(peer.flow_control.peer_initial_window_size());
 
         // Write body with send-side flow control.
         match body {
@@ -4271,12 +4307,11 @@ impl TcpServer {
                     let send_len = remaining.len().min(max);
                     let send_len = h2_fc_clamp_send(
                         framed,
-                        &mut flow_control,
+                        peer,
                         &mut stream_send_window,
                         stream_id,
                         send_len,
                         peer_max_frame_size,
-                        recv_max_frame_size,
                     )
                     .await?;
 
@@ -4302,12 +4337,11 @@ impl TcpServer {
                                 let send_len = remaining.len().min(max);
                                 let send_len = h2_fc_clamp_send(
                                     framed,
-                                    &mut flow_control,
+                                    peer,
                                     &mut stream_send_window,
                                     stream_id,
                                     send_len,
                                     peer_max_frame_size,
-                                    recv_max_frame_size,
                                 )
                                 .await?;
 
@@ -4350,19 +4384,16 @@ impl TcpServer {
         preface_started: Option<u64>,
         handler: &dyn fastapi_core::Handler,
     ) -> Result<(), ServerError> {
-        const FLAG_END_HEADERS: u8 = 0x4;
         const FLAG_ACK: u8 = 0x1;
 
         let mut framed = http2::FramedH2::new(stream, Vec::new());
-        let mut hpack = http2::HpackDecoder::new();
-        let recv_max_frame_size: u32 = 16 * 1024;
+        let mut peer = H2PeerStreams::new(&self.config, Some(self));
         let mut peer_max_frame_size: u32 = 16 * 1024;
-        let mut flow_control = http2::H2FlowControl::new();
 
         let mut handshake_started = preface_started;
         let first = read_h2_frame(
             &mut framed,
-            recv_max_frame_size,
+            H2_RECV_FRAME_SIZE,
             &self.config,
             &mut handshake_started,
         )
@@ -4380,7 +4411,7 @@ impl TcpServer {
 
         apply_http2_settings_with_fc(
             &mut peer_max_frame_size,
-            Some(&mut flow_control),
+            Some(&mut peer.flow_control),
             &first.payload,
         )?;
 
@@ -4414,14 +4445,9 @@ impl TcpServer {
             }
 
             let mut request_started = None;
-            let frame = read_h2_frame(
-                &mut framed,
-                recv_max_frame_size,
-                &self.config,
-                &mut request_started,
-            )
-            .await?;
-            self.record_bytes_in((http2::FrameHeader::LEN + frame.payload.len()) as u64);
+            let frame = peer
+                .next_request_frame(&mut framed, None, &mut request_started)
+                .await?;
 
             match frame.header.frame_type() {
                 http2::FrameType::Settings => {
@@ -4435,7 +4461,7 @@ impl TcpServer {
                     }
                     apply_http2_settings_with_fc(
                         &mut peer_max_frame_size,
-                        Some(&mut flow_control),
+                        Some(&mut peer.flow_control),
                         &frame.payload,
                     )?;
                     h2_receive_io(
@@ -4472,63 +4498,9 @@ impl TcpServer {
                 }
                 http2::FrameType::Headers => {
                     let stream_id = frame.header.stream_id;
-                    if stream_id == 0 {
-                        return Err(
-                            http2::Http2Error::Protocol("HEADERS must not be on stream 0").into(),
-                        );
-                    }
-                    if stream_id % 2 == 0 {
-                        return Err(http2::Http2Error::Protocol(
-                            "client-initiated stream ID must be odd",
-                        )
-                        .into());
-                    }
-                    if stream_id <= last_stream_id {
-                        return Err(http2::Http2Error::Protocol(
-                            "stream ID must be greater than previous",
-                        )
-                        .into());
-                    }
+                    peer.open(stream_id)?;
                     last_stream_id = stream_id;
-                    let (end_stream, mut header_block) =
-                        extract_header_block_fragment(frame.header.flags, &frame.payload)?;
-
-                    if (frame.header.flags & FLAG_END_HEADERS) == 0 {
-                        loop {
-                            let cont = read_h2_frame(
-                                &mut framed,
-                                recv_max_frame_size,
-                                &self.config,
-                                &mut request_started,
-                            )
-                            .await?;
-                            self.record_bytes_in(
-                                (http2::FrameHeader::LEN + cont.payload.len()) as u64,
-                            );
-                            if cont.header.frame_type() != http2::FrameType::Continuation
-                                || cont.header.stream_id != stream_id
-                            {
-                                return Err(http2::Http2Error::Protocol(
-                                    "expected CONTINUATION for header block",
-                                )
-                                .into());
-                            }
-                            header_block.extend_from_slice(&cont.payload);
-                            if header_block.len() > MAX_HEADER_BLOCK_SIZE {
-                                return Err(http2::Http2Error::Protocol(
-                                    "header block exceeds maximum size",
-                                )
-                                .into());
-                            }
-                            if (cont.header.flags & FLAG_END_HEADERS) != 0 {
-                                break;
-                            }
-                        }
-                    }
-
-                    let headers = hpack
-                        .decode(&header_block)
-                        .map_err(http2::Http2Error::from)?;
+                    let (end_stream, headers) = peer.headers(&mut framed, &frame, request_started).await?;
                     let H2RequestHead {
                         mut request,
                         content_length,
@@ -4545,8 +4517,7 @@ impl TcpServer {
                                 WireResponse::new(request_method, response),
                                 stream_id,
                                 &mut peer_max_frame_size,
-                                recv_max_frame_size,
-                                Some(&mut flow_control),
+                                &mut peer,
                             ),
                         )
                         .await;
@@ -4557,16 +4528,9 @@ impl TcpServer {
                         let mut stream_reset = false;
                         let mut stream_received: u32 = 0;
                         loop {
-                            let f = read_h2_frame(
-                                &mut framed,
-                                recv_max_frame_size,
-                                &self.config,
-                                &mut request_started,
-                            )
-                            .await?;
-                            self.record_bytes_in(
-                                (http2::FrameHeader::LEN + f.payload.len()) as u64,
-                            );
+                            let f = peer
+                                .next_request_frame(&mut framed, Some(stream_id), &mut request_started)
+                                .await?;
                             match f.header.frame_type() {
                                 http2::FrameType::Data if f.header.stream_id == 0 => {
                                     return Err(http2::Http2Error::Protocol(
@@ -4590,9 +4554,9 @@ impl TcpServer {
                                     // Padding counts toward flow control, not Content-Length.
                                     let data_len = f.header.length;
                                     stream_received += data_len;
-                                    let conn_inc = flow_control.data_received_connection(data_len);
+                                    let conn_inc = peer.flow_control.data_received_connection(data_len);
                                     let stream_inc =
-                                        flow_control.stream_window_update(stream_received);
+                                        peer.flow_control.stream_window_update(stream_received);
                                     if stream_inc > 0 {
                                         stream_received = 0;
                                     }
@@ -4648,7 +4612,7 @@ impl TcpServer {
                                         ]) & 0x7FFF_FFFF;
                                         if f.header.stream_id == 0 {
                                             apply_send_conn_window_update(
-                                                &mut flow_control,
+                                                &mut peer.flow_control,
                                                 increment,
                                             )?;
                                         }
@@ -4686,7 +4650,7 @@ impl TcpServer {
                                         if !is_ack {
                                             apply_http2_settings_with_fc(
                                                 &mut peer_max_frame_size,
-                                                Some(&mut flow_control),
+                                                Some(&mut peer.flow_control),
                                                 &f.payload,
                                             )?;
                                             h2_receive_io(
@@ -4746,8 +4710,7 @@ impl TcpServer {
                             WireResponse::new(request_method, response),
                             stream_id,
                             &mut peer_max_frame_size,
-                            recv_max_frame_size,
-                            Some(&mut flow_control),
+                            &mut peer,
                         )
                         .await?;
                         continue;
@@ -4765,8 +4728,7 @@ impl TcpServer {
                             WireResponse::new(request_method, response),
                             stream_id,
                             &mut peer_max_frame_size,
-                            recv_max_frame_size,
-                            Some(&mut flow_control),
+                            &mut peer,
                         )
                         .await;
                     self.finish_retained_request(&ctx, &mut request, written)
@@ -4781,7 +4743,7 @@ impl TcpServer {
                         frame.payload[3],
                     ]) & 0x7FFF_FFFF;
                     if frame.header.stream_id == 0 {
-                        apply_send_conn_window_update(&mut flow_control, increment)?;
+                        apply_send_conn_window_update(&mut peer.flow_control, increment)?;
                     }
                 }
                 _ => {

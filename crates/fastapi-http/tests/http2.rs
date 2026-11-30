@@ -3924,12 +3924,134 @@ mod request_header_admission {
         stream
     }
 
-    fn send_headers(stream: &mut TcpStream, id: u32, headers: &fastapi_http::http2::HeaderList) {
+    fn encode_headers(headers: &fastapi_http::http2::HeaderList) -> Vec<u8> {
         let mut block = Vec::new();
         for (name, value) in headers {
             fastapi_http::http2::hpack_encode_literal_without_indexing(&mut block, name, value);
         }
-        write_frame(stream, 0x1, 0x5, id, &block);
+        block
+    }
+
+    fn send_headers(stream: &mut TcpStream, id: u32, headers: &fastapi_http::http2::HeaderList) {
+        write_frame(stream, 0x1, 0x5, id, &encode_headers(headers));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum BusyStream {
+        ReceivingBody,
+        SendingResponse,
+    }
+
+    fn exercise_overlapping_stream(addr: SocketAddr, calls: &AtomicUsize, busy: BusyStream) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let sending = matches!(busy, BusyStream::SendingResponse);
+        h2_handshake_with_window(&mut stream, if sending { 1 } else { 65_535 });
+
+        let base = encode_headers(&request_headers());
+        write_frame(&mut stream, 0x1, if sending { 0x5 } else { 0x4 }, 1, &base);
+        let mut body = Vec::new();
+        if sending {
+            let _ = read_header_block(&mut stream, 1);
+            let (ty, flags, sid, data) = read_frame(&mut stream);
+            assert_eq!((ty, flags & 1, sid, data.len()), (0, 0, 1, 1));
+            body = data;
+        }
+
+        // Index a new Accept field (static name index 19) on the refused
+        // stream. The literal crosses the HEADERS/CONTINUATION boundary.
+        let mut other = base.clone();
+        other.extend_from_slice(&[0x53, 0x06, b'w', b'i']);
+        write_frame(&mut stream, 0x1, 0, 3, &other);
+        write_frame(&mut stream, 0x9, 0x4, 3, b"re-3");
+
+        // Queue both halves of the refused body before observing its reset.
+        // The second half is read after stream 1 completes. Both halves,
+        // including the pad length and padding, consume connection credit.
+        let mut data = vec![0; 16_384];
+        write_frame(&mut stream, 0, 0, 3, &data);
+        if sending {
+            write_frame(&mut stream, 0x8, 0, 1, &window_update_payload(1024));
+        } else {
+            write_frame(&mut stream, 0, 0x1, 1, &[]);
+        }
+        data[0] = 3;
+        write_frame(&mut stream, 0, 0x9, 3, &data);
+        write_frame(&mut stream, 0x6, 0, 0, b"barrier!");
+
+        let mut refused = false;
+        let mut ended = false;
+        let mut credit = 0;
+        loop {
+            let (ty, flags, sid, payload) = read_frame(&mut stream);
+            match (ty, sid) {
+                (0x3, 3) => {
+                    assert!(!refused, "duplicate reset of refused stream");
+                    assert_eq!(payload, rst_stream_payload(0x7));
+                    refused = true;
+                }
+                (0x8, 0) => {
+                    credit += u32::from_be_bytes(payload.try_into().unwrap());
+                }
+                (0x1, 1) if !sending => assert_eq!(flags & 0x5, 0x4),
+                (0, 1) => {
+                    assert!(!ended);
+                    body.extend_from_slice(&payload);
+                    ended = flags & 1 != 0;
+                }
+                (0x6, 0) => {
+                    assert_eq!(flags & 1, 1);
+                    assert_eq!(payload, b"barrier!");
+                    break;
+                }
+                _ => panic!("unexpected frame {ty} on stream {sid} with {busy:?}"),
+            }
+        }
+        assert!(
+            refused && ended,
+            "refused={refused}, ended={ended}, {busy:?}"
+        );
+        assert_eq!(credit, 32_768);
+        assert_eq!(
+            body,
+            b"host=localhost\ncookie=<absent>\naccept=<absent>\ncontent-length=<absent>"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Dynamic index 62 is defined only on stream 3. Dispatch and the
+        // returned header value prove both decoder synchronization and reuse.
+        let mut next = base;
+        next.push(0xbe);
+        write_frame(&mut stream, 0x1, 0x5, 5, &next);
+        if sending {
+            write_frame(&mut stream, 0x8, 0, 5, &window_update_payload(1024));
+        }
+        let _ = read_header_block(&mut stream, 5);
+        assert_eq!(
+            read_data_body(&mut stream, 5),
+            b"host=localhost\ncookie=<absent>\naccept=wire-3\ncontent-length=<absent>"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        stream.shutdown(Shutdown::Both).unwrap();
+    }
+
+    #[test]
+    fn refused_peer_stream_preserves_connection_credit_and_compression_state() {
+        for mode in [Dispatch::App, Dispatch::Handler, Dispatch::Closure] {
+            for busy in [BusyStream::ReceivingBody, BusyStream::SendingResponse] {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let (server, addr, thread) = spawn_admission_server(mode, Arc::clone(&calls));
+                exercise_overlapping_stream(addr, &calls, busy);
+                server.shutdown();
+                drop(TcpStream::connect(addr));
+                thread.join().expect("server join");
+            }
+        }
     }
 
     #[test]
