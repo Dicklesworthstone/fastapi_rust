@@ -11,23 +11,9 @@ Dependency injection (DI) provides reusable components to handlers without tight
 Override dependencies for testing:
 
 ```rust
-use fastapi::core::{App, DependencyOverrides};
-
-// Production dependency
-struct RealDatabase;
-
-// Test mock
-struct MockDatabase;
-
-// Create overrides
-let mut overrides = DependencyOverrides::new();
-overrides.set::<RealDatabase>(MockDatabase);
-
-// Use in app for testing
-let app = App::builder()
-    .dependency_overrides(Arc::new(overrides))
-    .get("/users", list_users)
-    .build();
+// Database implements FromDependency and has an in-memory test configuration.
+let app = App::builder().route_entry(list_users_route()).build();
+app.override_dependency_value(Database::in_memory());
 ```
 
 ## Depends<T>
@@ -85,6 +71,21 @@ Implement `FromDependencyWithCleanup` and extract `DependsCleanup<T>` when a
 dependency acquires a resource that must be released. Return the value and an
 optional `CleanupFn` from `setup`. These types are exported by
 `fastapi_rust::prelude::*`.
+
+To replace a `DependsCleanup<Database>` provider in a test, register its
+replacement on the application before making the request. The replacement can
+provide its own teardown or return `None` for an in-memory fixture.
+
+```rust
+app.dependency_overrides()
+    .insert_with_cleanup::<Database, _, _>(|_, _| async {
+        Ok((Database::in_memory(), None))
+    });
+```
+
+Plain and cleanup providers for the same Rust type have separate cache entries
+and overrides. Replacing or clearing an override affects subsequent resolution.
+Resources already acquired keep their registered teardown callbacks.
 
 Request-scoped cached dependencies register their callback once. Callbacks run in
 reverse registration order, after middleware, response body consumption, and

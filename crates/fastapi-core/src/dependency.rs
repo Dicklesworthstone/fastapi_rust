@@ -326,50 +326,32 @@ where
     type Error = T::Error;
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
-        // Check cancellation before resolving dependency
-        let _ = ctx.checkpoint();
+        let provider = Depends::<CleanupProvider<T>, C>::from_request(ctx, req).await?;
+        Ok(Self::new(provider.into_inner().0))
+    }
+}
 
-        let scope = C::SCOPE.unwrap_or(DependencyScope::Request);
-        let use_cache = C::USE_CACHE && scope == DependencyScope::Request;
+// A type can implement both provider traits. Its plain value must never satisfy
+// a request for the managed provider and thereby bypass resource acquisition.
+#[derive(Clone)]
+struct CleanupProvider<T>(T);
 
-        // Check cache first
-        if use_cache && let Some(cached) = ctx.dependency_cache().get::<T::Value>() {
-            return Ok(DependsCleanup::new(cached));
+impl<T> CleanupProvider<T> {
+    fn acquired(ctx: &RequestContext, (value, cleanup): (T, Option<CleanupFn>)) -> Self {
+        if let Some(cleanup) = cleanup {
+            ctx.cleanup_stack().push(cleanup);
         }
+        Self(value)
+    }
+}
 
-        // Check for circular dependency (bd-276p: intentional panic for config errors)
-        let type_name = std::any::type_name::<T>();
-        if let Some(cycle) = ctx.resolution_stack().check_cycle::<T>(type_name) {
-            handle_circular_dependency(cycle);
-        }
+impl<T: FromDependencyWithCleanup<Value = T>> FromDependency for CleanupProvider<T> {
+    type Error = T::Error;
 
-        // Check for scope violation: request-scoped cannot depend on function-scoped
-        if let Some(scope_err) = ctx
-            .resolution_stack()
-            .check_scope_violation(type_name, scope)
-        {
-            handle_scope_violation(scope_err);
-        }
-
-        // Push onto resolution stack
-        ctx.resolution_stack().push::<T>(type_name, scope);
-        let _guard = ResolutionGuard::new(ctx.resolution_stack());
-
-        // Setup the dependency
-        let _ = ctx.checkpoint();
-        let (value, cleanup) = T::setup(ctx, req).await?;
-
-        // Register cleanup if provided
-        if let Some(cleanup_fn) = cleanup {
-            ctx.cleanup_stack().push(cleanup_fn);
-        }
-
-        // Cache if needed
-        if use_cache {
-            ctx.dependency_cache().insert::<T::Value>(value.clone());
-        }
-
-        Ok(DependsCleanup::new(value))
+    async fn from_dependency(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
+        T::setup(ctx, req)
+            .await
+            .map(|resource| Self::acquired(ctx, resource))
     }
 }
 
@@ -996,6 +978,28 @@ impl DependencyOverrides {
         self.insert::<T, _, _>(move |_ctx, _req| {
             let value = value.clone();
             async move { Ok(value) }
+        });
+    }
+
+    /// Replace the setup and teardown used by `DependsCleanup<T>`.
+    ///
+    /// Each successful acquisition owns its callback until request finalization,
+    /// even if the registration is changed or cleared in the meantime. Return
+    /// `None` for a test double that needs no teardown.
+    pub fn insert_with_cleanup<T, F, Fut>(&self, setup: F)
+    where
+        T: FromDependencyWithCleanup<Value = T>,
+        F: Fn(&RequestContext, &mut Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(T, Option<CleanupFn>), T::Error>> + Send + 'static,
+    {
+        self.insert::<CleanupProvider<T>, _, _>(move |ctx, req| {
+            let future = setup(ctx, req);
+            let ctx = ctx.clone();
+            async move {
+                future
+                    .await
+                    .map(|resource| CleanupProvider::acquired(&ctx, resource))
+            }
         });
     }
 
@@ -2659,6 +2663,108 @@ mod tests {
         // Now cleanup should have run too
         let events = tracker.lock().clone();
         assert_eq!(events, vec!["setup:resource", "cleanup:resource"]);
+    }
+
+    impl FromDependency for TrackedResource {
+        type Error = HttpError;
+
+        async fn from_dependency(_: &RequestContext, _: &mut Request) -> Result<Self, HttpError> {
+            Ok(Self { id: 1 })
+        }
+    }
+
+    #[test]
+    fn plain_and_cleanup_providers_cannot_satisfy_each_others_cache() {
+        for managed_first in [false, true] {
+            let ctx = test_context(None);
+            let mut req = empty_request();
+            futures_executor::block_on(async {
+                if managed_first {
+                    assert_eq!(
+                        DependsCleanup::<TrackedResource>::from_request(&ctx, &mut req)
+                            .await
+                            .unwrap()
+                            .id,
+                        42
+                    );
+                }
+                assert_eq!(
+                    Depends::<TrackedResource>::from_request(&ctx, &mut req)
+                        .await
+                        .unwrap()
+                        .id,
+                    1
+                );
+                assert_eq!(
+                    DependsCleanup::<TrackedResource>::from_request(&ctx, &mut req)
+                        .await
+                        .unwrap()
+                        .id,
+                    42
+                );
+                assert_eq!(ctx.cleanup_stack().run_cleanups().await, 1);
+            });
+        }
+    }
+
+    #[test]
+    fn replacing_cleanup_overrides_preserves_acquired_resources_until_teardown() {
+        let overrides = Arc::new(DependencyOverrides::new());
+        let ctx = test_context(Some(Arc::clone(&overrides)));
+        let mut req = empty_request();
+        let released = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        futures_executor::block_on(async {
+            // Acquire the original once; clearing overrides must restore it.
+            assert_eq!(
+                DependsCleanup::<TrackedResource>::from_request(&ctx, &mut req)
+                    .await
+                    .unwrap()
+                    .id,
+                42
+            );
+            overrides.insert_value(TrackedResource { id: 3 });
+            for id in [7, 8] {
+                let released = Arc::clone(&released);
+                overrides.insert_with_cleanup::<TrackedResource, _, _>(move |_, _| {
+                    let released = Arc::clone(&released);
+                    async move {
+                        let cleanup: CleanupFn = Box::new(move || {
+                            Box::pin(async move {
+                                released.lock().push(id);
+                            })
+                        });
+                        Ok((TrackedResource { id }, Some(cleanup)))
+                    }
+                });
+                for _ in 0..2 {
+                    assert_eq!(
+                        DependsCleanup::<TrackedResource>::from_request(&ctx, &mut req)
+                            .await
+                            .unwrap()
+                            .id,
+                        id
+                    );
+                }
+                assert_eq!(
+                    Depends::<TrackedResource>::from_request(&ctx, &mut req)
+                        .await
+                        .unwrap()
+                        .id,
+                    3
+                );
+            }
+            assert!(released.lock().is_empty());
+            overrides.clear();
+            assert_eq!(
+                DependsCleanup::<TrackedResource>::from_request(&ctx, &mut req)
+                    .await
+                    .unwrap()
+                    .id,
+                42
+            );
+            assert_eq!(ctx.cleanup_stack().run_cleanups().await, 3);
+            assert_eq!(*released.lock(), [8, 7]);
+        });
     }
 
     /// A dependency without cleanup
