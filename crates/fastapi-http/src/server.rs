@@ -992,6 +992,68 @@ impl<'a> H2PeerStreams<'a> {
         Ok((frame.header.flags & 1 != 0, headers))
     }
 
+    /// Decode and admit a complete request head before waiting for its body.
+    /// A final refusal closes the connection because DATA may still be in flight.
+    async fn receive_request_head(
+        &mut self,
+        framed: &mut http2::FramedH2,
+        frame: &http2::Frame,
+        peer_max_frame_size: &mut u32,
+        body_limit: usize,
+        started: Option<u64>,
+    ) -> Result<Option<(H2RequestHead, bool)>, ServerError> {
+        let stream_id = frame.header.stream_id;
+        self.admit(stream_id)?;
+        let (end_stream, fields) = self.headers(frame)?;
+        let mut head = request_from_h2_headers(fields)?;
+        let config = self.config;
+        let admission = if let Some(length) = head.content_length.filter(|&n| n > body_limit) {
+            Err(ExpectHandler::payload_too_large(format!(
+                "Content-Length {length} exceeds maximum {body_limit}"
+            )))
+        } else {
+            check_h2_body_length(head.content_length, 0, body_limit, end_stream)?;
+            h2_head_expectation(&mut head.request, config)
+        };
+        match admission {
+            Ok(expects_continue) => {
+                if expects_continue && !end_stream {
+                    // HPACK literal without indexing, static name index 8 (:status).
+                    // END_HEADERS only: the final response uses this same stream.
+                    const CONTINUE_BLOCK: &[u8] = b"\x08\x03100";
+                    h2_receive_io(
+                        config,
+                        started,
+                        framed.write_frame(
+                            http2::FrameType::Headers,
+                            0x4,
+                            stream_id,
+                            CONTINUE_BLOCK,
+                        ),
+                    )
+                    .await?;
+                    self.record_frame_out(CONTINUE_BLOCK.len());
+                }
+                Ok(Some((head, end_stream)))
+            }
+            Err(response) => {
+                h2_receive_io(
+                    config,
+                    started,
+                    write_h2_response(
+                        framed,
+                        WireResponse::new(head.request.method(), response),
+                        stream_id,
+                        peer_max_frame_size,
+                        self,
+                    ),
+                )
+                .await?;
+                Ok(None)
+            }
+        }
+    }
+
     /// Unlike a new request, an idle response can wait indefinitely for its peer.
     /// After its first byte, a frame and any continuations share one deadline.
     async fn response_frame(
@@ -1203,11 +1265,16 @@ fn append_h2_body(
     Ok(())
 }
 
-/// Refuse invalid Host policy or pre-body validation before waiting for DATA.
-fn h2_head_refusal(request: &mut Request, config: &ServerConfig) -> Option<Response> {
-    match admit_host_header(request, config) {
-        Ok(()) => config.pre_body_validators.validate_all(request).err(),
-        Err(error) => Some(error.response()),
+/// Whether the admitted peer is waiting for permission to send its body.
+fn h2_head_expectation(request: &mut Request, config: &ServerConfig) -> Result<bool, Response> {
+    admit_host_header(request, config).map_err(|error| error.response())?;
+    config.pre_body_validators.validate_all(request)?;
+    match ExpectHandler::check_expect(request) {
+        ExpectResult::NoExpectation => Ok(false),
+        ExpectResult::ExpectsContinue => Ok(true),
+        ExpectResult::UnknownExpectation(value) => Err(ExpectHandler::expectation_failed(format!(
+            "Unsupported Expect value: {value}"
+        ))),
     }
 }
 
@@ -1764,33 +1831,24 @@ where
             }
             http2::FrameType::Headers => {
                 let stream_id = frame.header.stream_id;
-                peer.admit(stream_id)?;
+                let Some((head, end_stream)) = peer
+                    .receive_request_head(
+                        &mut framed,
+                        &frame,
+                        &mut peer_max_frame_size,
+                        default_body_limit,
+                        request_started,
+                    )
+                    .await?
+                else {
+                    return Ok(());
+                };
                 last_stream_id = stream_id;
-                let (end_stream, headers) = peer.headers(&frame)?;
                 let H2RequestHead {
                     mut request,
                     content_length,
-                } = request_from_h2_headers(headers)?;
+                } = head;
                 let request_method = request.method();
-                check_h2_body_length(content_length, 0, default_body_limit, end_stream)?;
-
-                if let Some(response) = h2_head_refusal(&mut request, config) {
-                    // The body is unread. Bound the refusal write and close the
-                    // connection instead of interpreting DATA as a new request.
-                    return h2_receive_io(
-                        config,
-                        request_started,
-                        write_h2_response(
-                            &mut framed,
-                            WireResponse::new(request_method, response),
-                            stream_id,
-                            &mut peer_max_frame_size,
-                            &mut peer,
-                        ),
-                    )
-                    .await
-                    .map(|_| ());
-                }
 
                 if !end_stream {
                     let mut body = Vec::new();
@@ -4211,37 +4269,28 @@ impl TcpServer {
                 }
                 http2::FrameType::Headers => {
                     let stream_id = frame.header.stream_id;
-                    peer.admit(stream_id)?;
-                    last_stream_id = stream_id;
-                    let (end_stream, headers) = peer.headers(&frame)?;
-                    let H2RequestHead {
-                        mut request,
-                        content_length,
-                    } = request_from_h2_headers(headers)?;
-                    let request_method = request.method();
-                    request.set_version(fastapi_core::HttpVersion::Http2);
                     let body_limit = app
                         .config()
                         .max_body_size
                         .min(self.config.parse_limits.max_request_size);
-                    check_h2_body_length(content_length, 0, body_limit, end_stream)?;
-
-                    // If there is a body, read DATA frames until END_STREAM.
-                    if let Some(response) = h2_head_refusal(&mut request, &self.config) {
-                        return h2_receive_io(
-                            &self.config,
+                    let Some((head, end_stream)) = peer
+                        .receive_request_head(
+                            &mut framed,
+                            &frame,
+                            &mut peer_max_frame_size,
+                            body_limit,
                             request_started,
-                            write_h2_response(
-                                &mut framed,
-                                WireResponse::new(request_method, response),
-                                stream_id,
-                                &mut peer_max_frame_size,
-                                &mut peer,
-                            ),
                         )
-                        .await
-                        .map(|_| ());
-                    }
+                        .await?
+                    else {
+                        return Ok(());
+                    };
+                    last_stream_id = stream_id;
+                    let H2RequestHead {
+                        mut request,
+                        content_length,
+                    } = head;
+                    let request_method = request.method();
 
                     if !end_stream {
                         let mut body = Vec::new();
@@ -4604,31 +4653,24 @@ impl TcpServer {
                 }
                 http2::FrameType::Headers => {
                     let stream_id = frame.header.stream_id;
-                    peer.admit(stream_id)?;
+                    let Some((head, end_stream)) = peer
+                        .receive_request_head(
+                            &mut framed,
+                            &frame,
+                            &mut peer_max_frame_size,
+                            body_limit,
+                            request_started,
+                        )
+                        .await?
+                    else {
+                        return Ok(());
+                    };
                     last_stream_id = stream_id;
-                    let (end_stream, headers) = peer.headers(&frame)?;
                     let H2RequestHead {
                         mut request,
                         content_length,
-                    } = request_from_h2_headers(headers)?;
+                    } = head;
                     let request_method = request.method();
-                    check_h2_body_length(content_length, 0, body_limit, end_stream)?;
-
-                    if let Some(response) = h2_head_refusal(&mut request, &self.config) {
-                        return h2_receive_io(
-                            &self.config,
-                            request_started,
-                            write_h2_response(
-                                &mut framed,
-                                WireResponse::new(request_method, response),
-                                stream_id,
-                                &mut peer_max_frame_size,
-                                &mut peer,
-                            ),
-                        )
-                        .await
-                        .map(|_| ());
-                    }
 
                     if !end_stream {
                         let mut body = Vec::new();

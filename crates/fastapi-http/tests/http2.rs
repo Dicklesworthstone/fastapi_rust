@@ -1552,6 +1552,83 @@ mod receive_limits {
         assert_eq!(read_data_body(stream, stream_id), expected);
     }
 
+    fn expect_headers(length: Option<usize>, expectation: &[u8]) -> Vec<u8> {
+        let mut block = headers(length);
+        fastapi_http::http2::hpack_encode_literal_without_indexing(
+            &mut block,
+            b"expect",
+            expectation,
+        );
+        block
+    }
+
+    #[test]
+    fn waiting_upload_receives_one_interim_response_before_data() {
+        for mode in 0..3 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (server, addr, thread) = spawn(
+                mode,
+                ServerConfig::new("127.0.0.1:0"),
+                512,
+                Arc::clone(&calls),
+            );
+            let mut stream = handshake(addr);
+
+            for (stream_id, length) in [(1, Some(4)), (3, None)] {
+                let request = expect_headers(length, b"100-CoNtInUe");
+                write_frame(&mut stream, 0x1, 0x4, stream_id, &request);
+                let (kind, flags, id, block) = read_frame(&mut stream);
+                assert_eq!((kind, flags, id), (0x1, 0x4, stream_id), "mode {mode}");
+                let fields = fastapi_http::http2::HpackDecoder::new()
+                    .decode(&block)
+                    .unwrap();
+                assert_eq!(fields, vec![(b":status".to_vec(), b"100".to_vec())]);
+
+                // A client waiting for the interim response only now sends DATA.
+                write_frame(&mut stream, 0x0, 0x1, stream_id, b"test");
+                assert_echo(&mut stream, stream_id, b"ok:test");
+            }
+
+            // A request completed in its HEADERS goes straight to its final response.
+            write_frame(
+                &mut stream,
+                0x1,
+                0x5,
+                5,
+                &expect_headers(Some(0), b"100-continue"),
+            );
+            assert_echo(&mut stream, 5, b"ok:");
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            stream.shutdown(Shutdown::Both).unwrap();
+            stop(&server, addr, thread);
+        }
+    }
+
+    #[test]
+    fn unsupported_expectation_gets_a_final_refusal_before_data() {
+        for mode in 0..3 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (server, addr, thread) = spawn(
+                mode,
+                ServerConfig::new("127.0.0.1:0"),
+                512,
+                Arc::clone(&calls),
+            );
+            let mut stream = handshake(addr);
+            let request = expect_headers(Some(4), b"100-continue, other");
+            write_frame(&mut stream, 0x1, 0x4, 1, &request);
+
+            let fields = fastapi_http::http2::HpackDecoder::new()
+                .decode(&read_header_block(&mut stream, 1))
+                .unwrap();
+            assert!(fields.contains(&(b":status".to_vec(), b"417".to_vec())));
+            assert!(!read_data_body(&mut stream, 1).is_empty());
+            closed(&mut stream);
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "mode {mode}");
+            stop(&server, addr, thread);
+        }
+    }
+
     #[test]
     fn host_and_pre_body_policy_refuse_headers_without_waiting_for_data() {
         for mode in 0..3 {
@@ -1578,7 +1655,7 @@ mod receive_limits {
                 let (server, addr, thread) = spawn(mode, config, 512, Arc::clone(&calls));
                 let mut stream = handshake(addr);
                 // The client deliberately withholds the declared body.
-                write_frame(&mut stream, 0x1, 0x4, 1, &headers(Some(128)));
+                write_frame(&mut stream, 0x1, 0x4, 1, &expect_headers(Some(128), b"100-continue"));
                 let block = read_header_block(&mut stream, 1);
                 let decoded = fastapi_http::http2::HpackDecoder::new()
                     .decode(&block)
@@ -1820,7 +1897,18 @@ mod receive_limits {
             let mut stream = handshake(addr);
             // No DATA and no END_STREAM: only declared-length admission can
             // close this request before the much longer read deadline.
-            write_frame(&mut stream, 0x1, 0x4, 1, &headers(Some(4)));
+            write_frame(
+                &mut stream,
+                0x1,
+                0x4,
+                1,
+                &expect_headers(Some(4), b"100-continue"),
+            );
+            let fields = fastapi_http::http2::HpackDecoder::new()
+                .decode(&read_header_block(&mut stream, 1))
+                .unwrap();
+            assert!(fields.contains(&(b":status".to_vec(), b"413".to_vec())));
+            assert!(!read_data_body(&mut stream, 1).is_empty());
             closed(&mut stream);
             assert_eq!(calls.load(Ordering::SeqCst), 0, "mode {mode}");
 
