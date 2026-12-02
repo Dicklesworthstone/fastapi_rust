@@ -2,11 +2,12 @@
 
 use serde::Serialize;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use asupersync::io::{AsyncRead, AsyncSeek, ReadBuf};
 use asupersync::stream::{Stream, StreamExt};
 #[cfg(test)]
 use asupersync::types::PanicPayload;
@@ -455,7 +456,6 @@ impl StreamConfig {
     /// Set the maximum size of each buffered file chunk.
     ///
     /// Zero is invalid and is rejected when constructing a file stream.
-    /// The runtime may additionally retain one bounded in-flight I/O buffer.
     #[must_use]
     pub fn with_max_buffer_size(mut self, size: usize) -> Self {
         self.max_buffer_size = size;
@@ -492,24 +492,27 @@ impl StreamConfig {
 ///
 /// The representation length comes from the opened handle. Reads stop at that
 /// length, and premature EOF is an error rather than successful completion.
-/// File I/O uses asupersync's asynchronous poll traits and the serving runtime's
-/// blocking pool. Asupersync uses its synchronous fallback when polled outside
-/// a runtime or inside a runtime configured without a blocking pool.
+/// Each read uses an explicit file offset. On Unix and Windows, concurrent
+/// responses built from cloned handles do not depend on a shared file cursor.
+/// Reads use the asupersync blocking pool when available and run synchronously
+/// outside the runtime or in a runtime configured without a pool.
 ///
 /// This stream owns its file and at most one output chunk. It does not start
 /// another read until the consumer polls again, preserving backpressure.
 pub struct FileStream {
-    file: Option<asupersync::fs::File>,
+    file: Option<Arc<std::fs::File>>,
     file_size: u64,
     modified: Option<std::time::SystemTime>,
     remaining: u64,
-    seek_to: Option<u64>,
-    buffer: Vec<u8>,
+    offset: u64,
+    pending_read: Option<PendingFileRead>,
     cx: Option<asupersync::Cx>,
     config: StreamConfig,
     state: FileStreamState,
     yield_before_read: bool,
 }
+
+type PendingFileRead = Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileStreamState {
@@ -551,8 +554,8 @@ impl FileStream {
 
     /// Stream an already opened regular file, retaining the same handle.
     ///
-    /// The initial cursor position is ignored; the first poll seeks to the
-    /// beginning or selected range before reading.
+    /// Reads start at byte zero or the selected range, regardless of the
+    /// initial cursor position.
     ///
     /// # Errors
     ///
@@ -574,12 +577,12 @@ impl FileStream {
         }
         let file_size = metadata.len();
         Ok(Self {
-            file: Some(asupersync::fs::File::from_std(file)),
+            file: Some(Arc::new(file)),
             file_size,
             modified: metadata.modified().ok(),
             remaining: file_size,
-            seek_to: Some(0),
-            buffer: Vec::new(),
+            offset: 0,
+            pending_read: None,
             cx: None,
             config,
             state: FileStreamState::Ready,
@@ -625,7 +628,7 @@ impl FileStream {
                 "file range is empty, outside the file, or selected after streaming began",
             ));
         }
-        self.seek_to = Some(start);
+        self.offset = start;
         self.remaining = length.min(self.file_size - start);
         Ok(())
     }
@@ -654,10 +657,29 @@ impl FileStream {
 
     fn fail(&mut self, error: StreamError) -> Poll<Option<Result<Vec<u8>, StreamError>>> {
         self.state = FileStreamState::Failed;
+        self.pending_read = None;
         self.file = None;
-        self.buffer = Vec::new();
         Poll::Ready(Some(Err(error)))
     }
+}
+
+/// Read at an absolute position even when another download owns a cloned handle.
+fn read_file_chunk(file: &std::fs::File, mut buffer: Vec<u8>, offset: u64) -> io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    let count = std::os::unix::fs::FileExt::read_at(file, &mut buffer, offset)?;
+    #[cfg(windows)]
+    let count = std::os::windows::fs::FileExt::seek_read(file, &mut buffer, offset)?;
+    // Preserve ordinary regular-file streaming on other targets without a
+    // positioned read API. As before, these targets need an independent handle.
+    #[cfg(not(any(unix, windows)))]
+    let count = {
+        use std::io::{Read, Seek};
+        let mut reader = file;
+        reader.seek(io::SeekFrom::Start(offset))?;
+        reader.read(&mut buffer)?
+    };
+    buffer.truncate(count);
+    Ok(buffer)
 }
 
 impl Stream for FileStream {
@@ -688,52 +710,54 @@ impl Stream for FileStream {
             ctx.waker().wake_by_ref();
             return Poll::Pending;
         }
-        let file = this
-            .file
-            .as_mut()
-            .expect("unfinished file stream owns its file");
-        if let Some(position) = this.seek_to {
-            match Pin::new(&mut *file).poll_seek(ctx, io::SeekFrom::Start(position)) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return this.fail(error.into()),
-                Poll::Ready(Ok(_)) => this.seek_to = None,
+        let result = if let Some(read) = &mut this.pending_read {
+            std::task::ready!(read.as_mut().poll(ctx))
+        } else {
+            // Match the runtime file adapter's per-syscall ceiling as well as
+            // the caller's chunk budget, even for very large configured chunks.
+            let to_read = this
+                .config
+                .chunk_size
+                .min(this.config.max_buffer_size)
+                .min(128 * 1024);
+            let to_read = (to_read as u64).min(this.remaining) as usize;
+            let mut buffer = Vec::new();
+            if buffer.try_reserve_exact(to_read).is_err() {
+                return this.fail(StreamError::BufferFull);
             }
-        }
-        let to_read = this.config.chunk_size.min(this.config.max_buffer_size);
-        let to_read = u64::try_from(to_read)
-            .unwrap_or(u64::MAX)
-            .min(this.remaining) as usize;
-        if this
-            .buffer
-            .try_reserve_exact(to_read.saturating_sub(this.buffer.len()))
-            .is_err()
-        {
-            return this.fail(StreamError::BufferFull);
-        }
-        this.buffer.resize(to_read, 0);
-        let mut read_buf = ReadBuf::new(&mut this.buffer);
-        match Pin::new(file).poll_read(ctx, &mut read_buf) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+            buffer.resize(to_read, 0);
+            let file = this.file.as_ref().expect("unfinished stream owns its file");
+            if asupersync::Cx::current().is_none() {
+                read_file_chunk(file, buffer, this.offset)
+            } else {
+                let file = Arc::clone(file);
+                let offset = this.offset;
+                let future = asupersync::runtime::spawn_blocking_io(move || {
+                    read_file_chunk(&file, buffer, offset)
+                });
+                let read = this.pending_read.insert(Box::pin(future));
+                std::task::ready!(read.as_mut().poll(ctx))
+            }
+        };
+        this.pending_read = None;
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                 ctx.waker().wake_by_ref();
                 Poll::Pending
             }
-            Poll::Ready(Err(error)) => this.fail(error.into()),
-            Poll::Ready(Ok(())) => {
-                let read = read_buf.filled().len();
-                if read == 0 {
-                    return this.fail(
-                        io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "file ended before its advertised response length",
-                        )
-                        .into(),
-                    );
-                }
-                this.remaining -= read as u64;
-                this.buffer.truncate(read);
+            Err(error) => this.fail(error.into()),
+            Ok(bytes) if bytes.is_empty() => this.fail(
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "file ended before its advertised response length",
+                )
+                .into(),
+            ),
+            Ok(bytes) => {
+                this.offset += bytes.len() as u64;
+                this.remaining -= bytes.len() as u64;
                 this.yield_before_read = this.config.checkpoint_enabled;
-                Poll::Ready(Some(Ok(std::mem::take(&mut this.buffer))))
+                Poll::Ready(Some(Ok(bytes)))
             }
         }
     }
@@ -774,7 +798,7 @@ impl Stream for MultipartFileStream {
             return this.file.fail(StreamError::Cancelled);
         }
         if let Some((range, header)) = this.ranges.parts.next() {
-            this.file.seek_to = Some(range.start);
+            this.file.offset = range.start;
             this.file.remaining = range.len();
             return Poll::Ready(Some(Ok(header)));
         }
@@ -3996,6 +4020,77 @@ mod tests {
             }
             assert_eq!(received, length);
             assert!(last_chunk.ends_with(b"end"));
+        });
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cloned_handle_downloads_keep_independent_full_and_range_offsets() {
+        use std::io::Seek;
+
+        let path = file_stream_fixture("cloned-cursors");
+        std::fs::write(&path, b"0123456789abcdef").unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let context = crate::RequestContext::new(asupersync::Cx::for_testing(), 1);
+        let download = |range: Option<&str>| {
+            let mut request = crate::Request::new(crate::Method::Get, "/file");
+            if let Some(range) = range {
+                request
+                    .headers_mut()
+                    .insert("range", range.as_bytes().to_vec());
+            }
+            let response = FileResponse::from_file(file.try_clone().unwrap(), "asset.txt")
+                .stream_config(StreamConfig::new().with_max_buffer_size(2))
+                .into_response_with_context(&context, &request);
+            let (status, _, ResponseBody::Stream(body)) = response.into_parts() else {
+                panic!("expected streamed download");
+            };
+            assert_eq!(
+                status,
+                if range.is_some() {
+                    StatusCode::PARTIAL_CONTENT
+                } else {
+                    StatusCode::OK
+                }
+            );
+            body
+        };
+
+        let mut full = download(None);
+        let mut range = download(Some("bytes=6-9"));
+        let mut multi = download(Some("bytes=2-5,12-15"));
+        futures_executor::block_on(async {
+            assert_eq!(full.next().await.unwrap().unwrap(), b"01");
+            assert_eq!(range.next().await.unwrap().unwrap(), b"67");
+            let first_header = multi.next().await.unwrap().unwrap();
+            assert!(
+                std::str::from_utf8(&first_header)
+                    .unwrap()
+                    .contains("bytes 2-5/16")
+            );
+            assert_eq!(multi.next().await.unwrap().unwrap(), b"23");
+
+            // Another owner may also move the shared cursor between body polls.
+            file.seek(io::SeekFrom::End(0)).unwrap();
+            assert_eq!(full.next().await.unwrap().unwrap(), b"23");
+            assert_eq!(range.next().await.unwrap().unwrap(), b"89");
+            assert_eq!(multi.next().await.unwrap().unwrap(), b"45");
+            assert!(range.next().await.is_none());
+            let second_header = multi.next().await.unwrap().unwrap();
+            assert!(
+                std::str::from_utf8(&second_header)
+                    .unwrap()
+                    .contains("bytes 12-15/16")
+            );
+            assert_eq!(multi.next().await.unwrap().unwrap(), b"cd");
+            let mut rest = Vec::new();
+            while let Some(chunk) = full.next().await {
+                rest.extend(chunk.unwrap());
+            }
+            assert_eq!(rest, b"456789abcdef");
+            assert_eq!(multi.next().await.unwrap().unwrap(), b"ef");
+            assert!(multi.next().await.unwrap().unwrap().ends_with(b"--\r\n"));
+            assert!(multi.next().await.is_none());
         });
     }
 

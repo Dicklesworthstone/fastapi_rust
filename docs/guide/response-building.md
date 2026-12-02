@@ -209,12 +209,14 @@ fn download() -> Response {
 The opened handle determines the representation length. Appended bytes do not
 extend an in-progress response, and premature EOF is reported as a stream error.
 `FileResponse::from_file(file, logical_path)` retains an already opened handle;
-the logical path supplies only the content type and download filename.
+the logical path supplies only the content type and download filename. On Unix
+and Windows, multiple downloads can take `File::try_clone()` handles to the same
+open file. Each download reads its full or partial representation at explicit
+offsets, even when another request is reading a different interval.
 
-Opening the file and reading metadata are synchronous. Body reads use
-asupersync's asynchronous file traits and the serving runtime's blocking pool;
-asupersync retains its synchronous fallback outside a runtime or when that pool
-is disabled. No separate executor or runtime is created by the response.
+Opening the file and reading metadata are synchronous. Positioned body reads use
+the serving asupersync runtime's blocking pool, with a synchronous fallback
+outside a runtime or when that pool is disabled. No separate executor or runtime is created by the response.
 
 Use `ResponseBody::stream` for an infallible stream of byte chunks, and
 `ResponseBody::try_stream` for a stream of `Result<Vec<u8>, E>` where `E` converts
