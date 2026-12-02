@@ -1062,3 +1062,101 @@ mod directional {
         );
     }
 }
+
+#[test]
+fn unknown_internal_tags_preserve_known_payload_validation_and_canonical_output() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "kind", deny_unknown_fields)]
+    enum Event {
+        #[serde(rename(deserialize = "created", serialize = "creation"), alias = "old")]
+        Created { id: u32 },
+        #[serde(skip_deserializing)]
+        Local,
+        #[serde(other, rename = "unknown")]
+        Other,
+    }
+
+    for kind in ["next_version", "Local", "unknown"] {
+        let event: Event = serde_json::from_value(json!({"kind": kind, "extension": 42})).unwrap();
+        assert_eq!(event, Event::Other);
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            json!({"kind": "unknown"})
+        );
+    }
+    for known in ["created", "old"] {
+        assert!(serde_json::from_value::<Event>(json!({"kind": known})).is_err());
+        let event = serde_json::from_value::<Event>(json!({"kind": known, "id": 7})).unwrap();
+        assert_eq!(event, Event::Created { id: 7 });
+    }
+    let input = serde_json::to_value(Event::input_schema()).unwrap();
+    let branches = input["oneOf"].as_array().unwrap();
+    assert_eq!(branches.len(), 3);
+    assert_eq!(branches[0]["required"], json!(["id", "kind"]));
+    let fallback = &branches[2];
+    assert_eq!(fallback["required"], json!(["kind"]));
+    assert!(fallback.get("additionalProperties").is_none());
+    // A known name matches both string and enum, so fails this exclusive union.
+    assert_eq!(
+        fallback["properties"]["kind"]["oneOf"],
+        json!([{"type":"string"},{"type":"string","enum":["created","old"]}])
+    );
+    let output = serde_json::to_value(Event::output_schema()).unwrap();
+    let branches = output["oneOf"].as_array().unwrap();
+    assert_eq!(branches.len(), 3);
+    for (branch, tag) in branches.iter().zip(["creation", "Local", "unknown"]) {
+        assert_eq!(branch["properties"]["kind"]["enum"], json!([tag]));
+    }
+    assert_eq!(
+        serde_json::to_value(Event::Local).unwrap(),
+        json!({"kind":"Local"})
+    );
+}
+
+#[test]
+fn adjacent_catchall_describes_optional_null_content_and_closed_envelope() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "type", content = "data", deny_unknown_fields)]
+    enum Message {
+        Empty,
+        #[serde(other)]
+        Unknown,
+    }
+
+    for tag in ["Empty", "Unknown", "future"] {
+        let expected = if tag == "Empty" {
+            Message::Empty
+        } else {
+            Message::Unknown
+        };
+        for wire in [
+            json!({"type":tag}),
+            json!({"type":tag,"data":null}),
+            json!({"data":null,"type":tag}),
+        ] {
+            assert_eq!(serde_json::from_value::<Message>(wire).unwrap(), expected);
+        }
+        for wire in [json!({"type":tag,"data":5}), json!({"type":tag,"extra":1})] {
+            assert!(serde_json::from_value::<Message>(wire).is_err());
+        }
+    }
+    let input = serde_json::to_value(Message::input_schema()).unwrap();
+    let output = serde_json::to_value(Message::output_schema()).unwrap();
+    assert_eq!(
+        input["oneOf"][1]["properties"]["type"]["oneOf"][1]["enum"],
+        json!(["Empty"])
+    );
+    for i in 0..2 {
+        assert_eq!(
+            input["oneOf"][i]["properties"]["data"],
+            json!({"type":"null"})
+        );
+        assert_eq!(input["oneOf"][i]["required"], json!(["type"]));
+        assert_eq!(input["oneOf"][i]["additionalProperties"], false);
+        assert!(output["oneOf"][i]["properties"].get("data").is_none());
+    }
+    assert_eq!(
+        serde_json::to_value(Message::Unknown).unwrap(),
+        json!({"type":"Unknown"})
+    );
+}

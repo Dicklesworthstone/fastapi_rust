@@ -61,6 +61,7 @@ struct SerdeEnumTagging {
     tag: Option<String>,
     content: Option<String>,
     untagged: bool,
+    other: bool,
 }
 
 /// The direction being expanded by the derive. The generated implementation
@@ -166,6 +167,7 @@ impl SerdeSchemaAttrs {
                     }
                     Meta::Path(path) if path.is_ident("flatten") => result.flatten = true,
                     Meta::Path(path) if path.is_ident("transparent") => result.transparent = true,
+                    Meta::Path(path) if path.is_ident("other") => result.tagging.other = true,
                     Meta::Path(path) if path.is_ident("untagged") => result.tagging.untagged = true,
                     Meta::Path(path) if path.is_ident("deny_unknown_fields") => {
                         result.deny_unknown_fields = true;
@@ -582,7 +584,7 @@ fn serde_representation_attrs(
                 SchemaDirection::Input => path.is_ident("from") || path.is_ident("try_from"),
                 SchemaDirection::Output => path.is_ident("into"),
             };
-            let unsupported = ["other", "field_identifier", "variant_identifier"]
+            let unsupported = ["field_identifier", "variant_identifier"]
                 .iter()
                 .any(|name| path.is_ident(name));
             let incompatible_shape = if site == RepresentationSite::Struct {
@@ -608,6 +610,7 @@ fn serde_representation_attrs(
                 ));
             }
             if unsupported
+                || (path.is_ident("other") && site != RepresentationSite::Enum)
                 || incompatible_shape
                 || (site == RepresentationSite::EnumField && path.is_ident("alias"))
             {
@@ -951,6 +954,12 @@ fn generate_enum_schema(
 ) -> syn::Result<TokenStream2> {
     let container = enum_serde_attrs(attributes, direction)?;
     let tagging = &container.tagging;
+    if tagging.other {
+        return Err(syn::Error::new_spanned(
+            data.enum_token,
+            "Serde other belongs on a unit variant",
+        ));
+    }
     if tagging.untagged && (tagging.tag.is_some() || tagging.content.is_some()) {
         return Err(syn::Error::new_spanned(
             data.enum_token,
@@ -979,7 +988,7 @@ fn generate_enum_schema(
     let mut simple = tagging.tag.is_none() && !tagging.untagged;
     let mut has_untagged = tagging.untagged;
     let mut seen_names = std::collections::HashSet::new();
-    for variant in &data.variants {
+    for (index, variant) in data.variants.iter().enumerate() {
         let attrs = enum_serde_attrs(&variant.attrs, direction)?;
         let variant_schema = SchemaAttrs::from_attributes(&variant.attrs, direction, false)?;
         if variant_schema.value_type.is_some() {
@@ -988,7 +997,18 @@ fn generate_enum_schema(
                 "schema wire types belong on a field or model",
             ));
         }
-        if attrs.skip || variant_schema.skip {
+        if attrs.tagging.other
+            && (tagging.tag.is_none()
+                || attrs.tagging.untagged
+                || !matches!(variant.fields, Fields::Unit)
+                || index + 1 != data.variants.len())
+        {
+            return Err(syn::Error::new_spanned(
+                variant,
+                "JsonSchema supports Serde other on the last unit variant of an internally or adjacently tagged enum",
+            ));
+        }
+        if attrs.skip {
             continue;
         }
         if has_untagged && !tagging.untagged && !attrs.tagging.untagged {
@@ -1005,6 +1025,15 @@ fn generate_enum_schema(
                 container.rename_all.as_deref(),
             )
         });
+        if variant_schema.skip {
+            // A documentation-only skip still consumes this input tag in Serde.
+            // An unknown-tag branch must never accept it as a fallback.
+            if !untagged && direction == SchemaDirection::Input {
+                seen_names.insert(name);
+                seen_names.extend(attrs.aliases);
+            }
+            continue;
+        }
         let rename_fields = attrs
             .rename_all
             .as_deref()
@@ -1021,6 +1050,24 @@ fn generate_enum_schema(
             variants.push(payload);
             continue;
         }
+        let fallback_tag = if attrs.tagging.other && direction == SchemaDirection::Input {
+            let mut excluded: Vec<_> = seen_names.iter().cloned().collect();
+            excluded.sort_unstable();
+            // Exactly one branch matches an unknown string. A known string
+            // matches both branches and cannot bypass its variant's payload.
+            Some(if excluded.is_empty() {
+                quote! { fastapi_openapi::Schema::string() }
+            } else {
+                quote! {
+                    fastapi_openapi::Schema::one_of(vec![
+                        fastapi_openapi::Schema::string(),
+                        fastapi_openapi::Schema::string_enum(vec![#(#excluded.to_string()),*]),
+                    ])
+                }
+            })
+        } else {
+            None
+        };
         let names = std::iter::once(&name)
             .chain(attrs.aliases.iter().filter(|alias| *alias != &name));
         for wire_name in names {
@@ -1030,6 +1077,9 @@ fn generate_enum_schema(
                     format!("duplicate serialized enum variant name or input alias: {wire_name}"),
                 ));
             }
+            if fallback_tag.is_some() {
+                continue;
+            }
             simple_names.push(wire_name.clone());
             variants.push(tagged_variant_schema(
                 &payload,
@@ -1037,6 +1087,17 @@ fn generate_enum_schema(
                 wire_name,
                 tagging,
                 container.deny_unknown_fields,
+                direction,
+            ));
+        }
+        if let Some(discriminator) = fallback_tag {
+            let tag = tagging.tag.as_deref().expect("validated tagged fallback");
+            variants.push(tagged_unit_schema(
+                tag,
+                &discriminator,
+                tagging.content.as_deref(),
+                container.deny_unknown_fields,
+                direction,
             ));
         }
     }
@@ -1051,20 +1112,51 @@ fn generate_enum_schema(
     }
 }
 
+/// Unit variants omit adjacent content on serialization. On input Serde
+/// accepts absent or null content and enforces a closed adjacent envelope.
+/// Its internally tagged unit visitor instead consumes every remaining field.
+fn tagged_unit_schema(
+    tag: &str,
+    discriminator: &TokenStream2,
+    content: Option<&str>,
+    deny_unknown_fields: bool,
+    direction: SchemaDirection,
+) -> TokenStream2 {
+    let optional_content = content
+        .filter(|_| direction == SchemaDirection::Input)
+        .map(|name| {
+            quote! { (#name.to_string(), <() as fastapi_openapi::JsonSchema>::schema()), }
+        });
+    let additional =
+        if deny_unknown_fields && (content.is_some() || direction == SchemaDirection::Output) {
+            quote! { Some(Box::new(fastapi_openapi::Schema::Boolean(false))) }
+        } else {
+            quote! { None }
+        };
+    quote! {
+        fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
+            properties: std::collections::HashMap::from([(#tag.to_string(), #discriminator), #optional_content]),
+            required: vec![#tag.to_string()],
+            additional_properties: #additional,
+            ..fastapi_openapi::ObjectSchema::default()
+        })
+    }
+}
+
 fn tagged_variant_schema(
     payload: &TokenStream2,
     unit: bool,
     name: &str,
     tagging: &SerdeEnumTagging,
     deny_unknown_fields: bool,
+    direction: SchemaDirection,
 ) -> TokenStream2 {
     if let Some(tag) = &tagging.tag {
+        if unit {
+            let discriminator = quote! { fastapi_openapi::Schema::string_enum(vec![#name.to_string()]) };
+            return tagged_unit_schema(tag, &discriminator, tagging.content.as_deref(), deny_unknown_fields, direction);
+        }
         if let Some(content) = &tagging.content {
-            let payload_property = (!unit).then(|| {
-                quote! {
-                    properties.insert(#content.to_string(), #payload);
-                }
-            });
             let additional = if deny_unknown_fields {
                 quote! { Some(Box::new(fastapi_openapi::Schema::Boolean(false))) }
             } else {
@@ -1075,29 +1167,13 @@ fn tagged_variant_schema(
                     properties: {
                         let mut properties = std::collections::HashMap::new();
                         properties.insert(#tag.to_string(), fastapi_openapi::Schema::string_enum(vec![#name.to_string()]));
-                        #payload_property
+                        properties.insert(#content.to_string(), #payload);
                         properties
                     },
-                    required: {
-                        let mut required = vec![#tag.to_string()];
-                        if !#unit { required.push(#content.to_string()); }
-                        required
-                    },
+                    required: vec![#tag.to_string(), #content.to_string()],
                     additional_properties: #additional,
                     ..fastapi_openapi::ObjectSchema::default()
                 })
-            }
-        } else if unit {
-            let additional = if deny_unknown_fields {
-                quote! { Some(Box::new(fastapi_openapi::Schema::Boolean(false))) }
-            } else {
-                quote! { None }
-            };
-            quote! {
-                fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
-                    additional_properties: #additional,
-                    ..fastapi_openapi::ObjectSchema::default()
-                }).with_discriminator(#tag, #name)
             }
         } else {
             quote! { __fastapi_schema_generator.tagged_schema(#payload, #tag, #name) }
@@ -1613,11 +1689,22 @@ mod enum_tests {
     }
 
     #[test]
+    fn rejects_fallbacks_with_ambiguous_or_unsupported_wire_shapes() {
+        for source in [
+            r#"#[serde(tag = "kind")] enum E { #[serde(other)] Unknown, Known }"#,
+            r#"#[serde(tag = "kind")] enum E { #[serde(other)] Unknown(String) }"#,
+            r"#[serde(untagged)] enum E { #[serde(other)] Unknown }",
+            r"enum E { #[serde(other)] Unknown }",
+        ] {
+            assert!(error_for(source).contains("last unit variant"));
+        }
+    }
+
+    #[test]
     fn rejects_uninferable_custom_representations() {
         for source in [
             r"enum E { A { #[serde(flatten)] field: String } }",
             r#"enum E { A { #[serde(with = "codec")] field: String } }"#,
-            r#"#[serde(tag = "kind")] enum E { #[serde(other)] Unknown }"#,
         ] {
             assert!(error_for(source).contains("implement JsonSchema explicitly"));
         }

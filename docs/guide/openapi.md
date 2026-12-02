@@ -90,6 +90,13 @@ always writes it. `skip_serializing_if` permits output omission without inferrin
 the predicate's behavior. Directional `rename`, `rename_all`, `rename_all_fields`,
 and field/variant skips also apply to supported enum representations.
 
+Internally and adjacently tagged enums support a final unit variant with
+`#[serde(other)]`. The input schema accepts an unknown string discriminator
+without weakening payload validation for known names or their input aliases.
+The response schema describes the fallback variant's canonical serialized name.
+Adjacent unit variants accept an absent or null content field on input and
+omit the content field on output.
+
 Named input components retain the model name. A different output schema uses
 `<Model>-Output`; identical nonrecursive shapes can share their original
 component. Recursive graphs have distinct input/output definition keys, including
