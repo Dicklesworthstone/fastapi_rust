@@ -544,6 +544,51 @@ fn http2_dispatch_modes_finalize_stream_and_background_resources() {
 }
 
 #[test]
+fn peer_goaway_during_flow_control_finishes_or_abandons_the_response_by_code() {
+    for mode in 0..3 {
+        for graceful in [true, false] {
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (server, addr, thread) = spawn_cleanup_server(mode, &events, None);
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            h2_handshake_with_window(&mut stream, 1);
+            let get = [0x82, 0x86, 0x84, 0x01, 1, b'x'];
+            write_frame(&mut stream, 1, 5, 1, &get);
+            read_header_block(&mut stream, 1);
+            assert_eq!(read_frame(&mut stream), (0, 0, 1, b"l".to_vec()));
+
+            let mut goaway = [0; 8];
+            if !graceful {
+                goaway[7] = 2; // INTERNAL_ERROR, the peer is abandoning the connection
+            }
+            write_frame(&mut stream, 7, 0, 0, &goaway);
+            if graceful {
+                write_frame(&mut stream, 6, 0, 0, b"draining");
+                assert_eq!(read_frame(&mut stream), (6, 1, 0, b"draining".to_vec()));
+                write_frame(&mut stream, 8, 0, 1, &window_update_payload(64));
+                assert_eq!(read_data_body(&mut stream, 1), b"ive h2 resource");
+                assert_eq!(
+                    read_frame(&mut stream),
+                    (7, 0, 0, vec![0, 0, 0, 1, 0, 0, 0, 0])
+                );
+            }
+            assert_connection_closed(&mut stream);
+            server.shutdown();
+            drop(TcpStream::connect(addr));
+            thread.join().unwrap();
+            let events = events.lock().unwrap();
+            if graceful {
+                assert_eq!(*events, ["body", "background", "cleanup"]);
+            } else {
+                assert_eq!(*events, ["body", "cleanup"]);
+            }
+        }
+    }
+}
+
+#[test]
 fn http2_peer_reset_during_response_discards_background_and_reuses_connection() {
     for mode in 0..3 {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1672,6 +1717,34 @@ mod receive_limits {
                 );
                 stop(&server, addr, thread);
             }
+        }
+    }
+
+    #[test]
+    fn graceful_peer_goaway_during_upload_finishes_the_admitted_request() {
+        for mode in 0..3 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (server, addr, thread) = spawn(
+                mode,
+                ServerConfig::new("127.0.0.1:0"),
+                512,
+                Arc::clone(&calls),
+            );
+            let mut stream = handshake(addr);
+            write_frame(&mut stream, 1, 4, 1, &headers(Some(4)));
+            write_frame(&mut stream, 0, 0, 1, b"ab");
+            write_frame(&mut stream, 7, 0, 0, &[0; 8]); // NO_ERROR, no server-initiated streams
+            write_frame(&mut stream, 6, 0, 0, b"draining");
+            assert_eq!(read_frame(&mut stream), (6, 1, 0, b"draining".to_vec()));
+            write_frame(&mut stream, 0, 1, 1, b"cd");
+            assert_echo(&mut stream, 1, b"ok:abcd");
+            assert_eq!(
+                read_frame(&mut stream),
+                (7, 0, 0, vec![0, 0, 0, 1, 0, 0, 0, 0])
+            );
+            assert_connection_closed(&mut stream);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            stop(&server, addr, thread);
         }
     }
 

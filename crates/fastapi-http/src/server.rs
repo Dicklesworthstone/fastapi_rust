@@ -896,6 +896,8 @@ struct H2PeerStreams<'a> {
     // Response credit for the currently admitted stream, including updates during upload.
     send_window: i64,
     highest_opened: u32,
+    /// Finish the admitted client request after a graceful peer GOAWAY.
+    draining: bool,
     // Pending reads survive a response body becoming ready or completing.
     response_read_started: Option<u64>,
     // Keep the stream that was active at the first HEADERS through CONTINUATION.
@@ -916,6 +918,7 @@ impl<'a> H2PeerStreams<'a> {
             flow_control: http2::H2FlowControl::new(),
             send_window: 0,
             highest_opened: 0,
+            draining: false,
             response_read_started: None,
             partial_headers: None,
             refused: Vec::new(),
@@ -936,6 +939,18 @@ impl<'a> H2PeerStreams<'a> {
         self.open(id)?;
         self.send_window = i64::from(self.flow_control.peer_initial_window_size());
         Ok(())
+    }
+
+    /// A client's last-stream-id applies to server-initiated streams. A graceful
+    /// GOAWAY leaves requests that the client initiated free to finish.
+    fn receive_goaway(&mut self, frame: &http2::Frame) -> Result<bool, http2::Http2Error> {
+        if frame.header.stream_id != 0 {
+            return Err(http2::Http2Error::Protocol("GOAWAY stream id must be zero"));
+        }
+        validate_goaway_payload(&frame.payload)?;
+        let graceful = frame.payload[4..8] == h2_error_code::NO_ERROR.to_be_bytes();
+        self.draining |= graceful;
+        Ok(graceful)
     }
 
     fn record_frame(&self, frame: &http2::Frame) {
@@ -1209,6 +1224,13 @@ impl<'a> H2PeerStreams<'a> {
             let Some((frame, active_when_received)) = self.assemble(frame, active)? else {
                 continue;
             };
+            if frame.header.frame_type() == http2::FrameType::Goaway
+                && self.receive_goaway(&frame)?
+                && active.is_some()
+            {
+                // Keep the upload deadline and wait for its remaining DATA/trailers.
+                continue;
+            }
             if !self
                 .consume_refused(framed, &frame, active_when_received, *started)
                 .await?
@@ -1775,7 +1797,10 @@ where
     let mut last_stream_id: u32 = 0;
 
     loop {
-        if cx.is_cancel_requested() || state.is_some_and(ConnectionState::is_draining) {
+        if peer.draining
+            || cx.is_cancel_requested()
+            || state.is_some_and(ConnectionState::is_draining)
+        {
             let _ = send_goaway(&mut framed, last_stream_id, h2_error_code::NO_ERROR).await;
             return Ok(());
         }
@@ -1821,7 +1846,6 @@ where
                 }
             }
             http2::FrameType::Goaway => {
-                validate_goaway_payload(&frame.payload)?;
                 return Ok(());
             }
             http2::FrameType::PushPromise => {
@@ -1932,7 +1956,6 @@ where
                             | http2::FrameType::Priority
                             | http2::FrameType::Unknown => {
                                 if f.header.frame_type() == http2::FrameType::Goaway {
-                                    validate_goaway_payload(&f.payload)?;
                                     return Ok(());
                                 }
                                 if f.header.frame_type() == http2::FrameType::Priority {
@@ -2475,13 +2498,9 @@ async fn handle_h2_active_frame(
             }
         }
         http2::FrameType::Goaway => {
-            if frame.header.stream_id != 0 {
-                return Err(http2::Http2Error::Protocol("GOAWAY stream id must be zero").into());
+            if !peer.receive_goaway(frame)? {
+                return Err(http2::Http2Error::Protocol("peer sent GOAWAY with an error").into());
             }
-            validate_goaway_payload(&frame.payload)?;
-            return Err(ServerError::Http2(http2::Http2Error::Protocol(
-                "received GOAWAY while writing response",
-            )));
         }
         http2::FrameType::RstStream => {
             validate_rst_stream_payload(frame.header.stream_id, &frame.payload)?;
@@ -4206,7 +4225,7 @@ impl TcpServer {
         let mut last_stream_id: u32 = 0;
 
         loop {
-            if cx.is_cancel_requested() || self.is_draining() {
+            if peer.draining || cx.is_cancel_requested() || self.is_draining() {
                 let _ = send_goaway(&mut framed, last_stream_id, h2_error_code::NO_ERROR).await;
                 return Ok(());
             }
@@ -4258,7 +4277,6 @@ impl TcpServer {
                     }
                 }
                 http2::FrameType::Goaway => {
-                    validate_goaway_payload(&frame.payload)?;
                     return Ok(());
                 }
                 http2::FrameType::PushPromise => {
@@ -4375,7 +4393,6 @@ impl TcpServer {
                                 | http2::FrameType::Priority
                                 | http2::FrameType::Unknown => {
                                     if f.header.frame_type() == http2::FrameType::Goaway {
-                                        validate_goaway_payload(&f.payload)?;
                                         return Ok(());
                                     }
                                     if f.header.frame_type() == http2::FrameType::Priority {
@@ -4593,7 +4610,7 @@ impl TcpServer {
         let mut last_stream_id: u32 = 0;
 
         loop {
-            if cx.is_cancel_requested() || self.is_draining() {
+            if peer.draining || cx.is_cancel_requested() || self.is_draining() {
                 let _ = send_goaway(&mut framed, last_stream_id, h2_error_code::NO_ERROR).await;
                 return Ok(());
             }
@@ -4642,7 +4659,6 @@ impl TcpServer {
                     }
                 }
                 http2::FrameType::Goaway => {
-                    validate_goaway_payload(&frame.payload)?;
                     return Ok(());
                 }
                 http2::FrameType::PushPromise => {
@@ -4755,7 +4771,6 @@ impl TcpServer {
                                 | http2::FrameType::Priority
                                 | http2::FrameType::Unknown => {
                                     if f.header.frame_type() == http2::FrameType::Goaway {
-                                        validate_goaway_payload(&f.payload)?;
                                         return Ok(());
                                     }
                                     if f.header.frame_type() == http2::FrameType::Priority {
