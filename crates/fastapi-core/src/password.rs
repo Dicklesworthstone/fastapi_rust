@@ -97,7 +97,22 @@ pub struct PasswordHasher {
 
 impl PasswordHasher {
     /// Create a new hasher with the given config.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the iteration count, salt length, or digest length is zero,
+    /// or if the digest needs more blocks than PBKDF2 can represent.
     pub fn new(config: HashConfig) -> Self {
+        assert!(config.iterations > 0, "PBKDF2 iterations must be nonzero");
+        assert!(config.salt_len > 0, "password salt length must be nonzero");
+        assert!(
+            config.hash_len > 0,
+            "password digest length must be nonzero"
+        );
+        assert!(
+            u32::try_from(config.hash_len.div_ceil(32)).is_ok(),
+            "password digest exceeds the PBKDF2 block limit"
+        );
         Self { config }
     }
 
@@ -131,7 +146,12 @@ impl PasswordHasher {
 
     /// Verify a password against a stored hash.
     ///
-    /// Uses timing-safe comparison to prevent timing attacks.
+    /// Uses the stored positive iteration count and nonempty salt, and compares
+    /// the complete digest with timing-safe equality. The digest length must
+    /// match this hasher's configured `hash_len`: a shortened digest must not
+    /// lower the number of bytes checked. Select a hasher with the original
+    /// digest width when verifying records created with another configuration.
+    /// Malformed records return `false` before password derivation.
     pub fn verify_password(&self, password: &str, stored_hash: &str) -> bool {
         let Some(algorithm) = Algorithm::from_prefix(stored_hash) else {
             return false;
@@ -143,22 +163,41 @@ impl PasswordHasher {
 
     fn verify_pbkdf2(&self, password: &str, stored_hash: &str) -> bool {
         // Parse: $pbkdf2-sha256$iterations$salt$hash
-        let parts: Vec<&str> = stored_hash.split('$').collect();
-        if parts.len() != 5 {
+        let mut parts = stored_hash.split('$');
+        if parts.next() != Some("") || parts.next() != Some("pbkdf2-sha256") {
             return false;
         }
-        // parts[0] = "" (before first $), parts[1] = "pbkdf2-sha256",
-        // parts[2] = iterations, parts[3] = salt, parts[4] = hash
-        let Ok(iterations) = parts[2].parse::<u32>() else {
+        let (Some(iterations), Some(salt), Some(digest), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
             return false;
         };
-        let Some(salt) = base64_decode(parts[3]) else {
+        if iterations.is_empty() || !iterations.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(iterations) = iterations.parse::<std::num::NonZeroU32>() else {
             return false;
         };
-        let Some(expected) = base64_decode(parts[4]) else {
+
+        // Reject a mismatched digest width before allocating its decoded bytes.
+        // The decoder below also checks padding, alphabet, and unused tail bits.
+        let encoded_len = digest.trim_end_matches('=').len();
+        let decoded_len = (encoded_len / 4) * 3 + (encoded_len % 4) * 3 / 4;
+        if decoded_len != self.config.hash_len {
+            return false;
+        }
+        let Some(salt) = base64_decode(salt).filter(|salt| !salt.is_empty()) else {
             return false;
         };
-        let computed = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iterations, expected.len());
+        let Some(expected) = base64_decode(digest) else {
+            return false;
+        };
+        let computed = pbkdf2_hmac_sha256(
+            password.as_bytes(),
+            &salt,
+            iterations.get(),
+            self.config.hash_len,
+        );
         constant_time_eq(&computed, &expected)
     }
 
@@ -408,8 +447,9 @@ fn base64_encode(data: &[u8]) -> String {
 
 /// Simple base64 decode (standard alphabet, no padding required).
 ///
-/// Returns `None` if the input contains invalid characters. Padding
-/// characters (`=`) are stripped before decoding.
+/// Returns `None` for invalid characters, incomplete groups, incorrect padding,
+/// or nonzero unused tail bits. Both unpadded and correctly padded encodings are
+/// accepted.
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
     fn char_val(c: u8) -> Option<u32> {
         match c {
@@ -422,9 +462,16 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
         }
     }
 
-    // Strip padding before decoding
-    let s = s.trim_end_matches('=');
-    let bytes = s.as_bytes();
+    let unpadded = s.trim_end_matches('=');
+    let padding = s.len() - unpadded.len();
+    let remainder = unpadded.len() % 4;
+    if remainder == 1
+        || padding > 2
+        || (padding != 0 && (s.len() % 4 != 0 || padding != 4 - remainder))
+    {
+        return None;
+    }
+    let bytes = unpadded.as_bytes();
     let mut result = Vec::with_capacity(bytes.len() * 3 / 4);
     for chunk in bytes.chunks(4) {
         // Every byte in the chunk must be a valid base64 character
@@ -433,6 +480,9 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
         for &b in chunk {
             vals[count] = char_val(b)?; // Return None on invalid char
             count += 1;
+        }
+        if (count == 2 && vals[1] & 0xf != 0) || (count == 3 && vals[2] & 0x3 != 0) {
+            return None;
         }
         if count >= 2 {
             result.push(((vals[0] << 2) | (vals[1] >> 4)) as u8);
@@ -512,6 +562,178 @@ mod tests {
         assert!(!hasher.verify_password("test", "not-a-hash"));
         assert!(!hasher.verify_password("test", "$unknown$100$salt$hash"));
         assert!(!hasher.verify_password("test", ""));
+    }
+
+    #[test]
+    fn missing_digest_never_authenticates() {
+        let hasher = PasswordHasher::default();
+        for digest in ["", "=", "===", "A"] {
+            let stored = format!("$pbkdf2-sha256$1$c2FsdA${digest}");
+            for password in ["", "correct", "wrong"] {
+                assert!(
+                    !hasher.verify_password(password, &stored),
+                    "malformed digest {digest:?} authenticated {password:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_digest_never_authenticates() {
+        let hasher = PasswordHasher::new(HashConfig::new().iterations(2));
+        let digest = pbkdf2_hmac_sha256(b"correct", b"salt", 2, 32);
+        let full = format!("$pbkdf2-sha256$2$c2FsdA${}", base64_encode(&digest));
+        assert!(hasher.verify_password("correct", &full));
+        assert!(!hasher.verify_password("wrong", &full));
+
+        // A valid base64 encoding of a prefix must not lower the verification
+        // width, even though PBKDF2's corresponding prefix would compare equal.
+        for length in 1..digest.len() {
+            let stored = format!(
+                "$pbkdf2-sha256$2$c2FsdA${}",
+                base64_encode(&digest[..length])
+            );
+            assert!(
+                !hasher.verify_password("correct", &stored),
+                "accepted a {length}-byte prefix of a complete digest"
+            );
+        }
+    }
+
+    #[test]
+    fn digest_width_follows_the_hasher_configuration() {
+        let config = HashConfig {
+            iterations: 2,
+            hash_len: 64,
+            ..HashConfig::default()
+        };
+        let hasher = PasswordHasher::new(config);
+        let stored = hasher.hash_with_salt("correct", b"salt");
+        assert!(hasher.verify_password("correct", &stored));
+        assert!(!hasher.verify_password("wrong", &stored));
+        assert!(!PasswordHasher::default().verify_password("correct", &stored));
+
+        let shorter =
+            PasswordHasher::new(HashConfig::new().iterations(2)).hash_with_salt("correct", b"salt");
+        assert!(!hasher.verify_password("correct", &shorter));
+    }
+
+    #[test]
+    fn zero_iterations_and_empty_salt_never_authenticate() {
+        let hasher = PasswordHasher::default();
+        let zero_iterations = format!(
+            "$pbkdf2-sha256$0$c2FsdA${}",
+            base64_encode(&pbkdf2_hmac_sha256(b"correct", b"salt", 1, 32))
+        );
+        assert!(!hasher.verify_password("correct", &zero_iterations));
+
+        let empty_salt = format!(
+            "$pbkdf2-sha256$1$${}",
+            base64_encode(&pbkdf2_hmac_sha256(b"correct", b"", 1, 32))
+        );
+        assert!(!hasher.verify_password("correct", &empty_salt));
+    }
+
+    #[test]
+    fn malformed_records_never_authenticate() {
+        let hasher = PasswordHasher::default();
+        let digest = base64_encode(&pbkdf2_hmac_sha256(b"correct", b"salt", 1, 32));
+        for iterations in ["", "0", "+1", "-1", "1 ", " 1", "4294967296"] {
+            let stored = format!("$pbkdf2-sha256${iterations}$c2FsdA${digest}");
+            assert!(!hasher.verify_password("correct", &stored), "{stored}");
+        }
+        for salt in [
+            "",
+            "A",
+            "c2FsdA=",
+            "c2FsdA===",
+            "c2FsdB",
+            "c2Fs=dA",
+            " c2FsdA",
+        ] {
+            let stored = format!("$pbkdf2-sha256$1${salt}${digest}");
+            assert!(!hasher.verify_password("correct", &stored), "{stored}");
+        }
+        for stored in [
+            format!("$pbkdf2-sha256$1$c2FsdA${digest}$"),
+            format!("$pbkdf2-sha256$1$c2FsdA${digest}=="),
+            format!("$pbkdf2-sha256$1$c2FsdA${digest}\n"),
+        ] {
+            assert!(!hasher.verify_password("correct", &stored), "{stored}");
+        }
+    }
+
+    #[test]
+    fn valid_padding_and_stored_work_factor_are_preserved() {
+        let hasher = PasswordHasher::default();
+        let digest = base64_encode(&pbkdf2_hmac_sha256(b"correct", b"salt", 2, 32));
+        for (salt, suffix) in [("c2FsdA", ""), ("c2FsdA==", "=")] {
+            let stored = format!("$pbkdf2-sha256$2${salt}${digest}{suffix}");
+            assert!(hasher.verify_password("correct", &stored));
+            assert!(!hasher.verify_password("wrong", &stored));
+        }
+    }
+
+    #[test]
+    fn invalid_generation_configuration_is_rejected() {
+        for config in [
+            HashConfig::new().iterations(0),
+            HashConfig {
+                salt_len: 0,
+                ..HashConfig::default()
+            },
+            HashConfig {
+                hash_len: 0,
+                ..HashConfig::default()
+            },
+        ] {
+            assert!(std::panic::catch_unwind(|| PasswordHasher::new(config)).is_err());
+        }
+    }
+
+    #[test]
+    fn pbkdf2_hmac_sha256_known_vectors() {
+        let expected = [
+            (
+                1,
+                "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+            ),
+            (
+                2,
+                "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43",
+            ),
+            (
+                4096,
+                "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
+            ),
+        ];
+        for (iterations, expected) in expected {
+            let result = pbkdf2_hmac_sha256(b"password", b"salt", iterations, 32);
+            let expected: Vec<u8> = (0..expected.len())
+                .step_by(2)
+                .map(|index| u8::from_str_radix(&expected[index..index + 2], 16).unwrap())
+                .collect();
+            assert_eq!(result, expected, "PBKDF2 at {iterations} iterations");
+        }
+    }
+
+    #[test]
+    fn base64_rejects_incomplete_or_noncanonical_encodings() {
+        for encoded in [
+            "A", "AAAAA", "Zg=", "Zg===", "Zg====", "Zg==A", "Z=g=", "Zh", "Zm9", "=",
+        ] {
+            assert!(base64_decode(encoded).is_none(), "accepted {encoded:?}");
+        }
+        for (encoded, decoded) in [
+            ("", &b""[..]),
+            ("Zg", &b"f"[..]),
+            ("Zg==", &b"f"[..]),
+            ("Zm8", &b"fo"[..]),
+            ("Zm8=", &b"fo"[..]),
+            ("Zm9v", &b"foo"[..]),
+        ] {
+            assert_eq!(base64_decode(encoded).as_deref(), Some(decoded));
+        }
     }
 
     #[test]
