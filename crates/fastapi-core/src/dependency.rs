@@ -46,6 +46,7 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Lifetime of a dependency's resources, independent of result caching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -660,18 +661,22 @@ fn handle_scope_violation(scope_err: DependencyScopeError) -> ! {
 /// Tracks which types are currently being resolved to detect cycles and scope violations.
 ///
 /// This uses a stack-based approach: when we start resolving a type, we push
-/// its `TypeId`, name, and scope onto the stack. If we see the same `TypeId` again
-/// before finishing, we have a cycle. Additionally, if a request-scoped dependency
+/// its provider identity, canonical OAuth2 scopes, and resource lifetime onto the
+/// stack. Re-entering the same provider with the same required scope set forms a
+/// cycle. Additionally, if a request-scoped dependency
 /// tries to resolve a function-scoped dependency, we detect a scope violation.
 pub struct ResolutionStack {
     stack: RwLock<Vec<DependencyResolution>>,
 }
 
+#[derive(Clone)]
 struct DependencyResolution {
     type_id: TypeId,
     type_name: String,
     scope: Option<DependencyScope>,
-    uses_function_scope: bool,
+    security_scopes: Arc<[String]>,
+    uses_function_scope: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
 }
 
 impl ResolutionStack {
@@ -688,14 +693,26 @@ impl ResolutionStack {
     /// Returns `Some(cycle_path)` if the type is already on the stack,
     /// or `None` if it's safe to proceed.
     pub fn check_cycle<T: 'static>(&self, type_name: &str) -> Option<Vec<String>> {
+        self.check_cycle_with_scopes::<T>(type_name, None)
+    }
+
+    fn check_cycle_with_scopes<T: 'static>(
+        &self,
+        type_name: &str,
+        security_scopes: Option<&[String]>,
+    ) -> Option<Vec<String>> {
         let type_id = TypeId::of::<T>();
         let guard = self.stack.read();
 
-        // Check if this type is already being resolved
-        if let Some(pos) = guard.iter().position(|entry| entry.type_id == type_id) {
+        if let Some(pos) = guard.iter().position(|entry| {
+            entry.active.load(Ordering::Acquire)
+                && entry.type_id == type_id
+                && security_scopes.is_none_or(|scopes| entry.security_scopes.as_ref() == scopes)
+        }) {
             // Build the cycle path from the position where we first saw this type
             let mut cycle: Vec<String> = guard[pos..]
                 .iter()
+                .filter(|entry| entry.active.load(Ordering::Acquire))
                 .map(|entry| entry.type_name.clone())
                 .collect();
             // Add the current type to complete the cycle
@@ -704,6 +721,24 @@ impl ResolutionStack {
         }
 
         None
+    }
+
+    /// Preserve ancestors while isolating this branch's future pushes and pops.
+    /// Shared lifetime flags propagate function-resource use back to each real
+    /// ancestor, including when the child subsequently fails or is cancelled.
+    /// Activity is shared too: a retained child context must not treat a parent
+    /// that has since completed as an active cycle or resource lifetime boundary.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            stack: RwLock::new(
+                self.stack
+                    .read()
+                    .iter()
+                    .filter(|entry| entry.active.load(Ordering::Acquire))
+                    .cloned()
+                    .collect(),
+            ),
+        }
     }
 
     /// Check for scope violations.
@@ -732,7 +767,8 @@ impl ResolutionStack {
         // Find any request-scoped dependency on the stack
         // (i.e., an outer request-scoped dependency trying to use this function-scoped one)
         for entry in guard.iter().rev() {
-            if entry.scope == Some(DependencyScope::Request) {
+            if entry.active.load(Ordering::Acquire) && entry.scope == Some(DependencyScope::Request)
+            {
                 return Some(DependencyScopeError::new(
                     entry.type_name.clone(),
                     type_name.to_owned(),
@@ -747,39 +783,57 @@ impl ResolutionStack {
     ///
     /// Call this when starting to resolve a dependency.
     pub fn push<T: 'static>(&self, type_name: &str, scope: DependencyScope) {
-        self.push_with_scope::<T>(type_name, Some(scope));
+        self.push_with_scope::<T>(type_name, Some(scope), &Arc::default());
     }
 
-    fn push_with_scope<T: 'static>(&self, type_name: &str, scope: Option<DependencyScope>) {
+    fn push_with_scope<T: 'static>(
+        &self,
+        type_name: &str,
+        scope: Option<DependencyScope>,
+        security_scopes: &Arc<[String]>,
+    ) {
         let mut guard = self.stack.write();
         let uses_function_scope = scope == Some(DependencyScope::Function);
         if uses_function_scope {
-            for entry in guard.iter_mut() {
-                entry.uses_function_scope = true;
+            for entry in guard.iter() {
+                if entry.active.load(Ordering::Acquire) {
+                    entry.uses_function_scope.store(true, Ordering::Release);
+                }
             }
         }
         guard.push(DependencyResolution {
             type_id: TypeId::of::<T>(),
             type_name: type_name.to_owned(),
             scope,
-            uses_function_scope,
+            security_scopes: Arc::clone(security_scopes),
+            uses_function_scope: Arc::new(AtomicBool::new(uses_function_scope)),
+            active: Arc::new(AtomicBool::new(true)),
         });
     }
 
     fn current_scope(&self) -> Option<DependencyScope> {
-        self.stack.read().last().and_then(|entry| entry.scope)
+        self.stack
+            .read()
+            .iter()
+            .rev()
+            .find(|entry| entry.active.load(Ordering::Acquire))
+            .and_then(|entry| entry.scope)
     }
 
     fn uses_function_scope(&self) -> bool {
         self.stack
             .read()
-            .last()
-            .is_some_and(|entry| entry.uses_function_scope)
+            .iter()
+            .rev()
+            .find(|entry| entry.active.load(Ordering::Acquire))
+            .is_some_and(|entry| entry.uses_function_scope.load(Ordering::Acquire))
     }
 
     fn inherit_function_scope(&self) {
-        for entry in self.stack.write().iter_mut() {
-            entry.uses_function_scope = true;
+        for entry in self.stack.read().iter() {
+            if entry.active.load(Ordering::Acquire) {
+                entry.uses_function_scope.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -788,14 +842,21 @@ impl ResolutionStack {
     /// Call this when done resolving a dependency (success or error).
     pub fn pop(&self) {
         let mut guard = self.stack.write();
-        guard.pop();
+        while let Some(entry) = guard.pop() {
+            if entry.active.swap(false, Ordering::AcqRel) {
+                break;
+            }
+        }
     }
 
     /// Get the current depth of the resolution stack.
     #[must_use]
     pub fn depth(&self) -> usize {
         let guard = self.stack.read();
-        guard.len()
+        guard
+            .iter()
+            .filter(|entry| entry.active.load(Ordering::Acquire))
+            .count()
     }
 
     /// Check if the stack is empty.
@@ -815,11 +876,18 @@ impl std::fmt::Debug for ResolutionStack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let guard = self.stack.read();
         f.debug_struct("ResolutionStack")
-            .field("depth", &guard.len())
+            .field(
+                "depth",
+                &guard
+                    .iter()
+                    .filter(|entry| entry.active.load(Ordering::Acquire))
+                    .count(),
+            )
             .field(
                 "types",
                 &guard
                     .iter()
+                    .filter(|entry| entry.active.load(Ordering::Acquire))
                     .map(|entry| format!("{}({:?})", entry.type_name, entry.scope))
                     .collect::<Vec<_>>(),
             )
@@ -1003,13 +1071,16 @@ where
 
         // Check for circular dependency before attempting resolution
         // (bd-276p: intentional panic for config errors - see module docs)
-        if let Some(cycle) = ctx.resolution_stack().check_cycle::<T>(type_name) {
+        if let Some(cycle) = ctx
+            .resolution_stack()
+            .check_cycle_with_scopes::<T>(type_name, Some(security_scopes))
+        {
             handle_circular_dependency(cycle);
         }
 
         // Push onto resolution stack and create guard for automatic cleanup
         ctx.resolution_stack()
-            .push_with_scope::<T>(type_name, scope);
+            .push_with_scope::<T>(type_name, scope, security_scopes);
         let _guard = ResolutionGuard::new(ctx.resolution_stack());
 
         // Resolve the dependency

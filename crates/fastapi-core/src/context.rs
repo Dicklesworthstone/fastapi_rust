@@ -279,15 +279,19 @@ impl RequestContext {
 
     pub(crate) fn with_security_scopes(&self, scopes: &[&str]) -> Self {
         let security_scopes = self.security_scopes.with_additional(scopes);
+        // Even equivalent scope sets can run in overlapping sibling futures.
+        // Preserve actual ancestors but isolate this resolution's stack edits.
+        let mut child = self.clone();
+        child.resolution_stack = Arc::new(self.resolution_stack.fork());
         if security_scopes == *self.security_scopes {
-            return self.clone();
+            return child;
         }
         let mut canonical = security_scopes.scopes.clone();
         canonical.sort_unstable();
         Self {
             security_scopes: Arc::new(security_scopes),
             security_scope_key: canonical.into(),
-            ..self.clone()
+            ..child
         }
     }
 
