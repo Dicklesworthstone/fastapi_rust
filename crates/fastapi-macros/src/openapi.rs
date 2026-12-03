@@ -120,6 +120,27 @@ impl SerdeSchemaAttrs {
         quote! { (#required).then_some(#name) }
     }
 
+    fn set_conversion_type(&mut self, value: &MetaNameValue) -> syn::Result<()> {
+        let Expr::Lit(ExprLit {
+            lit: Lit::Str(ty), ..
+        }) = &value.value
+        else {
+            return Err(syn::Error::new_spanned(
+                value,
+                "expected a Serde conversion type string",
+            ));
+        };
+        if self.conversion_type.is_some() {
+            return Err(syn::Error::new_spanned(
+                value,
+                "multiple Serde conversions for the same direction",
+            ));
+        }
+        self.infallible_from = value.path.is_ident("from");
+        self.conversion_type = Some(ty.parse()?);
+        Ok(())
+    }
+
     fn from_attributes(attributes: &[Attribute], direction: SchemaDirection) -> syn::Result<Self> {
         let mut result = Self::default();
         for attribute in attributes
@@ -174,18 +195,12 @@ impl SerdeSchemaAttrs {
                     }
                     Meta::NameValue(value)
                         if (direction == SchemaDirection::Input
-                            && (value.path.is_ident("from") || value.path.is_ident("try_from")))
+                            && (value.path.is_ident("from")
+                                || value.path.is_ident("try_from")))
                             || (direction == SchemaDirection::Output
                                 && value.path.is_ident("into")) =>
                     {
-                        let Expr::Lit(ExprLit { lit: Lit::Str(ty), .. }) = &value.value else {
-                            return Err(syn::Error::new_spanned(value, "expected a Serde conversion type string"));
-                        };
-                        if result.conversion_type.is_some() {
-                            return Err(syn::Error::new_spanned(value, "multiple Serde conversions for the same direction"));
-                        }
-                        result.infallible_from = value.path.is_ident("from");
-                        result.conversion_type = Some(ty.parse()?);
+                        result.set_conversion_type(&value)?;
                     }
                     Meta::NameValue(value) if value.path.is_ident("default") => {
                         result.default = true;
@@ -235,7 +250,10 @@ fn serde_directional_name(
             ..
         }) = &value.value
         else {
-            return Err(syn::Error::new_spanned(value, "Serde names must be string literals"));
+            return Err(syn::Error::new_spanned(
+                value,
+                "Serde names must be string literals",
+            ));
         };
         let name_value = name.value();
         if is_rule
@@ -251,7 +269,10 @@ fn serde_directional_name(
                     | "SCREAMING-KEBAB-CASE"
             )
         {
-            return Err(syn::Error::new_spanned(name, "unsupported Serde rename rule"));
+            return Err(syn::Error::new_spanned(
+                name,
+                "unsupported Serde rename rule",
+            ));
         }
         Ok(name_value)
     }
@@ -263,7 +284,10 @@ fn serde_directional_name(
                 syn::punctuated::Punctuated::<MetaNameValue, syn::Token![,]>::parse_terminated,
             )?;
             if values.is_empty() {
-                return Err(syn::Error::new_spanned(list, "expected serialize or deserialize name"));
+                return Err(syn::Error::new_spanned(
+                    list,
+                    "expected serialize or deserialize name",
+                ));
             }
             let mut input = None;
             let mut output = None;
@@ -273,10 +297,16 @@ fn serde_directional_name(
                 } else if value.path.is_ident("deserialize") {
                     &mut input
                 } else {
-                    return Err(syn::Error::new_spanned(value, "expected serialize or deserialize"));
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "expected serialize or deserialize",
+                    ));
                 };
                 if target.is_some() {
-                    return Err(syn::Error::new_spanned(value, "duplicate directional Serde name"));
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "duplicate directional Serde name",
+                    ));
                 }
                 *target = Some(name(&value, is_rule)?);
             }
@@ -510,10 +540,10 @@ fn generate_field_schema(
     let maximum = option_tokens(validation.range_le);
     let exclusive_minimum = option_tokens(validation.range_gt);
     let exclusive_maximum = option_tokens(validation.range_lt);
-    let multiple_of = validation
-        .multiple_of
-        .as_ref()
-        .map_or_else(|| quote! { None }, crate::validate::MultipleOf::schema_tokens);
+    let multiple_of = validation.multiple_of.as_ref().map_or_else(
+        || quote! { None },
+        crate::validate::MultipleOf::schema_tokens,
+    );
     let min_length = option_tokens(validation.length_min);
     let max_length = option_tokens(validation.length_max);
     let (pattern, validation_pattern) = validation.regex.as_ref().map_or_else(
@@ -642,7 +672,8 @@ fn generate_struct_representation(
     let Data::Struct(data) = &input.data else {
         return Err(syn::Error::new_spanned(input, "expected a struct"));
     };
-    let container = serde_representation_attrs(&input.attrs, RepresentationSite::Struct, false, direction)?;
+    let container =
+        serde_representation_attrs(&input.attrs, RepresentationSite::Struct, false, direction)?;
     let mut fields = Vec::new();
     for field in &data.fields {
         let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
@@ -752,7 +783,13 @@ fn generate_struct_representation(
         }
         let schema = generate_field_schema(&field.ty, &attrs, &validation);
         properties.push(quote! { (#name.to_string(), #schema) });
-        required.push(serde.required_property(&name, &field.ty, attrs.value_type.is_some(), container.default, direction));
+        required.push(serde.required_property(
+            &name,
+            &field.ty,
+            attrs.value_type.is_some(),
+            container.default,
+            direction,
+        ));
     }
     let required = required_names(&required);
     let attrs = SchemaAttrs::from_attributes(&input.attrs, direction, true)?;
@@ -762,14 +799,16 @@ fn generate_struct_representation(
         |description| quote! { Some(#description.to_string()) },
     );
     Ok(quote! {
-        fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
-            title: Some(#title.to_string()),
-            description: #description,
-            properties: std::collections::HashMap::from([#(#properties),*]),
-            required: #required,
-            additional_properties: None,
-        })
-        .with_flattened_fields(vec![#(#flattened),*])
+        __fastapi_schema_generator.flattened_schema(
+            fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
+                title: Some(#title.to_string()),
+                description: #description,
+                properties: std::collections::HashMap::from([#(#properties),*]),
+                required: #required,
+                additional_properties: None,
+            }),
+            vec![#(#flattened),*],
+        )
     })
 }
 
@@ -855,7 +894,13 @@ fn enum_named_payload(
         let validation = crate::validate::parse_validation_attrs(&field.attrs)?;
         let schema = generate_field_schema(&field.ty, &attrs, &validation);
         insertions.push(quote! { properties.insert(#name.to_string(), #schema); });
-        required.push(serde.required_property(&name, &field.ty, attrs.value_type.is_some(), false, direction));
+        required.push(serde.required_property(
+            &name,
+            &field.ty,
+            attrs.value_type.is_some(),
+            false,
+            direction,
+        ));
     }
     let required = required_names(&required);
     let additional = if deny_unknown_fields {
@@ -1068,8 +1113,8 @@ fn generate_enum_schema(
         } else {
             None
         };
-        let names = std::iter::once(&name)
-            .chain(attrs.aliases.iter().filter(|alias| *alias != &name));
+        let names =
+            std::iter::once(&name).chain(attrs.aliases.iter().filter(|alias| *alias != &name));
         for wire_name in names {
             if !seen_names.insert(wire_name.clone()) {
                 return Err(syn::Error::new_spanned(
@@ -1153,8 +1198,15 @@ fn tagged_variant_schema(
 ) -> TokenStream2 {
     if let Some(tag) = &tagging.tag {
         if unit {
-            let discriminator = quote! { fastapi_openapi::Schema::string_enum(vec![#name.to_string()]) };
-            return tagged_unit_schema(tag, &discriminator, tagging.content.as_deref(), deny_unknown_fields, direction);
+            let discriminator =
+                quote! { fastapi_openapi::Schema::string_enum(vec![#name.to_string()]) };
+            return tagged_unit_schema(
+                tag,
+                &discriminator,
+                tagging.content.as_deref(),
+                deny_unknown_fields,
+                direction,
+            );
         }
         if let Some(content) = &tagging.content {
             let additional = if deny_unknown_fields {
@@ -1329,7 +1381,8 @@ fn schema_body(
             ));
         }
     };
-    let serde_attrs = serde_representation_attrs(&input.attrs, RepresentationSite::Struct, false, direction)?;
+    let serde_attrs =
+        serde_representation_attrs(&input.attrs, RepresentationSite::Struct, false, direction)?;
     let title = struct_attrs.title.as_ref().map_or_else(
         || quote! { Some(#name_str.to_string()) },
         |t| quote! { Some(#t.to_string()) },
@@ -1368,7 +1421,12 @@ fn schema_body(
                     direction,
                 )?;
                 let validation = crate::validate::parse_validation_attrs(&field.attrs)?;
-                let rust_name = field.ident.as_ref().expect("named field").unraw().to_string();
+                let rust_name = field
+                    .ident
+                    .as_ref()
+                    .expect("named field")
+                    .unraw()
+                    .to_string();
                 let field_name = serde.rename.clone().unwrap_or_else(|| {
                     serde_attrs.rename_all.as_ref().map_or_else(
                         || rust_name.clone(),
@@ -1382,7 +1440,11 @@ fn schema_body(
                     ));
                 }
                 let required = serde.required_property(
-                    &field_name, &field.ty, attrs.value_type.is_some(), serde_attrs.default, direction,
+                    &field_name,
+                    &field.ty,
+                    attrs.value_type.is_some(),
+                    serde_attrs.default,
+                    direction,
                 );
                 result.push(FieldInfo {
                     name: field_name,
@@ -1678,9 +1740,7 @@ mod enum_tests {
 
     #[test]
     fn rejects_ambiguous_names_and_nonterminal_untagged_variants() {
-        assert!(
-            error_for(r#"enum E { #[serde(alias = "B")] A, B }"#).contains("input alias: B")
-        );
+        assert!(error_for(r#"enum E { #[serde(alias = "B")] A, B }"#).contains("input alias: B"));
         assert!(
             error_for(r#"enum E { #[serde(rename = "same")] A, #[serde(rename = "same")] B }"#)
                 .contains("duplicate serialized")

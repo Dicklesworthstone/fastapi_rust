@@ -121,7 +121,8 @@ field to be present unless it has a default.
 
 Some Serde compositions still require an explicit schema: conditionally omitted
 tuple fields, direction-dependent transparent-wrapper fields, optional flattened
-objects, recursive flattening, and custom codecs without a declared wire type.
+objects, composition cycles that cannot reach a concrete object shape, and custom
+codecs without a declared wire type.
 Serde aliases retain the canonical deserialization name in documentation; the
 schema does not enumerate every accepted alias.
 
@@ -245,11 +246,38 @@ Existing manual implementations remain supported, and the generator imports
 their standalone definitions when they are used through route registration.
 External references remain the implementation's responsibility.
 
-Flattening a cycle and internally tagged newtype variants that require
-transforming a recursive reference can need an explicit schema implementation.
-These cases receive a diagnostic when the framework cannot preserve their wire
-representation. Directional Serde codecs and arbitrary custom serialization are
-separate from recursive type support.
+Finite recursive flattened models and internally tagged recursive newtype
+payloads are supported from either model root. For example, both `Node` and
+`Links` below can generate standalone or route schemas:
+
+```rust
+#[derive(JsonSchema, Serialize, Deserialize)]
+struct Node {
+    id: u32,
+    #[serde(flatten)]
+    links: Links,
+}
+
+#[derive(JsonSchema, Serialize, Deserialize)]
+struct Links {
+    next: Option<Box<Node>>,
+}
+```
+
+The generator expands the object being composed while retaining references for
+its recursive properties. Internal enum tags are merged into the payload object,
+including payloads with `deny_unknown_fields`, so the tag is allowed without
+allowing unrelated properties. Input/output names, requiredness and concrete
+generic definitions retain their separate contracts. Manual implementations can
+use `generator.flattened_schema(parent, fields)` or
+`generator.tagged_schema(payload, tag, variant)` within the shared graph.
+
+Expansion that cycles through composition roots without reaching a concrete
+object shape still receives a diagnostic. Duplicate flattened names, combining
+flattening with `deny_unknown_fields`, and ambiguous multiple catch-all maps also
+remain rejected. External references remain the manual implementation's
+responsibility; the generator does not fetch their definitions. Directional Serde
+codecs and arbitrary custom serialization require their declared wire types.
 
 ## Authentication Metadata
 

@@ -51,7 +51,10 @@ fn payload_aliases_use_the_correct_key_or_discriminator_in_each_representation()
     }
 
     let external: External = serde_json::from_value(json!({"Legacy": 2})).unwrap();
-    assert_eq!(serde_json::to_value(external).unwrap(), json!({"Current": 2}));
+    assert_eq!(
+        serde_json::to_value(external).unwrap(),
+        json!({"Current": 2})
+    );
     let input = serde_json::to_value(External::input_schema()).unwrap();
     let output = serde_json::to_value(External::output_schema()).unwrap();
     assert_eq!(input["oneOf"][1]["required"], json!(["Legacy"]));
@@ -71,14 +74,24 @@ fn payload_aliases_use_the_correct_key_or_discriminator_in_each_representation()
     );
     for (input, output, key) in [
         (Internal::input_schema(), Internal::output_schema(), "count"),
-        (Adjacent::input_schema(), Adjacent::output_schema(), "payload"),
+        (
+            Adjacent::input_schema(),
+            Adjacent::output_schema(),
+            "payload",
+        ),
     ] {
         let input = serde_json::to_value(input).unwrap();
         let output = serde_json::to_value(output).unwrap();
-        assert_eq!(input["oneOf"][1]["properties"]["kind"]["enum"], json!(["Legacy"]));
+        assert_eq!(
+            input["oneOf"][1]["properties"]["kind"]["enum"],
+            json!(["Legacy"])
+        );
         assert_eq!(input["oneOf"][1]["properties"][key]["type"], "integer");
         assert_eq!(output["oneOf"].as_array().unwrap().len(), 1);
-        assert_eq!(output["oneOf"][0]["properties"]["kind"]["enum"], json!(["Current"]));
+        assert_eq!(
+            output["oneOf"][0]["properties"]["kind"]["enum"],
+            json!(["Current"])
+        );
     }
 }
 
@@ -345,27 +358,335 @@ struct ClosedBranch {
 }
 
 #[test]
-fn ambiguous_recursive_composition_is_rejected_with_the_intended_diagnostic() {
+fn recursive_flattening_without_an_object_boundary_remains_rejected() {
+    // This model has no finite serialized value. In contrast, the closed
+    // recursive newtype payload below has finite values and now has a schema.
+    let error = std::panic::catch_unwind(RecursiveFlatten::schema)
+        .expect_err("flattening must not recurse forever");
+    let message = error
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| error.downcast_ref::<&str>().copied())
+        .unwrap();
+    assert!(message.contains("recursive flattened fields"), "{message}");
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct RecursiveFlatNode {
+    id: u32,
+    #[serde(flatten)]
+    fields: RecursiveFlatFields,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct RecursiveFlatFields {
+    next: Option<Box<RecursiveFlatNode>>,
+}
+
+#[test]
+fn recursive_composition_flattened_models_match_serde_from_either_root() {
+    let fields_body = json!({"next":{"id":7,"next":null}});
+    let fields: RecursiveFlatFields = serde_json::from_value(fields_body.clone()).unwrap();
+    assert_eq!(serde_json::to_value(fields).unwrap(), fields_body);
+    let node_body = json!({"id":1,"next":{"id":2,"next":null}});
+    let node: RecursiveFlatNode = serde_json::from_value(node_body.clone()).unwrap();
+    assert_eq!(serde_json::to_value(node).unwrap(), node_body);
+    for invalid in [
+        json!({"next":{"id":"invalid","next":null}}),
+        json!({"next":{"next":null}}),
+    ] {
+        assert!(serde_json::from_value::<RecursiveFlatFields>(invalid).is_err());
+    }
+
+    for mode in [
+        fastapi_openapi::SchemaMode::Input,
+        fastapi_openapi::SchemaMode::Output,
+    ] {
+        let fields = serde_json::to_value(fastapi_openapi::SchemaGenerator::json_schema_for::<
+            RecursiveFlatFields,
+        >(mode))
+        .unwrap();
+        let node = serde_json::to_value(fastapi_openapi::SchemaGenerator::json_schema_for::<
+            RecursiveFlatNode,
+        >(mode))
+        .unwrap();
+        assert_eq!(node["properties"]["id"]["type"], "integer");
+        assert!(node["properties"].get("next").is_some());
+        assert!(node["properties"].get("fields").is_none());
+        assert_eq!(
+            fields["properties"]["next"]["anyOf"][0]["properties"]["id"]["type"],
+            "integer"
+        );
+        for document in [fields, node] {
+            assert_local_references(&document, &document);
+            let decoded: fastapi_openapi::Schema =
+                serde_json::from_value(document.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), document);
+        }
+    }
+}
+
+#[test]
+fn recursive_composition_tagged_payloads_match_serde_from_either_root() {
     let body = json!({"child":{"kind":"Branch","child":{"kind":"Leaf"}}});
     let decoded: ClosedBranch = serde_json::from_value(body.clone()).unwrap();
     assert_eq!(serde_json::to_value(decoded).unwrap(), body);
-    for (build, expected) in [
+    for invalid in [
+        json!({"unexpected":true}),
+        json!({"child":{"kind":"Branch","child":null,"unexpected":true}}),
+        json!({"child":{"kind":"unknown"}}),
+        json!({"child":{"child":null}}),
+    ] {
+        assert!(serde_json::from_value::<ClosedBranch>(invalid).is_err());
+    }
+
+    for mode in [
+        fastapi_openapi::SchemaMode::Input,
+        fastapi_openapi::SchemaMode::Output,
+    ] {
+        let closed = serde_json::to_value(fastapi_openapi::SchemaGenerator::json_schema_for::<
+            ClosedBranch,
+        >(mode))
+        .unwrap();
+        let event = serde_json::to_value(fastapi_openapi::SchemaGenerator::json_schema_for::<
+            RecursiveNewtype,
+        >(mode))
+        .unwrap();
+        assert_eq!(closed["additionalProperties"], false);
+        assert!(closed["properties"].get("kind").is_none());
+        for branch in [
+            &closed["properties"]["child"]["anyOf"][0]["oneOf"][0],
+            &event["oneOf"][0],
+        ] {
+            assert_eq!(branch["additionalProperties"], false);
+            assert_eq!(branch["properties"]["kind"]["enum"], json!(["Branch"]));
+            assert!(branch["properties"].get("child").is_some());
+        }
+        for document in [closed, event] {
+            assert_local_references(&document, &document);
+            let decoded: fastapi_openapi::Schema =
+                serde_json::from_value(document.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), document);
+        }
+    }
+}
+
+#[test]
+fn recursive_composition_components_are_independent_of_registration_order() {
+    fn document(mode: fastapi_openapi::SchemaMode, reverse: bool) -> Value {
+        type Root = (
+            &'static str,
+            fn(&fastapi_openapi::SchemaGenerator) -> fastapi_openapi::Schema,
+        );
+        let generator = fastapi_openapi::SchemaGenerator::for_openapi_mode(mode);
+        let mut roots: [Root; 4] = [
+            (
+                "flat_node",
+                fastapi_openapi::SchemaGenerator::subschema::<RecursiveFlatNode>,
+            ),
+            (
+                "flat_fields",
+                fastapi_openapi::SchemaGenerator::subschema::<RecursiveFlatFields>,
+            ),
+            (
+                "closed_branch",
+                fastapi_openapi::SchemaGenerator::subschema::<ClosedBranch>,
+            ),
+            (
+                "tagged_enum",
+                fastapi_openapi::SchemaGenerator::subschema::<RecursiveNewtype>,
+            ),
+        ];
+        if reverse {
+            roots.reverse();
+        }
+        let roots = roots
+            .into_iter()
+            .map(|(name, generate)| (name, generate(&generator)))
+            .collect::<std::collections::HashMap<_, _>>();
+        json!({"roots":roots,"components":{"schemas":generator.into_schemas()}})
+    }
+
+    for mode in [
+        fastapi_openapi::SchemaMode::Input,
+        fastapi_openapi::SchemaMode::Output,
+    ] {
+        let forward = document(mode, false);
+        assert_eq!(forward, document(mode, true));
+        assert_local_references(&forward, &forward);
+    }
+}
+
+#[test]
+fn recursive_composition_preserves_directional_generic_payload_contracts() {
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "kind")]
+    enum Event<T> {
+        #[serde(rename(serialize = "branchOut", deserialize = "branch_in"))]
+        Branch(Payload<T>),
+        Leaf,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct Payload<T> {
+        #[serde(rename(serialize = "valueOut", deserialize = "value_in"))]
+        value: T,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        child: Option<Box<Event<T>>>,
+        #[serde(skip_serializing)]
+        secret: Option<String>,
+    }
+
+    let body = json!({
+        "value_in":1,"secret":"top",
+        "child":{"kind":"branch_in","value_in":2,"secret":"nested"}
+    });
+    let value: Payload<u32> = serde_json::from_value(body).unwrap();
+    assert_eq!(value.secret.as_deref(), Some("top"));
+    assert!(matches!(
+        value.child.as_deref(),
+        Some(Event::Branch(child)) if child.secret.as_deref() == Some("nested")
+    ));
+    assert_eq!(
+        serde_json::to_value(value).unwrap(),
+        json!({"valueOut":1,"child":{"kind":"branchOut","valueOut":2}})
+    );
+    assert!(serde_json::from_value::<Payload<u32>>(json!({"valueOut":1})).is_err());
+    assert!(
+        serde_json::from_value::<Payload<u32>>(json!({
+            "value_in":1,"child":{"kind":"branch_in","value_in":"invalid"}
+        }))
+        .is_err()
+    );
+
+    let mut direction_keys = Vec::new();
+    for (mode, field, absent, tag) in [
         (
-            RecursiveFlatten::schema as fn() -> fastapi_openapi::Schema,
-            "recursive flattened fields",
+            fastapi_openapi::SchemaMode::Input,
+            "value_in",
+            "valueOut",
+            "branch_in",
         ),
         (
-            ClosedBranch::schema,
-            "internally tagged recursive newtype payloads",
+            fastapi_openapi::SchemaMode::Output,
+            "valueOut",
+            "value_in",
+            "branchOut",
         ),
     ] {
-        let error = std::panic::catch_unwind(build).expect_err("ambiguous recursive schema");
+        let generator = fastapi_openapi::SchemaGenerator::for_openapi_mode(mode);
+        let numbers = serde_json::to_value(generator.subschema::<Payload<u32>>()).unwrap();
+        let strings = serde_json::to_value(generator.subschema::<Payload<String>>()).unwrap();
+        for (root, kind) in [(&numbers, "integer"), (&strings, "string")] {
+            assert_eq!(root["properties"][field]["type"], kind);
+            assert!(root["properties"].get(absent).is_none());
+            assert_eq!(root["additionalProperties"], false);
+            let nested = &root["properties"]["child"]["anyOf"][0]["oneOf"][0];
+            assert_eq!(nested["properties"][field]["type"], kind);
+            assert_eq!(nested["properties"]["kind"]["enum"], json!([tag]));
+            assert_eq!(nested["additionalProperties"], false);
+            assert_eq!(
+                root["properties"].get("secret").is_some(),
+                mode == fastapi_openapi::SchemaMode::Input
+            );
+        }
+        let definitions = generator.into_schemas();
+        direction_keys.push(
+            definitions
+                .keys()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>(),
+        );
+        let document = json!({
+            "numbers":numbers,"strings":strings,
+            "components":{"schemas":definitions}
+        });
+        assert_local_references(&document, &document);
+    }
+    assert!(direction_keys[0].is_disjoint(&direction_keys[1]));
+}
+
+#[test]
+fn recursive_composition_failures_preserve_shared_generator_state() {
+    for mode in [
+        fastapi_openapi::SchemaMode::Input,
+        fastapi_openapi::SchemaMode::Output,
+    ] {
+        let generator = fastapi_openapi::SchemaGenerator::for_openapi_mode(mode);
+        let closed = generator.subschema::<ClosedBranch>();
+        for _ in 0..2 {
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    generator.subschema::<RecursiveFlatten>()
+                }))
+                .is_err()
+            );
+        }
+        let flattened = generator.subschema::<RecursiveFlatFields>();
+        let definitions = generator.into_schemas();
+        assert!(
+            definitions
+                .keys()
+                .all(|name| !name.contains("RecursiveFlatten"))
+        );
+        let document = json!({
+            "closed":closed,"flattened":flattened,
+            "components":{"schemas":definitions}
+        });
+        assert_local_references(&document, &document);
+    }
+}
+
+#[test]
+fn recursive_composition_keeps_flattened_name_and_closed_object_rejections() {
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct DuplicateNode {
+        id: u32,
+        #[serde(flatten)]
+        fields: DuplicateFields,
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct DuplicateFields {
+        id: u32,
+        next: Option<Box<DuplicateNode>>,
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct ClosedNode {
+        id: u32,
+        #[serde(flatten)]
+        fields: ClosedFields,
+    }
+
+    #[derive(JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct ClosedFields {
+        next: Option<Box<ClosedNode>>,
+    }
+
+    for (build, diagnostic) in [
+        (
+            DuplicateFields::schema as fn() -> fastapi_openapi::Schema,
+            "duplicate flattened property id",
+        ),
+        (
+            ClosedFields::schema,
+            "Serde flatten cannot be combined with deny_unknown_fields",
+        ),
+    ] {
+        let error = std::panic::catch_unwind(build).expect_err("ambiguous flattened contract");
         let message = error
             .downcast_ref::<String>()
             .map(String::as_str)
             .or_else(|| error.downcast_ref::<&str>().copied())
             .unwrap();
-        assert!(message.contains(expected), "{message}");
+        assert!(message.contains(diagnostic), "{message}");
     }
 }
 
@@ -648,11 +969,9 @@ mod custom_codecs {
     fn wire_nullability_and_serde_missing_field_behavior_are_independent() {
         let schema = serde_json::to_value(Counters::schema()).unwrap();
         assert_eq!(schema["required"], json!(["required"]));
-        let output = serde_json::to_value(
-            fastapi_openapi::SchemaGenerator::json_schema_for::<Counters>(
-                fastapi_openapi::SchemaMode::Output,
-            ),
-        )
+        let output = serde_json::to_value(fastapi_openapi::SchemaGenerator::json_schema_for::<
+            Counters,
+        >(fastapi_openapi::SchemaMode::Output))
         .unwrap();
         assert_eq!(output["required"], json!(["required", "defaulted"]));
         assert_eq!(output["properties"], schema["properties"]);
@@ -672,7 +991,6 @@ mod custom_codecs {
         }
     }
 }
-
 
 mod directional {
     use super::*;
@@ -748,10 +1066,8 @@ mod directional {
         );
         assert!(serde_json::from_value::<Account>(json!({"user_name":"Ada"})).is_err());
         assert!(
-            serde_json::from_value::<Account>(
-                json!({"password":"secret","displayName":"Ada"})
-            )
-            .is_err()
+            serde_json::from_value::<Account>(json!({"password":"secret","displayName":"Ada"}))
+                .is_err()
         );
         let populated = Account {
             nickname: Some("A".to_string()),
@@ -812,9 +1128,13 @@ mod directional {
     )]
     enum Event {
         #[serde(skip_serializing)]
-        Credentials { password_hash: String },
+        Credentials {
+            password_hash: String,
+        },
         #[serde(skip_deserializing)]
-        Receipt { server_id: u32 },
+        Receipt {
+            server_id: u32,
+        },
         #[serde(
             rename(serialize = "dataOut", deserialize = "data_in"),
             rename_all(serialize = "kebab-case", deserialize = "SCREAMING_SNAKE_CASE")
@@ -844,9 +1164,17 @@ mod directional {
             required(response_record),
             ["item-count", "outputNote", "server-clock"]
         );
-        assert!(request_record["properties"].get("INTERNAL_SECRET").is_some());
+        assert!(
+            request_record["properties"]
+                .get("INTERNAL_SECRET")
+                .is_some()
+        );
         assert!(request_record["properties"].get("SERVER_CLOCK").is_none());
-        assert!(response_record["properties"].get("internal-secret").is_none());
+        assert!(
+            response_record["properties"]
+                .get("internal-secret")
+                .is_none()
+        );
         assert_eq!(
             external_payload(&input, "CREDENTIALS")["properties"]["password_hash"]["type"],
             "string"
@@ -856,25 +1184,28 @@ mod directional {
             "integer"
         );
         assert!(
-            input["oneOf"].as_array().unwrap().iter()
+            input["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
                 .all(|branch| branch["properties"].get("RECEIPT").is_none())
         );
         assert!(
-            output["oneOf"].as_array().unwrap().iter()
+            output["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
                 .all(|branch| branch["properties"].get("credentials").is_none())
         );
 
-        let event: Event =
-            serde_json::from_value(json!({"data_in":{"ITEM_COUNT":3}})).unwrap();
+        let event: Event = serde_json::from_value(json!({"data_in":{"ITEM_COUNT":3}})).unwrap();
         assert_eq!(
             serde_json::to_value(event).unwrap(),
             json!({"dataOut":{"item-count":3,"outputNote":"","server-clock":0}})
         );
         let idle: Event = serde_json::from_value(json!("IDLE_STATE")).unwrap();
         assert_eq!(serde_json::to_value(idle).unwrap(), json!("idle_state"));
-        assert!(
-            serde_json::from_value::<Event>(json!({"RECEIPT":{"server_id":9}})).is_err()
-        );
+        assert!(serde_json::from_value::<Event>(json!({"RECEIPT":{"server_id":9}})).is_err());
         assert!(
             serde_json::to_value(Event::Credentials {
                 password_hash: "private".into()
@@ -920,14 +1251,25 @@ mod directional {
         let output = schema::<Adjacent>(SchemaMode::Output);
         let request_branch = &input["oneOf"][0];
         let response_branch = &output["oneOf"][0];
-        assert_eq!(request_branch["properties"]["kind"]["enum"], json!(["DATA_FIELD"]));
-        assert_eq!(response_branch["properties"]["kind"]["enum"], json!(["data_field"]));
-        assert_eq!(required(&request_branch["properties"]["payload"]), ["write_only"]);
-        assert_eq!(required(&response_branch["properties"]["payload"]), ["read_only", "count"]);
-        let value: Adjacent = serde_json::from_value(
-            json!({"kind":"DATA_FIELD","payload":{"write_only":"secret"}}),
-        )
-        .unwrap();
+        assert_eq!(
+            request_branch["properties"]["kind"]["enum"],
+            json!(["DATA_FIELD"])
+        );
+        assert_eq!(
+            response_branch["properties"]["kind"]["enum"],
+            json!(["data_field"])
+        );
+        assert_eq!(
+            required(&request_branch["properties"]["payload"]),
+            ["write_only"]
+        );
+        assert_eq!(
+            required(&response_branch["properties"]["payload"]),
+            ["read_only", "count"]
+        );
+        let value: Adjacent =
+            serde_json::from_value(json!({"kind":"DATA_FIELD","payload":{"write_only":"secret"}}))
+                .unwrap();
         assert_eq!(
             serde_json::to_value(value).unwrap(),
             json!({"kind":"data_field","payload":{"read_only":0,"count":0}})
@@ -1011,9 +1353,11 @@ mod directional {
         assert_eq!(serde_json::to_value(value).unwrap(), json!("Input"));
         let value: TupleDirections = serde_json::from_value(json!("Output")).unwrap();
         assert_eq!(serde_json::to_value(value).unwrap(), json!({"Output":0}));
-        let value: TupleDirections =
-            serde_json::from_value(json!({"Pair":[7,true]})).unwrap();
-        assert_eq!(serde_json::to_value(value).unwrap(), json!({"Pair":["",true]}));
+        let value: TupleDirections = serde_json::from_value(json!({"Pair":[7,true]})).unwrap();
+        assert_eq!(
+            serde_json::to_value(value).unwrap(),
+            json!({"Pair":["",true]})
+        );
     }
 
     #[derive(Serialize, Deserialize, JsonSchema)]

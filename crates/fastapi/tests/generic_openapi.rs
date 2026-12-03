@@ -231,11 +231,22 @@ fn served_validation_constraints_match_request_behavior_and_response_models() {
         .unwrap();
     for field in ["score", "contact"] {
         assert!(!input_required.contains(&json!(field)));
-        assert!(output["required"].as_array().unwrap().contains(&json!(field)));
+        assert!(
+            output["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(field))
+        );
     }
     let mut expected_output = spec["components"]["schemas"]["ConstrainedInput"].clone();
-    expected_output["required"] =
-        json!(["displayName", "quantity", "score", "code", "contact", "tags"]);
+    expected_output["required"] = json!([
+        "displayName",
+        "quantity",
+        "score",
+        "code",
+        "contact",
+        "tags"
+    ]);
     assert_eq!(*output, expected_output);
     let fields = &spec["components"]["schemas"]["ConstrainedInput"]["properties"];
     assert_eq!(fields["displayName"]["type"], "string");
@@ -564,13 +575,31 @@ fn flattened_objects_publish_the_actual_wire_fields_and_keep_inner_requirements(
         json!({"$ref": "#/components/schemas/FlatRecord-Output"})
     );
     let output = &spec["components"]["schemas"]["FlatRecord-Output"];
-    for field in ["label", "userId", "displayName", "version", "email", "active"] {
-        assert!(output["required"].as_array().unwrap().contains(&json!(field)));
+    for field in [
+        "label",
+        "userId",
+        "displayName",
+        "version",
+        "email",
+        "active",
+    ] {
+        assert!(
+            output["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(field))
+        );
     }
     let schema = &spec["components"]["schemas"]["FlatRecord"];
     let mut expected_output = schema.clone();
-    expected_output["required"] =
-        json!(["version", "label", "userId", "displayName", "email", "active"]);
+    expected_output["required"] = json!([
+        "version",
+        "label",
+        "userId",
+        "displayName",
+        "email",
+        "active"
+    ]);
     assert_eq!(*output, expected_output);
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["properties"]["userId"]["type"], "integer");
@@ -847,10 +876,8 @@ mod recursive_models {
         let output_reference = format!("#/components/schemas/__fastapi_output__{input_identity}");
         let mut expected_output = count_schema.clone();
         expected_output["required"] = json!(["value", "children", "next"]);
-        expected_output["properties"]["children"]["items"]["$ref"] =
-            json!(output_reference);
-        expected_output["properties"]["next"]["anyOf"][0]["$ref"] =
-            json!(output_reference);
+        expected_output["properties"]["children"]["items"]["$ref"] = json!(output_reference);
+        expected_output["properties"]["next"]["anyOf"][0]["$ref"] = json!(output_reference);
         assert_eq!(*output, expected_output);
         let definition = served.pointer(&output_reference[1..]).unwrap();
         assert_eq!(*definition, expected_output);
@@ -1046,19 +1073,95 @@ mod recursive_models {
         child: Option<Box<InternalNewtype>>,
     }
 
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    struct FlatNode {
+        id: u32,
+        #[serde(flatten)]
+        fields: FlatFields,
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    struct FlatFields {
+        next: Option<Box<FlatNode>>,
+    }
+
+    #[post("/recursive-closed-branch")]
+    async fn closed_branch(body: Json<ClosedBranch>) -> Json<ClosedBranch> {
+        body
+    }
+
+    #[post("/recursive-flat-fields")]
+    async fn flat_fields(body: Json<FlatFields>) -> Json<FlatFields> {
+        body
+    }
+
     #[test]
-    fn recursive_internal_newtype_ref_does_not_publish_a_contradictory_closed_schema() {
+    fn recursive_composed_models_publish_resolving_contracts_and_validate_requests() {
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(closed_branch_route())
+            .route_entry(flat_fields_route())
+            .build();
+        let reverse = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(flat_fields_route())
+            .route_entry(closed_branch_route())
+            .build();
+        let exported = serde_json::to_value(app.openapi()).unwrap();
+        assert_eq!(exported, serde_json::to_value(reverse.openapi()).unwrap());
+        let client = TestClient::new(app);
+        let served: Value = client.get("/openapi.json").send().json().unwrap();
+        assert_eq!(served, exported);
+        assert_references(&served, &served);
+
+        for (path, property) in [
+            ("/recursive-closed-branch", "child"),
+            ("/recursive-flat-fields", "next"),
+        ] {
+            let operation = &served["paths"][path]["post"];
+            for schema in [
+                &operation["requestBody"]["content"]["application/json"]["schema"],
+                &operation["responses"]["200"]["content"]["application/json"]["schema"],
+            ] {
+                let reference = schema["$ref"].as_str().expect("named model component");
+                let model = served.pointer(&reference[1..]).unwrap();
+                assert!(model["properties"].get(property).is_some());
+                if property == "child" {
+                    assert_eq!(model["additionalProperties"], false);
+                    assert!(model["properties"].get("kind").is_none());
+                }
+            }
+        }
+
         let body = json!({"child":{"kind":"Branch","child":{"kind":"Leaf"}}});
         let decoded: ClosedBranch = serde_json::from_value(body.clone()).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), body);
-        let error = std::panic::catch_unwind(ClosedBranch::schema)
-            .expect_err("a closed recursive reference cannot acquire a tag through allOf");
-        let message = error
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| error.downcast_ref::<&str>().copied())
-            .unwrap();
-        assert!(message.contains("internally tagged recursive newtype payloads"));
+        for (path, body) in [
+            ("/recursive-closed-branch", body),
+            (
+                "/recursive-flat-fields",
+                json!({"next":{"id":7,"next":null}}),
+            ),
+        ] {
+            let response = client.post(path).json(&body).send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<Value>().unwrap(), body);
+        }
+        for (path, body) in [
+            (
+                "/recursive-closed-branch",
+                json!({"child":{"kind":"Branch","child":null,"unexpected":true}}),
+            ),
+            (
+                "/recursive-flat-fields",
+                json!({"next":{"id":"invalid","next":null}}),
+            ),
+        ] {
+            assert_eq!(
+                client.post(path).json(&body).send().status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
     }
 }
 
@@ -1205,7 +1308,6 @@ mod custom_codecs {
     }
 }
 
-
 mod directional_models {
     use super::*;
 
@@ -1276,7 +1378,10 @@ mod directional_models {
             Value::Object(object) => {
                 if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
                     let pointer = reference.strip_prefix('#').expect("local model reference");
-                    assert!(document.pointer(pointer).is_some(), "unresolved {reference}");
+                    assert!(
+                        document.pointer(pointer).is_some(),
+                        "unresolved {reference}"
+                    );
                 }
                 for value in object.values() {
                     assert_references(document, value);
@@ -1320,8 +1425,12 @@ mod directional_models {
             json!(["displayName", "serverId", "note", "children"])
         );
 
-        let input_child = input["properties"]["children"]["items"]["$ref"].as_str().unwrap();
-        let output_child = output["properties"]["children"]["items"]["$ref"].as_str().unwrap();
+        let input_child = input["properties"]["children"]["items"]["$ref"]
+            .as_str()
+            .unwrap();
+        let output_child = output["properties"]["children"]["items"]["$ref"]
+            .as_str()
+            .unwrap();
         assert_ne!(input_child, output_child);
         assert!(
             doc.pointer(&input_child[1..]).unwrap()["properties"]
@@ -1408,6 +1517,9 @@ mod directional_models {
             .body_str("search_term=hello+world")
             .send();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.json::<Value>().unwrap(), json!({"searchTerm":"hello world"}));
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!({"searchTerm":"hello world"})
+        );
     }
 }

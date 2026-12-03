@@ -967,15 +967,25 @@ pub struct SchemaGenerator {
     state: RefCell<GenerationState>,
 }
 
-type SchemaFactory = fn(&SchemaGenerator) -> Schema;
+#[derive(Debug, Clone, Copy)]
+struct SchemaFactory {
+    root: fn(&SchemaGenerator) -> Schema,
+    body: fn(&SchemaGenerator) -> Schema,
+}
 
 #[derive(Debug, Default)]
 struct GenerationState {
     active: HashSet<&'static str>,
+    composing: HashSet<&'static str>,
     references: HashMap<&'static str, SchemaFactory>,
     reference_log: Vec<&'static str>,
     definitions: HashMap<String, Schema>,
     definition_log: Vec<String>,
+}
+
+enum SchemaVisitKind {
+    Model,
+    Composition,
 }
 
 /// Remove visiting markers on every exit, including a custom implementation's
@@ -983,6 +993,7 @@ struct GenerationState {
 struct SchemaVisit<'a> {
     state: &'a RefCell<GenerationState>,
     identity: &'static str,
+    kind: SchemaVisitKind,
     references_before: usize,
     definitions_before: usize,
     completed: bool,
@@ -991,7 +1002,10 @@ struct SchemaVisit<'a> {
 impl Drop for SchemaVisit<'_> {
     fn drop(&mut self) {
         let mut state = self.state.borrow_mut();
-        state.active.remove(self.identity);
+        match self.kind {
+            SchemaVisitKind::Model => state.active.remove(self.identity),
+            SchemaVisitKind::Composition => state.composing.remove(self.identity),
+        };
         if !self.completed {
             while state.reference_log.len() > self.references_before {
                 if let Some(identity) = state.reference_log.pop() {
@@ -1076,7 +1090,10 @@ impl SchemaGenerator {
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     state.references.entry(identity)
                 {
-                    entry.insert(Self::subschema::<T>);
+                    entry.insert(SchemaFactory {
+                        root: Self::subschema::<T>,
+                        body: T::schema_with,
+                    });
                     state.reference_log.push(identity);
                 }
                 return Schema::Ref(RefSchema {
@@ -1093,6 +1110,7 @@ impl SchemaGenerator {
         let mut visit = SchemaVisit {
             state: &self.state,
             identity,
+            kind: SchemaVisitKind::Model,
             references_before,
             definitions_before,
             completed: false,
@@ -1102,48 +1120,126 @@ impl SchemaGenerator {
         schema
     }
 
-    /// Add an internal Serde tag while rejecting an ambiguous recursive newtype
-    /// payload. Adding a tag through allOf cannot extend a referenced object's
-    /// additionalProperties:false contract. Recursive fields inside a concrete
-    /// object remain supported.
+    /// Merge Serde-flattened fields inside this schema graph.
+    ///
+    /// Generated references at the composition boundary are expanded to their
+    /// object shape; recursive properties inside those objects stay references.
+    /// This makes finite recursive models independent of the first model visited.
+    /// Standalone definitions are imported into this generator's namespace.
+    ///
+    /// # Panics
+    ///
+    /// Retains all checks from [`Schema::with_flattened_fields`]. A cycle through
+    /// flattened roots that never reaches an object shape is also rejected.
     #[must_use]
-    pub fn tagged_schema(&self, schema: Schema, tag: &str, variant: &str) -> Schema {
-        assert!(
-            !self.has_recursive_payload_reference(&schema),
-            "internally tagged recursive newtype payloads require an explicit JsonSchema implementation"
-        );
-        schema.with_discriminator(tag, variant)
+    pub fn flattened_schema(&self, parent: Schema, fields: Vec<Schema>) -> Schema {
+        let parent = self.flattened_object(parent);
+        let fields = fields
+            .into_iter()
+            .map(|field| self.flattened_object(field))
+            .collect();
+        parent.with_flattened_fields(fields)
     }
 
-    fn has_recursive_payload_reference(&self, schema: &Schema) -> bool {
-        match schema {
-            Schema::Ref(reference) => {
-                let Some(name) = reference.reference.strip_prefix(self.reference_prefix) else {
-                    return false;
-                };
-                self.state
-                    .borrow()
-                    .references
-                    .keys()
-                    .any(|identity| definition_name(identity, self.mode) == name)
-            }
-            Schema::OneOf(union) => union
-                .one_of
-                .iter()
-                .any(|schema| self.has_recursive_payload_reference(schema)),
-            Schema::AnyOf(union) => union
-                .any_of
-                .iter()
-                .any(|schema| self.has_recursive_payload_reference(schema)),
-            Schema::AllOf(intersection) => intersection
-                .all_of
-                .iter()
-                .any(|schema| self.has_recursive_payload_reference(schema)),
-            Schema::WithDefinitions(document) => {
-                self.has_recursive_payload_reference(&document.schema)
-            }
-            _ => false,
+    fn flattened_object(&self, schema: Schema) -> Schema {
+        let schema = self.import_schema(schema);
+        if let Schema::Ref(reference) = &schema
+            && let Some(expanded) =
+                self.compose_reference(reference, "recursive flattened fields", |schema| {
+                    self.flattened_object(schema)
+                })
+        {
+            return expanded;
         }
+        schema
+    }
+
+    /// Add an internal Serde tag, expanding generated references at the payload
+    /// boundary before modifying its object shape. Closed payloads therefore
+    /// admit the tag without weakening their remaining additional-property rules.
+    /// Recursive object properties remain references to their original models.
+    ///
+    /// # Panics
+    ///
+    /// Rejects reference cycles that cannot reach a concrete payload shape.
+    #[must_use]
+    pub fn tagged_schema(&self, schema: Schema, tag: &str, variant: &str) -> Schema {
+        if let Schema::Ref(reference) = &schema
+            && let Some(expanded) = self.compose_reference(
+                reference,
+                "internally tagged recursive newtype payloads",
+                |schema| self.tagged_schema(schema, tag, variant),
+            )
+        {
+            return expanded;
+        }
+        match schema {
+            Schema::OneOf(union) => Schema::one_of(
+                union
+                    .one_of
+                    .into_iter()
+                    .map(|schema| self.tagged_schema(schema, tag, variant))
+                    .collect(),
+            ),
+            Schema::AnyOf(union) => Schema::any_of(
+                union
+                    .any_of
+                    .into_iter()
+                    .map(|schema| self.tagged_schema(schema, tag, variant))
+                    .collect(),
+            ),
+            Schema::AllOf(mut intersection) => {
+                intersection.all_of = intersection
+                    .all_of
+                    .into_iter()
+                    .map(|schema| self.tagged_schema(schema, tag, variant))
+                    .collect();
+                Schema::AllOf(intersection)
+            }
+            Schema::WithDefinitions(document) => self.tagged_schema(
+                self.import_schema(Schema::WithDefinitions(document)),
+                tag,
+                variant,
+            ),
+            schema => schema.with_discriminator(tag, variant),
+        }
+    }
+
+    /// Expand only a generated reference's composition root. The model remains
+    /// active, so its nested fields still produce ordinary finite references.
+    /// Canonical definitions always use the separate fresh-root factory below.
+    fn compose_reference(
+        &self,
+        reference: &RefSchema,
+        description: &str,
+        compose: impl FnOnce(Schema) -> Schema,
+    ) -> Option<Schema> {
+        let name = reference.reference.strip_prefix(self.reference_prefix)?;
+        let (identity, factory) = {
+            let state = self.state.borrow();
+            state.references.iter().find_map(|(&identity, &factory)| {
+                (definition_name(identity, self.mode) == name).then_some((identity, factory))
+            })?
+        };
+        let (references_before, definitions_before) = {
+            let mut state = self.state.borrow_mut();
+            assert!(
+                state.composing.insert(identity),
+                "{description} without a concrete object boundary require an explicit JsonSchema implementation"
+            );
+            (state.reference_log.len(), state.definition_log.len())
+        };
+        let mut visit = SchemaVisit {
+            state: &self.state,
+            identity,
+            kind: SchemaVisitKind::Composition,
+            references_before,
+            definitions_before,
+            completed: false,
+        };
+        let schema = compose((factory.body)(self));
+        visit.completed = true;
+        Some(schema)
     }
 
     /// Consume this graph's definitions for insertion into an OpenAPI document.
@@ -1157,7 +1253,7 @@ impl SchemaGenerator {
         let mut definitions = state.definitions;
         let mut pending: Vec<_> = state.references.into_iter().collect();
         let mut completed = HashSet::new();
-        while let Some((identity, generate)) = pending.pop() {
+        while let Some((identity, factory)) = pending.pop() {
             if !completed.insert(identity) {
                 continue;
             }
@@ -1166,7 +1262,7 @@ impl SchemaGenerator {
                 mode: self.mode,
                 state: RefCell::default(),
             };
-            let schema = generate(&generator);
+            let schema = (factory.root)(&generator);
             let generated = generator.state.into_inner();
             merge_definition(
                 &mut definitions,
@@ -1714,7 +1810,10 @@ mod tests {
                 SchemaMode::Output => "left_output",
             };
             Schema::object(
-                HashMap::from([(name.into(), generator.subschema::<Option<DirectionalLeft>>())]),
+                HashMap::from([(
+                    name.into(),
+                    generator.subschema::<Option<DirectionalLeft>>(),
+                )]),
                 vec![name.into()],
             )
         }
@@ -1773,7 +1872,10 @@ mod tests {
             "components": {"schemas": generator.into_schemas()},
         });
         assert_local_references(&document, &document);
-        assert_eq!(document["components"]["schemas"].as_object().unwrap().len(), 2);
+        assert_eq!(
+            document["components"]["schemas"].as_object().unwrap().len(),
+            2
+        );
         for (root, name) in [("declared", "output_name"), ("input", "input_name")] {
             let reference = document[root]["properties"]["children"]["items"]["$ref"]
                 .as_str()
@@ -1917,12 +2019,10 @@ mod tests {
             let definitions = generator.into_schemas();
             assert_eq!(definitions.len(), 1);
             assert!(!definitions.contains_key("abandoned"));
-            assert!(
-                !definitions.contains_key(&definition_name(
-                    std::any::type_name::<PanicsAfterReferences>(),
-                    mode,
-                ))
-            );
+            assert!(!definitions.contains_key(&definition_name(
+                std::any::type_name::<PanicsAfterReferences>(),
+                mode,
+            )));
             let document = serde_json::json!({
                 "schema": sibling,
                 "components": {"schemas": definitions},
