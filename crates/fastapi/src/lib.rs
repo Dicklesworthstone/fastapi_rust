@@ -299,10 +299,10 @@ pub use fastapi_core::{
     OpenApiConfig, Request, RequestAuthority, RequestId, RequestIdConfig, RequestIdMiddleware,
     Response, ResponseBody, ResponseDef, ResponseFieldSelection, ResponseModel,
     ResponseModelConfig, ResponseValidationError, RouterDependency, RouterRoute, Security,
-    SecurityScopeConfig, SecurityScopes, StateContainer,
-    StaticFiles, StaticFilesConfig, StatusCode, StreamConfig, StreamError, ValidatedResponse,
-    ValidationError, ValidationErrors, WebSocket, WebSocketError, WebSocketFrame,
-    WebSocketHandshakeError, WebSocketMessage, WebSocketOpCode,
+    SecurityScopeConfig, SecurityScopes, StateContainer, StaticFiles, StaticFilesConfig,
+    StatusCode, StreamConfig, StreamError, ValidatedResponse, ValidationError, ValidationErrors,
+    WebSocket, WebSocketError, WebSocketFrame, WebSocketHandshakeError, WebSocketMessage,
+    WebSocketOpCode,
 };
 
 // Re-export extractors
@@ -345,11 +345,16 @@ pub use fastapi_core::{
     MultipartConfig,
     MultipartForm,
     NamedHeader,
+    OAuth2AuthorizationCodeBearer,
+    OAuth2AuthorizationCodeBearerConfig,
     OAuth2BearerError,
     OAuth2PasswordBearer,
     OAuth2PasswordBearerConfig,
     OAuth2PasswordRequestForm,
     OAuth2PasswordRequestFormStrict,
+    OpenIdConnect,
+    OpenIdConnectConfig,
+    OpenIdConnectError,
     Page,
     // Pagination
     Pagination,
@@ -450,12 +455,14 @@ pub mod prelude {
         MultipartConfig,
         MultipartForm,
         NoCache,
+        OAuth2AuthorizationCodeBearer,
         OAuth2PasswordBearer,
         OAuth2PasswordRequestForm,
         OAuth2PasswordRequestFormStrict,
         // OpenAPI
         OpenApi,
         OpenApiBuilder,
+        OpenIdConnect,
         Page,
         // Pagination
         Pagination,
@@ -525,11 +532,11 @@ pub mod extractors {
     pub use fastapi_core::{
         Accept, ApiKey, ApiKeyConfig, AppState, Authorization, BackgroundTasks, BasicAuth,
         BearerToken, ContentType, Cookie, Form, FormExtractError, FormExtractErrorKind, Header,
-        HeaderValues, Host, Json, JsonConfig, MultipartForm, NamedHeader, OAuth2PasswordBearer,
-        OAuth2PasswordRequestForm, OAuth2PasswordRequestFormStrict, Page, Pagination,
-        PaginationConfig, Path, PathParams, Query, QueryParams, Security, SecurityScopeConfig,
-        SecurityScopes, State, UploadFile, UserAgent,
-        Valid, ValidExtractError, XRequestId,
+        HeaderValues, Host, Json, JsonConfig, MultipartForm, NamedHeader,
+        OAuth2AuthorizationCodeBearer, OAuth2PasswordBearer, OAuth2PasswordRequestForm,
+        OAuth2PasswordRequestFormStrict, OpenIdConnect, Page, Pagination, PaginationConfig, Path,
+        PathParams, Query, QueryParams, Security, SecurityScopeConfig, SecurityScopes, State,
+        UploadFile, UserAgent, Valid, ValidExtractError, XRequestId,
     };
 }
 
@@ -539,12 +546,13 @@ pub mod extract {
         Accept, ApiKey, ApiKeyConfig, ApiKeyError, ApiKeyErrorKind, ApiKeyLocation, AppState,
         Authorization, ContentType, Form, FormExtractError, FormExtractErrorKind, FromHeaderValue,
         Header, HeaderExtractError, HeaderName, HeaderValues, Host, Json, JsonConfig,
-        JsonExtractError, MultipartForm, NamedHeader, OAuth2BearerError, OAuth2BearerErrorKind,
+        JsonExtractError, MultipartForm, NamedHeader, OAuth2AuthorizationCodeBearer,
+        OAuth2AuthorizationCodeBearerConfig, OAuth2BearerError, OAuth2BearerErrorKind,
         OAuth2PasswordBearer, OAuth2PasswordBearerConfig, OAuth2PasswordRequestForm,
-        OAuth2PasswordRequestFormStrict, Path, PathExtractError, PathParams, Query,
-        QueryExtractError, QueryParams, Security, SecurityScopeConfig, SecurityScopes, State,
-        StateExtractError, UploadFile, UserAgent, Valid,
-        ValidExtractError, XRequestId,
+        OAuth2PasswordRequestFormStrict, OpenIdConnect, OpenIdConnectConfig, OpenIdConnectError,
+        Path, PathExtractError, PathParams, Query, QueryExtractError, QueryParams, Security,
+        SecurityScopeConfig, SecurityScopes, State, StateExtractError, UploadFile, UserAgent,
+        Valid, ValidExtractError, XRequestId,
     };
 }
 

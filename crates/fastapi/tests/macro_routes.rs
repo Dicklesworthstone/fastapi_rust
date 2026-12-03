@@ -2083,16 +2083,17 @@ fn explicit_security_app() -> App {
     let oauth = protected_oauth_route().security_scheme(
         "OAuth2PasswordBearer",
         SecurityScheme::OAuth2 {
-            flows: OAuthFlows {
-                password: OAuthPasswordFlow {
+            flows: Box::new(OAuthFlows {
+                password: Some(OAuthPasswordFlow {
                     token_url: "/sessions/token".to_owned(),
                     refresh_url: Some("/sessions/refresh".to_owned()),
                     scopes: std::collections::HashMap::from([(
                         "read:reports".to_owned(),
                         "Read reports".to_owned(),
                     )]),
-                },
-            },
+                }),
+                ..OAuthFlows::default()
+            }),
             description: Some("Explicit application metadata".to_owned()),
         },
     );

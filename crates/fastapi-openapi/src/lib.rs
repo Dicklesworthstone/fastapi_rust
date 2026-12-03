@@ -43,8 +43,9 @@ pub use schema::{
     SchemaMode, SchemaType, TupleSchema,
 };
 pub use spec::{
-    ApiKeyLocation, Components, Example, HasParamMeta, Info, MediaType, OAuthFlows,
-    OAuthPasswordFlow, OpenApi, OpenApiBuilder, Operation, ParamMeta, Parameter, ParameterLocation,
-    PathItem, RequestBody, Response, SchemaRegistry, SchemaRegistryMut, SecurityMetadata,
-    SecurityRequirement, SecurityScheme, Server, Tag,
+    ApiKeyLocation, Components, Example, HasParamMeta, Info, MediaType, OAuthAuthorizationCodeFlow,
+    OAuthClientCredentialsFlow, OAuthFlows, OAuthImplicitFlow, OAuthPasswordFlow, OpenApi,
+    OpenApiBuilder, Operation, ParamMeta, Parameter, ParameterLocation, PathItem, RequestBody,
+    Response, SchemaRegistry, SchemaRegistryMut, SecurityMetadata, SecurityRequirement,
+    SecurityScheme, Server, Tag,
 };

@@ -499,11 +499,21 @@ pub enum SecurityScheme {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
     },
-    /// OAuth2 password-flow documentation.
+    /// OAuth2 flow documentation.
     #[serde(rename = "oauth2")]
     OAuth2 {
         /// Supported OAuth2 flow definitions.
-        flows: OAuthFlows,
+        flows: Box<OAuthFlows>,
+        /// Scheme description.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    /// OpenID Connect discovery metadata.
+    #[serde(rename = "openIdConnect")]
+    OpenIdConnect {
+        /// URL of the provider's OpenID Connect discovery document.
+        #[serde(rename = "openIdConnectUrl")]
+        open_id_connect_url: String,
         /// Scheme description.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
@@ -537,23 +547,106 @@ impl SecurityScheme {
     #[must_use]
     pub fn password(token_url: impl Into<String>) -> Self {
         Self::OAuth2 {
-            flows: OAuthFlows {
-                password: OAuthPasswordFlow {
+            flows: Box::new(OAuthFlows {
+                password: Some(OAuthPasswordFlow {
                     token_url: token_url.into(),
                     refresh_url: None,
                     scopes: HashMap::new(),
-                },
-            },
+                }),
+                ..OAuthFlows::default()
+            }),
+            description: None,
+        }
+    }
+
+    /// Describe an OAuth2 authorization-code flow without creating endpoints.
+    #[must_use]
+    pub fn authorization_code(
+        authorization_url: impl Into<String>,
+        token_url: impl Into<String>,
+    ) -> Self {
+        Self::OAuth2 {
+            flows: Box::new(OAuthFlows {
+                authorization_code: Some(OAuthAuthorizationCodeFlow {
+                    authorization_url: authorization_url.into(),
+                    token_url: token_url.into(),
+                    refresh_url: None,
+                    scopes: HashMap::new(),
+                }),
+                ..OAuthFlows::default()
+            }),
+            description: None,
+        }
+    }
+
+    /// Describe an OAuth2 client-credentials flow without creating a token endpoint.
+    #[must_use]
+    pub fn client_credentials(token_url: impl Into<String>) -> Self {
+        Self::OAuth2 {
+            flows: Box::new(OAuthFlows {
+                client_credentials: Some(OAuthClientCredentialsFlow {
+                    token_url: token_url.into(),
+                    refresh_url: None,
+                    scopes: HashMap::new(),
+                }),
+                ..OAuthFlows::default()
+            }),
+            description: None,
+        }
+    }
+
+    /// Describe an existing OAuth2 implicit flow without creating an endpoint.
+    #[must_use]
+    pub fn implicit(authorization_url: impl Into<String>) -> Self {
+        Self::OAuth2 {
+            flows: Box::new(OAuthFlows {
+                implicit: Some(OAuthImplicitFlow {
+                    authorization_url: authorization_url.into(),
+                    refresh_url: None,
+                    scopes: HashMap::new(),
+                }),
+                ..OAuthFlows::default()
+            }),
+            description: None,
+        }
+    }
+
+    /// Describe an OpenID Connect provider without fetching its discovery document.
+    #[must_use]
+    pub fn open_id_connect(discovery_url: impl Into<String>) -> Self {
+        Self::OpenIdConnect {
+            open_id_connect_url: discovery_url.into(),
             description: None,
         }
     }
 }
 
-/// OAuth2 flows supported by this model: the password flow only.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// OAuth2 flows supported by a security scheme.
+///
+/// Each flow is independent: authorization-code and service-account schemes do
+/// not require a password flow. Absent flows are omitted from the document.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthFlows {
+    /// Implicit grant flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implicit: Option<OAuthImplicitFlow>,
     /// Password grant flow.
-    pub password: OAuthPasswordFlow,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<OAuthPasswordFlow>,
+    /// Client-credentials grant flow.
+    #[serde(
+        rename = "clientCredentials",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_credentials: Option<OAuthClientCredentialsFlow>,
+    /// Authorization-code grant flow.
+    #[serde(
+        rename = "authorizationCode",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub authorization_code: Option<OAuthAuthorizationCodeFlow>,
 }
 
 /// OpenAPI metadata for an OAuth2 password flow.
@@ -562,6 +655,60 @@ pub struct OAuthPasswordFlow {
     /// Required token endpoint URL.
     #[serde(rename = "tokenUrl")]
     pub token_url: String,
+    /// Optional refresh endpoint URL.
+    #[serde(
+        rename = "refreshUrl",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub refresh_url: Option<String>,
+    /// Available scopes and their descriptions, including an explicit empty map.
+    pub scopes: HashMap<String, String>,
+}
+
+/// OpenAPI metadata for an OAuth2 authorization-code flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthAuthorizationCodeFlow {
+    /// Required authorization endpoint URL.
+    #[serde(rename = "authorizationUrl")]
+    pub authorization_url: String,
+    /// Required token endpoint URL.
+    #[serde(rename = "tokenUrl")]
+    pub token_url: String,
+    /// Optional refresh endpoint URL.
+    #[serde(
+        rename = "refreshUrl",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub refresh_url: Option<String>,
+    /// Available scopes and their descriptions, including an explicit empty map.
+    pub scopes: HashMap<String, String>,
+}
+
+/// OpenAPI metadata for an OAuth2 client-credentials flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthClientCredentialsFlow {
+    /// Required token endpoint URL.
+    #[serde(rename = "tokenUrl")]
+    pub token_url: String,
+    /// Optional refresh endpoint URL.
+    #[serde(
+        rename = "refreshUrl",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub refresh_url: Option<String>,
+    /// Available scopes and their descriptions, including an explicit empty map.
+    pub scopes: HashMap<String, String>,
+}
+
+/// OpenAPI metadata for an OAuth2 implicit flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthImplicitFlow {
+    /// Required authorization endpoint URL.
+    #[serde(rename = "authorizationUrl")]
+    pub authorization_url: String,
     /// Optional refresh endpoint URL.
     #[serde(
         rename = "refreshUrl",
@@ -1058,13 +1205,14 @@ mod serialization_tests {
     #[test]
     fn oauth_password_flow_round_trips_scopes_refresh_url_and_description() {
         let scheme = SecurityScheme::OAuth2 {
-            flows: OAuthFlows {
-                password: OAuthPasswordFlow {
+            flows: Box::new(OAuthFlows {
+                password: Some(OAuthPasswordFlow {
                     token_url: "/auth/token".to_string(),
                     refresh_url: Some("/auth/refresh".to_string()),
                     scopes: HashMap::from([("read:items".to_string(), "Read items".to_string())]),
-                },
-            },
+                }),
+                ..OAuthFlows::default()
+            }),
             description: Some("Item access".to_string()),
         };
         let json = serde_json::to_value(&scheme).expect("OAuth2 scheme serialization");
@@ -1083,6 +1231,138 @@ mod serialization_tests {
         let decoded: SecurityScheme =
             serde_json::from_value(json).expect("OAuth2 scheme deserialization");
         assert_eq!(decoded, scheme);
+    }
+
+    #[test]
+    fn non_password_oauth_flows_have_independent_wire_contracts() {
+        for (scheme, expected) in [
+            (
+                SecurityScheme::authorization_code("/authorize", "/token"),
+                serde_json::json!({"authorizationCode": {
+                    "authorizationUrl": "/authorize", "tokenUrl": "/token", "scopes": {}
+                }}),
+            ),
+            (
+                SecurityScheme::client_credentials("/service/token"),
+                serde_json::json!({"clientCredentials": {
+                    "tokenUrl": "/service/token", "scopes": {}
+                }}),
+            ),
+            (
+                SecurityScheme::implicit("/legacy/authorize"),
+                serde_json::json!({"implicit": {
+                    "authorizationUrl": "/legacy/authorize", "scopes": {}
+                }}),
+            ),
+        ] {
+            let wire = serde_json::to_value(&scheme).unwrap();
+            assert_eq!(
+                wire,
+                serde_json::json!({"type": "oauth2", "flows": expected})
+            );
+            assert_eq!(
+                serde_json::from_value::<SecurityScheme>(wire).unwrap(),
+                scheme
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_oauth_flows_preserve_urls_scopes_and_descriptions() {
+        let wire = serde_json::json!({
+            "type": "oauth2",
+            "description": "Workforce and service access",
+            "flows": {
+                "authorizationCode": {
+                    "authorizationUrl": "https://id.example/authorize",
+                    "tokenUrl": "https://id.example/token",
+                    "refreshUrl": "https://id.example/refresh",
+                    "scopes": {"openid": "Identity", "profile": "Profile"}
+                },
+                "clientCredentials": {
+                    "tokenUrl": "https://id.example/service-token",
+                    "refreshUrl": "https://id.example/service-refresh",
+                    "scopes": {"jobs:run": "Run jobs"}
+                },
+                "implicit": {
+                    "authorizationUrl": "https://id.example/legacy-authorize",
+                    "refreshUrl": "https://id.example/legacy-refresh",
+                    "scopes": {"legacy:read": "Legacy access"}
+                },
+                "password": {"tokenUrl": "/password/token", "scopes": {}}
+            }
+        });
+        let scheme: SecurityScheme = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&scheme).unwrap(), wire);
+        let SecurityScheme::OAuth2 { flows, .. } = scheme else {
+            panic!("expected OAuth2 scheme");
+        };
+        assert_eq!(
+            flows.authorization_code.unwrap().authorization_url,
+            "https://id.example/authorize"
+        );
+        assert_eq!(
+            flows.client_credentials.unwrap().scopes["jobs:run"],
+            "Run jobs"
+        );
+        assert_eq!(
+            flows.implicit.unwrap().scopes["legacy:read"],
+            "Legacy access"
+        );
+        assert_eq!(flows.password.unwrap().token_url, "/password/token");
+    }
+
+    #[test]
+    fn oauth_flow_deserialization_requires_its_specific_urls_and_scopes() {
+        for (name, flow, required_fields) in [
+            (
+                "authorizationCode",
+                serde_json::json!({
+                    "authorizationUrl": "/authorize", "tokenUrl": "/token", "scopes": {}
+                }),
+                vec!["authorizationUrl", "tokenUrl", "scopes"],
+            ),
+            (
+                "clientCredentials",
+                serde_json::json!({"tokenUrl": "/token", "scopes": {}}),
+                vec!["tokenUrl", "scopes"],
+            ),
+            (
+                "implicit",
+                serde_json::json!({"authorizationUrl": "/authorize", "scopes": {}}),
+                vec!["authorizationUrl", "scopes"],
+            ),
+        ] {
+            for field in required_fields {
+                let mut incomplete = flow.clone();
+                incomplete.as_object_mut().unwrap().remove(field);
+                let wire = serde_json::json!({"type": "oauth2", "flows": {name: incomplete}});
+                assert!(
+                    serde_json::from_value::<SecurityScheme>(wire).is_err(),
+                    "accepted {name} without {field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn openid_connect_discovery_has_required_url_and_optional_description() {
+        let scheme =
+            SecurityScheme::open_id_connect("https://id.example/.well-known/openid-configuration");
+        let mut wire = serde_json::json!({
+            "type": "openIdConnect",
+            "openIdConnectUrl": "https://id.example/.well-known/openid-configuration"
+        });
+        assert_eq!(serde_json::to_value(&scheme).unwrap(), wire);
+        wire["description"] = serde_json::json!("Company identity");
+        let described: SecurityScheme = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(described).unwrap(), wire);
+        assert!(
+            serde_json::from_value::<SecurityScheme>(serde_json::json!({
+                "type": "openIdConnect", "description": "Missing discovery URL"
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -1181,16 +1461,17 @@ mod serialization_tests {
             .security_scheme(
                 "PasswordAuth",
                 SecurityScheme::OAuth2 {
-                    flows: OAuthFlows {
-                        password: OAuthPasswordFlow {
+                    flows: Box::new(OAuthFlows {
+                        password: Some(OAuthPasswordFlow {
                             token_url: "/token".to_string(),
                             refresh_url: None,
                             scopes: HashMap::from([(
                                 "read:items".to_string(),
                                 "Read items".to_string(),
                             )]),
-                        },
-                    },
+                        }),
+                        ..OAuthFlows::default()
+                    }),
                     description: None,
                 },
             )

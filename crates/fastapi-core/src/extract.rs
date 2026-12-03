@@ -5500,13 +5500,14 @@ impl OAuth2PasswordBearerConfig {
                 .as_deref()
                 .unwrap_or("OAuth2PasswordBearer"),
             SecurityScheme::OAuth2 {
-                flows: OAuthFlows {
-                    password: OAuthPasswordFlow {
+                flows: Box::new(OAuthFlows {
+                    password: Some(OAuthPasswordFlow {
                         token_url: self.token_url.clone(),
                         refresh_url: self.refresh_url.clone(),
                         scopes: self.scopes.clone(),
-                    },
-                },
+                    }),
+                    ..OAuthFlows::default()
+                }),
                 description: self.description.clone(),
             },
         )
@@ -5696,6 +5697,356 @@ impl FromRequest for OAuth2PasswordBearer {
         }
 
         Ok(OAuth2PasswordBearer::new(token))
+    }
+}
+
+/// Bearer credential for an OAuth2 authorization-code security scheme.
+///
+/// Extraction has the same behavior as [`OAuth2PasswordBearer`]. Register an
+/// [`OAuth2AuthorizationCodeBearerConfig`] in application state to publish the
+/// provider's authorization and token URLs in OpenAPI. No endpoints are created;
+/// applications remain responsible for token validation and permission checks.
+/// Use `Option<OAuth2AuthorizationCodeBearer>` for optional authentication.
+#[derive(Clone)]
+pub struct OAuth2AuthorizationCodeBearer {
+    /// The bearer token without its scheme prefix.
+    pub token: String,
+}
+
+impl OAuth2AuthorizationCodeBearer {
+    /// Wrap an extracted credential without validating its authenticity.
+    #[must_use]
+    pub fn new(token: impl Into<String>) -> Self {
+        Self {
+            token: token.into(),
+        }
+    }
+
+    /// Borrow the token.
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Consume the credential and return its token.
+    #[must_use]
+    pub fn into_token(self) -> String {
+        self.token
+    }
+}
+
+impl fmt::Debug for OAuth2AuthorizationCodeBearer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuth2AuthorizationCodeBearer")
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Deref for OAuth2AuthorizationCodeBearer {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.token
+    }
+}
+
+/// OpenAPI configuration for [`OAuth2AuthorizationCodeBearer`].
+///
+/// Both endpoint URLs must be supplied explicitly. Register this value using
+/// `App::builder().state(config)` when OpenAPI is enabled. Required versus
+/// optional authentication is expressed by the handler's extractor type, not by
+/// this documentation configuration.
+#[derive(Debug, Clone)]
+pub struct OAuth2AuthorizationCodeBearerConfig {
+    /// Provider's authorization endpoint.
+    pub authorization_url: String,
+    /// Provider's token endpoint.
+    pub token_url: String,
+    /// Optional refresh endpoint.
+    pub refresh_url: Option<String>,
+    /// Available scopes with their descriptions.
+    pub scopes: std::collections::HashMap<String, String>,
+    /// Component name; defaults to `OAuth2AuthorizationCodeBearer`.
+    pub scheme_name: Option<String>,
+    /// Description of the security scheme.
+    pub description: Option<String>,
+}
+
+impl OAuth2AuthorizationCodeBearerConfig {
+    /// Configure the provider's authorization and token endpoints.
+    #[must_use]
+    pub fn new(authorization_url: impl Into<String>, token_url: impl Into<String>) -> Self {
+        Self {
+            authorization_url: authorization_url.into(),
+            token_url: token_url.into(),
+            refresh_url: None,
+            scopes: std::collections::HashMap::new(),
+            scheme_name: None,
+            description: None,
+        }
+    }
+
+    /// Set the refresh endpoint URL.
+    #[must_use]
+    pub fn with_refresh_url(mut self, url: impl Into<String>) -> Self {
+        self.refresh_url = Some(url.into());
+        self
+    }
+
+    /// Describe an available scope without requiring it on any operation.
+    #[must_use]
+    pub fn with_scope(mut self, scope: impl Into<String>, description: impl Into<String>) -> Self {
+        self.scopes.insert(scope.into(), description.into());
+        self
+    }
+
+    /// Set the security component name.
+    #[must_use]
+    pub fn with_scheme_name(mut self, name: impl Into<String>) -> Self {
+        self.scheme_name = Some(name.into());
+        self
+    }
+
+    /// Set the security scheme's description.
+    #[must_use]
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    fn metadata(&self) -> fastapi_openapi::SecurityMetadata {
+        use fastapi_openapi::{
+            OAuthAuthorizationCodeFlow, OAuthFlows, SecurityMetadata, SecurityScheme,
+        };
+
+        SecurityMetadata::new(
+            self.scheme_name
+                .as_deref()
+                .unwrap_or("OAuth2AuthorizationCodeBearer"),
+            SecurityScheme::OAuth2 {
+                flows: Box::new(OAuthFlows {
+                    authorization_code: Some(OAuthAuthorizationCodeFlow {
+                        authorization_url: self.authorization_url.clone(),
+                        token_url: self.token_url.clone(),
+                        refresh_url: self.refresh_url.clone(),
+                        scopes: self.scopes.clone(),
+                    }),
+                    ..OAuthFlows::default()
+                }),
+                description: self.description.clone(),
+            },
+        )
+    }
+}
+
+impl FromRequest for OAuth2AuthorizationCodeBearer {
+    type Error = OAuth2BearerError;
+
+    fn is_missing(error: &Self::Error) -> bool {
+        OAuth2PasswordBearer::is_missing(error)
+    }
+
+    async fn from_request_optional(
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<Option<Self>, Self::Error> {
+        OAuth2PasswordBearer::from_request_optional(ctx, req)
+            .await
+            .map(|credential| credential.map(|credential| Self::new(credential.into_token())))
+    }
+
+    fn security_metadata_with_state(
+        state: &crate::app::StateContainer,
+    ) -> Option<fastapi_openapi::SecurityMetadata> {
+        let config = state
+            .get_ref::<OAuth2AuthorizationCodeBearerConfig>()
+            .expect("OAuth2AuthorizationCodeBearer requires explicit OpenAPI endpoints: register .state(OAuth2AuthorizationCodeBearerConfig::new(authorization_url, token_url))");
+        Some(config.metadata())
+    }
+
+    async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
+        OAuth2PasswordBearer::from_request(ctx, req)
+            .await
+            .map(|credential| Self::new(credential.into_token()))
+    }
+}
+
+/// Complete Authorization header associated with an OpenID Connect provider.
+///
+/// This follows FastAPI's `OpenIdConnect` contract: the header is returned
+/// verbatim, including its authentication scheme. It is not restricted to
+/// Bearer credentials. Applications must validate the credential, issuer and
+/// required scopes. The discovery document is documented, not fetched.
+///
+/// Register [`OpenIdConnectConfig`] in application state when enabling OpenAPI.
+/// `Option<OpenIdConnect>` accepts a missing header while preserving encoding
+/// and size errors. Debug output redacts the complete credential.
+#[derive(Clone)]
+pub struct OpenIdConnect {
+    /// Complete Authorization header, including the scheme.
+    pub authorization: String,
+}
+
+impl OpenIdConnect {
+    /// Wrap a complete Authorization header without authenticating it.
+    #[must_use]
+    pub fn new(authorization: impl Into<String>) -> Self {
+        Self {
+            authorization: authorization.into(),
+        }
+    }
+
+    /// Borrow the complete Authorization header.
+    #[must_use]
+    pub fn authorization(&self) -> &str {
+        &self.authorization
+    }
+
+    /// Consume the credential and return the complete Authorization header.
+    #[must_use]
+    pub fn into_authorization(self) -> String {
+        self.authorization
+    }
+}
+
+impl fmt::Debug for OpenIdConnect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenIdConnect")
+            .field("authorization", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Deref for OpenIdConnect {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.authorization
+    }
+}
+
+/// Explicit provider metadata for [`OpenIdConnect`].
+#[derive(Debug, Clone)]
+pub struct OpenIdConnectConfig {
+    /// URL of the provider's OpenID Connect discovery document.
+    pub open_id_connect_url: String,
+    /// Component name; defaults to `OpenIdConnect`.
+    pub scheme_name: Option<String>,
+    /// Description of the security scheme.
+    pub description: Option<String>,
+}
+
+impl OpenIdConnectConfig {
+    /// Describe the provider's discovery URL without fetching it.
+    #[must_use]
+    pub fn new(discovery_url: impl Into<String>) -> Self {
+        Self {
+            open_id_connect_url: discovery_url.into(),
+            scheme_name: None,
+            description: None,
+        }
+    }
+
+    /// Set the security component name.
+    #[must_use]
+    pub fn with_scheme_name(mut self, name: impl Into<String>) -> Self {
+        self.scheme_name = Some(name.into());
+        self
+    }
+
+    /// Set the security scheme's description.
+    #[must_use]
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    fn metadata(&self) -> fastapi_openapi::SecurityMetadata {
+        fastapi_openapi::SecurityMetadata::new(
+            self.scheme_name.as_deref().unwrap_or("OpenIdConnect"),
+            fastapi_openapi::SecurityScheme::OpenIdConnect {
+                open_id_connect_url: self.open_id_connect_url.clone(),
+                description: self.description.clone(),
+            },
+        )
+    }
+}
+
+/// Failure to extract an OpenID Connect Authorization header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenIdConnectError {
+    /// No Authorization header was supplied.
+    MissingHeader,
+    /// The supplied header is empty.
+    EmptyHeader,
+    /// The supplied header is not valid UTF-8.
+    InvalidUtf8,
+    /// The supplied header exceeds the 8 KiB credential limit.
+    HeaderTooLong,
+}
+
+impl fmt::Display for OpenIdConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MissingHeader => "Missing Authorization header",
+            Self::EmptyHeader => "Authorization header is empty",
+            Self::InvalidUtf8 => "Authorization header is not valid UTF-8",
+            Self::HeaderTooLong => "Authorization header exceeds 8 KiB",
+        })
+    }
+}
+
+impl IntoResponse for OpenIdConnectError {
+    fn into_response(self) -> crate::response::Response {
+        use crate::response::{Response, ResponseBody, StatusCode};
+
+        let detail = if self == Self::MissingHeader {
+            "Not authenticated"
+        } else {
+            "Invalid authentication credentials"
+        };
+        Response::with_status(StatusCode::UNAUTHORIZED)
+            .header("www-authenticate", b"Bearer".to_vec())
+            .header("content-type", b"application/json".to_vec())
+            .body(ResponseBody::Bytes(
+                serde_json::json!({"detail": detail})
+                    .to_string()
+                    .into_bytes(),
+            ))
+    }
+}
+
+impl FromRequest for OpenIdConnect {
+    type Error = OpenIdConnectError;
+
+    fn is_missing(error: &Self::Error) -> bool {
+        *error == OpenIdConnectError::MissingHeader
+    }
+
+    fn security_metadata_with_state(
+        state: &crate::app::StateContainer,
+    ) -> Option<fastapi_openapi::SecurityMetadata> {
+        let config = state
+            .get_ref::<OpenIdConnectConfig>()
+            .expect("OpenIdConnect requires an explicit OpenAPI discovery URL: register .state(OpenIdConnectConfig::new(discovery_url))");
+        Some(config.metadata())
+    }
+
+    async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
+        let header = req
+            .headers()
+            .get("authorization")
+            .ok_or(OpenIdConnectError::MissingHeader)?;
+        if header.is_empty() {
+            return Err(OpenIdConnectError::EmptyHeader);
+        }
+        if header.len() > 8192 {
+            return Err(OpenIdConnectError::HeaderTooLong);
+        }
+        let authorization =
+            std::str::from_utf8(header).map_err(|_| OpenIdConnectError::InvalidUtf8)?;
+        Ok(Self::new(authorization))
     }
 }
 
@@ -7853,6 +8204,143 @@ mod oauth2_tests {
         let bearer = OAuth2PasswordBearer::new("test_token");
         assert_eq!(bearer.token(), "test_token");
         assert_eq!(bearer.into_token(), "test_token");
+    }
+
+    fn identity_request(header: Option<&[u8]>) -> Request {
+        let mut request = Request::new(Method::Get, "/identity");
+        if let Some(header) = header {
+            request
+                .headers_mut()
+                .insert("authorization", header.to_vec());
+        }
+        request
+    }
+
+    #[test]
+    fn authorization_code_extraction_preserves_bearer_and_optional_contracts() {
+        let ctx = test_context();
+        for header in [b"Bearer code-token".as_slice(), b"bearer  code-token  "] {
+            let credential =
+                futures_executor::block_on(OAuth2AuthorizationCodeBearer::from_request(
+                    &ctx,
+                    &mut identity_request(Some(header)),
+                ))
+                .unwrap();
+            assert_eq!(credential.token(), "code-token");
+            assert_eq!(&*credential, "code-token");
+            assert_eq!(credential.into_token(), "code-token");
+        }
+        for header in [None, Some(b"Basic dXNlcjpwYXNz".as_slice())] {
+            assert!(
+                futures_executor::block_on(Option::<OAuth2AuthorizationCodeBearer>::from_request(
+                    &ctx,
+                    &mut identity_request(header),
+                ))
+                .unwrap()
+                .is_none()
+            );
+        }
+        let oversized = format!("Bearer {}", "x".repeat(8193));
+        for header in [b"".as_slice(), b"Bearer", &[0xff], oversized.as_bytes()] {
+            let error =
+                futures_executor::block_on(Option::<OAuth2AuthorizationCodeBearer>::from_request(
+                    &ctx,
+                    &mut identity_request(Some(header)),
+                ))
+                .unwrap_err();
+            assert!(!OAuth2AuthorizationCodeBearer::is_missing(&error));
+            let response = error.into_response();
+            assert_eq!(response.status().as_u16(), 401);
+            assert!(
+                response
+                    .headers()
+                    .iter()
+                    .any(|(name, value)| { name == "www-authenticate" && value == b"Bearer" })
+            );
+        }
+        let error = futures_executor::block_on(OAuth2AuthorizationCodeBearer::from_request(
+            &ctx,
+            &mut identity_request(Some(b"Basic dXNlcjpwYXNz")),
+        ))
+        .unwrap_err();
+        assert_eq!(error.kind, OAuth2BearerErrorKind::InvalidScheme);
+    }
+
+    #[test]
+    fn openid_connect_preserves_the_complete_authorization_header() {
+        let ctx = test_context();
+        for header in [
+            "Bearer token",
+            "Basic dXNlcjpwYXNz",
+            "Custom  opaque credential  ",
+        ] {
+            let credential = futures_executor::block_on(OpenIdConnect::from_request(
+                &ctx,
+                &mut identity_request(Some(header.as_bytes())),
+            ))
+            .unwrap();
+            assert_eq!(credential.authorization(), header);
+            assert_eq!(&*credential, header);
+            assert_eq!(credential.into_authorization(), header);
+        }
+        let maximum = "x".repeat(8192);
+        let credential = futures_executor::block_on(OpenIdConnect::from_request(
+            &ctx,
+            &mut identity_request(Some(maximum.as_bytes())),
+        ))
+        .unwrap();
+        assert_eq!(credential.authorization(), maximum);
+    }
+
+    #[test]
+    fn optional_openid_connect_keeps_present_header_errors() {
+        let ctx = test_context();
+        assert!(
+            futures_executor::block_on(Option::<OpenIdConnect>::from_request(
+                &ctx,
+                &mut identity_request(None),
+            ))
+            .unwrap()
+            .is_none()
+        );
+        let missing = futures_executor::block_on(OpenIdConnect::from_request(
+            &ctx,
+            &mut identity_request(None),
+        ))
+        .unwrap_err();
+        assert!(OpenIdConnect::is_missing(&missing));
+        let oversized = vec![b'x'; 8193];
+        for (header, expected) in [
+            (b"".as_slice(), OpenIdConnectError::EmptyHeader),
+            (&[0xff], OpenIdConnectError::InvalidUtf8),
+            (oversized.as_slice(), OpenIdConnectError::HeaderTooLong),
+        ] {
+            let error = futures_executor::block_on(Option::<OpenIdConnect>::from_request(
+                &ctx,
+                &mut identity_request(Some(header)),
+            ))
+            .unwrap_err();
+            assert_eq!(error, expected);
+            assert!(!OpenIdConnect::is_missing(&error));
+            let response = error.into_response();
+            assert_eq!(response.status().as_u16(), 401);
+            assert!(
+                response
+                    .headers()
+                    .iter()
+                    .any(|(name, value)| { name == "www-authenticate" && value == b"Bearer" })
+            );
+        }
+    }
+
+    #[test]
+    fn identity_credential_debug_output_redacts_secrets() {
+        let bearer = OAuth2AuthorizationCodeBearer::new("private-code-token");
+        let openid = OpenIdConnect::new("Bearer private-id-token");
+        assert!(!format!("{bearer:?}").contains("private-code-token"));
+        assert!(!format!("{openid:?}").contains("private-id-token"));
+        assert!(format!("{bearer:?}").contains("[REDACTED]"));
+        assert!(format!("{openid:?}").contains("[REDACTED]"));
     }
 
     fn password_form_request(body: Body) -> Request {

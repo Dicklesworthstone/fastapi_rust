@@ -281,7 +281,8 @@ codecs and arbitrary custom serialization require their declared wire types.
 
 ## Authentication Metadata
 
-`BearerToken`, `BasicAuth`, `ApiKey`, and `OAuth2PasswordBearer` publish matching
+`BearerToken`, `BasicAuth`, `ApiKey`, `OAuth2PasswordBearer`,
+`OAuth2AuthorizationCodeBearer`, and `OpenIdConnect` publish matching
 `components.securitySchemes` and operation `security` requirements when used
 in macro handlers. Qualified types and aliases work through
 `FromRequest`. Default names are the extractor names. The default API key is
@@ -310,7 +311,74 @@ tokens, passwords and authorization scopes. Register `OAuth2PasswordBearerConfig
 in application state to document the token URL, refresh URL, scheme name,
 description and available scopes. Each operation retains its own required scopes.
 Dependency providers can explicitly forward credential metadata; arbitrary provider
-bodies, middleware policies and other OAuth flows are not inferred.
+bodies and middleware policies are not inferred.
+
+### External Identity Providers
+
+`OAuth2AuthorizationCodeBearer` extracts an access token from the Bearer
+Authorization header with the same behavior as `OAuth2PasswordBearer`. Configure
+the authorization-code flow using the provider's actual endpoints:
+
+```rust,ignore
+use fastapi_rust::{
+    App, OAuth2AuthorizationCodeBearerConfig, OpenApiConfig, OpenIdConnectConfig,
+};
+
+let authorization_code = OAuth2AuthorizationCodeBearerConfig::new(
+    "https://identity.example/authorize",
+    "https://identity.example/token",
+)
+.with_scheme_name("Workforce")
+.with_refresh_url("https://identity.example/refresh")
+.with_scope("orders:read", "Read orders");
+
+let discovery = OpenIdConnectConfig::new(
+    "https://identity.example/.well-known/openid-configuration",
+)
+.with_scheme_name("CorporateIdentity");
+
+let app = App::builder()
+    .state(authorization_code)
+    .state(discovery)
+    .openapi(OpenApiConfig::new())
+    // Register handlers using either credential extractor here.
+    .build();
+```
+
+The authorization-code scheme documents `flows.authorizationCode`, including
+the configured authorization URL, token URL, optional refresh URL, and available
+scopes. The OpenID scheme documents `type: "openIdConnect"` and
+`openIdConnectUrl`. Configuration is read from the final application state, so
+it may be registered before or after the routes. Each configured extractor has
+one application-wide scheme; register explicit route security definitions for
+additional schemes as described above.
+
+`OpenIdConnect` preserves the complete Authorization header, including the scheme,
+through `.authorization()` and `.into_authorization()`. This follows FastAPI's
+header-extraction contract: it does not require Bearer syntax. It rejects invalid
+UTF-8, empty supplied headers, and headers exceeding 8 KiB. The new credential
+types redact secrets in `Debug` output. Use `Option<OAuth2AuthorizationCodeBearer>`
+or `Option<OpenIdConnect>` when a missing credential is allowed; their configuration
+does not weaken a required handler parameter. Optional authorization-code
+extraction also accepts a different authentication scheme as absent, while
+OpenID extraction passes that scheme through to the application.
+
+These types do not create authorization/token endpoints, exchange codes, fetch
+discovery/JWKS documents, or validate signatures, issuers, audiences or grants.
+Applications perform those checks in their authentication dependencies. Because
+provider URLs cannot be inferred, enabling OpenAPI for either extractor without
+its configuration fails during application construction with the required
+`.state(Config::new(...))` call in the error. Credential extraction can still be
+used independently when OpenAPI is disabled.
+
+The standalone OpenAPI model supports all four OAuth2 flow definitions:
+`OAuthAuthorizationCodeFlow`, `OAuthClientCredentialsFlow`, `OAuthImplicitFlow`,
+and `OAuthPasswordFlow`. Set the corresponding optional fields on `OAuthFlows`
+to describe several flows in one scheme; absent flows are omitted. Each typed
+flow requires the URLs relevant to that flow and a scope map. Convenience
+constructors on `SecurityScheme` provide `authorization_code`, `client_credentials`,
+`implicit`, `password`, and `open_id_connect` metadata. A service-account or
+authorization-code scheme no longer requires a password flow.
 
 ### Scoped Authentication Dependencies
 
@@ -417,7 +485,7 @@ Scope tokens follow [RFC 6749 section 3.3](https://www.rfc-editor.org/rfc/rfc674
 nonempty printable ASCII excluding
 space, double quote and backslash. An empty scope list is valid. Invalid token
 declarations are configuration errors and panic during extraction or OpenAPI
-generation. Required scope strings are added to OAuth2 metadata. Basic and API-key
+generation. Required scope strings are added to OAuth2 and OpenID Connect metadata. Basic and API-key
 metadata keep their existing requirements, while runtime scope propagation remains
 available to providers implementing application-specific authorization.
 
@@ -440,7 +508,7 @@ struct User {
 
 - Route-to-operation mapping from registered handlers (params, request bodies, responses)
 - Request/response schema coverage and examples
-- Security metadata beyond the built-in extractors and OAuth2 password flow
+- Automatic security metadata for arbitrary providers or middleware policies
 
 ## Current Workarounds
 

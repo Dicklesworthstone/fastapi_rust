@@ -77,7 +77,7 @@ pub trait SecurityScopeConfig {
 /// OpenAPI uses `T`'s explicit authentication metadata. Forward metadata from the
 /// credential extractor or nested [`Security`] dependency in the provider's
 /// [`FromDependency::security_metadata_with_state`] hook; Rust provider bodies are not inferred.
-/// Required scopes are added to OAuth2 scheme metadata. Basic and API-key
+/// Required scopes are added to OAuth2 and OpenID Connect scheme metadata. Basic and API-key
 /// metadata retain their existing requirements, while runtime scope propagation
 /// still works for application-specific authorization.
 ///
@@ -162,7 +162,10 @@ fn with_required_scopes<S: SecurityScopeConfig>(
 ) -> Option<SecurityMetadata> {
     validate_scope_tokens(S::SCOPES.iter().copied());
     metadata.map(|mut metadata| {
-        if matches!(&metadata.scheme, SecurityScheme::OAuth2 { .. }) {
+        if matches!(
+            &metadata.scheme,
+            SecurityScheme::OAuth2 { .. } | SecurityScheme::OpenIdConnect { .. }
+        ) {
             validate_scope_tokens(metadata.scopes.iter().map(String::as_str));
             let mut required: Vec<String> = Vec::new();
             for scope in S::SCOPES
@@ -900,6 +903,19 @@ mod tests {
         let metadata = with_required_scopes::<Read>(Some(basic)).unwrap();
         assert!(metadata.scopes.is_empty());
         assert!(with_required_scopes::<Read>(None).is_none());
+    }
+
+    #[test]
+    fn metadata_unions_openid_connect_scope_requirements() {
+        let mut openid = SecurityMetadata::new(
+            "Identity",
+            SecurityScheme::open_id_connect("https://id.example/.well-known/openid-configuration"),
+        );
+        openid.scopes = vec!["openid".into(), "profile".into()];
+        openid.required = false;
+        let metadata = with_required_scopes::<ReadAndProfile>(Some(openid)).unwrap();
+        assert_eq!(metadata.scopes, ["orders:read", "profile", "openid"]);
+        assert!(!metadata.required);
     }
 
     struct InvalidScopes;
