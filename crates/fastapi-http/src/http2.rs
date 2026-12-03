@@ -155,6 +155,10 @@ impl FramedH2 {
         !self.tx.is_empty()
     }
 
+    pub(crate) fn pending_write_len(&self) -> usize {
+        self.tx.len()
+    }
+
     /// Wait for the first buffered byte without consuming a frame.
     ///
     /// The server uses this to distinguish idle connection time from the
@@ -204,7 +208,7 @@ impl FramedH2 {
     }
 
     /// Queue one frame. The connection owner must finish it before queuing
-    /// another, so a stalled socket cannot accumulate an unbounded output queue.
+    /// another write unit, so a stalled socket cannot accumulate response data.
     pub(crate) fn queue_frame(
         &mut self,
         frame_type: FrameType,
@@ -213,27 +217,51 @@ impl FramedH2 {
         payload: &[u8],
     ) -> Result<(), Http2Error> {
         if self.has_pending_write() {
-            return Err(Http2Error::Protocol("previous HTTP/2 frame is still pending"));
+            return Err(Http2Error::Protocol(
+                "previous HTTP/2 frame is still pending",
+            ));
         }
-        if stream_id & 0x8000_0000 != 0 {
-            return Err(Http2Error::Protocol("reserved bit set in stream_id"));
-        }
-        let len = u32::try_from(payload.len())
-            .map_err(|_| Http2Error::Protocol("payload length too large"))?;
-        if len > 0x00FF_FFFF {
-            return Err(Http2Error::Protocol("payload length exceeds 24-bit limit"));
-        }
-
-        self.tx.reserve(FrameHeader::LEN + payload.len());
-        self.tx.push(((len >> 16) & 0xff) as u8);
-        self.tx.push(((len >> 8) & 0xff) as u8);
-        self.tx.push((len & 0xff) as u8);
-        self.tx.push(frame_type as u8);
-        self.tx.push(flags);
-        self.tx.extend_from_slice(&stream_id.to_be_bytes());
-        self.tx.extend_from_slice(payload);
+        append_frame(&mut self.tx, frame_type, flags, stream_id, payload)?;
         self.tx_offset = 0;
         Ok(())
+    }
+
+    /// Retain a complete field section as one indivisible write unit. HTTP/2
+    /// forbids inserting a control frame between HEADERS and CONTINUATION,
+    /// including when a reset arrives during a partially completed write.
+    pub(crate) fn queue_header_block(
+        &mut self,
+        stream_id: u32,
+        end_stream: bool,
+        block: &[u8],
+    ) -> Result<(), Http2Error> {
+        if self.has_pending_write() {
+            return Err(Http2Error::Protocol(
+                "previous HTTP/2 frame is still pending",
+            ));
+        }
+        append_header_block(&mut self.tx, stream_id, end_stream, block)?;
+        self.tx_offset = 0;
+        Ok(())
+    }
+
+    /// Flush pending output, or receive one frame while its socket write is
+    /// blocked. Completion wins so an already-sent END_STREAM cannot cause a
+    /// legitimate next request to be misclassified as an overlapping stream.
+    pub(crate) fn poll_flush_or_read(
+        &mut self,
+        task: &mut Context<'_>,
+        max_frame_size: u32,
+    ) -> Poll<Result<Option<Frame>, Http2Error>> {
+        poll_flush_or_read_bytes(
+            &mut self.stream,
+            &mut self.rx,
+            &mut self.read_buffer,
+            &mut self.tx,
+            &mut self.tx_offset,
+            task,
+            max_frame_size,
+        )
     }
 
     /// Advance the current frame, preserving the write offset across polls and
@@ -253,6 +281,83 @@ impl FramedH2 {
         self.rx.extend_from_slice(&self.read_buffer[..read]);
         Ok(())
     }
+}
+
+fn append_frame(
+    out: &mut Vec<u8>,
+    frame_type: FrameType,
+    flags: u8,
+    stream_id: u32,
+    payload: &[u8],
+) -> Result<(), Http2Error> {
+    if stream_id & 0x8000_0000 != 0 {
+        return Err(Http2Error::Protocol("reserved bit set in stream_id"));
+    }
+    let len = u32::try_from(payload.len())
+        .map_err(|_| Http2Error::Protocol("payload length too large"))?;
+    if len > 0x00FF_FFFF {
+        return Err(Http2Error::Protocol("payload length exceeds 24-bit limit"));
+    }
+    out.reserve(FrameHeader::LEN + payload.len());
+    out.extend_from_slice(&[
+        ((len >> 16) & 0xff) as u8,
+        ((len >> 8) & 0xff) as u8,
+        (len & 0xff) as u8,
+        frame_type as u8,
+        flags,
+    ]);
+    out.extend_from_slice(&stream_id.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+fn append_header_block(
+    out: &mut Vec<u8>,
+    stream_id: u32,
+    end_stream: bool,
+    block: &[u8],
+) -> Result<(), Http2Error> {
+    // Every legal peer setting accepts 16 KiB frames. A SETTINGS change cannot
+    // invalidate the unsent tail of an already-queued field section.
+    const FRAGMENT_SIZE: usize = 16 * 1024;
+    let mut remaining = block;
+    let mut first = true;
+    loop {
+        let (fragment, rest) = remaining.split_at(remaining.len().min(FRAGMENT_SIZE));
+        let flags = u8::from(first && end_stream) | if rest.is_empty() { 0x4 } else { 0 };
+        append_frame(
+            out,
+            if first {
+                FrameType::Headers
+            } else {
+                FrameType::Continuation
+            },
+            flags,
+            stream_id,
+            fragment,
+        )?;
+        if rest.is_empty() {
+            return Ok(());
+        }
+        first = false;
+        remaining = rest;
+    }
+}
+
+fn poll_flush_or_read_bytes<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    rx: &mut Vec<u8>,
+    read_buffer: &mut [u8],
+    tx: &mut Vec<u8>,
+    offset: &mut usize,
+    task: &mut Context<'_>,
+    max_frame_size: u32,
+) -> Poll<Result<Option<Frame>, Http2Error>> {
+    if let Poll::Ready(result) = poll_flush_frame_bytes(stream, tx, offset, task) {
+        return Poll::Ready(result.map(|()| None));
+    }
+    poll_read_frame_bytes(stream, rx, read_buffer, task, max_frame_size)
+        .map(|result| result.map(Some))
 }
 
 fn poll_read_frame_bytes<R: AsyncRead + Unpin>(
@@ -291,7 +396,7 @@ fn poll_read_frame_bytes<R: AsyncRead + Unpin>(
             Poll::Ready(Ok(())) => {
                 if read_buf.filled().is_empty() {
                     return Poll::Ready(Err(
-                        io::Error::new(io::ErrorKind::UnexpectedEof, "EOF").into(),
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "EOF").into()
                     ));
                 }
                 rx.extend_from_slice(read_buf.filled());
@@ -315,7 +420,7 @@ fn poll_flush_frame_bytes<W: AsyncWrite + Unpin>(
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into())),
             Poll::Ready(Ok(0)) => {
                 return Poll::Ready(Err(
-                    io::Error::new(io::ErrorKind::WriteZero, "write zero").into(),
+                    io::Error::new(io::ErrorKind::WriteZero, "write zero").into()
                 ));
             }
             Poll::Ready(Ok(written)) => *offset += written,
@@ -1101,6 +1206,226 @@ mod tests {
         }
     }
 
+    struct FramingDuplex {
+        input: FramingReader,
+        output: FramingWriter,
+    }
+
+    impl AsyncRead for FramingDuplex {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            task: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().input).poll_read(task, buffer)
+        }
+    }
+
+    impl AsyncWrite for FramingDuplex {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            task: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.get_mut().output).poll_write(task, bytes)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().output).poll_flush(task)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().output).poll_shutdown(task)
+        }
+    }
+
+    fn reset_duplex(write_credit: usize) -> FramingDuplex {
+        let reset = vec![0, 0, 4, 3, 0, 0, 0, 0, 3, 0, 0, 0, 8];
+        FramingDuplex {
+            input: FramingReader {
+                available: reset.len(),
+                bytes: reset,
+                consumed: 0,
+                eof: false,
+            },
+            output: FramingWriter {
+                credit: write_credit,
+                ..FramingWriter::default()
+            },
+        }
+    }
+
+    #[test]
+    fn blocked_frame_write_receives_reset_at_every_write_boundary() {
+        for cut in 0..=DATA_FRAME.len() {
+            let mut socket = reset_duplex(cut);
+            socket.output.flush_blocked = cut == DATA_FRAME.len();
+            let mut rx = Vec::new();
+            let mut read_buffer = [0; 8192];
+            let mut tx = DATA_FRAME.to_vec();
+            let mut offset = 0;
+            let mut task = Context::from_waker(Waker::noop());
+            let received = poll_flush_or_read_bytes(
+                &mut socket,
+                &mut rx,
+                &mut read_buffer,
+                &mut tx,
+                &mut offset,
+                &mut task,
+                16_384,
+            );
+            assert!(
+                matches!(
+                    received,
+                    Poll::Ready(Ok(Some(frame)))
+                        if frame.header.frame_type() == FrameType::RstStream
+                            && frame.header.stream_id == 3
+                            && frame.payload == 8_u32.to_be_bytes()
+                ),
+                "reset must not depend on write capacity at offset {cut}"
+            );
+            assert_eq!(socket.output.bytes, DATA_FRAME[..cut]);
+            assert_eq!(tx, DATA_FRAME);
+            assert_eq!(offset, cut);
+
+            // After the response future is dropped, its connection still owns
+            // the exact bytes required to finish this frame without replay.
+            socket.output.credit = DATA_FRAME.len();
+            socket.output.flush_blocked = false;
+            assert!(matches!(
+                poll_flush_or_read_bytes(
+                    &mut socket,
+                    &mut rx,
+                    &mut read_buffer,
+                    &mut tx,
+                    &mut offset,
+                    &mut task,
+                    16_384,
+                ),
+                Poll::Ready(Ok(None))
+            ));
+            assert_eq!(socket.output.bytes, DATA_FRAME);
+            assert!(tx.is_empty());
+            assert_eq!(offset, 0);
+        }
+    }
+
+    #[test]
+    fn completed_frame_does_not_consume_the_next_request() {
+        let mut socket = reset_duplex(DATA_FRAME.len());
+        let mut rx = Vec::new();
+        let mut read_buffer = [0; 8192];
+        let mut tx = DATA_FRAME.to_vec();
+        let mut offset = 0;
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            poll_flush_or_read_bytes(
+                &mut socket,
+                &mut rx,
+                &mut read_buffer,
+                &mut tx,
+                &mut offset,
+                &mut task,
+                16_384,
+            ),
+            Poll::Ready(Ok(None))
+        ));
+        assert_eq!(socket.input.consumed, 0);
+        assert_eq!(socket.output.bytes, DATA_FRAME);
+    }
+
+    #[test]
+    fn reset_during_header_block_keeps_continuations_contiguous() {
+        let block: Vec<u8> = (0..=255).cycle().take(2 * 16_384 + 17).collect();
+        for end_stream in [false, true] {
+            for cut in [0, 1, 8, 9, 16_384 + 8, 16_384 + 9, 16_384 + 18, 32_780] {
+                let mut tx = Vec::new();
+                append_header_block(&mut tx, 3, end_stream, &block).unwrap();
+                let expected_headers = tx.clone();
+                let mut socket = reset_duplex(cut);
+                let mut rx = Vec::new();
+                let mut read_buffer = [0; 8192];
+                let mut offset = 0;
+                let mut task = Context::from_waker(Waker::noop());
+                assert!(matches!(
+                    poll_flush_or_read_bytes(
+                        &mut socket,
+                        &mut rx,
+                        &mut read_buffer,
+                        &mut tx,
+                        &mut offset,
+                        &mut task,
+                        16_384,
+                    ),
+                    Poll::Ready(Ok(Some(frame))) if frame.header.frame_type() == FrameType::RstStream
+                ));
+                assert_eq!(offset, cut);
+                assert_eq!(tx, expected_headers);
+                socket.output.credit = tx.len();
+                assert!(matches!(
+                    poll_flush_or_read_bytes(
+                        &mut socket,
+                        &mut rx,
+                        &mut read_buffer,
+                        &mut tx,
+                        &mut offset,
+                        &mut task,
+                        16_384,
+                    ),
+                    Poll::Ready(Ok(None))
+                ));
+                append_frame(&mut tx, FrameType::Ping, 1, 0, b"afterrst").unwrap();
+                socket.output.credit = tx.len();
+                assert!(
+                    poll_flush_frame_bytes(&mut socket, &mut tx, &mut offset, &mut task,)
+                        .is_ready()
+                );
+
+                let mut wire = FramingReader {
+                    available: socket.output.bytes.len(),
+                    bytes: socket.output.bytes,
+                    consumed: 0,
+                    eof: true,
+                };
+                let mut received_block = Vec::new();
+                for index in 0..3 {
+                    let Poll::Ready(Ok(frame)) = poll_read_frame_bytes(
+                        &mut wire,
+                        &mut rx,
+                        &mut read_buffer,
+                        &mut task,
+                        16_384,
+                    ) else {
+                        panic!("invalid retained header frame at cut {cut}");
+                    };
+                    assert_eq!(frame.header.stream_id, 3);
+                    assert_eq!(
+                        frame.header.frame_type(),
+                        if index == 0 {
+                            FrameType::Headers
+                        } else {
+                            FrameType::Continuation
+                        }
+                    );
+                    assert_eq!(frame.header.flags & 1 != 0, index == 0 && end_stream);
+                    assert_eq!(frame.header.flags & 4 != 0, index == 2);
+                    received_block.extend(frame.payload);
+                }
+                assert_eq!(received_block, block);
+                let Poll::Ready(Ok(ping)) =
+                    poll_read_frame_bytes(&mut wire, &mut rx, &mut read_buffer, &mut task, 16_384)
+                else {
+                    panic!("missing control after complete header block");
+                };
+                assert_eq!(ping.header.frame_type(), FrameType::Ping);
+                assert_eq!(ping.header.flags, 1);
+                assert_eq!(ping.payload, b"afterrst");
+                assert!(rx.is_empty());
+                assert_eq!(wire.consumed, wire.available);
+            }
+        }
+    }
+
     #[test]
     fn frame_read_survives_cancellation_at_every_byte_boundary() {
         for first_read in 0..DATA_FRAME.len() {
@@ -1115,13 +1440,7 @@ mod tests {
             let mut task = Context::from_waker(Waker::noop());
             {
                 let mut read = Box::pin(poll_fn(|task| {
-                    poll_read_frame_bytes(
-                        &mut input,
-                        &mut buffered,
-                        &mut read_buffer,
-                        task,
-                        16_384,
-                    )
+                    poll_read_frame_bytes(&mut input, &mut buffered, &mut read_buffer, task, 16_384)
                 }));
                 assert!(read.as_mut().poll(&mut task).is_pending());
                 // Drop the read future as a simultaneous handler completion would.
@@ -1182,7 +1501,9 @@ mod tests {
                 &mut task,
                 16_384,
             ),
-            Poll::Ready(Err(Http2Error::Protocol("frame length exceeds max_frame_size")))
+            Poll::Ready(Err(Http2Error::Protocol(
+                "frame length exceeds max_frame_size"
+            )))
         ));
         assert_eq!(buffered, header);
     }
@@ -1295,8 +1616,10 @@ mod tests {
             let mut pending = DATA_FRAME.to_vec();
             let mut offset = 0;
             let mut task = Context::from_waker(Waker::noop());
-            assert!(poll_flush_frame_bytes(&mut output, &mut pending, &mut offset, &mut task)
-                .is_pending());
+            assert!(
+                poll_flush_frame_bytes(&mut output, &mut pending, &mut offset, &mut task)
+                    .is_pending()
+            );
             output.zero_write = zero_write;
             output.write_error = (!zero_write).then_some(io::ErrorKind::BrokenPipe);
             let expected = if zero_write {
