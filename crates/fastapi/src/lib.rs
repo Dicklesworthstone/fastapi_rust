@@ -300,7 +300,8 @@ pub use fastapi_core::{
     ResponseDef, ResponseFieldSelection, ResponseModel, ResponseModelConfig,
     ResponseValidationError, RouterDependency, RouterRoute, StateContainer, StaticFiles,
     StaticFilesConfig, StatusCode, StreamConfig, StreamError, ValidatedResponse, ValidationError,
-    ValidationErrors,
+    ValidationErrors, WebSocket, WebSocketError, WebSocketFrame, WebSocketHandshakeError,
+    WebSocketMessage, WebSocketOpCode,
 };
 
 // Re-export extractors
@@ -487,6 +488,12 @@ pub mod prelude {
         ValidatedResponse,
         ValidationError,
         ValidationErrors,
+        WebSocket,
+        WebSocketError,
+        WebSocketFrame,
+        WebSocketHandshakeError,
+        WebSocketMessage,
+        WebSocketOpCode,
         delete,
         get,
         head,

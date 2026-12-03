@@ -114,6 +114,18 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
+/// A complete application message or the peer's closing handshake.
+///
+/// Text and binary messages may span multiple frames. Ping and pong frames are
+/// handled by [`WebSocket::read_message`] without interrupting those messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    Text(String),
+    Binary(Vec<u8>),
+    /// The optional status code and UTF-8 reason supplied by the peer.
+    Close(Option<u16>, Option<String>),
+}
+
 /// WebSocket protocol error.
 #[derive(Debug)]
 pub enum WebSocketError {
@@ -171,6 +183,7 @@ pub struct WebSocket {
     stream: TcpStream,
     rx: Vec<u8>,
     tx: PendingFrame,
+    incoming: IncomingMessages,
 }
 
 impl WebSocket {
@@ -181,13 +194,25 @@ impl WebSocket {
             stream,
             rx: buffered,
             tx: PendingFrame::default(),
+            incoming: IncomingMessages::default(),
         }
     }
 
     /// Read the next frame, retaining incomplete bytes if this future is cancelled.
     ///
     /// A previously cancelled write is flushed before receiving another frame.
+    /// Raw frame reads cannot interrupt an unfinished message-level read.
     pub async fn read_frame(&mut self) -> Result<Frame, WebSocketError> {
+        if self.incoming.fragment.is_some() || self.incoming.ready.is_some() || self.incoming.closed
+        {
+            return Err(WebSocketError::Protocol(
+                "message reader has pending or closed state",
+            ));
+        }
+        self.read_wire_frame().await
+    }
+
+    async fn read_wire_frame(&mut self) -> Result<Frame, WebSocketError> {
         self.flush().await?;
         loop {
             if let Some((frame, consumed)) = decode_frame(&self.rx)? {
@@ -213,6 +238,9 @@ impl WebSocket {
     pub async fn write_frame(&mut self, frame: &Frame) -> Result<(), WebSocketError> {
         validate_outgoing_frame(frame)?;
         self.flush().await?;
+        if self.incoming.closed && frame.opcode != OpCode::Close {
+            return Err(WebSocketError::Protocol("websocket closed"));
+        }
         self.tx.queue(frame)?;
         self.flush().await
     }
@@ -220,6 +248,17 @@ impl WebSocket {
     /// Finish a queued frame without replaying bytes from a cancelled write.
     pub async fn flush(&mut self) -> Result<(), WebSocketError> {
         poll_fn(|task| self.tx.poll_flush(&mut self.stream, task)).await
+    }
+
+    /// Read a complete text, binary, or close message.
+    ///
+    /// Fragment buffers, automatic pong replies, and close/error outcomes stay
+    /// owned by the connection if this future is cancelled. A subsequent message
+    /// read resumes that work. Messages are limited to 64 MiB in aggregate.
+    /// The peer's close is acknowledged once and returned as [`Message::Close`];
+    /// later reads return a closed-connection error.
+    pub async fn read_message(&mut self) -> Result<Message, WebSocketError> {
+        self.read_message_as(None).await
     }
 
     /// Convenience: read a text message.
@@ -237,98 +276,90 @@ impl WebSocket {
     /// - `Close` frames are replied to with a `Close` echo and return `Ok(None)`.
     /// - Any non-text data frame returns a protocol error.
     pub async fn read_text_or_close(&mut self) -> Result<Option<String>, WebSocketError> {
-        let mut text_fragments: Vec<u8> = Vec::new();
-        let mut collecting_text_fragments = false;
+        match self.read_message_as(Some(OpCode::Text)).await? {
+            Message::Text(text) => Ok(Some(text)),
+            Message::Close(_, _) => Ok(None),
+            Message::Binary(_) => Err(WebSocketError::Protocol("expected text message")),
+        }
+    }
 
+    /// Read a complete binary message, transparently handling control frames.
+    pub async fn read_bytes(&mut self) -> Result<Vec<u8>, WebSocketError> {
+        self.read_bytes_or_close()
+            .await?
+            .ok_or(WebSocketError::Protocol("websocket closed"))
+    }
+
+    /// Read a binary message or return `None` after acknowledging the peer's close.
+    /// A text message is rejected with close code 1003 (unsupported data).
+    pub async fn read_bytes_or_close(&mut self) -> Result<Option<Vec<u8>>, WebSocketError> {
+        match self.read_message_as(Some(OpCode::Binary)).await? {
+            Message::Binary(bytes) => Ok(Some(bytes)),
+            Message::Close(_, _) => Ok(None),
+            Message::Text(_) => Err(WebSocketError::Protocol("expected binary message")),
+        }
+    }
+
+    async fn read_message_as(
+        &mut self,
+        expected: Option<OpCode>,
+    ) -> Result<Message, WebSocketError> {
         loop {
-            let frame = match self.read_frame().await {
+            if let Some(message) = poll_fn(|task| {
+                poll_message_ready(&mut self.stream, &mut self.tx, &mut self.incoming, task)
+            })
+            .await?
+            {
+                return Ok(message);
+            }
+            let frame = match self.read_wire_frame().await {
                 Ok(frame) => frame,
-                Err(err @ WebSocketError::MessageTooLarge { .. }) => {
-                    let _ = self.send_close_code(CLOSE_CODE_MESSAGE_TOO_BIG).await;
-                    return Err(err);
+                Err(error) => {
+                    let code = receive_error_close_code(&error);
+                    self.fail_receive(error, code)?;
+                    continue;
                 }
-                Err(err @ WebSocketError::Protocol(_)) => {
-                    // Malformed frames should trigger a protocol close frame.
-                    let _ = self.send_close_code(CLOSE_CODE_PROTOCOL_ERROR).await;
-                    return Err(err);
-                }
-                Err(err) => return Err(err),
             };
-            match frame.opcode {
-                OpCode::Text => {
-                    if collecting_text_fragments {
-                        let _ = self.send_close_code(CLOSE_CODE_PROTOCOL_ERROR).await;
-                        return Err(WebSocketError::Protocol(
-                            "new text frame before fragmented text completed",
-                        ));
-                    }
-                    if frame.fin {
-                        match std::str::from_utf8(&frame.payload) {
-                            Ok(s) => return Ok(Some(s.to_string())),
-                            Err(err) => {
-                                let _ = self.send_close_code(CLOSE_CODE_INVALID_PAYLOAD).await;
-                                return Err(WebSocketError::Utf8(err));
-                            }
-                        }
-                    }
-
-                    if frame.payload.len() > MAX_TEXT_MESSAGE_BYTES {
-                        let _ = self.send_close_code(CLOSE_CODE_MESSAGE_TOO_BIG).await;
-                        return Err(WebSocketError::Protocol("text message too large"));
-                    }
-                    text_fragments.extend_from_slice(&frame.payload);
-                    collecting_text_fragments = true;
-                }
-                OpCode::Ping => {
-                    self.send_pong(&frame.payload).await?;
-                }
-                OpCode::Pong => {}
-                OpCode::Close => {
-                    if !is_valid_close_payload(&frame.payload) {
-                        // RFC 6455: malformed close payload is a protocol error.
-                        let _ = self.send_close_code(CLOSE_CODE_PROTOCOL_ERROR).await;
-                        return Err(WebSocketError::Protocol("invalid close frame payload"));
-                    }
-                    // Echo the close payload (if any) and let the caller exit cleanly.
-                    let close = Frame {
-                        fin: true,
-                        opcode: OpCode::Close,
-                        payload: frame.payload,
-                    };
-                    let _ = self.write_frame(&close).await;
-                    return Ok(None);
-                }
-                OpCode::Binary => {
-                    let _ = self.send_close_code(CLOSE_CODE_UNSUPPORTED_DATA).await;
-                    return Err(WebSocketError::Protocol(
-                        "expected text frame, got binary frame",
-                    ));
-                }
-                OpCode::Continuation => {
-                    if !collecting_text_fragments {
-                        let _ = self.send_close_code(CLOSE_CODE_PROTOCOL_ERROR).await;
-                        return Err(WebSocketError::Protocol("unexpected continuation frame"));
-                    }
-
-                    let next_size = text_fragments.len().saturating_add(frame.payload.len());
-                    if next_size > MAX_TEXT_MESSAGE_BYTES {
-                        let _ = self.send_close_code(CLOSE_CODE_MESSAGE_TOO_BIG).await;
-                        return Err(WebSocketError::Protocol("text message too large"));
-                    }
-                    text_fragments.extend_from_slice(&frame.payload);
-
-                    if frame.fin {
-                        match std::str::from_utf8(&text_fragments) {
-                            Ok(s) => return Ok(Some(s.to_string())),
-                            Err(err) => {
-                                let _ = self.send_close_code(CLOSE_CODE_INVALID_PAYLOAD).await;
-                                return Err(WebSocketError::Utf8(err));
-                            }
-                        }
-                    }
+            if let (Some(expected), Some(actual)) =
+                (expected, self.incoming.data_kind(frame.opcode))
+                && expected != actual
+            {
+                let detail = if expected == OpCode::Text {
+                    "expected text message, got binary message"
+                } else {
+                    "expected binary message, got text message"
+                };
+                self.fail_receive(
+                    WebSocketError::Protocol(detail),
+                    Some(CLOSE_CODE_UNSUPPORTED_DATA),
+                )?;
+                continue;
+            }
+            match self.incoming.accept(frame) {
+                Ok(Some(reply)) => self.tx.queue(&reply)?,
+                Ok(None) => {}
+                Err(error) => {
+                    let code = receive_error_close_code(&error);
+                    self.fail_receive(error, code)?;
                 }
             }
         }
+    }
+
+    fn fail_receive(
+        &mut self,
+        error: WebSocketError,
+        close_code: Option<u16>,
+    ) -> Result<(), WebSocketError> {
+        self.incoming.reject(error);
+        if let Some(code) = close_code {
+            self.tx.queue(&Frame {
+                fin: true,
+                opcode: OpCode::Close,
+                payload: code.to_be_bytes().to_vec(),
+            })?;
+        }
+        Ok(())
     }
 
     /// Send a `Pong` control frame (server-side, unmasked).
@@ -391,14 +422,158 @@ impl WebSocket {
         };
         self.write_frame(&frame).await
     }
+}
 
-    async fn send_close_code(&mut self, close_code: u16) -> Result<(), WebSocketError> {
-        let frame = Frame {
-            fin: true,
-            opcode: OpCode::Close,
-            payload: close_code.to_be_bytes().to_vec(),
-        };
-        self.write_frame(&frame).await
+/// Receive progress is connection-owned, including outcomes awaiting a control reply.
+#[derive(Debug, Default)]
+struct IncomingMessages {
+    fragment: Option<(OpCode, Vec<u8>)>,
+    ready: Option<Result<Message, WebSocketError>>,
+    closed: bool,
+}
+
+impl IncomingMessages {
+    fn data_kind(&self, opcode: OpCode) -> Option<OpCode> {
+        match opcode {
+            OpCode::Text | OpCode::Binary if self.fragment.is_none() => Some(opcode),
+            OpCode::Continuation => self.fragment.as_ref().map(|(kind, _)| *kind),
+            _ => None,
+        }
+    }
+
+    fn accept(&mut self, frame: Frame) -> Result<Option<Frame>, WebSocketError> {
+        match frame.opcode {
+            OpCode::Text | OpCode::Binary => {
+                if self.fragment.is_some() {
+                    return Err(WebSocketError::Protocol(
+                        "new data frame before fragmented message completed",
+                    ));
+                }
+                if frame.fin {
+                    self.ready = Some(Ok(message_from_payload(frame.opcode, frame.payload)?));
+                } else {
+                    self.fragment = Some((frame.opcode, frame.payload));
+                }
+            }
+            OpCode::Continuation => {
+                let Some((_, bytes)) = &mut self.fragment else {
+                    return Err(WebSocketError::Protocol("unexpected continuation frame"));
+                };
+                append_message_bytes(bytes, &frame.payload, MAX_TEXT_MESSAGE_BYTES)?;
+                if frame.fin
+                    && let Some((kind, bytes)) = self.fragment.take()
+                {
+                    self.ready = Some(Ok(message_from_payload(kind, bytes)?));
+                }
+            }
+            OpCode::Ping => {
+                return Ok(Some(Frame {
+                    fin: true,
+                    opcode: OpCode::Pong,
+                    payload: frame.payload,
+                }));
+            }
+            OpCode::Pong => {}
+            OpCode::Close => {
+                let close = close_message(&frame.payload)?;
+                self.fragment = None;
+                self.closed = true;
+                self.ready = Some(Ok(close));
+                return Ok(Some(frame));
+            }
+        }
+        Ok(None)
+    }
+
+    fn reject(&mut self, error: WebSocketError) {
+        self.fragment = None;
+        self.closed = true;
+        self.ready = Some(Err(error));
+    }
+}
+
+fn append_message_bytes(
+    bytes: &mut Vec<u8>,
+    chunk: &[u8],
+    limit: usize,
+) -> Result<(), WebSocketError> {
+    let size = bytes
+        .len()
+        .checked_add(chunk.len())
+        .ok_or(WebSocketError::MessageTooLarge {
+            size: usize::MAX,
+            limit,
+        })?;
+    if size > limit {
+        return Err(WebSocketError::MessageTooLarge { size, limit });
+    }
+    bytes.extend_from_slice(chunk);
+    Ok(())
+}
+
+fn message_from_payload(kind: OpCode, payload: Vec<u8>) -> Result<Message, WebSocketError> {
+    match kind {
+        OpCode::Text => String::from_utf8(payload)
+            .map(Message::Text)
+            .map_err(|error| WebSocketError::Utf8(error.utf8_error())),
+        OpCode::Binary => Ok(Message::Binary(payload)),
+        _ => Err(WebSocketError::Protocol("expected a data message")),
+    }
+}
+
+fn close_message(payload: &[u8]) -> Result<Message, WebSocketError> {
+    if payload.is_empty() {
+        return Ok(Message::Close(None, None));
+    }
+    if payload.len() < 2 {
+        return Err(WebSocketError::Protocol("invalid close frame payload"));
+    }
+    let code = u16::from_be_bytes([payload[0], payload[1]]);
+    if !is_valid_close_code(code) {
+        return Err(WebSocketError::Protocol("invalid close code"));
+    }
+    let reason = if payload.len() > 2 {
+        Some(std::str::from_utf8(&payload[2..])?.to_owned())
+    } else {
+        None
+    };
+    Ok(Message::Close(Some(code), reason))
+}
+
+fn receive_error_close_code(error: &WebSocketError) -> Option<u16> {
+    match error {
+        WebSocketError::Io(_) => None,
+        WebSocketError::Protocol(_) => Some(CLOSE_CODE_PROTOCOL_ERROR),
+        WebSocketError::Utf8(_) => Some(CLOSE_CODE_INVALID_PAYLOAD),
+        WebSocketError::MessageTooLarge { .. } => Some(CLOSE_CODE_MESSAGE_TOO_BIG),
+    }
+}
+
+/// A close or error is delivered only after its queued control frame is flushed.
+fn poll_message_ready<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    tx: &mut PendingFrame,
+    incoming: &mut IncomingMessages,
+    task: &mut Context<'_>,
+) -> Poll<Result<Option<Message>, WebSocketError>> {
+    match tx.poll_flush(stream, task) {
+        Poll::Pending => return Poll::Pending,
+        Poll::Ready(Err(error)) => {
+            incoming.fragment = None;
+            incoming.closed = true;
+            return Poll::Ready(Err(match incoming.ready.take() {
+                Some(Err(original)) => original,
+                _ => error,
+            }));
+        }
+        Poll::Ready(Ok(())) => {}
+    }
+    if let Some(message) = incoming.ready.take() {
+        Poll::Ready(message.map(Some))
+    } else if incoming.closed {
+        Poll::Ready(Err(WebSocketError::Protocol("websocket closed")))
+    } else {
+        Poll::Ready(Ok(None))
     }
 }
 
@@ -497,6 +672,7 @@ struct PendingFrame {
     bytes: Vec<u8>,
     offset: usize,
     failed: bool,
+    close_queued: bool,
 }
 
 impl PendingFrame {
@@ -507,6 +683,14 @@ impl PendingFrame {
         }
         if !self.bytes.is_empty() {
             return Err(WebSocketError::Protocol("previous frame is still queued"));
+        }
+        if self.close_queued {
+            if frame.opcode == OpCode::Close {
+                return Ok(());
+            }
+            if !frame.opcode.is_control() {
+                return Err(WebSocketError::Protocol("cannot send data after close"));
+            }
         }
         let len = u64::try_from(frame.payload.len())
             .map_err(|_| WebSocketError::Protocol("len too large"))?;
@@ -523,6 +707,7 @@ impl PendingFrame {
         }
         self.bytes.extend_from_slice(&frame.payload);
         self.offset = 0;
+        self.close_queued |= frame.opcode == OpCode::Close;
         Ok(())
     }
 
@@ -1066,6 +1251,281 @@ mod tests {
             assert!(queued.queue(&frame).is_err());
             assert_eq!(output.bytes, b"\x81\x0au");
         }
+    }
+
+    #[test]
+    fn message_reader_reassembles_text_and_binary_around_control_frames() {
+        for (kind, payload) in [
+            (OpCode::Text, "💾".as_bytes().to_vec()),
+            (OpCode::Binary, vec![0, 0xff, 0x80, 1]),
+        ] {
+            let mut incoming = IncomingMessages::default();
+            assert!(
+                incoming
+                    .accept(Frame {
+                        fin: false,
+                        opcode: kind,
+                        payload: payload[..2].to_vec(),
+                    })
+                    .unwrap()
+                    .is_none()
+            );
+            let reply = incoming
+                .accept(Frame {
+                    fin: true,
+                    opcode: OpCode::Ping,
+                    payload: b"alive".to_vec(),
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                reply,
+                Frame {
+                    fin: true,
+                    opcode: OpCode::Pong,
+                    payload: b"alive".to_vec()
+                }
+            );
+            incoming
+                .accept(Frame {
+                    fin: true,
+                    opcode: OpCode::Pong,
+                    payload: Vec::new(),
+                })
+                .unwrap();
+            incoming
+                .accept(Frame {
+                    fin: false,
+                    opcode: OpCode::Continuation,
+                    payload: payload[2..3].to_vec(),
+                })
+                .unwrap();
+            assert!(incoming.ready.is_none());
+            incoming
+                .accept(Frame {
+                    fin: true,
+                    opcode: OpCode::Continuation,
+                    payload: payload[3..].to_vec(),
+                })
+                .unwrap();
+            let expected = if kind == OpCode::Text {
+                Message::Text("💾".to_owned())
+            } else {
+                Message::Binary(payload)
+            };
+            assert_eq!(incoming.ready.take().unwrap().unwrap(), expected);
+            assert!(incoming.fragment.is_none());
+        }
+    }
+
+    #[test]
+    fn message_reader_rejects_invalid_fragment_sequences_and_utf8() {
+        let mut incoming = IncomingMessages::default();
+        assert!(matches!(
+            incoming.accept(Frame {
+                fin: true,
+                opcode: OpCode::Continuation,
+                payload: Vec::new(),
+            }),
+            Err(WebSocketError::Protocol(_))
+        ));
+        incoming
+            .accept(Frame {
+                fin: false,
+                opcode: OpCode::Text,
+                payload: b"start".to_vec(),
+            })
+            .unwrap();
+        assert!(matches!(
+            incoming.accept(Frame {
+                fin: true,
+                opcode: OpCode::Binary,
+                payload: b"interleaved".to_vec(),
+            }),
+            Err(WebSocketError::Protocol(_))
+        ));
+
+        let mut incoming = IncomingMessages::default();
+        let error = incoming
+            .accept(Frame {
+                fin: true,
+                opcode: OpCode::Text,
+                payload: vec![0xff],
+            })
+            .unwrap_err();
+        assert!(matches!(error, WebSocketError::Utf8(_)));
+        assert_eq!(receive_error_close_code(&error), Some(1007));
+        let error = close_message(&[0x03, 0xe8, 0xff]).unwrap_err();
+        assert!(matches!(error, WebSocketError::Utf8(_)));
+        assert_eq!(receive_error_close_code(&error), Some(1007));
+        for invalid in [&[0x03][..], &[0x03, 0xee][..]] {
+            let error = close_message(invalid).unwrap_err();
+            assert_eq!(receive_error_close_code(&error), Some(1002));
+        }
+        assert_eq!(close_message(&[]).unwrap(), Message::Close(None, None));
+    }
+
+    #[test]
+    fn message_size_limit_rejects_before_extending_fragments() {
+        let mut bytes = vec![1, 2, 3];
+        append_message_bytes(&mut bytes, &[4, 5], 5).unwrap();
+        append_message_bytes(&mut bytes, &[], 5).unwrap();
+        let error = append_message_bytes(&mut bytes, &[6], 5).unwrap_err();
+        assert!(matches!(
+            error,
+            WebSocketError::MessageTooLarge { size: 6, limit: 5 }
+        ));
+        assert_eq!(receive_error_close_code(&error), Some(1009));
+        assert_eq!(bytes, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn close_result_survives_cancelled_control_writes_and_flush() {
+        let close = Frame {
+            fin: true,
+            opcode: OpCode::Close,
+            payload: b"\x03\xe8done".to_vec(),
+        };
+        let expected = b"\x88\x06\x03\xe8done";
+        for split in 0..=expected.len() {
+            let mut incoming = IncomingMessages::default();
+            let reply = incoming.accept(close.clone()).unwrap().unwrap();
+            let mut tx = PendingFrame::default();
+            tx.queue(&reply).unwrap();
+            let mut output = ShortWriter {
+                credit: split,
+                flush_blocked: true,
+                ..ShortWriter::default()
+            };
+            let mut task = Context::from_waker(Waker::noop());
+            {
+                let mut receive = Box::pin(poll_fn(|task| {
+                    poll_message_ready(&mut output, &mut tx, &mut incoming, task)
+                }));
+                assert!(receive.as_mut().poll(&mut task).is_pending());
+            }
+            assert_eq!(output.bytes, expected[..split]);
+            assert!(
+                incoming.ready.is_some(),
+                "close event is retained while its reply is pending"
+            );
+            output.credit = usize::MAX;
+            output.flush_blocked = false;
+            let event = match poll_message_ready(&mut output, &mut tx, &mut incoming, &mut task) {
+                Poll::Ready(Ok(Some(event))) => event,
+                other => panic!("retained close was lost: {other:?}"),
+            };
+            assert_eq!(event, Message::Close(Some(1000), Some("done".to_owned())));
+            assert_eq!(output.bytes, expected);
+            assert!(matches!(
+                poll_message_ready(&mut output, &mut tx, &mut incoming, &mut task),
+                Poll::Ready(Err(_))
+            ));
+            tx.queue(&close).unwrap();
+            assert!(matches!(
+                tx.poll_flush(&mut output, &mut task),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(output.bytes, expected, "close is only sent once");
+            assert!(
+                tx.queue(&Frame {
+                    fin: true,
+                    opcode: OpCode::Text,
+                    payload: b"late".to_vec()
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn protocol_error_survives_cancelled_close_reply() {
+        let mut incoming = IncomingMessages::default();
+        let error = incoming
+            .accept(Frame {
+                fin: true,
+                opcode: OpCode::Continuation,
+                payload: Vec::new(),
+            })
+            .unwrap_err();
+        incoming.reject(error);
+        let mut tx = PendingFrame::default();
+        tx.queue(&Frame {
+            fin: true,
+            opcode: OpCode::Close,
+            payload: 1002_u16.to_be_bytes().to_vec(),
+        })
+        .unwrap();
+        let mut output = ShortWriter {
+            credit: 1,
+            ..ShortWriter::default()
+        };
+        let mut task = Context::from_waker(Waker::noop());
+        {
+            let mut receive = Box::pin(poll_fn(|task| {
+                poll_message_ready(&mut output, &mut tx, &mut incoming, task)
+            }));
+            assert!(receive.as_mut().poll(&mut task).is_pending());
+        }
+        output.credit = usize::MAX;
+        assert!(matches!(
+            poll_message_ready(&mut output, &mut tx, &mut incoming, &mut task),
+            Poll::Ready(Err(WebSocketError::Protocol(
+                "unexpected continuation frame"
+            )))
+        ));
+        assert_eq!(output.bytes, b"\x88\x02\x03\xea");
+    }
+
+    #[test]
+    fn fragmented_binary_survives_cancelled_pong_reply() {
+        let mut incoming = IncomingMessages::default();
+        incoming
+            .accept(Frame {
+                fin: false,
+                opcode: OpCode::Binary,
+                payload: vec![0xff, 0],
+            })
+            .unwrap();
+        let pong = incoming
+            .accept(Frame {
+                fin: true,
+                opcode: OpCode::Ping,
+                payload: b"probe".to_vec(),
+            })
+            .unwrap()
+            .unwrap();
+        let mut tx = PendingFrame::default();
+        tx.queue(&pong).unwrap();
+        let mut output = ShortWriter {
+            credit: 2,
+            ..ShortWriter::default()
+        };
+        let mut task = Context::from_waker(Waker::noop());
+        {
+            let mut receive = Box::pin(poll_fn(|task| {
+                poll_message_ready(&mut output, &mut tx, &mut incoming, task)
+            }));
+            assert!(receive.as_mut().poll(&mut task).is_pending());
+        }
+        output.credit = usize::MAX;
+        assert!(matches!(
+            poll_message_ready(&mut output, &mut tx, &mut incoming, &mut task),
+            Poll::Ready(Ok(None))
+        ));
+        incoming
+            .accept(Frame {
+                fin: true,
+                opcode: OpCode::Continuation,
+                payload: vec![0x80, 5],
+            })
+            .unwrap();
+        let event = match poll_message_ready(&mut output, &mut tx, &mut incoming, &mut task) {
+            Poll::Ready(Ok(Some(event))) => event,
+            other => panic!("fragmented binary message was lost: {other:?}"),
+        };
+        assert_eq!(event, Message::Binary(vec![0xff, 0, 0x80, 5]));
+        assert_eq!(output.bytes, b"\x8a\x05probe");
     }
 
     #[test]

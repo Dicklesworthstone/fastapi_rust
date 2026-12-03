@@ -2,7 +2,7 @@ use asupersync::runtime::RuntimeBuilder;
 use fastapi_core::middleware::{BoxFuture, ControlFlow, Middleware};
 use fastapi_core::{
     App, FromRequest, IntoResponse, Request, RequestContext, Response, ResponseBody,
-    ShutdownController, ShutdownReceiver, StatusCode, WebSocket, WebSocketError,
+    ShutdownController, ShutdownReceiver, StatusCode, WebSocket, WebSocketError, WebSocketMessage,
 };
 use fastapi_http::{AppServeExt, ServerConfig, TcpServer};
 use std::future::Future;
@@ -1147,6 +1147,271 @@ fn websocket_frame_read_survives_cancelled_partial_headers_masks_and_payloads() 
         fixture.server.shutdown();
         fixture.join();
     }
+}
+
+#[test]
+fn websocket_fragmented_messages_resume_after_receive_cancellation() {
+    for binary in [false, true] {
+        let payload = if binary {
+            vec![0, 0xff, 0x80, 1]
+        } else {
+            "💾".as_bytes().to_vec()
+        };
+        let expected_payload = payload.clone();
+        let cancel = Arc::new(ShutdownController::new());
+        let handler_cancel = Arc::clone(&cancel);
+        let (events_tx, events_rx) = mpsc::channel();
+        let app = App::builder()
+            .websocket("/ws", move |_, _, mut ws: WebSocket| {
+                let mut stop = handler_cancel.subscribe();
+                let events = events_tx.clone();
+                let expected = expected_payload.clone();
+                async move {
+                    {
+                        let mut receiving = Box::pin(async {
+                            if binary {
+                                ws.read_bytes().await.map(WebSocketMessage::Binary)
+                            } else {
+                                ws.read_text().await.map(WebSocketMessage::Text)
+                            }
+                        });
+                        let mut stopped = Box::pin(stop.wait());
+                        std::future::poll_fn(|task| {
+                            assert!(
+                                receiving.as_mut().poll(task).is_pending(),
+                                "the final fragment is withheld"
+                            );
+                            stopped.as_mut().poll(task)
+                        })
+                        .await;
+                    }
+                    events.send("cancelled").expect("cancellation event");
+                    let message = ws.read_message().await?;
+                    if binary {
+                        assert_eq!(message, WebSocketMessage::Binary(expected.clone()));
+                        ws.send_bytes(&expected).await?;
+                    } else {
+                        let text = String::from_utf8(expected).expect("text fixture");
+                        assert_eq!(message, WebSocketMessage::Text(text.clone()));
+                        ws.send_text(&text).await?;
+                    }
+                    assert_eq!(
+                        ws.read_message().await?,
+                        WebSocketMessage::Close(Some(1000), Some("done".to_owned()))
+                    );
+                    assert!(ws.send_text("after close").await.is_err());
+                    assert!(ws.read_message().await.is_err());
+                    events.send("complete").expect("completion event");
+                    Ok::<(), WebSocketError>(())
+                }
+            })
+            .build();
+        let fixture = spawn_draining_app(app, Duration::from_secs(2), None);
+        let mut client = upgrade_websocket(
+            TcpStream::connect(fixture.addr).expect("connect"),
+            fixture.addr,
+        );
+        let opcode = if binary { 0x2 } else { 0x1 };
+        client
+            .write_all(&ws_masked_frame_with_fin(
+                false,
+                opcode,
+                &payload[..2],
+                [1, 2, 3, 4],
+            ))
+            .expect("initial fragment");
+        client
+            .write_all(&ws_masked_frame(0x9, b"checkpoint", [4, 3, 2, 1]))
+            .expect("ping");
+        // The pong proves the original receive has consumed the initial fragment.
+        // Cancellation is explicitly signaled only after that observable progress.
+        assert_eq!(
+            ws_read_unmasked_frame(&mut client),
+            (0xa, b"checkpoint".to_vec())
+        );
+        cancel.shutdown();
+        assert_eq!(
+            events_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("cancelled receive"),
+            "cancelled"
+        );
+        client
+            .write_all(&ws_masked_frame_with_fin(
+                false,
+                0x0,
+                &payload[2..3],
+                [5, 6, 7, 8],
+            ))
+            .expect("middle fragment");
+        client
+            .write_all(&ws_masked_frame(0x0, &payload[3..], [8, 7, 6, 5]))
+            .expect("final fragment");
+        assert_eq!(ws_read_unmasked_frame(&mut client), (opcode, payload));
+        client
+            .write_all(&ws_masked_frame(0x8, b"\x03\xe8done", [1, 1, 1, 1]))
+            .expect("close");
+        assert_eq!(
+            ws_read_unmasked_frame(&mut client),
+            (0x8, b"\x03\xe8done".to_vec())
+        );
+        assert_eq!(
+            events_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("handler completed"),
+            "complete"
+        );
+        drop(client);
+        fixture.server.shutdown();
+        fixture.join();
+    }
+}
+
+#[test]
+fn websocket_message_api_handles_mixed_and_empty_messages() {
+    let (done_tx, done_rx) = mpsc::channel();
+    let payload: Vec<u8> = (0..=255).collect();
+    let expected = payload.clone();
+    let app = App::builder()
+        .websocket("/ws", move |_, _, mut ws: WebSocket| {
+            let expected = expected.clone();
+            let done = done_tx.clone();
+            async move {
+                assert_eq!(
+                    ws.read_message().await?,
+                    WebSocketMessage::Text("ready".to_owned())
+                );
+                ws.send_text("ready").await?;
+                assert_eq!(ws.read_bytes().await?, Vec::<u8>::new());
+                ws.send_bytes(&[]).await?;
+                assert_eq!(
+                    ws.read_message().await?,
+                    WebSocketMessage::Binary(expected.clone())
+                );
+                ws.send_bytes(&expected).await?;
+                assert!(ws.read_bytes_or_close().await?.is_none());
+                done.send(()).expect("completion signal");
+                Ok::<(), WebSocketError>(())
+            }
+        })
+        .build();
+    let fixture = spawn_draining_app(app, Duration::from_secs(2), None);
+    let mut client = upgrade_websocket(
+        TcpStream::connect(fixture.addr).expect("connect"),
+        fixture.addr,
+    );
+    for (opcode, bytes) in [
+        (0x1, b"ready".as_slice()),
+        (0x2, &[][..]),
+        (0x2, payload.as_slice()),
+    ] {
+        client
+            .write_all(&ws_masked_frame(opcode, bytes, [1, 2, 3, 4]))
+            .expect("message");
+        assert_eq!(
+            ws_read_unmasked_frame(&mut client),
+            (opcode, bytes.to_vec())
+        );
+    }
+    client
+        .write_all(&ws_masked_frame(0x8, &[], [0; 4]))
+        .expect("empty close");
+    assert_eq!(ws_read_unmasked_frame(&mut client), (0x8, Vec::new()));
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("handler completed");
+    drop(client);
+    fixture.server.shutdown();
+    fixture.join();
+}
+
+#[test]
+fn websocket_message_api_rejects_invalid_sequences_and_payloads() {
+    let fragmented_bad_text = [
+        ws_masked_frame_with_fin(false, 0x1, &[0xc3], [1; 4]),
+        ws_masked_frame(0x0, &[0x28], [2; 4]),
+    ]
+    .concat();
+    let interrupted_binary = [
+        ws_masked_frame_with_fin(false, 0x2, b"started", [1; 4]),
+        ws_masked_frame(0x1, b"another message", [2; 4]),
+    ]
+    .concat();
+    for (wire, code) in [
+        (fragmented_bad_text, 1007_u16),
+        (interrupted_binary, 1002_u16),
+        (ws_masked_frame(0x8, &[0x03, 0xe8, 0xff], [3; 4]), 1007_u16),
+        (ws_masked_frame(0x0, b"orphaned", [4; 4]), 1002_u16),
+    ] {
+        let (done_tx, done_rx) = mpsc::channel();
+        let app = App::builder()
+            .websocket("/ws", move |_, _, mut ws: WebSocket| {
+                let done = done_tx.clone();
+                async move {
+                    let error = ws.read_message().await.expect_err("malformed peer message");
+                    if code == 1007 {
+                        assert!(matches!(error, WebSocketError::Utf8(_)));
+                    } else {
+                        assert!(matches!(error, WebSocketError::Protocol(_)));
+                    }
+                    done.send(()).expect("completion signal");
+                    Ok::<(), WebSocketError>(())
+                }
+            })
+            .build();
+        let fixture = spawn_draining_app(app, Duration::from_secs(2), None);
+        let mut client = upgrade_websocket(
+            TcpStream::connect(fixture.addr).expect("connect"),
+            fixture.addr,
+        );
+        client.write_all(&wire).expect("malformed message");
+        assert_eq!(
+            ws_read_unmasked_frame(&mut client),
+            (0x8, code.to_be_bytes().to_vec())
+        );
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("handler observed error");
+        drop(client);
+        fixture.server.shutdown();
+        fixture.join();
+    }
+}
+
+#[test]
+fn websocket_binary_reader_rejects_text_with_unsupported_data_close() {
+    let (done_tx, done_rx) = mpsc::channel();
+    let app = App::builder()
+        .websocket("/ws", move |_, _, mut ws: WebSocket| {
+            let done = done_tx.clone();
+            async move {
+                assert!(matches!(
+                    ws.read_bytes().await,
+                    Err(WebSocketError::Protocol(_))
+                ));
+                done.send(()).expect("completion signal");
+                Ok::<(), WebSocketError>(())
+            }
+        })
+        .build();
+    let fixture = spawn_draining_app(app, Duration::from_secs(2), None);
+    let mut client = upgrade_websocket(
+        TcpStream::connect(fixture.addr).expect("connect"),
+        fixture.addr,
+    );
+    client
+        .write_all(&ws_masked_frame(0x1, b"text", [1; 4]))
+        .expect("text message");
+    assert_eq!(
+        ws_read_unmasked_frame(&mut client),
+        (0x8, 1003_u16.to_be_bytes().to_vec())
+    );
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("handler rejected text");
+    drop(client);
+    fixture.server.shutdown();
+    fixture.join();
 }
 
 #[test]

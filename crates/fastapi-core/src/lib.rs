@@ -121,8 +121,8 @@ pub use response::{
 };
 pub use static_files::{StaticFiles, StaticFilesConfig};
 pub use websocket::{
-    Frame as WebSocketFrame, OpCode as WebSocketOpCode, WS_GUID, WebSocket, WebSocketError,
-    WebSocketHandshakeError, websocket_accept_from_key,
+    Frame as WebSocketFrame, Message as WebSocketMessage, OpCode as WebSocketOpCode, WS_GUID,
+    WebSocket, WebSocketError, WebSocketHandshakeError, websocket_accept_from_key,
 };
 
 // Re-export interactive docs helpers.
