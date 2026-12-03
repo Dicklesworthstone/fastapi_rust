@@ -14,7 +14,7 @@ use asupersync::net::TcpStream;
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
-use std::task::Poll;
+use std::task::{Context, Poll};
 
 /// The GUID used for computing `Sec-WebSocket-Accept`.
 pub const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -170,6 +170,7 @@ impl From<std::str::Utf8Error> for WebSocketError {
 pub struct WebSocket {
     stream: TcpStream,
     rx: Vec<u8>,
+    tx: PendingFrame,
 }
 
 impl WebSocket {
@@ -179,103 +180,46 @@ impl WebSocket {
         Self {
             stream,
             rx: buffered,
+            tx: PendingFrame::default(),
         }
     }
 
-    /// Read the next frame.
+    /// Read the next frame, retaining incomplete bytes if this future is cancelled.
+    ///
+    /// A previously cancelled write is flushed before receiving another frame.
     pub async fn read_frame(&mut self) -> Result<Frame, WebSocketError> {
-        let header = self.read_exact_buf(2).await?;
-        let b0 = header[0];
-        let b1 = header[1];
-
-        let fin = (b0 & 0x80) != 0;
-        let rsv = (b0 >> 4) & 0x07;
-        if rsv != 0 {
-            return Err(WebSocketError::Protocol(
-                "reserved bits must be 0 (no extensions negotiated)",
-            ));
-        }
-        let opcode =
-            OpCode::from_u8(b0 & 0x0f).ok_or(WebSocketError::Protocol("invalid opcode"))?;
-        let masked = (b1 & 0x80) != 0;
-        let mut len7 = u64::from(b1 & 0x7f);
-
-        if opcode.is_control() && !fin {
-            return Err(WebSocketError::Protocol(
-                "control frames must not be fragmented",
-            ));
-        }
-
-        if len7 == 126 {
-            let b = self.read_exact_buf(2).await?;
-            len7 = u64::from(u16::from_be_bytes([b[0], b[1]]));
-        } else if len7 == 127 {
-            let b = self.read_exact_buf(8).await?;
-            len7 = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-            // Most implementations reject lengths with the high bit set (non-minimal encoding).
-            if (len7 >> 63) != 0 {
-                return Err(WebSocketError::Protocol("invalid 64-bit length"));
+        self.flush().await?;
+        loop {
+            if let Some((frame, consumed)) = decode_frame(&self.rx)? {
+                // Commit the read only once the complete frame can be returned.
+                // Header, mask, and payload otherwise remain owned by the socket.
+                self.rx.drain(..consumed);
+                return Ok(frame);
             }
+            let mut buffer = [0u8; 8192];
+            let read = read_once(&mut self.stream, &mut buffer).await?;
+            if read == 0 {
+                return Err(WebSocketError::Protocol("unexpected EOF"));
+            }
+            self.rx.extend_from_slice(&buffer[..read]);
         }
-
-        if !masked {
-            return Err(WebSocketError::Protocol(
-                "client->server frames must be masked",
-            ));
-        }
-        let payload_len = usize::try_from(len7).map_err(|_| WebSocketError::MessageTooLarge {
-            size: usize::MAX,
-            limit: MAX_TEXT_MESSAGE_BYTES,
-        })?;
-
-        if opcode.is_control() && payload_len > 125 {
-            return Err(WebSocketError::Protocol("control frame too large"));
-        }
-        if payload_len > MAX_TEXT_MESSAGE_BYTES {
-            return Err(WebSocketError::MessageTooLarge {
-                size: payload_len,
-                limit: MAX_TEXT_MESSAGE_BYTES,
-            });
-        }
-
-        let mask = self.read_exact_buf(4).await?;
-
-        let mut payload = self.read_exact_buf(payload_len).await?;
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask[i & 3];
-        }
-
-        Ok(Frame {
-            fin,
-            opcode,
-            payload,
-        })
     }
 
     /// Write a frame to the peer (server-side, unmasked).
+    ///
+    /// Once queued, a frame stays owned by the connection if this future is
+    /// cancelled. Call [`Self::flush`] to finish it without sending it twice.
+    /// A later write finishes the previous frame before queueing the new one.
     pub async fn write_frame(&mut self, frame: &Frame) -> Result<(), WebSocketError> {
         validate_outgoing_frame(frame)?;
+        self.flush().await?;
+        self.tx.queue(frame)?;
+        self.flush().await
+    }
 
-        let mut out = Vec::with_capacity(2 + frame.payload.len() + 8);
-        let b0 = (if frame.fin { 0x80 } else { 0 }) | (frame.opcode as u8);
-        out.push(b0);
-
-        let len = u64::try_from(frame.payload.len())
-            .map_err(|_| WebSocketError::Protocol("len too large"))?;
-        if len <= 125 {
-            out.push(len as u8);
-        } else if let Ok(len16) = u16::try_from(len) {
-            out.push(126);
-            out.extend_from_slice(&len16.to_be_bytes());
-        } else {
-            out.push(127);
-            out.extend_from_slice(&len.to_be_bytes());
-        }
-
-        out.extend_from_slice(&frame.payload);
-        write_all(&mut self.stream, &out).await?;
-        flush(&mut self.stream).await?;
-        Ok(())
+    /// Finish a queued frame without replaying bytes from a cancelled write.
+    pub async fn flush(&mut self) -> Result<(), WebSocketError> {
+        poll_fn(|task| self.tx.poll_flush(&mut self.stream, task)).await
     }
 
     /// Convenience: read a text message.
@@ -456,19 +400,173 @@ impl WebSocket {
         };
         self.write_frame(&frame).await
     }
+}
 
-    async fn read_exact_buf(&mut self, n: usize) -> Result<Vec<u8>, WebSocketError> {
-        while self.rx.len() < n {
-            let mut tmp = vec![0u8; 8192];
-            let read = read_once(&mut self.stream, &mut tmp).await?;
-            if read == 0 {
-                return Err(WebSocketError::Protocol("unexpected EOF"));
-            }
-            self.rx.extend_from_slice(&tmp[..read]);
+/// Inspect incomplete input without consuming a header or mask ahead of its payload.
+fn decode_frame(bytes: &[u8]) -> Result<Option<(Frame, usize)>, WebSocketError> {
+    let Some(header) = bytes.get(..2) else {
+        return Ok(None);
+    };
+    let fin = header[0] & 0x80 != 0;
+    if header[0] & 0x70 != 0 {
+        return Err(WebSocketError::Protocol(
+            "reserved bits must be 0 (no extensions negotiated)",
+        ));
+    }
+    let opcode =
+        OpCode::from_u8(header[0] & 0x0f).ok_or(WebSocketError::Protocol("invalid opcode"))?;
+    if header[1] & 0x80 == 0 {
+        return Err(WebSocketError::Protocol(
+            "client->server frames must be masked",
+        ));
+    }
+    let length_code = header[1] & 0x7f;
+    if opcode.is_control() {
+        if !fin {
+            return Err(WebSocketError::Protocol(
+                "control frames must not be fragmented",
+            ));
         }
+        if length_code > 125 {
+            return Err(WebSocketError::Protocol("control frame too large"));
+        }
+    }
+    let (length, mask_start) = match length_code {
+        126 => {
+            let Some(length) = bytes.get(2..4) else {
+                return Ok(None);
+            };
+            let length = u64::from(u16::from_be_bytes([length[0], length[1]]));
+            if length < 126 {
+                return Err(WebSocketError::Protocol("non-minimal payload length"));
+            }
+            (length, 4)
+        }
+        127 => {
+            let Some(length) = bytes.get(2..10) else {
+                return Ok(None);
+            };
+            let length = u64::from_be_bytes([
+                length[0], length[1], length[2], length[3], length[4], length[5], length[6],
+                length[7],
+            ]);
+            if length >> 63 != 0 {
+                return Err(WebSocketError::Protocol("invalid 64-bit length"));
+            }
+            if length <= u64::from(u16::MAX) {
+                return Err(WebSocketError::Protocol("non-minimal payload length"));
+            }
+            (length, 10)
+        }
+        length => (u64::from(length), 2),
+    };
+    let payload_len = usize::try_from(length).map_err(|_| WebSocketError::MessageTooLarge {
+        size: usize::MAX,
+        limit: MAX_TEXT_MESSAGE_BYTES,
+    })?;
+    if payload_len > MAX_TEXT_MESSAGE_BYTES {
+        return Err(WebSocketError::MessageTooLarge {
+            size: payload_len,
+            limit: MAX_TEXT_MESSAGE_BYTES,
+        });
+    }
+    let payload_start = mask_start + 4;
+    let consumed = payload_start + payload_len;
+    let Some(payload) = bytes.get(payload_start..consumed) else {
+        return Ok(None);
+    };
+    let mask = &bytes[mask_start..payload_start];
+    let payload = payload
+        .iter()
+        .enumerate()
+        .map(|(index, byte)| byte ^ mask[index & 3])
+        .collect();
+    Ok(Some((
+        Frame {
+            fin,
+            opcode,
+            payload,
+        },
+        consumed,
+    )))
+}
 
-        let out = self.rx.drain(..n).collect();
-        Ok(out)
+/// At most one frame is queued. Its bytes and progress survive future cancellation.
+#[derive(Debug, Default)]
+struct PendingFrame {
+    bytes: Vec<u8>,
+    offset: usize,
+    failed: bool,
+}
+
+impl PendingFrame {
+    fn queue(&mut self, frame: &Frame) -> Result<(), WebSocketError> {
+        validate_outgoing_frame(frame)?;
+        if self.failed {
+            return Err(WebSocketError::Protocol("websocket output failed"));
+        }
+        if !self.bytes.is_empty() {
+            return Err(WebSocketError::Protocol("previous frame is still queued"));
+        }
+        let len = u64::try_from(frame.payload.len())
+            .map_err(|_| WebSocketError::Protocol("len too large"))?;
+        self.bytes
+            .push((if frame.fin { 0x80 } else { 0 }) | frame.opcode as u8);
+        if len <= 125 {
+            self.bytes.push(len as u8);
+        } else if let Ok(len16) = u16::try_from(len) {
+            self.bytes.push(126);
+            self.bytes.extend_from_slice(&len16.to_be_bytes());
+        } else {
+            self.bytes.push(127);
+            self.bytes.extend_from_slice(&len.to_be_bytes());
+        }
+        self.bytes.extend_from_slice(&frame.payload);
+        self.offset = 0;
+        Ok(())
+    }
+
+    fn poll_flush<W: AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut W,
+        task: &mut Context<'_>,
+    ) -> Poll<Result<(), WebSocketError>> {
+        if self.failed {
+            return Poll::Ready(Err(WebSocketError::Protocol("websocket output failed")));
+        }
+        if self.bytes.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        while self.offset < self.bytes.len() {
+            match Pin::new(&mut *stream).poll_write(task, &self.bytes[self.offset..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(0)) => {
+                    self.failed = true;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero",
+                    )
+                    .into()));
+                }
+                Poll::Ready(Err(error)) => {
+                    self.failed = true;
+                    return Poll::Ready(Err(error.into()));
+                }
+                Poll::Ready(Ok(written)) => self.offset += written,
+            }
+        }
+        match Pin::new(stream).poll_flush(task) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => {
+                self.failed = true;
+                Poll::Ready(Err(error.into()))
+            }
+            Poll::Ready(Ok(())) => {
+                self.bytes.clear();
+                self.offset = 0;
+                Poll::Ready(Ok(()))
+            }
+        }
     }
 }
 
@@ -482,21 +580,6 @@ async fn read_once(stream: &mut TcpStream, buffer: &mut [u8]) -> io::Result<usiz
         }
     })
     .await
-}
-
-async fn write_all(stream: &mut TcpStream, mut buf: &[u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        let n = poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, buf)).await?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero"));
-        }
-        buf = &buf[n..];
-    }
-    Ok(())
-}
-
-async fn flush(stream: &mut TcpStream) -> io::Result<()> {
-    poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx)).await
 }
 
 // =============================================================================
@@ -747,6 +830,243 @@ fn validate_outgoing_frame(frame: &Frame) -> Result<(), WebSocketError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::task::Waker;
+
+    #[derive(Default)]
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        credit: usize,
+        flush_blocked: bool,
+        failure: Option<io::ErrorKind>,
+        write_zero: bool,
+    }
+
+    impl AsyncWrite for ShortWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _task: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let writer = self.get_mut();
+            if let Some(kind) = writer.failure {
+                return Poll::Ready(Err(io::Error::new(kind, "scripted write failure")));
+            }
+            if writer.write_zero {
+                return Poll::Ready(Ok(0));
+            }
+            let count = writer.credit.min(bytes.len());
+            if count == 0 {
+                return Poll::Pending;
+            }
+            writer.bytes.extend_from_slice(&bytes[..count]);
+            writer.credit -= count;
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.flush_blocked {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.poll_flush(task)
+        }
+    }
+
+    #[test]
+    fn frame_decoder_keeps_incomplete_headers_masks_and_payloads() {
+        // RFC masking with key 01 02 03 04: "hello" becomes "igohn".
+        const FIRST: &[u8] = b"\x81\x85\x01\x02\x03\x04igohn";
+        const NEXT: &[u8] = b"\x89\x80\x01\x02\x03\x04";
+        for split in 0..FIRST.len() {
+            assert!(decode_frame(&FIRST[..split]).unwrap().is_none());
+        }
+        let received = [FIRST, NEXT].concat();
+        let (frame, consumed) = decode_frame(&received).unwrap().unwrap();
+        assert_eq!(
+            frame,
+            Frame {
+                fin: true,
+                opcode: OpCode::Text,
+                payload: b"hello".to_vec()
+            }
+        );
+        assert_eq!(consumed, FIRST.len());
+        let (next, consumed) = decode_frame(&received[consumed..]).unwrap().unwrap();
+        assert_eq!(
+            next,
+            Frame {
+                fin: true,
+                opcode: OpCode::Ping,
+                payload: Vec::new()
+            }
+        );
+        assert_eq!(consumed, NEXT.len());
+    }
+
+    #[test]
+    fn frame_decoder_checks_extended_lengths_before_waiting_for_payload() {
+        for prefix in [
+            vec![0x82, 0xfe, 0, 125],
+            vec![0x82, 0xff, 0, 0, 0, 0, 0, 0, 0xff, 0xff],
+            vec![0x82, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0],
+            vec![0x89, 0xfe],
+        ] {
+            assert!(matches!(
+                decode_frame(&prefix),
+                Err(WebSocketError::Protocol(_))
+            ));
+        }
+        let mut oversized = vec![0x82, 0xff];
+        oversized.extend_from_slice(&(MAX_TEXT_MESSAGE_BYTES as u64 + 1).to_be_bytes());
+        assert!(matches!(
+            decode_frame(&oversized),
+            Err(WebSocketError::MessageTooLarge { .. })
+        ));
+
+        for (length, header) in [
+            (126_usize, vec![0x82, 0xfe, 0, 126]),
+            (65536_usize, vec![0x82, 0xff, 0, 0, 0, 0, 0, 1, 0, 0]),
+        ] {
+            let mut wire = header;
+            wire.extend_from_slice(&[1, 2, 3, 4]);
+            let payload = vec![0x5a; length];
+            wire.extend(
+                payload
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| b ^ [1, 2, 3, 4][i & 3]),
+            );
+            for split in [2, 3, 4, 5, 7, 9, wire.len() - 1] {
+                assert!(decode_frame(&wire[..split]).unwrap().is_none());
+            }
+            let (frame, consumed) = decode_frame(&wire).unwrap().unwrap();
+            assert_eq!(frame.payload, payload);
+            assert_eq!(frame.opcode, OpCode::Binary);
+            assert_eq!(consumed, wire.len());
+        }
+    }
+
+    #[test]
+    fn queued_frame_survives_cancelled_short_writes_at_every_byte_boundary() {
+        let frame = Frame {
+            fin: true,
+            opcode: OpCode::Binary,
+            payload: vec![0x5a; 130],
+        };
+        let mut expected = vec![0x82, 126, 0, 130];
+        expected.extend_from_slice(&frame.payload);
+        let next = Frame {
+            fin: true,
+            opcode: OpCode::Text,
+            payload: b"next".to_vec(),
+        };
+        for split in 0..expected.len() {
+            let mut queued = PendingFrame::default();
+            queued.queue(&frame).unwrap();
+            let mut output = ShortWriter {
+                credit: split,
+                ..ShortWriter::default()
+            };
+            let mut task = Context::from_waker(Waker::noop());
+            {
+                let mut flush = Box::pin(poll_fn(|task| queued.poll_flush(&mut output, task)));
+                assert!(flush.as_mut().poll(&mut task).is_pending());
+            }
+            assert_eq!(output.bytes, expected[..split]);
+            assert_eq!(queued.offset, split);
+            assert!(
+                queued.queue(&next).is_err(),
+                "a pending frame cannot be replaced"
+            );
+
+            output.credit = usize::MAX;
+            assert!(matches!(
+                queued.poll_flush(&mut output, &mut task),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(output.bytes, expected);
+            queued.queue(&next).unwrap();
+            assert!(matches!(
+                queued.poll_flush(&mut output, &mut task),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(
+                output.bytes,
+                [expected.as_slice(), b"\x81\x04next"].concat()
+            );
+        }
+    }
+
+    #[test]
+    fn queued_frame_survives_cancelled_flush_without_replaying_bytes() {
+        let frame = Frame {
+            fin: true,
+            opcode: OpCode::Text,
+            payload: b"once".to_vec(),
+        };
+        let mut queued = PendingFrame::default();
+        queued.queue(&frame).unwrap();
+        let mut output = ShortWriter {
+            credit: usize::MAX,
+            flush_blocked: true,
+            ..ShortWriter::default()
+        };
+        let mut task = Context::from_waker(Waker::noop());
+        {
+            let mut flush = Box::pin(poll_fn(|task| queued.poll_flush(&mut output, task)));
+            assert!(flush.as_mut().poll(&mut task).is_pending());
+        }
+        assert_eq!(output.bytes, b"\x81\x04once");
+        output.flush_blocked = false;
+        assert!(matches!(
+            queued.poll_flush(&mut output, &mut task),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            queued.poll_flush(&mut output, &mut task),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(output.bytes, b"\x81\x04once");
+    }
+
+    #[test]
+    fn failed_frame_write_cannot_be_followed_by_another_frame() {
+        for zero in [false, true] {
+            let frame = Frame {
+                fin: true,
+                opcode: OpCode::Text,
+                payload: b"unfinished".to_vec(),
+            };
+            let mut queued = PendingFrame::default();
+            queued.queue(&frame).unwrap();
+            let mut output = ShortWriter {
+                credit: 3,
+                ..ShortWriter::default()
+            };
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(queued.poll_flush(&mut output, &mut task).is_pending());
+            output.write_zero = zero;
+            output.failure = (!zero).then_some(io::ErrorKind::BrokenPipe);
+            assert!(matches!(
+                queued.poll_flush(&mut output, &mut task),
+                Poll::Ready(Err(WebSocketError::Io(_)))
+            ));
+            output.write_zero = false;
+            output.failure = None;
+            output.credit = usize::MAX;
+            assert!(matches!(
+                queued.poll_flush(&mut output, &mut task),
+                Poll::Ready(Err(_))
+            ));
+            assert!(queued.queue(&frame).is_err());
+            assert_eq!(output.bytes, b"\x81\x0au");
+        }
+    }
 
     #[test]
     fn accept_key_known_vector() {

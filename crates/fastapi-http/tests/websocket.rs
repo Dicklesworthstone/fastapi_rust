@@ -961,15 +961,18 @@ fn read_until_double_crlf(stream: &mut TcpStream, limit: usize) -> Vec<u8> {
 }
 
 fn ws_masked_frame_with_fin(fin: bool, opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
-    assert!(
-        payload.len() <= 125,
-        "test helper only supports small payloads"
-    );
-    let mut out = Vec::with_capacity(2 + 4 + payload.len());
+    let mut out = Vec::with_capacity(14 + payload.len());
     let fin_bit = if fin { 0x80 } else { 0x00 };
     out.push(fin_bit | (opcode & 0x0f));
-    let len_u8 = u8::try_from(payload.len()).expect("payload len must fit u8");
-    out.push(0x80 | len_u8); // MASK=1
+    if payload.len() <= 125 {
+        out.push(0x80 | u8::try_from(payload.len()).expect("short length"));
+    } else if let Ok(length) = u16::try_from(payload.len()) {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&length.to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
     out.extend_from_slice(&mask);
     for (i, &b) in payload.iter().enumerate() {
         out.push(b ^ mask[i & 3]);
@@ -1071,6 +1074,79 @@ fn ws_read_unmasked_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
     let mut payload = vec![0u8; len];
     stream.read_exact(&mut payload).expect("read payload");
     (opcode, payload)
+}
+
+#[test]
+fn websocket_frame_read_survives_cancelled_partial_headers_masks_and_payloads() {
+    for (length, split) in [
+        (5, 1),
+        (5, 2),
+        (5, 5),
+        (5, 8),
+        (126, 3),
+        (126, 7),
+        (126, 42),
+        (65536, 8),
+        (65536, 13),
+        (65536, 1024),
+    ] {
+        let (cancelled_tx, cancelled_rx) = mpsc::channel();
+        let app = App::builder()
+            .websocket("/ws", move |_, _, mut ws: WebSocket| {
+                let cancelled = cancelled_tx.clone();
+                async move {
+                    assert!(
+                        asupersync::time::timeout(
+                            asupersync::time::wall_now(),
+                            Duration::from_millis(40),
+                            ws.read_frame(),
+                        )
+                        .await
+                        .is_err(),
+                        "client has withheld the rest of the frame"
+                    );
+                    cancelled.send(()).expect("read cancellation signal");
+                    let frame = ws.read_frame().await?;
+                    assert_eq!(frame.opcode, fastapi_core::WebSocketOpCode::Binary);
+                    assert!(frame.fin);
+                    ws.send_bytes(&frame.payload).await
+                }
+            })
+            .build();
+        let fixture = spawn_draining_app(app, Duration::from_secs(2), None);
+        let payload = vec![0x5a; length];
+        let frame = ws_masked_frame(0x2, &payload, [1, 2, 3, 4]);
+        let mut client = TcpStream::connect(fixture.addr).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("read timeout");
+        client
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .expect("write timeout");
+        let mut opening = format!(
+            "GET /ws HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            fixture.addr,
+        ).into_bytes();
+        opening.extend_from_slice(&frame[..split]);
+        client
+            .write_all(&opening)
+            .expect("handshake and partial frame");
+        assert!(read_until_double_crlf(&mut client, 16384).starts_with(b"HTTP/1.1 101"));
+        cancelled_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("partial read timed out");
+        client
+            .write_all(&frame[split..])
+            .expect("finish frame after cancellation");
+        assert_eq!(
+            ws_read_unmasked_frame(&mut client),
+            (0x2, payload),
+            "length {length}, split {split}"
+        );
+        drop(client);
+        fixture.server.shutdown();
+        fixture.join();
+    }
 }
 
 #[test]
