@@ -171,6 +171,85 @@ contain literal UTF-8, including any plus signs and percent escapes. A field
 name shared by the model and a file is rejected at route registration. Use
 `MultipartForm` for unstructured text and file parts.
 
+## Progressive HTTP/1 uploads
+
+The HTTP/1 server hands Content-Length bodies larger than 64 KiB to the handler
+as `Body::Stream` after validating the request head. The handler can process the
+first chunks while the client is still sending the rest. This applies to App,
+Handler, and closure serving. JSON extractors collect their bounded input before
+deserialization; multipart extractors can parse and spool incoming chunks without
+first buffering the complete HTTP body.
+
+Choose the threshold and limits when configuring the server and application:
+
+```rust
+use fastapi_rust::{App, AppConfig};
+use fastapi_rust::http::{ParseLimits, ServerConfig};
+use std::time::Duration;
+
+let body_limit = 32 * 1024 * 1024;
+let limits = ParseLimits {
+    // The wire limit also includes the request line and headers.
+    max_request_size: body_limit + 64 * 1024,
+    ..ParseLimits::default()
+};
+let server_config = ServerConfig::new("127.0.0.1:8000")
+    .with_body_streaming_threshold(64 * 1024)
+    .with_parse_limits(limits)
+    .with_request_read_timeout(Duration::from_secs(60));
+let app = App::builder()
+    .config(AppConfig::new().max_body_size(body_limit))
+    .build();
+```
+
+Both limits are checked before accepting an oversized upload or sending
+`100 Continue`. A zero threshold streams every nonempty Content-Length body;
+`usize::MAX` keeps buffering enabled for every request. Smaller bodies, chunked
+HTTP/1 bodies, and HTTP/2 bodies currently use buffered delivery.
+
+Raw request handlers must handle all body variants. Synchronous
+`Body::into_bytes()` does not collect a stream. For example, this route counts
+bytes as they arrive without retaining the complete upload:
+
+```rust
+use fastapi_rust::prelude::*;
+use fastapi_rust::core::Body;
+
+#[post("/upload-size")]
+async fn upload_size(req: &mut Request) -> Result<Json<usize>, HttpError> {
+    let size = match req.take_body() {
+        Body::Empty => 0,
+        Body::Bytes(bytes) => bytes.len(),
+        body @ Body::Stream { .. } => {
+            let (mut chunks, _) = body.into_stream().expect("matched a stream");
+            let mut received = 0usize;
+            while let Some(chunk) =
+                std::future::poll_fn(|task| chunks.as_mut().poll_next(task)).await
+            {
+                let chunk = chunk.map_err(|_| HttpError::bad_request())?;
+                received += chunk.len();
+            }
+            received
+        }
+    };
+    Ok(Json(size))
+}
+```
+
+The request arrival deadline continues while the handler or its response stream
+is active, including when application code stops polling the upload. A timeout
+before response output produces 408; after output begins, the connection closes
+without a successful response terminator. The handler deadline separately covers
+extraction, middleware, and function-scoped dependency teardown.
+
+Consuming the complete body allows connection reuse and preserves already-received
+pipelined requests. Returning before consuming it sends a closing response with a
+bounded read-side linger. The connection owner revokes retained body handles
+before request cleanup, so background jobs and escaped streams cannot continue
+reading the socket or consume the next request. A response stream may consume the
+upload while writing its response; that response conservatively closes the
+connection if the upload was incomplete when response headers were prepared.
+
 ## Next Steps
 
 - [Response Building](response-building.md) - Creating responses

@@ -45,6 +45,9 @@
 //! server.serve(handler).await?;
 //! ```
 
+use crate::body::{
+    DEFAULT_STREAMING_THRESHOLD, IncomingBodyOwner, IncomingBodyParts, StreamingBodyConfig,
+};
 use crate::connection::should_keep_alive;
 use crate::expect::{
     CONTINUE_RESPONSE, ExpectHandler, ExpectResult, PreBodyValidator, PreBodyValidators,
@@ -53,7 +56,7 @@ use crate::http2;
 use crate::parser::{ParseError, ParseLimits, ParseStatus, Parser, StatefulParser};
 use crate::response::{ResponseWrite, ResponseWriter, WireResponse};
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
-use asupersync::net::{TcpListener, TcpStream};
+use asupersync::net::{OwnedReadHalf, OwnedWriteHalf, TcpListener, TcpStream};
 use asupersync::runtime::{JoinHandle, Runtime, RuntimeHandle, SpawnError};
 use asupersync::signal::{GracefulOutcome, ShutdownController, ShutdownReceiver};
 use asupersync::stream::Stream;
@@ -61,7 +64,8 @@ use asupersync::time::{timeout, timeout_at};
 use asupersync::{Budget, Cx, Time};
 use fastapi_core::app::App;
 use fastapi_core::{
-    Method, Request, RequestAuthority, RequestContext, Response, StatusCode, StreamError,
+    Method, Request, RequestAuthority, RequestBodyStreamError, RequestContext, Response,
+    StatusCode, StreamError,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -190,6 +194,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// | `request_timeout` | 30s |
 /// | `max_connections` | 0 (unlimited) |
 /// | `read_buffer_size` | 8192 bytes |
+/// | `body_streaming_threshold` | 65536 bytes |
 /// | `tcp_nodelay` | `true` |
 /// | `keep_alive_timeout` | 75s |
 /// | `request_read_timeout` | 0 (disabled) |
@@ -211,12 +216,19 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 pub struct ServerConfig {
     /// Address to bind to.
     pub bind_addr: String,
-    /// Default request timeout.
+    /// Deadline for handlers, middleware, extraction and function-scoped
+    /// dependency cleanup. Response streaming and request cleanup follow it.
     pub request_timeout: Time,
     /// Maximum connections (0 = unlimited).
     pub max_connections: usize,
     /// Read buffer size.
     pub read_buffer_size: usize,
+    /// Content-Length HTTP/1 bodies larger than this are delivered as a
+    /// `Body::Stream` after header admission. Set to `usize::MAX` to buffer
+    /// every request, or zero to stream every nonempty known-length body.
+    /// Chunked HTTP/1 and HTTP/2 bodies currently remain buffered. Both the
+    /// total request limit and the application body limit still apply.
+    pub body_streaming_threshold: usize,
     /// HTTP parse limits.
     pub parse_limits: ParseLimits,
     /// Allowed hostnames for Host header validation (empty = allow all).
@@ -276,6 +288,7 @@ impl ServerConfig {
             request_timeout: Time::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             read_buffer_size: DEFAULT_READ_BUFFER_SIZE,
+            body_streaming_threshold: DEFAULT_STREAMING_THRESHOLD,
             parse_limits: ParseLimits::default(),
             allowed_hosts: Vec::new(),
             trust_x_forwarded_host: false,
@@ -316,6 +329,13 @@ impl ServerConfig {
     #[must_use]
     pub fn with_read_buffer_size(mut self, size: usize) -> Self {
         self.read_buffer_size = size;
+        self
+    }
+
+    /// Select when known-length HTTP/1 request bodies are streamed.
+    #[must_use]
+    pub fn with_body_streaming_threshold(mut self, threshold: usize) -> Self {
+        self.body_streaming_threshold = threshold;
         self
     }
 
@@ -1596,6 +1616,528 @@ impl From<http2::Http2Error> for ServerError {
     }
 }
 
+struct Http1ParsedRequest {
+    request: Request,
+    streaming: Option<(usize, Vec<u8>)>,
+}
+
+fn parse_http1_request(
+    parser: &mut StatefulParser,
+    bytes: &[u8],
+    threshold: usize,
+) -> Result<Option<Http1ParsedRequest>, ParseError> {
+    match parser.feed_for_streaming(bytes, threshold)? {
+        ParseStatus::Complete { request, .. } => Ok(Some(Http1ParsedRequest {
+            request,
+            streaming: None,
+        })),
+        ParseStatus::Incomplete => {
+            Ok(parser.take_streaming_head().map(|head| Http1ParsedRequest {
+                request: head.request,
+                streaming: Some((head.content_length, head.buffered)),
+            }))
+        }
+    }
+}
+
+/// Only the application body stream reads this half. The owner can revoke the
+/// stream and recover the half without relying on application handle lifetimes.
+struct Http1BodyReader {
+    reader: OwnedReadHalf,
+    last_read: Arc<AtomicU64>,
+    metrics: Option<Arc<MetricsCounters>>,
+}
+
+impl AsyncRead for Http1BodyReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        task: &mut std::task::Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buffer.filled().len();
+        let result = Pin::new(&mut this.reader).poll_read(task, buffer);
+        let received = buffer.filled().len().saturating_sub(before);
+        if received != 0 {
+            this.last_read
+                .store(current_time().as_nanos(), Ordering::Release);
+            if let Some(metrics) = &this.metrics {
+                metrics
+                    .bytes_in
+                    .fetch_add(received as u64, Ordering::Relaxed);
+            }
+        }
+        result
+    }
+}
+
+struct Http1IncomingBody {
+    owner: IncomingBodyOwner<Http1BodyReader>,
+    last_read: Arc<AtomicU64>,
+    started: u64,
+    // Receiving the full body in the header read already satisfies its arrival
+    // deadline, even when the application consumes that buffer more slowly.
+    arrived_in_buffer: bool,
+}
+
+enum Http1ResponseIo {
+    Whole(TcpStream),
+    Split(OwnedWriteHalf),
+}
+
+impl AsyncWrite for Http1ResponseIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        task: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Whole(stream) => Pin::new(stream).poll_write(task, bytes),
+            Self::Split(stream) => Pin::new(stream).poll_write(task, bytes),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, task: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Whole(stream) => Pin::new(stream).poll_flush(task),
+            Self::Split(stream) => Pin::new(stream).poll_flush(task),
+        }
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        task: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Whole(stream) => Pin::new(stream).poll_shutdown(task),
+            Self::Split(stream) => Pin::new(stream).poll_shutdown(task),
+        }
+    }
+}
+
+impl Http1ResponseIo {
+    fn reunite(
+        self,
+        parts: Option<IncomingBodyParts<Http1BodyReader>>,
+    ) -> io::Result<(TcpStream, Vec<u8>, bool)> {
+        match (self, parts) {
+            (Self::Whole(stream), None) => Ok((stream, Vec::new(), true)),
+            (Self::Split(write), Some(parts)) => {
+                let complete = parts.complete && parts.error.is_none();
+                let stream = parts
+                    .reader
+                    .reader
+                    .reunite(write)
+                    .map_err(|_| io::Error::other("HTTP/1 connection halves do not match"))?;
+                Ok((stream, parts.unread, complete))
+            }
+            _ => Err(io::Error::other("HTTP/1 body ownership was not recovered")),
+        }
+    }
+}
+
+enum Http1DispatchError {
+    HandlerTimeout,
+    RequestReadTimeout,
+    IdleReadTimeout,
+    Body(RequestBodyStreamError),
+}
+
+enum Http1BodyWait {
+    Complete,
+    Pending(Option<Time>),
+}
+
+impl Http1DispatchError {
+    fn into_server_error(self) -> ServerError {
+        match self {
+            Self::HandlerTimeout | Self::RequestReadTimeout => ServerError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP/1 request deadline exceeded",
+            )),
+            Self::IdleReadTimeout => ServerError::KeepAliveTimeout,
+            Self::Body(RequestBodyStreamError::TooLarge { .. }) => {
+                ServerError::Parse(ParseError::TooLarge)
+            }
+            Self::Body(RequestBodyStreamError::ConnectionClosed) => {
+                ServerError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed before Content-Length body completed",
+                ))
+            }
+            Self::Body(RequestBodyStreamError::Io(detail)) => {
+                ServerError::Io(io::Error::other(detail))
+            }
+        }
+    }
+}
+
+fn http1_body_wait(
+    input: &Http1IncomingBody,
+    config: &ServerConfig,
+) -> Result<Http1BodyWait, Http1DispatchError> {
+    if let Some(error) = input.owner.error() {
+        return Err(Http1DispatchError::Body(error));
+    }
+    if input.arrived_in_buffer || input.owner.is_complete() {
+        return Ok(Http1BodyWait::Complete);
+    }
+    let absolute = (!config.request_read_timeout.is_zero())
+        .then(|| Time::from_nanos(input.started) + config.request_read_timeout);
+    let idle = (!config.keep_alive_timeout.is_zero()).then(|| {
+        Time::from_nanos(input.last_read.load(Ordering::Acquire)) + config.keep_alive_timeout
+    });
+    let deadline = match (absolute, idle) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(deadline) = deadline
+        && current_time() >= deadline
+    {
+        return Err(if absolute == Some(deadline) {
+            Http1DispatchError::RequestReadTimeout
+        } else {
+            Http1DispatchError::IdleReadTimeout
+        });
+    }
+    Ok(Http1BodyWait::Pending(deadline))
+}
+
+/// Check input state at every output boundary, including a chunk terminator
+/// produced in the same poll that application code swallowed an upload error.
+struct Http1GuardedWriter<'a, W> {
+    output: &'a mut W,
+    input: Option<&'a Http1IncomingBody>,
+    config: &'a ServerConfig,
+    written: &'a mut usize,
+}
+
+impl<W> Http1GuardedWriter<'_, W> {
+    fn check_input(&self) -> io::Result<()> {
+        if let Some(input) = self.input
+            && let Err(error) = http1_body_wait(input, self.config)
+        {
+            return Err(match error.into_server_error() {
+                ServerError::Io(error) => error,
+                error => io::Error::other(error.to_string()),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Http1GuardedWriter<'_, W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        task: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if let Err(error) = this.check_input() {
+            return Poll::Ready(Err(error));
+        }
+        let result = Pin::new(&mut *this.output).poll_write(task, bytes);
+        if let Poll::Ready(Ok(count)) = result {
+            *this.written = this.written.saturating_add(count);
+        }
+        result
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, task: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Err(error) = this.check_input() {
+            return Poll::Ready(Err(error));
+        }
+        Pin::new(&mut *this.output).poll_flush(task)
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        task: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().output).poll_shutdown(task)
+    }
+}
+
+/// Monitor arrival independently of body polling. Read progress may move the
+/// idle deadline, but never the request's absolute first-byte deadline.
+async fn http1_body_failure(
+    input: Option<&Http1IncomingBody>,
+    config: &ServerConfig,
+) -> Http1DispatchError {
+    let Some(input) = input else {
+        return std::future::pending().await;
+    };
+    loop {
+        let deadline = match http1_body_wait(input, config) {
+            Err(error) => return error,
+            Ok(Http1BodyWait::Complete) => return std::future::pending().await,
+            Ok(Http1BodyWait::Pending(deadline)) => deadline,
+        };
+        if let Some(deadline) = deadline {
+            let _ = timeout_at(
+                deadline,
+                std::future::poll_fn(|task| input.owner.poll_finished(task)),
+            )
+            .await;
+        } else {
+            std::future::poll_fn(|task| input.owner.poll_finished(task)).await;
+        }
+    }
+}
+
+async fn with_http1_body<F: Future>(
+    input: Option<&Http1IncomingBody>,
+    config: &ServerConfig,
+    operation: F,
+) -> Result<F::Output, Http1DispatchError> {
+    let mut operation = std::pin::pin!(operation);
+    let mut failure = std::pin::pin!(http1_body_failure(input, config));
+    std::future::poll_fn(|task| {
+        // An already-expired arrival deadline must win before a response can
+        // write success headers or its final chunk. Check again after work so
+        // a body read failure cannot be hidden by simultaneously ready output.
+        if let Poll::Ready(error) = failure.as_mut().poll(task) {
+            return Poll::Ready(Err(error));
+        }
+        let ready = operation.as_mut().poll(task);
+        if let Poll::Ready(error) = failure.as_mut().poll(task) {
+            return Poll::Ready(Err(error));
+        }
+        ready.map(Ok)
+    })
+    .await
+}
+
+/// Own both directions throughout a request, including when a response stream
+/// continues consuming its upload. No input pump or detached task is needed.
+struct Http1RequestIo<'a> {
+    output: Http1ResponseIo,
+    input: Option<Http1IncomingBody>,
+    config: &'a ServerConfig,
+    metrics: Option<Arc<MetricsCounters>>,
+}
+
+impl<'a> Http1RequestIo<'a> {
+    fn new(
+        stream: TcpStream,
+        request: &mut Request,
+        streaming: Option<(usize, Vec<u8>)>,
+        config: &'a ServerConfig,
+        started: Option<u64>,
+        metrics: Option<Arc<MetricsCounters>>,
+    ) -> Self {
+        let Some((length, buffered)) = streaming else {
+            return Self {
+                output: Http1ResponseIo::Whole(stream),
+                input: None,
+                config,
+                metrics,
+            };
+        };
+        let arrived_in_buffer = buffered.len() >= length;
+        let (reader, writer) = stream.into_split();
+        let last_read = Arc::new(AtomicU64::new(current_time().as_nanos()));
+        let reader = Http1BodyReader {
+            reader,
+            last_read: Arc::clone(&last_read),
+            metrics: metrics.clone(),
+        };
+        // The parser already checked both the application body cap and the
+        // complete request's wire size before admission.
+        let body_config = StreamingBodyConfig::new()
+            .with_chunk_size(config.read_buffer_size)
+            .with_max_size(length);
+        let (owner, body) =
+            IncomingBodyOwner::content_length(buffered, reader, length, &body_config);
+        request.set_body(body);
+        Self {
+            output: Http1ResponseIo::Split(writer),
+            input: Some(Http1IncomingBody {
+                owner,
+                last_read,
+                started: started.unwrap_or_else(|| current_time().as_nanos()),
+                arrived_in_buffer,
+            }),
+            config,
+            metrics,
+        }
+    }
+
+    async fn dispatch(
+        &mut self,
+        ctx: &RequestContext,
+        handler: impl Future<Output = Response>,
+    ) -> Result<Response, Http1DispatchError> {
+        let deadline = ctx
+            .deadline()
+            .expect("HTTP/1 request context must have a handler deadline");
+        with_http1_body(
+            self.input.as_ref(),
+            self.config,
+            timeout_at(deadline, async {
+                let response = handler.await;
+                ctx.run_function_cleanups().await;
+                response
+            }),
+        )
+        .await?
+        .map_err(|_| Http1DispatchError::HandlerTimeout)
+    }
+
+    async fn finish_response(
+        mut self,
+        ctx: &RequestContext,
+        request: &mut Request,
+        result: Result<Response, Http1DispatchError>,
+        mut keep_alive: bool,
+        state: Option<&ConnectionState>,
+        writer: &mut ResponseWriter,
+    ) -> Result<Option<(TcpStream, Vec<u8>)>, ServerError> {
+        let successful = result.is_ok();
+        let (response, mut terminal) = match result {
+            Ok(response) => (Some(response), None),
+            Err(Http1DispatchError::HandlerTimeout) => (Some(request_timeout_response()), None),
+            Err(error @ Http1DispatchError::RequestReadTimeout) => (
+                Some(Response::with_status(StatusCode::REQUEST_TIMEOUT).body(
+                    fastapi_core::ResponseBody::Bytes(b"Request Timeout".to_vec()),
+                )),
+                Some(error.into_server_error()),
+            ),
+            Err(error @ Http1DispatchError::Body(RequestBodyStreamError::TooLarge { .. })) => (
+                Some(ExpectHandler::payload_too_large("Request body too large")),
+                Some(error.into_server_error()),
+            ),
+            Err(error) => (None, Some(error.into_server_error())),
+        };
+        if terminal.as_ref().is_some_and(is_read_timeout)
+            && let Some(metrics) = &self.metrics
+        {
+            metrics.total_timed_out.fetch_add(1, Ordering::Relaxed);
+        }
+        keep_alive &= successful
+            && self
+                .input
+                .as_ref()
+                .is_none_or(|input| input.owner.is_complete());
+        // A timed-out or failed operation must not continue reading through an
+        // escaped handle, nor let that old deadline suppress its final reply.
+        let mut recovered = if successful {
+            None
+        } else {
+            self.input.as_mut().and_then(|input| input.owner.finish())
+        };
+        if !successful {
+            self.input = None;
+        }
+        let mut sent = false;
+        let written = if let Some(response) = response {
+            let response = response.header(
+                "connection",
+                if keep_alive {
+                    b"keep-alive".to_vec()
+                } else {
+                    b"close".to_vec()
+                },
+            );
+            let write = writer.write_for_method(request.method(), response);
+            if let ResponseWrite::Full(bytes) = &write
+                && let Some(metrics) = &self.metrics
+            {
+                metrics
+                    .bytes_out
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            }
+            let mut bytes_written = 0;
+            let output = {
+                let mut guarded = Http1GuardedWriter {
+                    output: &mut self.output,
+                    input: self.input.as_ref(),
+                    config: self.config,
+                    written: &mut bytes_written,
+                };
+                with_http1_body(
+                    self.input.as_ref(),
+                    self.config,
+                    write_response(&mut guarded, write),
+                )
+                .await
+            };
+            match output {
+                Ok(Ok(())) => {
+                    sent = true;
+                    if let Some(error) = terminal.take() {
+                        Err(error)
+                    } else if successful {
+                        Ok(ResponseDelivery::Complete)
+                    } else {
+                        Ok(ResponseDelivery::Aborted)
+                    }
+                }
+                Ok(Err(error)) => Err(ServerError::Io(error)),
+                Err(error @ Http1DispatchError::RequestReadTimeout) if bytes_written == 0 => {
+                    // The handler may finish just before the arrival deadline.
+                    // If no response bytes escaped, replace its result with 408.
+                    recovered = self.input.as_mut().and_then(|input| input.owner.finish());
+                    self.input = None;
+                    keep_alive = false;
+                    if let Some(metrics) = &self.metrics {
+                        metrics.total_timed_out.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let timeout_response = Response::with_status(StatusCode::REQUEST_TIMEOUT)
+                        .header("connection", b"close".to_vec())
+                        .body(fastapi_core::ResponseBody::Bytes(
+                            b"Request Timeout".to_vec(),
+                        ));
+                    match write_response(
+                        &mut self.output,
+                        writer.write_for_method(request.method(), timeout_response),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            sent = true;
+                            Err(error.into_server_error())
+                        }
+                        Err(error) => Err(ServerError::Io(error)),
+                    }
+                }
+                Err(error) => Err(error.into_server_error()),
+            }
+        } else {
+            Err(terminal
+                .take()
+                .expect("missing response has a transport error"))
+        };
+        if recovered.is_none() {
+            recovered = self.input.as_mut().and_then(|input| input.owner.finish());
+        }
+        let incomplete = recovered.as_ref().is_some_and(|parts| !parts.complete);
+        keep_alive &= !incomplete;
+        drop(request.take_body());
+        let finalized = finish_owned_request(state, ctx, request, written).await;
+        if !keep_alive || finalized.is_err() {
+            if sent && incomplete {
+                // Preserve a final response when the client is still uploading;
+                // a bounded read-side linger prevents an immediate TCP reset.
+                if let Ok((mut stream, _, _)) = self.output.reunite(recovered) {
+                    let mut discard = [0; 1024];
+                    linger_after_refusal(&mut stream, &mut discard, self.config).await;
+                }
+            }
+            finalized?;
+            return Ok(None);
+        }
+        finalized?;
+        let (stream, buffered, complete) = self.output.reunite(recovered)?;
+        if complete {
+            Ok(Some((stream, buffered)))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 /// Processes a connection with the given handler.
 ///
 /// This is the unified connection handling logic used by all server modes.
@@ -1662,7 +2204,11 @@ where
         // Try to parse a complete request from buffered data first. The
         // first pass feeds what protocol sniffing read: it can hold a whole
         // short request, which must be served, not dropped.
-        let parse_result = match parser.feed(&std::mem::take(&mut buffered)) {
+        let parse_result = match parse_http1_request(
+            &mut parser,
+            &std::mem::take(&mut buffered),
+            config.body_streaming_threshold,
+        ) {
             Ok(status) => status,
             Err(error) => {
                 return Err(refuse_unparseable(
@@ -1676,9 +2222,9 @@ where
             }
         };
 
-        let mut request = match parse_result {
-            ParseStatus::Complete { request, .. } => request,
-            ParseStatus::Incomplete => {
+        let parsed = match parse_result {
+            Some(parsed) => parsed,
+            None => {
                 if !head_admitted && let Some(head) = parser.pending_head() {
                     let admission = admit_request_head(
                         &mut stream,
@@ -1720,9 +2266,13 @@ where
                     return Ok(());
                 }
 
-                match parser.feed(&read_buffer[..bytes_read]) {
-                    Ok(ParseStatus::Complete { request, .. }) => request,
-                    Ok(ParseStatus::Incomplete) => continue,
+                match parse_http1_request(
+                    &mut parser,
+                    &read_buffer[..bytes_read],
+                    config.body_streaming_threshold,
+                ) {
+                    Ok(Some(parsed)) => parsed,
+                    Ok(None) => continue,
                     Err(error) => {
                         return Err(refuse_unparseable(
                             &mut stream,
@@ -1736,9 +2286,26 @@ where
                 }
             }
         };
+        let streamed = parsed.streaming.is_some();
+        if streamed {
+            if admit_request_head(
+                &mut stream,
+                &mut response_writer,
+                &mut read_buffer,
+                &parsed.request,
+                config,
+            )
+            .await?
+                == HeadAdmission::Refused
+            {
+                return Ok(());
+            }
+            head_admitted = true;
+        }
+        let mut request = parsed.request;
         let request_method = request.method();
         let head_was_admitted = std::mem::take(&mut head_admitted);
-        request_started = None;
+        let body_started = request_started.take();
 
         requests_on_connection += 1;
 
@@ -1759,7 +2326,7 @@ where
         }
 
         // Run header-only validators before honoring Expect: 100-continue or reading any body bytes.
-        if let Err(response) = config.pre_body_validators.validate_all(&request) {
+        if !streamed && let Err(response) = config.pre_body_validators.validate_all(&request) {
             let response = response.header("connection", b"close".to_vec());
             let response_write = response_writer.write_for_method(request_method, response);
             write_response(&mut stream, response_write).await?;
@@ -1798,64 +2365,46 @@ where
 
         let client_wants_keep_alive = should_keep_alive(&request);
         let at_max_requests = max_requests > 0 && requests_on_connection >= max_requests;
-        let mut server_will_keep_alive = client_wants_keep_alive && !at_max_requests;
-
-        // Race the handler (including its middleware chain) against the request
-        // deadline. Losing the race drops the handler future, so no late
-        // response can be produced, published by middleware, or observed
-        // anywhere after the client has been told 504.
-        // Losing the race drops the handler future, which is how cancellation
-        // is delivered; the request Cx must NOT be cancel-marked here because
-        // it shares cancel state with this connection's Cx, and the 504 still
-        // has to be written on this connection.
+        let mut incoming = Http1RequestIo::new(
+            stream,
+            &mut request,
+            parsed.streaming,
+            config,
+            body_started,
+            None,
+        );
         if let Some(state) = state {
             state.retain_request(&ctx);
         }
-        let mut response = match timeout_at(deadline, async {
-            let response = handler(ctx.clone(), &mut request).await;
-            ctx.run_function_cleanups().await;
-            response
-        })
-        .await
-        {
-            Ok(response) => response,
-            Err(_elapsed) => {
-                // The abandoned handler may not have consumed the request
-                // body, so the connection cannot be reused safely.
-                server_will_keep_alive = false;
-                request_timeout_response()
-            }
-        };
-
-        server_will_keep_alive &=
-            !cx.is_cancel_requested() && !state.is_some_and(ConnectionState::is_draining);
-        response = if server_will_keep_alive {
-            response.header("connection", b"keep-alive".to_vec())
-        } else {
-            response.header("connection", b"close".to_vec())
-        };
-
-        let response_write = response_writer.write_for_method(request_method, response);
-        let written = write_response(&mut stream, response_write)
-            .await
-            .map_err(ServerError::Io);
-        finish_owned_request(
-            state,
-            &ctx,
-            &mut request,
-            written.map(|()| ResponseDelivery::Complete),
-        )
-        .await?;
-
-        if !server_will_keep_alive {
+        let result = incoming
+            .dispatch(&ctx, handler(ctx.clone(), &mut request))
+            .await;
+        let keep_alive = client_wants_keep_alive
+            && !at_max_requests
+            && !cx.is_cancel_requested()
+            && !state.is_some_and(ConnectionState::is_draining);
+        let Some((next_stream, next_buffered)) = incoming
+            .finish_response(
+                &ctx,
+                &mut request,
+                result,
+                keep_alive,
+                state,
+                &mut response_writer,
+            )
+            .await?
+        else {
             return Ok(());
-        }
+        };
+        stream = next_stream;
+        buffered = next_buffered;
     }
 }
 
 /// Whether the response finished or only its HTTP/2 stream was reset.
 enum ResponseDelivery {
     Complete,
+    Aborted,
     PeerReset,
     SourceFailed(StreamError),
 }
@@ -5265,7 +5814,11 @@ impl TcpServer {
 
             // The first pass feeds what protocol sniffing read (see
             // process_connection).
-            let parse_result = match parser.feed(&std::mem::take(&mut buffered)) {
+            let parse_result = match parse_http1_request(
+                &mut parser,
+                &std::mem::take(&mut buffered),
+                self.config.body_streaming_threshold,
+            ) {
                 Ok(status) => status,
                 Err(error) => {
                     return Err(refuse_unparseable(
@@ -5278,9 +5831,9 @@ impl TcpServer {
                     .await);
                 }
             };
-            let mut request = match parse_result {
-                ParseStatus::Complete { request, .. } => request,
-                ParseStatus::Incomplete => {
+            let parsed = match parse_result {
+                Some(parsed) => parsed,
+                None => {
                     if !head_admitted && let Some(head) = parser.pending_head() {
                         let admission = admit_request_head(
                             &mut stream,
@@ -5324,9 +5877,13 @@ impl TcpServer {
 
                     self.record_bytes_in(bytes_read as u64);
 
-                    match parser.feed(&read_buffer[..bytes_read]) {
-                        Ok(ParseStatus::Complete { request, .. }) => request,
-                        Ok(ParseStatus::Incomplete) => continue,
+                    match parse_http1_request(
+                        &mut parser,
+                        &read_buffer[..bytes_read],
+                        self.config.body_streaming_threshold,
+                    ) {
+                        Ok(Some(parsed)) => parsed,
+                        Ok(None) => continue,
                         Err(error) => {
                             return Err(refuse_unparseable(
                                 &mut stream,
@@ -5340,9 +5897,26 @@ impl TcpServer {
                     }
                 }
             };
+            let streamed = parsed.streaming.is_some();
+            if streamed {
+                if admit_request_head(
+                    &mut stream,
+                    &mut response_writer,
+                    &mut read_buffer,
+                    &parsed.request,
+                    &self.config,
+                )
+                .await?
+                    == HeadAdmission::Refused
+                {
+                    return Ok(());
+                }
+                head_admitted = true;
+            }
+            let mut request = parsed.request;
             let request_method = request.method();
             let head_was_admitted = std::mem::take(&mut head_admitted);
-            request_started = None;
+            let body_started = request_started.take();
 
             requests_on_connection += 1;
 
@@ -5379,7 +5953,9 @@ impl TcpServer {
             }
 
             // Header-only validators before any body reads / 100-continue.
-            if let Err(response) = self.config.pre_body_validators.validate_all(&request) {
+            if !streamed
+                && let Err(response) = self.config.pre_body_validators.validate_all(&request)
+            {
                 let response = response.header("connection", b"close".to_vec());
                 let response_write = response_writer.write_for_method(request_method, response);
                 write_response(&mut stream, response_write).await?;
@@ -5403,6 +5979,9 @@ impl TcpServer {
                         ));
                     let response_write = response_writer.write_for_method(request_method, response);
                     write_response(&mut stream, response_write).await?;
+                    if streamed {
+                        linger_after_refusal(&mut stream, &mut read_buffer, &self.config).await;
+                    }
                     return Ok(());
                 }
 
@@ -5527,56 +6106,36 @@ impl TcpServer {
             }
 
             let client_wants_keep_alive = should_keep_alive(&request);
-            let mut server_will_keep_alive = client_wants_keep_alive
-                && !self.is_draining()
-                && (max_requests == 0 || requests_on_connection < max_requests);
-
-            // Race the handler (including its middleware chain) against the
-            // request deadline. Losing the race drops the handler future, so
-            // no late response can be produced, published by middleware (e.g.
-            // into a coalescing replay cache), or observed anywhere after the
-            // client has been told 504.
-            // Losing the race drops the handler future, which is how
-            // cancellation is delivered; the request Cx must NOT be
-            // cancel-marked here because it shares cancel state with this
-            // connection's Cx, and the 504 still has to be written on this
-            // connection.
-            let mut response = match timeout_at(deadline, async {
-                let response = app.handle(&ctx, &mut request).await;
-                ctx.run_function_cleanups().await;
-                response
-            })
-            .await
-            {
-                Ok(response) => response,
-                Err(_elapsed) => {
-                    // The abandoned handler may not have consumed the
-                    // request body, so the connection cannot be reused.
-                    server_will_keep_alive = false;
-                    request_timeout_response()
-                }
-            };
-            server_will_keep_alive &= !cx.is_cancel_requested() && !self.is_draining();
-
-            response = if server_will_keep_alive {
-                response.header("connection", b"keep-alive".to_vec())
-            } else {
-                response.header("connection", b"close".to_vec())
-            };
-
-            let response_write = response_writer.write_for_method(request_method, response);
-            if let ResponseWrite::Full(ref bytes) = response_write {
-                self.record_bytes_out(bytes.len() as u64);
-            }
-            let written = write_response(&mut stream, response_write)
-                .await
-                .map_err(ServerError::Io);
-            self.finish_retained_request(&ctx, &mut request, written)
-                .await?;
-
-            if !server_will_keep_alive {
+            let mut incoming = Http1RequestIo::new(
+                stream,
+                &mut request,
+                parsed.streaming,
+                &self.config,
+                body_started,
+                Some(Arc::clone(&self.metrics_counters)),
+            );
+            let result = incoming
+                .dispatch(&ctx, app.handle(&ctx, &mut request))
+                .await;
+            let keep_alive = client_wants_keep_alive
+                && (max_requests == 0 || requests_on_connection < max_requests)
+                && !cx.is_cancel_requested()
+                && !self.is_draining();
+            let Some((next_stream, next_buffered)) = incoming
+                .finish_response(
+                    &ctx,
+                    &mut request,
+                    result,
+                    keep_alive,
+                    self.connection_state.as_deref(),
+                    &mut response_writer,
+                )
+                .await?
+            else {
                 return Ok(());
-            }
+            };
+            stream = next_stream;
+            buffered = next_buffered;
         }
     }
 
@@ -5688,7 +6247,11 @@ impl TcpServer {
 
             // Parse request from connection. The first pass feeds what
             // protocol sniffing read (see process_connection).
-            let parse_result = match parser.feed(&std::mem::take(&mut buffered)) {
+            let parse_result = match parse_http1_request(
+                &mut parser,
+                &std::mem::take(&mut buffered),
+                self.config.body_streaming_threshold,
+            ) {
                 Ok(status) => status,
                 Err(error) => {
                     return Err(refuse_unparseable(
@@ -5702,9 +6265,9 @@ impl TcpServer {
                 }
             };
 
-            let mut request = match parse_result {
-                ParseStatus::Complete { request, .. } => request,
-                ParseStatus::Incomplete => {
+            let parsed = match parse_result {
+                Some(parsed) => parsed,
+                None => {
                     if !head_admitted && let Some(head) = parser.pending_head() {
                         let admission = admit_request_head(
                             &mut stream,
@@ -5748,9 +6311,13 @@ impl TcpServer {
 
                     self.record_bytes_in(bytes_read as u64);
 
-                    match parser.feed(&read_buffer[..bytes_read]) {
-                        Ok(ParseStatus::Complete { request, .. }) => request,
-                        Ok(ParseStatus::Incomplete) => continue,
+                    match parse_http1_request(
+                        &mut parser,
+                        &read_buffer[..bytes_read],
+                        self.config.body_streaming_threshold,
+                    ) {
+                        Ok(Some(parsed)) => parsed,
+                        Ok(None) => continue,
                         Err(error) => {
                             return Err(refuse_unparseable(
                                 &mut stream,
@@ -5764,9 +6331,26 @@ impl TcpServer {
                     }
                 }
             };
+            let streamed = parsed.streaming.is_some();
+            if streamed {
+                if admit_request_head(
+                    &mut stream,
+                    &mut response_writer,
+                    &mut read_buffer,
+                    &parsed.request,
+                    &self.config,
+                )
+                .await?
+                    == HeadAdmission::Refused
+                {
+                    return Ok(());
+                }
+                head_admitted = true;
+            }
+            let mut request = parsed.request;
             let request_method = request.method();
             let head_was_admitted = std::mem::take(&mut head_admitted);
-            request_started = None;
+            let body_started = request_started.take();
 
             requests_on_connection += 1;
 
@@ -5798,7 +6382,9 @@ impl TcpServer {
             }
 
             // Run header-only validators before reading any body bytes.
-            if let Err(response) = self.config.pre_body_validators.validate_all(&request) {
+            if !streamed
+                && let Err(response) = self.config.pre_body_validators.validate_all(&request)
+            {
                 let response = response.header("connection", b"close".to_vec());
                 let response_write = response_writer.write_for_method(request_method, response);
                 write_response(&mut stream, response_write).await?;
@@ -5828,44 +6414,37 @@ impl TcpServer {
 
             // Determine keep-alive behavior
             let client_wants_keep_alive = should_keep_alive(&request);
-            let mut server_will_keep_alive = client_wants_keep_alive
-                && (max_requests == 0 || requests_on_connection < max_requests);
-
+            let mut incoming = Http1RequestIo::new(
+                stream,
+                &mut request,
+                parsed.streaming,
+                &self.config,
+                body_started,
+                Some(Arc::clone(&self.metrics_counters)),
+            );
             self.retain_request(&ctx);
-            let response = match timeout_at(deadline, async {
-                let response = handler.call(&ctx, &mut request).await;
-                ctx.run_function_cleanups().await;
-                response
-            })
-            .await
-            {
-                Ok(response) => response,
-                Err(_elapsed) => {
-                    server_will_keep_alive = false;
-                    request_timeout_response()
-                }
-            };
-
-            server_will_keep_alive &= !cx.is_cancel_requested() && !self.is_draining();
-            let response = if server_will_keep_alive {
-                response.header("connection", b"keep-alive".to_vec())
-            } else {
-                response.header("connection", b"close".to_vec())
-            };
-
-            let response_write = response_writer.write_for_method(request_method, response);
-            if let ResponseWrite::Full(ref bytes) = response_write {
-                self.record_bytes_out(bytes.len() as u64);
-            }
-            let written = write_response(&mut stream, response_write)
-                .await
-                .map_err(ServerError::Io);
-            self.finish_retained_request(&ctx, &mut request, written)
-                .await?;
-
-            if !server_will_keep_alive {
+            let result = incoming
+                .dispatch(&ctx, handler.call(&ctx, &mut request))
+                .await;
+            let keep_alive = client_wants_keep_alive
+                && (max_requests == 0 || requests_on_connection < max_requests)
+                && !cx.is_cancel_requested()
+                && !self.is_draining();
+            let Some((next_stream, next_buffered)) = incoming
+                .finish_response(
+                    &ctx,
+                    &mut request,
+                    result,
+                    keep_alive,
+                    self.connection_state.as_deref(),
+                    &mut response_writer,
+                )
+                .await?
+            else {
                 return Ok(());
-            }
+            };
+            stream = next_stream;
+            buffered = next_buffered;
         }
     }
 
@@ -6850,7 +7429,10 @@ async fn write_raw_response(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<
 ///
 /// Handles both full (buffered) and streaming (chunked) responses.
 /// Flushes the stream after all data has been written.
-pub async fn write_response(stream: &mut TcpStream, response: ResponseWrite) -> io::Result<()> {
+pub async fn write_response<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    response: ResponseWrite,
+) -> io::Result<()> {
     use std::future::poll_fn;
 
     match response {
@@ -6879,7 +7461,7 @@ pub async fn write_response(stream: &mut TcpStream, response: ResponseWrite) -> 
 }
 
 /// Writes all bytes to a stream, looping until the entire buffer is consumed.
-pub async fn write_all(stream: &mut TcpStream, mut buf: &[u8]) -> io::Result<()> {
+pub async fn write_all<W: AsyncWrite + Unpin>(stream: &mut W, mut buf: &[u8]) -> io::Result<()> {
     use std::future::poll_fn;
 
     while !buf.is_empty() {
@@ -6946,6 +7528,175 @@ impl Default for Server {
 mod tests {
     use super::*;
     use std::future::Future;
+
+    fn http1_input_fixture(
+        bytes: Vec<u8>,
+        length: usize,
+        max: usize,
+    ) -> (
+        Http1IncomingBody,
+        fastapi_core::Body,
+        OwnedWriteHalf,
+        std::net::TcpStream,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let (reader, writer) = TcpStream::try_from(server).unwrap().into_split();
+        let arrived_in_buffer = bytes.len() >= length;
+        let last_read = Arc::new(AtomicU64::new(current_time().as_nanos()));
+        let (owner, body) = IncomingBodyOwner::content_length(
+            bytes,
+            Http1BodyReader {
+                reader,
+                last_read: Arc::clone(&last_read),
+                metrics: None,
+            },
+            length,
+            &StreamingBodyConfig::new().with_max_size(max),
+        );
+        (
+            Http1IncomingBody {
+                owner,
+                last_read,
+                started: 0,
+                arrived_in_buffer,
+            },
+            body,
+            writer,
+            client,
+        )
+    }
+
+    #[test]
+    fn expired_upload_deadline_wins_before_ready_response_work() {
+        let (input, _body, _write, _client) = http1_input_fixture(vec![b'a'], 2, 2);
+        let config = ServerConfig::new("127.0.0.1:0")
+            .with_keep_alive_timeout(Duration::ZERO)
+            .with_request_read_timeout(Duration::from_nanos(1));
+        let polled = AtomicBool::new(false);
+        let mut operation = std::pin::pin!(with_http1_body(Some(&input), &config, async {
+            polled.store(true, Ordering::SeqCst);
+        }));
+        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            operation.as_mut().poll(&mut task),
+            Poll::Ready(Err(Http1DispatchError::RequestReadTimeout))
+        ));
+        assert!(!polled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn complete_initial_upload_buffer_has_no_application_consumption_deadline() {
+        let (input, _body, _write, _client) = http1_input_fixture(b"ab".to_vec(), 2, 2);
+        assert!(
+            !input.owner.is_complete(),
+            "application has not consumed the buffer"
+        );
+        let config = ServerConfig::new("127.0.0.1:0")
+            .with_keep_alive_timeout(Duration::ZERO)
+            .with_request_read_timeout(Duration::from_nanos(1));
+        let mut operation = std::pin::pin!(with_http1_body(Some(&input), &config, async { 7 }));
+        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            operation.as_mut().poll(&mut task),
+            Poll::Ready(Ok(7))
+        ));
+    }
+
+    #[test]
+    fn upload_deadline_after_dispatch_replaces_an_unwritten_response_with_408() {
+        use std::io::Read;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let config = ServerConfig::new("127.0.0.1:0")
+            .with_keep_alive_timeout(Duration::ZERO)
+            .with_request_read_timeout(Duration::from_nanos(1));
+        let mut request = Request::new(Method::Post, "/");
+        let incoming = Http1RequestIo::new(
+            TcpStream::try_from(server).unwrap(),
+            &mut request,
+            Some((2, vec![b'a'])),
+            &config,
+            Some(0),
+            None,
+        );
+        let ctx = RequestContext::new(Cx::for_testing(), 1);
+        let mut writer = ResponseWriter::new();
+        let result = block_on(incoming.finish_response(
+            &ctx,
+            &mut request,
+            Ok(Response::ok().body(fastapi_core::ResponseBody::Bytes(
+                b"must not escape".to_vec(),
+            ))),
+            true,
+            None,
+            &mut writer,
+        ));
+        assert!(
+            matches!(result, Err(ServerError::Io(error)) if error.kind() == io::ErrorKind::TimedOut)
+        );
+        let mut bytes = Vec::new();
+        client.read_to_end(&mut bytes).unwrap();
+        assert!(bytes.starts_with(b"HTTP/1.1 408"));
+        assert!(!String::from_utf8_lossy(&bytes).contains("must not escape"));
+    }
+
+    #[test]
+    fn upload_error_swallowed_as_eof_cannot_write_a_response_terminator() {
+        struct SwallowError(fastapi_core::RequestBodyStream);
+        impl Stream for SwallowError {
+            type Item = Vec<u8>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                task: &mut std::task::Context<'_>,
+            ) -> Poll<Option<Vec<u8>>> {
+                match self.0.as_mut().poll_next(task) {
+                    Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(bytes)),
+                    Poll::Ready(None | Some(Err(_))) => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+        // An immediate decoder failure makes this race deterministic: the
+        // response encoder observes it and produces EOF within the same poll.
+        let (input, body, _write, _client) = http1_input_fixture(vec![b'a'], 1, 0);
+        let response = Response::ok().body(fastapi_core::ResponseBody::stream(SwallowError(
+            body.into_stream().unwrap().0,
+        )));
+        let mut encoder = ResponseWriter::new();
+        let write = encoder.write(response);
+        let config = ServerConfig::new("127.0.0.1:0");
+        let mut wire = Vec::new();
+        let mut bytes_written = 0;
+        {
+            let mut guarded = Http1GuardedWriter {
+                output: &mut wire,
+                input: Some(&input),
+                config: &config,
+                written: &mut bytes_written,
+            };
+            let mut operation = std::pin::pin!(write_response(&mut guarded, write));
+            let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                operation.as_mut().poll(&mut task),
+                Poll::Ready(Err(_))
+            ));
+        }
+        assert!(wire.starts_with(b"HTTP/1.1 200"));
+        assert!(!wire.ends_with(b"0\r\n\r\n"));
+        assert!(matches!(
+            input.owner.error(),
+            Some(RequestBodyStreamError::TooLarge { .. })
+        ));
+    }
 
     fn block_on<F: Future>(f: F) -> F::Output {
         let rt = asupersync::runtime::RuntimeBuilder::current_thread()

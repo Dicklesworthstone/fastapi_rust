@@ -604,7 +604,8 @@ use asupersync::io::AsyncRead;
 use asupersync::stream::Stream;
 use fastapi_core::RequestBodyStreamError;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 /// Default threshold for enabling streaming (64KB).
 ///
@@ -721,15 +722,16 @@ where
         content_length: usize,
         config: &StreamingBodyConfig,
     ) -> Self {
+        let chunk_size = config.chunk_size.max(1);
         Self {
             reader: Some(reader),
             initial_buffer,
             initial_position: 0,
             expected_size: content_length,
             bytes_read: 0,
-            chunk_size: config.chunk_size,
+            chunk_size,
             max_size: config.max_size,
-            read_buffer: vec![0u8; config.chunk_size],
+            read_buffer: vec![0u8; chunk_size],
             complete: false,
             error: false,
         }
@@ -766,7 +768,19 @@ where
     /// Returns true if the stream is complete.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.complete
+        !self.error && self.bytes_read == self.expected_size
+    }
+
+    /// Recover the reader and bytes after this request's declared body.
+    /// Socket reads never extend past that boundary; only the parser's initial
+    /// buffer can contain bytes for a following pipelined request.
+    fn into_parts(mut self) -> (R, Vec<u8>) {
+        let reader = self
+            .reader
+            .take()
+            .expect("content-length reader is retained between polls");
+        self.initial_buffer.drain(..self.initial_position);
+        (reader, self.initial_buffer)
     }
 
     fn initial_remaining(&self) -> usize {
@@ -870,6 +884,9 @@ where
             }
         };
 
+        // The connection owner must retain the read half after EOF and I/O
+        // failure too, so it can revoke all body handles before finalization.
+        self.reader = Some(reader);
         match read_result {
             Poll::Ready(Ok((n, chunk))) => {
                 if n == 0 {
@@ -880,21 +897,231 @@ where
 
                 self.bytes_read += n;
 
-                // Put reader back
-                self.reader = Some(reader);
-
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Err(e)) => {
                 self.error = true;
                 Poll::Ready(Some(Err(RequestBodyStreamError::Io(e.to_string()))))
             }
-            Poll::Pending => {
-                // Put reader back before returning Pending
-                self.reader = Some(reader);
-                Poll::Pending
-            }
+            Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+/// The connection's ownership of a streamed request body. The application gets
+/// a separate stream handle, so moving that handle into a response or external
+/// state cannot take ownership of the live connection away from its server.
+pub(crate) struct IncomingBodyOwner<R> {
+    state: Arc<Mutex<IncomingBodyState<R>>>,
+}
+
+struct IncomingBodyState<R> {
+    decoder: Option<AsyncContentLengthStream<R>>,
+    error: Option<RequestBodyStreamError>,
+    finished: Option<Waker>,
+    consumer: Option<Waker>,
+}
+
+struct IncomingBodyStream<R> {
+    state: Arc<Mutex<IncomingBodyState<R>>>,
+    terminal: bool,
+}
+
+/// Recovered ownership after the application body handle has been revoked.
+/// Only complete, error-free framing permits keepalive and reuse of `unread`.
+pub(crate) struct IncomingBodyParts<R> {
+    pub(crate) reader: R,
+    pub(crate) unread: Vec<u8>,
+    pub(crate) complete: bool,
+    pub(crate) error: Option<RequestBodyStreamError>,
+}
+
+impl<R> IncomingBodyOwner<R>
+where
+    R: AsyncRead + Unpin + Send + Sync + 'static,
+{
+    pub(crate) fn content_length(
+        initial_buffer: Vec<u8>,
+        reader: R,
+        length: usize,
+        config: &StreamingBodyConfig,
+    ) -> (Self, fastapi_core::Body) {
+        let state = Arc::new(Mutex::new(IncomingBodyState {
+            decoder: Some(AsyncContentLengthStream::new(
+                initial_buffer,
+                reader,
+                length,
+                config,
+            )),
+            error: None,
+            finished: None,
+            consumer: None,
+        }));
+        let body = fastapi_core::Body::streaming_with_size(
+            IncomingBodyStream {
+                state: Arc::clone(&state),
+                terminal: false,
+            },
+            length,
+        );
+        (Self { state }, body)
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.error.is_none()
+            && state
+                .decoder
+                .as_ref()
+                .is_some_and(AsyncContentLengthStream::is_complete)
+    }
+
+    pub(crate) fn error(&self) -> Option<RequestBodyStreamError> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .error
+            .clone()
+    }
+
+    /// Allow the connection to stop its absolute body-read deadline when the
+    /// last declared byte arrives. This is independent of the handler future,
+    /// so a handler which stops polling its input cannot suppress that deadline.
+    pub(crate) fn poll_finished(&self, task: &mut Context<'_>) -> Poll<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.error.is_some()
+            || state
+                .decoder
+                .as_ref()
+                .is_none_or(AsyncContentLengthStream::is_complete)
+        {
+            return Poll::Ready(());
+        }
+        if state
+            .finished
+            .as_ref()
+            .is_none_or(|waker| !waker.will_wake(task.waker()))
+        {
+            state.finished = Some(task.waker().clone());
+        }
+        Poll::Pending
+    }
+
+    /// Revoke every escaped application handle and recover transport ownership.
+    /// Call before request cleanup, whether response delivery succeeded or not.
+    pub(crate) fn finish(&mut self) -> Option<IncomingBodyParts<R>> {
+        let (decoder, error, finished, consumer) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                state.decoder.take()?,
+                state.error.clone(),
+                state.finished.take(),
+                state.consumer.take(),
+            )
+        };
+        let complete = error.is_none() && decoder.is_complete();
+        let (reader, unread) = decoder.into_parts();
+        if let Some(waker) = finished {
+            waker.wake();
+        }
+        if let Some(waker) = consumer {
+            waker.wake();
+        }
+        Some(IncomingBodyParts {
+            reader,
+            unread,
+            complete,
+            error,
+        })
+    }
+}
+
+impl<R> Drop for IncomingBodyOwner<R> {
+    fn drop(&mut self) {
+        let (decoder, finished, consumer) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                state.decoder.take(),
+                state.finished.take(),
+                state.consumer.take(),
+            )
+        };
+        // Do not retain the socket through an escaped application stream, or
+        // invoke a reader destructor or waker while holding the shared mutex.
+        drop(decoder);
+        if let Some(waker) = finished {
+            waker.wake();
+        }
+        if let Some(waker) = consumer {
+            waker.wake();
+        }
+    }
+}
+
+impl<R> Stream for IncomingBodyStream<R>
+where
+    R: AsyncRead + Unpin + Send + Sync + 'static,
+{
+    type Item = Result<Vec<u8>, RequestBodyStreamError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.terminal {
+            return Poll::Ready(None);
+        }
+        let (result, finished) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let result = match state.decoder.as_mut() {
+                Some(decoder) => Pin::new(decoder).poll_next(task),
+                None => Poll::Ready(Some(Err(RequestBodyStreamError::ConnectionClosed))),
+            };
+            if result.is_pending() {
+                if state
+                    .consumer
+                    .as_ref()
+                    .is_none_or(|waker| !waker.will_wake(task.waker()))
+                {
+                    state.consumer = Some(task.waker().clone());
+                }
+            } else {
+                state.consumer = None;
+            }
+            if let Poll::Ready(Some(Err(error))) = &result {
+                state.error = Some(error.clone());
+            }
+            let finished = if state.error.is_some()
+                || state
+                    .decoder
+                    .as_ref()
+                    .is_none_or(AsyncContentLengthStream::is_complete)
+            {
+                state.finished.take()
+            } else {
+                None
+            };
+            (result, finished)
+        };
+        if matches!(result, Poll::Ready(None | Some(Err(_)))) {
+            self.terminal = true;
+        }
+        if let Some(waker) = finished {
+            waker.wake();
+        }
+        result
     }
 }
 
@@ -1776,6 +2003,289 @@ mod tests {
     // ========================================================================
     // AsyncContentLengthStream Tests
     // ========================================================================
+
+    #[test]
+    fn incoming_body_recovers_pipeline_bytes_without_reading_the_next_request() {
+        use std::io::Cursor;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        struct WakeCount(AtomicUsize);
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let config = StreamingBodyConfig::new().with_chunk_size(2);
+        let (mut owner, body) = IncomingBodyOwner::content_length(
+            b"abcGET /next HTTP/1.1\r\n".to_vec(),
+            Cursor::new(b"untouched socket bytes".to_vec()),
+            3,
+            &config,
+        );
+        let (mut stream, size) = body.into_stream().unwrap();
+        assert_eq!(size, Some(3));
+        let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task = Context::from_waker(&waker);
+        assert!(owner.poll_finished(&mut task).is_pending());
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(Some(Ok(bytes))) if bytes == b"ab"
+        ));
+        assert!(!owner.is_complete());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(Some(Ok(bytes))) if bytes == b"c"
+        ));
+        // Completion must not require the application to ask for another chunk.
+        assert!(owner.is_complete());
+        assert!(owner.poll_finished(&mut task).is_ready());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+
+        let parts = owner.finish().unwrap();
+        assert!(parts.complete);
+        assert_eq!(parts.error, None);
+        assert_eq!(parts.unread, b"GET /next HTTP/1.1\r\n");
+        assert_eq!(parts.reader.position(), 0);
+        assert!(owner.finish().is_none());
+        // A retained application handle can never read the recovered tail.
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(Some(Err(RequestBodyStreamError::ConnectionClosed)))
+        ));
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(None)
+        ));
+    }
+
+    struct IncomingProbeReader {
+        bytes: Vec<u8>,
+        position: usize,
+        available: Arc<std::sync::atomic::AtomicUsize>,
+        drops: Arc<std::sync::atomic::AtomicUsize>,
+        fail: bool,
+        eof: bool,
+    }
+
+    impl AsyncRead for IncomingProbeReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _task: &mut Context<'_>,
+            buffer: &mut asupersync::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.fail {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "scripted upload failure",
+                )));
+            }
+            let end = self
+                .available
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .min(self.bytes.len());
+            let count = end.saturating_sub(self.position).min(buffer.remaining());
+            if count == 0 && !self.eof {
+                return Poll::Pending;
+            }
+            buffer.put_slice(&self.bytes[self.position..self.position + count]);
+            self.position += count;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Drop for IncomingProbeReader {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn incoming_body_cancellation_retains_progress_and_never_overreads() {
+        use std::future::{Future, poll_fn};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let available = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let reader = IncomingProbeReader {
+            bytes: b"bcNEXT".to_vec(),
+            position: 0,
+            available: Arc::clone(&available),
+            drops: Arc::clone(&drops),
+            fail: false,
+            eof: false,
+        };
+        let (mut owner, body) = IncomingBodyOwner::content_length(
+            b"a".to_vec(),
+            reader,
+            3,
+            &StreamingBodyConfig::new(),
+        );
+        let (mut stream, _) = body.into_stream().unwrap();
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(Some(Ok(bytes))) if bytes == b"a"
+        ));
+        {
+            let mut read = Box::pin(poll_fn(|task| stream.as_mut().poll_next(task)));
+            assert!(read.as_mut().poll(&mut task).is_pending());
+        }
+        assert!(!owner.is_complete());
+        available.store(6, Ordering::SeqCst);
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(Some(Ok(bytes))) if bytes == b"bc"
+        ));
+        let parts = owner.finish().unwrap();
+        assert!(parts.complete);
+        assert_eq!(parts.reader.position, 2);
+        assert!(parts.unread.is_empty());
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(parts);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn incoming_body_finalization_wakes_escaped_stream_and_releases_reader() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        struct WakeCount(AtomicUsize);
+
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        for recover in [false, true] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let reader = IncomingProbeReader {
+                bytes: b"unread".to_vec(),
+                position: 0,
+                available: Arc::new(AtomicUsize::new(0)),
+                drops: Arc::clone(&drops),
+                fail: false,
+                eof: false,
+            };
+            let (mut owner, body) = IncomingBodyOwner::content_length(
+                Vec::new(),
+                reader,
+                6,
+                &StreamingBodyConfig::new(),
+            );
+            let (mut escaped, _) = body.into_stream().unwrap();
+            let wake_count = Arc::new(WakeCount(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&wake_count));
+            let mut task = Context::from_waker(&waker);
+            assert!(escaped.as_mut().poll_next(&mut task).is_pending());
+            if recover {
+                let parts = owner.finish().unwrap();
+                assert!(!parts.complete);
+                assert_eq!(drops.load(Ordering::SeqCst), 0);
+                drop(parts);
+            } else {
+                drop(owner);
+            }
+            assert_eq!(wake_count.0.load(Ordering::SeqCst), 1);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert!(matches!(
+                escaped.as_mut().poll_next(&mut task),
+                Poll::Ready(Some(Err(RequestBodyStreamError::ConnectionClosed)))
+            ));
+            drop(escaped);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn incoming_body_keeps_failure_and_reader_until_owner_finalization() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for fail in [false, true] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let reader = IncomingProbeReader {
+                bytes: Vec::new(),
+                position: 0,
+                available: Arc::new(AtomicUsize::new(0)),
+                drops: Arc::clone(&drops),
+                fail,
+                eof: true,
+            };
+            let (mut owner, body) = IncomingBodyOwner::content_length(
+                Vec::new(),
+                reader,
+                1,
+                &StreamingBodyConfig::new(),
+            );
+            let (mut stream, _) = body.into_stream().unwrap();
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(owner.poll_finished(&mut task).is_pending());
+            let Poll::Ready(Some(Err(error))) = stream.as_mut().poll_next(&mut task) else {
+                panic!("expected terminal upload error");
+            };
+            if fail {
+                assert!(
+                    matches!(&error, RequestBodyStreamError::Io(message) if message.contains("scripted upload failure"))
+                );
+            } else {
+                assert_eq!(error, RequestBodyStreamError::ConnectionClosed);
+            }
+            assert_eq!(owner.error(), Some(error.clone()));
+            assert!(owner.poll_finished(&mut task).is_ready());
+            assert!(!owner.is_complete());
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            let parts = owner.finish().unwrap();
+            assert!(!parts.complete);
+            assert_eq!(parts.error, Some(error));
+            drop(parts);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn incoming_body_limit_is_terminal_and_zero_chunk_config_makes_progress() {
+        use std::io::Cursor;
+
+        let config = StreamingBodyConfig::new().with_max_size(2);
+        let (mut owner, body) = IncomingBodyOwner::content_length(
+            b"abc".to_vec(),
+            Cursor::new(Vec::<u8>::new()),
+            3,
+            &config,
+        );
+        let (mut stream, _) = body.into_stream().unwrap();
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(Some(Ok(bytes))) if bytes == b"ab"
+        ));
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(Some(Err(RequestBodyStreamError::TooLarge {
+                received: 3,
+                max: 2
+            })))
+        ));
+        assert!(!owner.finish().unwrap().complete);
+
+        let mut config = StreamingBodyConfig::new();
+        config.chunk_size = 0; // Public fields must not allow a false successful EOF.
+        let (mut owner, body) =
+            IncomingBodyOwner::content_length(Vec::new(), Cursor::new(b"abc".to_vec()), 3, &config);
+        let (mut stream, _) = body.into_stream().unwrap();
+        for byte in b"abc" {
+            assert!(matches!(
+                stream.as_mut().poll_next(&mut task),
+                Poll::Ready(Some(Ok(bytes))) if bytes == [*byte]
+            ));
+        }
+        assert!(owner.finish().unwrap().complete);
+    }
 
     #[test]
     fn async_content_length_stream_from_buffer() {

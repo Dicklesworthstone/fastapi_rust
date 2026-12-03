@@ -807,6 +807,20 @@ enum ParseState {
         body_length: BodyLength,
         body_start: usize,
     },
+    Streaming {
+        request: Request,
+        content_length: usize,
+        body_start: usize,
+    },
+}
+
+/// A validated request head whose Content-Length body remains with the
+/// connection. Buffered bytes can include a prefix of the body and the next
+/// pipelined request; the body owner must preserve the exact unconsumed tail.
+pub(crate) struct StreamingRequestHead {
+    pub(crate) request: Request,
+    pub(crate) content_length: usize,
+    pub(crate) buffered: Vec<u8>,
 }
 
 /// Incremental HTTP/1.1 parser that handles partial reads.
@@ -871,9 +885,34 @@ impl StatefulParser {
     #[must_use]
     pub fn pending_head(&self) -> Option<&Request> {
         match &self.state {
-            ParseState::Body { request, .. } => Some(request),
+            ParseState::Body { request, .. } | ParseState::Streaming { request, .. } => {
+                Some(request)
+            }
             ParseState::RequestLine | ParseState::Headers { .. } => None,
         }
+    }
+
+    /// Transfer a streaming request head and all buffered body bytes to the
+    /// connection owner. Normal buffered parsing never enters this state.
+    pub(crate) fn take_streaming_head(&mut self) -> Option<StreamingRequestHead> {
+        if !matches!(self.state, ParseState::Streaming { .. }) {
+            return None;
+        }
+        let ParseState::Streaming {
+            request,
+            content_length,
+            body_start,
+        } = std::mem::replace(&mut self.state, ParseState::RequestLine)
+        else {
+            unreachable!("streaming state was checked before transfer");
+        };
+        let buffered = self.buffer.split_off(body_start);
+        self.buffer.clear();
+        Some(StreamingRequestHead {
+            request,
+            content_length,
+            buffered,
+        })
     }
 
     /// Take the currently buffered (unconsumed) bytes.
@@ -896,6 +935,26 @@ impl StatefulParser {
     /// To parse subsequent requests in the buffer, call `feed` again with
     /// an empty slice after a successful parse.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<ParseStatus, ParseError> {
+        self.feed_inner(bytes, None)
+    }
+
+    /// Stop at the head of a Content-Length request above `threshold`, even
+    /// when its first read also contains body bytes. The caller must take the
+    /// streaming head before feeding the next request. Chunked and smaller
+    /// requests retain the normal buffered parser behavior.
+    pub(crate) fn feed_for_streaming(
+        &mut self,
+        bytes: &[u8],
+        threshold: usize,
+    ) -> Result<ParseStatus, ParseError> {
+        self.feed_inner(bytes, Some(threshold))
+    }
+
+    fn feed_inner(
+        &mut self,
+        bytes: &[u8],
+        streaming_threshold: Option<usize>,
+    ) -> Result<ParseStatus, ParseError> {
         if !bytes.is_empty() {
             self.buffer.extend_from_slice(bytes);
         }
@@ -1000,6 +1059,25 @@ impl StatefulParser {
                     body_length,
                     body_start,
                 } => {
+                    if let BodyLength::ContentLength(content_length) = body_length
+                        && streaming_threshold.is_some_and(|threshold| content_length > threshold)
+                    {
+                        // Both limits apply before admission or 100 Continue:
+                        // decoded body bytes and the complete wire request.
+                        if content_length > self.body_config.max_size()
+                            || body_start
+                                .checked_add(content_length)
+                                .is_none_or(|total| total > self.limits.max_request_size)
+                        {
+                            return Err(ParseError::TooLarge);
+                        }
+                        self.state = ParseState::Streaming {
+                            request,
+                            content_length,
+                            body_start,
+                        };
+                        return Ok(ParseStatus::Incomplete);
+                    }
                     let body_slice = &self.buffer[body_start..];
                     match parse_body_with_consumed(body_slice, body_length, &self.body_config) {
                         Ok((body, body_consumed)) => {
@@ -1023,6 +1101,10 @@ impl StatefulParser {
                             return Err(mapped);
                         }
                     }
+                }
+                state @ ParseState::Streaming { .. } => {
+                    self.state = state;
+                    return Ok(ParseStatus::Incomplete);
                 }
             }
         }
@@ -1123,6 +1205,88 @@ fn parse_request_line(line: &[u8]) -> Result<Request, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_head_handoff_preserves_body_and_pipeline_bytes() {
+        let next = b"GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let mut input = b"POST /upload?part=one HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\n\r\nabcdefgh".to_vec();
+        input.extend_from_slice(next);
+        let mut parser = StatefulParser::new();
+        assert!(matches!(
+            parser.feed_for_streaming(&input, 4).unwrap(),
+            ParseStatus::Incomplete
+        ));
+        assert_eq!(parser.pending_head().unwrap().path(), "/upload");
+        let head = parser.take_streaming_head().unwrap();
+        assert_eq!(head.request.raw_target(), Some("/upload?part=one"));
+        assert!(head.request.body().is_empty());
+        assert_eq!(head.content_length, 8);
+        assert_eq!(&head.buffered[..8], b"abcdefgh");
+        assert_eq!(&head.buffered[8..], next);
+        assert!(parser.take_streaming_head().is_none());
+        assert_eq!(parser.buffered_len(), 0);
+        let ParseStatus::Complete { request, .. } =
+            parser.feed_for_streaming(&head.buffered[8..], 4).unwrap()
+        else {
+            panic!("the preserved pipeline must remain parseable");
+        };
+        assert_eq!(request.path(), "/next");
+    }
+
+    #[test]
+    fn streaming_declared_limits_are_checked_before_body_arrives() {
+        let head = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\n\r\n";
+        let mut body_limited =
+            StatefulParser::new().with_body_config(BodyConfig::new().with_max_size(63));
+        assert!(matches!(
+            body_limited.feed_for_streaming(head, 4),
+            Err(ParseError::TooLarge)
+        ));
+        let mut wire_limited = StatefulParser::new().with_max_size(head.len() + 63);
+        assert!(matches!(
+            wire_limited.feed_for_streaming(head, 4),
+            Err(ParseError::TooLarge)
+        ));
+        let mut exact = StatefulParser::new()
+            .with_max_size(head.len() + 64)
+            .with_body_config(BodyConfig::new().with_max_size(64));
+        assert!(matches!(
+            exact.feed_for_streaming(head, 4).unwrap(),
+            ParseStatus::Incomplete
+        ));
+        assert_eq!(exact.take_streaming_head().unwrap().content_length, 64);
+    }
+
+    #[test]
+    fn streaming_selection_preserves_small_chunked_and_disabled_buffering() {
+        for (wire, threshold, expected) in [
+            (
+                b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody".as_slice(),
+                4,
+                b"body".as_slice(),
+            ),
+            (
+                b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n"
+                    .as_slice(),
+                0,
+                b"body".as_slice(),
+            ),
+            (
+                b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody".as_slice(),
+                usize::MAX,
+                b"body".as_slice(),
+            ),
+        ] {
+            let mut parser = StatefulParser::new();
+            let ParseStatus::Complete { request, .. } =
+                parser.feed_for_streaming(wire, threshold).unwrap()
+            else {
+                panic!("this request must retain buffered behavior");
+            };
+            assert!(matches!(request.body(), Body::Bytes(bytes) if bytes == expected));
+            assert!(parser.take_streaming_head().is_none());
+        }
+    }
 
     // ========================================================================
     // RequestLine Tests

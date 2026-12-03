@@ -30,6 +30,406 @@ const DECLARED_CAP: usize = 1024;
 /// How long a test client waits for any one read.
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+mod streaming_uploads {
+    use super::*;
+    use asupersync::stream::Stream;
+    use fastapi_core::{Body, FromRequest, Json, RequestBodyStream};
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+    use std::task::{Context, Poll};
+
+    struct Probe {
+        progress: mpsc::Sender<usize>,
+        cleaned: mpsc::Sender<()>,
+        bytes: AtomicUsize,
+        largest_chunk: AtomicUsize,
+        drops: AtomicUsize,
+        cleanups: AtomicUsize,
+        background: AtomicBool,
+    }
+
+    struct ObservedInput {
+        input: RequestBodyStream,
+        probe: Arc<Probe>,
+    }
+
+    impl Stream for ObservedInput {
+        type Item = Result<Vec<u8>, fastapi_core::RequestBodyStreamError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let next = self.input.as_mut().poll_next(task);
+            if let Poll::Ready(Some(Ok(chunk))) = &next {
+                self.probe
+                    .largest_chunk
+                    .fetch_max(chunk.len(), Ordering::SeqCst);
+                let seen = self.probe.bytes.fetch_add(chunk.len(), Ordering::SeqCst) + chunk.len();
+                self.probe
+                    .progress
+                    .send(seen)
+                    .expect("report received prefix");
+            }
+            next
+        }
+    }
+
+    impl Drop for ObservedInput {
+        fn drop(&mut self) {
+            assert_eq!(self.probe.cleanups.load(Ordering::SeqCst), 0);
+            assert_eq!(self.probe.drops.fetch_add(1, Ordering::SeqCst), 0);
+        }
+    }
+
+    // Deliberately swallow an upload error. The transport must still withhold
+    // successful response termination when this stream presents it as EOF.
+    struct EchoInput(ObservedInput);
+
+    impl Stream for EchoInput {
+        type Item = Vec<u8>;
+
+        fn poll_next(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Option<Vec<u8>>> {
+            match Pin::new(&mut self.0).poll_next(task) {
+                Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(bytes)),
+                Poll::Ready(None | Some(Err(_))) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    fn handle(
+        ctx: RequestContext,
+        request: &mut Request,
+        probe: Arc<Probe>,
+    ) -> impl std::future::Future<Output = Response> + Send + 'static + use<> {
+        let path = request.path().to_string();
+        let body = request.take_body();
+        if path != "/next" {
+            let background = Arc::clone(&probe);
+            let tasks = fastapi_core::BackgroundTasks::new();
+            tasks.add(move || background.background.store(true, Ordering::SeqCst));
+            request.insert_extension(tasks);
+        }
+        async move {
+            if path == "/next" {
+                return Response::ok().body(ResponseBody::Bytes(b"next".to_vec()));
+            }
+            let cleanup = Arc::clone(&probe);
+            ctx.cleanup_stack().push(Box::new(move || {
+                Box::pin(async move {
+                    assert_eq!(cleanup.drops.load(Ordering::SeqCst), 1);
+                    assert_eq!(cleanup.cleanups.fetch_add(1, Ordering::SeqCst), 0);
+                    cleanup.cleaned.send(()).expect("report cleanup");
+                })
+            }));
+            let (input, length) = body.into_stream().expect("TCP must supply Body::Stream");
+            let input = ObservedInput {
+                input,
+                probe: Arc::clone(&probe),
+            };
+            match path.as_str() {
+                "/early" => {
+                    drop(input);
+                    Response::with_status(fastapi_core::StatusCode::FORBIDDEN)
+                        .body(ResponseBody::Bytes(b"rejected".to_vec()))
+                }
+                "/hold" => {
+                    let _input = input;
+                    probe.progress.send(0).expect("report pending handler");
+                    std::future::pending::<Response>().await
+                }
+                "/echo" => Response::ok().body(ResponseBody::stream(EchoInput(input))),
+                _ => {
+                    let mut parsed = Request::new(fastapi_core::Method::Post, "/json");
+                    parsed
+                        .headers_mut()
+                        .insert("content-type", b"application/json".to_vec());
+                    parsed.set_body(Body::streaming_with_size(input, length.unwrap()));
+                    match Json::<String>::from_request(&ctx, &mut parsed).await {
+                        Ok(value) => Response::ok()
+                            .body(ResponseBody::Bytes(value.0.len().to_string().into_bytes())),
+                        Err(_) => Response::with_status(fastapi_core::StatusCode::BAD_REQUEST),
+                    }
+                }
+            }
+        }
+    }
+
+    struct Fixture {
+        server: Arc<TcpServer>,
+        addr: SocketAddr,
+        thread: Option<JoinHandle<()>>,
+        probe: Arc<Probe>,
+        progress: mpsc::Receiver<usize>,
+        cleaned: mpsc::Receiver<()>,
+    }
+
+    impl Fixture {
+        fn spawn(mode: Mode, config: ServerConfig) -> Self {
+            let server = Arc::new(TcpServer::new(config));
+            let (progress_tx, progress) = mpsc::channel();
+            let (cleaned_tx, cleaned) = mpsc::channel();
+            let probe = Arc::new(Probe {
+                progress: progress_tx,
+                cleaned: cleaned_tx,
+                bytes: AtomicUsize::new(0),
+                largest_chunk: AtomicUsize::new(0),
+                drops: AtomicUsize::new(0),
+                cleanups: AtomicUsize::new(0),
+                background: AtomicBool::new(false),
+            });
+            let thread_server = Arc::clone(&server);
+            let thread_probe = Arc::clone(&probe);
+            let (addr_tx, addr_rx) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let runtime = RuntimeBuilder::current_thread()
+                    .with_reactor(create_reactor().unwrap())
+                    .build()
+                    .unwrap();
+                runtime.block_on(async move {
+                    let cx = Cx::current().unwrap();
+                    let listener = asupersync::net::TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .unwrap();
+                    addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                    let mut builder = App::builder();
+                    for path in ["/json", "/early", "/hold", "/echo"] {
+                        let probe = Arc::clone(&thread_probe);
+                        builder = builder.post(
+                            path,
+                            move |ctx: &RequestContext, request: &mut Request| {
+                                handle(ctx.clone(), request, Arc::clone(&probe))
+                            },
+                        );
+                    }
+                    let probe = Arc::clone(&thread_probe);
+                    let app = Arc::new(
+                        builder
+                            .get(
+                                "/next",
+                                move |ctx: &RequestContext, request: &mut Request| {
+                                    handle(ctx.clone(), request, Arc::clone(&probe))
+                                },
+                            )
+                            .build(),
+                    );
+                    match mode {
+                        Mode::App => {
+                            let _ = thread_server.serve_on_app(&cx, listener, app).await;
+                        }
+                        Mode::AppConcurrent => {
+                            let _ = thread_server
+                                .serve_on_app_concurrent(&cx, listener, app)
+                                .await;
+                        }
+                        Mode::Handler => {
+                            let _ = thread_server.serve_on_handler(&cx, listener, app).await;
+                        }
+                        Mode::Closure => {
+                            let _ = thread_server
+                                .serve_on(&cx, listener, move |ctx, request| {
+                                    handle(ctx, request, Arc::clone(&thread_probe))
+                                })
+                                .await;
+                        }
+                    }
+                });
+            });
+            Self {
+                server,
+                addr: addr_rx.recv_timeout(CLIENT_READ_TIMEOUT).unwrap(),
+                thread: Some(thread),
+                probe,
+                progress,
+                cleaned,
+            }
+        }
+
+        fn start(&self, path: &str, length: usize, prefix: &[u8]) -> TcpStream {
+            let mut client = connect(self.addr);
+            client.set_write_timeout(Some(CLIENT_READ_TIMEOUT)).unwrap();
+            write!(client, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n").unwrap();
+            client.write_all(prefix).unwrap();
+            client
+        }
+
+        fn cleanup(&self) {
+            self.cleaned
+                .recv_timeout(CLIENT_READ_TIMEOUT)
+                .expect("request cleanup");
+            assert_eq!(self.probe.cleanups.load(Ordering::SeqCst), 1);
+            assert_eq!(self.probe.drops.load(Ordering::SeqCst), 1);
+        }
+
+        fn stop(mut self, client: TcpStream) {
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            self.server.shutdown();
+            self.thread
+                .take()
+                .unwrap()
+                .join()
+                .expect("streaming server join");
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.server.shutdown();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn streaming_config() -> ServerConfig {
+        ServerConfig::new("127.0.0.1:0")
+            .with_keep_alive_timeout(Duration::from_secs(5))
+            .with_drain_timeout(Duration::from_millis(100))
+    }
+
+    fn head(client: &mut TcpStream) -> String {
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            client.read_exact(&mut byte).expect("response head");
+            bytes.push(byte[0]);
+            assert!(bytes.len() < 16_384);
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn response(client: &mut TcpStream) -> (String, Vec<u8>) {
+        let head = head(client);
+        let length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .expect("fixed response length");
+        let mut body = vec![0; length];
+        client.read_exact(&mut body).unwrap();
+        (head, body)
+    }
+
+    fn closed(client: &mut TcpStream) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if let Err(error) = client.read_to_end(&mut bytes) {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+        bytes
+    }
+
+    #[test]
+    fn json_upload_progresses_before_completion_and_reuses_the_connection() {
+        let mut body = vec![b'x'; 96 * 1024];
+        body.insert(0, b'"');
+        body.push(b'"');
+        for mode in MODES {
+            let fixture = Fixture::spawn(mode, streaming_config());
+            let mut client = fixture.start("/json", body.len(), &body[..32]);
+            let seen = fixture
+                .progress
+                .recv_timeout(CLIENT_READ_TIMEOUT)
+                .expect("extractor must consume the prefix before the rest is sent");
+            assert!(seen > 0 && seen <= 32, "{mode:?}");
+            client.write_all(&body[32..]).unwrap();
+            client
+                .write_all(b"GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let (first, result) = response(&mut client);
+            assert!(first.starts_with("HTTP/1.1 200"), "{mode:?}: {first}");
+            assert_eq!(result, (96 * 1024).to_string().as_bytes());
+            let (next, result) = response(&mut client);
+            assert!(next.starts_with("HTTP/1.1 200"));
+            assert_eq!(result, b"next");
+            fixture.cleanup();
+            assert_eq!(fixture.probe.bytes.load(Ordering::SeqCst), body.len());
+            assert!(fixture.probe.largest_chunk.load(Ordering::SeqCst) <= 8192);
+            assert!(fixture.probe.background.load(Ordering::SeqCst));
+            fixture.stop(client);
+        }
+    }
+
+    #[test]
+    fn early_response_closes_an_unconsumed_stream_and_still_reaches_the_client() {
+        for mode in MODES {
+            let fixture = Fixture::spawn(mode, streaming_config());
+            let mut client = fixture.start("/early", 96 * 1024, b"prefix");
+            let (head, body) = response(&mut client);
+            assert!(head.starts_with("HTTP/1.1 403"));
+            assert!(head.to_ascii_lowercase().contains("connection: close"));
+            assert_eq!(body, b"rejected");
+            fixture.cleanup();
+            assert_eq!(fixture.probe.bytes.load(Ordering::SeqCst), 0);
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            assert!(closed(&mut client).is_empty());
+            fixture.stop(client);
+        }
+    }
+
+    #[test]
+    fn arrival_deadline_cancels_a_handler_that_never_polls_its_body() {
+        for mode in MODES {
+            let fixture = Fixture::spawn(
+                mode,
+                streaming_config().with_request_read_timeout(Duration::from_millis(100)),
+            );
+            let mut client = fixture.start("/hold", 96 * 1024, b"prefix");
+            assert_eq!(
+                fixture.progress.recv_timeout(CLIENT_READ_TIMEOUT).unwrap(),
+                0
+            );
+            let (head, _) = response(&mut client);
+            assert!(head.starts_with("HTTP/1.1 408"), "{mode:?}: {head}");
+            fixture.cleanup();
+            assert!(!fixture.probe.background.load(Ordering::SeqCst));
+            fixture.stop(client);
+        }
+    }
+
+    #[test]
+    fn response_stream_cannot_hide_an_incomplete_upload_as_successful_eof() {
+        for mode in MODES {
+            let fixture = Fixture::spawn(mode, streaming_config());
+            let mut client = fixture.start("/echo", 96 * 1024, b"prefix");
+            fixture
+                .progress
+                .recv_timeout(CLIENT_READ_TIMEOUT)
+                .expect("response reads upload");
+            let head = head(&mut client);
+            assert!(head.starts_with("HTTP/1.1 200"));
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains("transfer-encoding: chunked")
+            );
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let tail = closed(&mut client);
+            assert!(
+                !tail.ends_with(b"0\r\n\r\n"),
+                "upload failure must not terminate successfully"
+            );
+            fixture.cleanup();
+            assert!(!fixture.probe.background.load(Ordering::SeqCst));
+            fixture.stop(client);
+        }
+    }
+
+    #[test]
+    fn shutdown_revokes_an_inflight_stream_before_dependency_cleanup() {
+        let fixture = Fixture::spawn(Mode::AppConcurrent, streaming_config());
+        let mut client = fixture.start("/hold", 96 * 1024, b"prefix");
+        assert_eq!(
+            fixture.progress.recv_timeout(CLIENT_READ_TIMEOUT).unwrap(),
+            0
+        );
+        fixture.server.shutdown();
+        assert!(closed(&mut client).is_empty());
+        fixture.cleanup();
+        assert!(!fixture.probe.background.load(Ordering::SeqCst));
+        fixture.stop(client);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Mode {
     App,
