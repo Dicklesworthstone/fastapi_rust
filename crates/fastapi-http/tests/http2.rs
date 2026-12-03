@@ -1543,7 +1543,11 @@ mod receive_limits {
         app_limit: usize,
         calls: Arc<AtomicUsize>,
     ) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
-        let server = Arc::new(TcpServer::new(config));
+        // These probes intentionally admit application work only after full
+        // body validation. Progressive admission is covered below separately.
+        let server = Arc::new(TcpServer::new(
+            config.with_body_streaming_threshold(usize::MAX),
+        ));
         let thread_server = Arc::clone(&server);
         let (addr_tx, addr_rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
@@ -2409,7 +2413,11 @@ fn spawn_server_with_config(
     app: App,
     config: ServerConfig,
 ) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
-    let server = Arc::new(TcpServer::new(config));
+    // Legacy protocol probes use synchronous handlers that inspect a complete
+    // body. The progressive_uploads fixtures exercise the streaming defaults.
+    let server = Arc::new(TcpServer::new(
+        config.with_body_streaming_threshold(usize::MAX),
+    ));
     let app = Arc::new(app);
     let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
 
@@ -2448,7 +2456,9 @@ fn spawn_server_handler_with_config(
     handler: &Arc<dyn fastapi_core::Handler>,
     config: ServerConfig,
 ) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
-    let server = Arc::new(TcpServer::new(config));
+    let server = Arc::new(TcpServer::new(
+        config.with_body_streaming_threshold(usize::MAX),
+    ));
     let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
 
     let server_thread = {
@@ -2477,7 +2487,9 @@ fn spawn_server_handler_with_config(
 }
 
 fn spawn_server_closure() -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
-    let server = Arc::new(TcpServer::new(ServerConfig::new("127.0.0.1:0")));
+    let server = Arc::new(TcpServer::new(
+        ServerConfig::new("127.0.0.1:0").with_body_streaming_threshold(usize::MAX),
+    ));
     let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
 
     let server_thread = {
@@ -4551,7 +4563,9 @@ mod request_header_admission {
         // Exercise the explicit one-stream admission policy, independently of
         // the production default that now admits concurrent requests.
         let server = Arc::new(TcpServer::new(
-            ServerConfig::new("127.0.0.1:0").with_http2_max_concurrent_streams(1),
+            ServerConfig::new("127.0.0.1:0")
+                .with_http2_max_concurrent_streams(1)
+                .with_body_streaming_threshold(usize::MAX),
         ));
         let (addr_tx, addr_rx) = mpsc::channel();
         let server_thread = {
@@ -5982,7 +5996,11 @@ mod multiplexed_streams {
         }
 
         fn spawn_config(mode: u8, config: ServerConfig) -> Self {
-            let server = Arc::new(TcpServer::new(config));
+            // These scheduling probes retain complete request bodies until
+            // finalization; streaming queue reclamation has its own probes.
+            let server = Arc::new(TcpServer::new(
+                config.with_body_streaming_threshold(usize::MAX),
+            ));
             let gate = Arc::new(ShutdownController::new());
             let (events_tx, events) = mpsc::channel();
             let (addr_tx, addr_rx) = mpsc::channel();
@@ -6474,6 +6492,592 @@ mod multiplexed_streams {
                 assert!(!fixture.seen.contains(&(id, "background")));
             }
             assert_connection_closed(&mut client);
+        }
+    }
+}
+
+mod progressive_uploads {
+    use super::*;
+    use asupersync::signal::ShutdownController;
+    use asupersync::stream::StreamExt;
+    use fastapi_core::Body;
+    use std::future::Future;
+    use std::pin::Pin;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Event {
+        Started(u32, bool, Option<usize>),
+        Chunk(u32, usize),
+        Finished(u32, usize),
+        Dropped(u32),
+        Revoked(u32, bool),
+        Cleaned(u32),
+        Background(u32),
+    }
+
+    struct WorkGuard(u32, mpsc::Sender<Event>);
+
+    impl Drop for WorkGuard {
+        fn drop(&mut self) {
+            let _ = self.1.send(Event::Dropped(self.0));
+        }
+    }
+
+    fn consume(
+        ctx: &RequestContext,
+        request: &mut Request,
+        gate: Arc<ShutdownController>,
+        events: mpsc::Sender<Event>,
+    ) -> Pin<Box<dyn Future<Output = Response> + Send>> {
+        let id = std::str::from_utf8(request.headers().get("x-stream").unwrap())
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        let path = request.path().to_owned();
+        let body = request.take_body();
+        let (streaming, length) = match &body {
+            Body::Stream { content_length, .. } => (true, *content_length),
+            Body::Bytes(bytes) => (false, Some(bytes.len())),
+            Body::Empty => (false, Some(0)),
+        };
+        let cleanup_events = events.clone();
+        let background_events = events.clone();
+        let background = fastapi_core::BackgroundTasks::new();
+        background.add(move || {
+            let _ = background_events.send(Event::Background(id));
+        });
+        request.insert_extension(background);
+
+        if path == "/retain" || path == "/early" {
+            // Moving a body out of the handler must not let it outlive the
+            // request. Cleanup deliberately polls it after transport teardown.
+            let early = path == "/early";
+            let (mut stream, _) = body.into_stream().expect("streamed retained body");
+            ctx.cleanup_stack().push(Box::new(move || {
+                Box::pin(async move {
+                    let revoked = matches!(stream.next().await, Some(Err(_)));
+                    let _ = cleanup_events.send(Event::Revoked(id, revoked));
+                    if early {
+                        gate.subscribe().wait().await;
+                    }
+                    let _ = cleanup_events.send(Event::Cleaned(id));
+                })
+            }));
+            return Box::pin(async move {
+                let _guard = WorkGuard(id, events.clone());
+                events.send(Event::Started(id, streaming, length)).unwrap();
+                if early {
+                    return Response::ok().body(ResponseBody::Bytes(b"early".to_vec()));
+                }
+                std::future::pending().await
+            });
+        }
+
+        ctx.cleanup_stack().push(Box::new(move || {
+            Box::pin(async move {
+                let _ = cleanup_events.send(Event::Cleaned(id));
+            })
+        }));
+        Box::pin(async move {
+            let _guard = WorkGuard(id, events.clone());
+            events.send(Event::Started(id, streaming, length)).unwrap();
+            if path == "/gated" {
+                gate.subscribe().wait().await;
+            }
+            let total = match body {
+                Body::Empty => 0,
+                Body::Bytes(bytes) => bytes.len(),
+                body @ Body::Stream { .. } => {
+                    let (mut stream, _) = body.into_stream().unwrap();
+                    let mut total = 0;
+                    while let Some(chunk) = stream.next().await {
+                        let Ok(chunk) = chunk else {
+                            // Even if application code ignores a body error,
+                            // the owner must refuse a successful stream ending.
+                            return Response::ok().body(ResponseBody::Bytes(b"ignored".to_vec()));
+                        };
+                        total += chunk.len();
+                        events.send(Event::Chunk(id, chunk.len())).unwrap();
+                    }
+                    total
+                }
+            };
+            events.send(Event::Finished(id, total)).unwrap();
+            Response::ok().body(ResponseBody::Bytes(total.to_string().into_bytes()))
+        })
+    }
+
+    struct Fixture {
+        server: Arc<TcpServer>,
+        addr: SocketAddr,
+        gate: Arc<ShutdownController>,
+        events: mpsc::Receiver<Event>,
+        seen: Vec<Event>,
+        finished: mpsc::Receiver<u64>,
+        release: Option<mpsc::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Fixture {
+        fn spawn(mode: u8, config: ServerConfig, app_limit: usize) -> Self {
+            let server = Arc::new(TcpServer::new(config));
+            let gate = Arc::new(ShutdownController::new());
+            let (events_tx, events) = mpsc::channel();
+            let (addr_tx, addr_rx) = mpsc::channel();
+            let (finished_tx, finished) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let thread_server = Arc::clone(&server);
+            let handler_gate = Arc::clone(&gate);
+            let thread = std::thread::spawn(move || {
+                let runtime = http2_test_runtime();
+                runtime.block_on(async move {
+                    let cx = runtime_cx();
+                    let listener = asupersync::net::TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind streaming upload server");
+                    addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                    if mode == 2 {
+                        let _ = thread_server
+                            .serve_on_concurrent(&cx, listener, move |ctx, request| {
+                                consume(&ctx, request, Arc::clone(&handler_gate), events_tx.clone())
+                            })
+                            .await;
+                    } else {
+                        let handler = move |ctx: &RequestContext, request: &mut Request| {
+                            consume(ctx, request, Arc::clone(&handler_gate), events_tx.clone())
+                        };
+                        let app = Arc::new(
+                            App::builder()
+                                .config(fastapi_core::AppConfig::new().max_body_size(app_limit))
+                                .post("/consume", handler.clone())
+                                .post("/gated", handler.clone())
+                                .post("/retain", handler.clone())
+                                .post("/early", handler.clone())
+                                .get("/fast", handler)
+                                .build(),
+                        );
+                        if mode == 0 {
+                            let _ = thread_server
+                                .serve_on_app_concurrent(&cx, listener, app)
+                                .await;
+                        } else {
+                            let _ = thread_server.serve_on_handler(&cx, listener, app).await;
+                        }
+                    }
+                    finished_tx
+                        .send(thread_server.current_connections())
+                        .unwrap();
+                });
+                // Keeping the runtime alive makes shutdown ownership visible.
+                let _ = released.recv();
+            });
+            Self {
+                server,
+                addr: addr_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                gate,
+                events,
+                seen: Vec::new(),
+                finished,
+                release: Some(release),
+                thread: Some(thread),
+            }
+        }
+
+        fn connect(&self) -> TcpStream {
+            let mut client = TcpStream::connect(self.addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            client
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            h2_handshake_with_window(&mut client, 65_535);
+            client
+        }
+
+        fn await_event(&mut self, event: Event) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !self.seen.contains(&event) {
+                self.seen.push(
+                    self.events
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .unwrap_or_else(|error| {
+                            panic!("missing {event:?}; saw {:?}: {error}", self.seen)
+                        }),
+                );
+            }
+        }
+
+        fn assert_cancelled(&mut self, id: u32, retained: bool) {
+            self.await_event(Event::Cleaned(id));
+            self.seen.extend(self.events.try_iter());
+            let dropped = self
+                .seen
+                .iter()
+                .position(|event| *event == Event::Dropped(id))
+                .unwrap();
+            let cleaned = self
+                .seen
+                .iter()
+                .position(|event| *event == Event::Cleaned(id))
+                .unwrap();
+            assert!(dropped < cleaned, "work must drop before request cleanup");
+            assert!(!self.seen.contains(&Event::Background(id)));
+            if retained {
+                assert!(
+                    self.seen.contains(&Event::Revoked(id, true)),
+                    "{:?}",
+                    self.seen
+                );
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.server.shutdown();
+            self.gate.shutdown();
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+            if let Some(thread) = self.thread.take() {
+                let result = thread.join();
+                if !std::thread::panicking() {
+                    result.expect("streaming upload server thread");
+                }
+            }
+        }
+    }
+
+    fn config() -> ServerConfig {
+        ServerConfig::new("127.0.0.1:0")
+            .with_request_read_timeout(Duration::from_secs(5))
+            .with_drain_timeout(Duration::from_millis(100))
+    }
+
+    fn headers(id: u32, path: &str, length: Option<usize>) -> Vec<u8> {
+        let mut block = Vec::new();
+        let id = id.to_string();
+        for (name, value) in [
+            (":method", if path == "/fast" { "GET" } else { "POST" }),
+            (":scheme", "http"),
+            (":path", path),
+            (":authority", "localhost"),
+            ("x-stream", id.as_str()),
+        ] {
+            fastapi_http::http2::hpack_encode_literal_without_indexing(
+                &mut block,
+                name.as_bytes(),
+                value.as_bytes(),
+            );
+        }
+        if let Some(length) = length {
+            fastapi_http::http2::hpack_encode_literal_without_indexing(
+                &mut block,
+                b"content-length",
+                length.to_string().as_bytes(),
+            );
+        }
+        block
+    }
+
+    fn assert_response(client: &mut TcpStream, id: u32, body: &[u8]) {
+        let block = read_header_block(client, id);
+        let fields = fastapi_http::http2::HpackDecoder::new()
+            .decode(&block)
+            .unwrap();
+        assert!(fields.contains(&(b":status".to_vec(), b"200".to_vec())));
+        assert_eq!(read_data_body(client, id), body);
+    }
+
+    fn assert_reset(client: &mut TcpStream, id: u32, code: u32) {
+        loop {
+            let (kind, flags, actual, payload) = read_frame(client);
+            if actual == id && kind == 3 {
+                assert_eq!(payload, code.to_be_bytes());
+                return;
+            }
+            assert!(
+                !(actual == id && matches!(kind, 0 | 1) && flags & 1 != 0),
+                "invalid upload completed successfully"
+            );
+            assert!(
+                matches!(kind, 4 | 6 | 8),
+                "unexpected frame {kind} on {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn handlers_observe_headers_and_first_data_before_end_stream_in_all_dispatch_modes() {
+        for mode in 0..3 {
+            for length in [None, Some(10)] {
+                let settings = if length.is_some() {
+                    config().with_body_streaming_threshold(4)
+                } else {
+                    config()
+                };
+                let mut fixture = Fixture::spawn(mode, settings, 1_048_576);
+                let mut client = fixture.connect();
+                write_frame(&mut client, 1, 4, 1, &headers(1, "/consume", length));
+                fixture.await_event(Event::Started(1, true, length));
+                write_frame(&mut client, 0, 0, 1, b"hello");
+                fixture.await_event(Event::Chunk(1, 5));
+                assert!(
+                    !fixture
+                        .seen
+                        .iter()
+                        .any(|event| matches!(event, Event::Finished(1, _)))
+                );
+                write_frame(&mut client, 0, 1, 1, b"world");
+                assert_response(&mut client, 1, b"10");
+                fixture.await_event(Event::Cleaned(1));
+                assert!(fixture.seen.contains(&Event::Background(1)));
+            }
+        }
+    }
+
+    #[test]
+    fn unread_upload_withholds_stream_credit_but_preserves_peer_requests() {
+        for mode in 0..3 {
+            let mut fixture = Fixture::spawn(mode, config(), 1_048_576);
+            let mut client = fixture.connect();
+            write_frame(&mut client, 1, 4, 1, &headers(1, "/gated", None));
+            fixture.await_event(Event::Started(1, true, None));
+            for size in [16_384, 16_384, 16_384, 16_383] {
+                write_frame(&mut client, 0, 0, 1, &vec![b'a'; size]);
+            }
+            write_frame(&mut client, 6, 0, 0, b"window!!");
+            let mut connection_credit = 0;
+            loop {
+                let (kind, flags, id, payload) = read_frame(&mut client);
+                if kind == 6 {
+                    assert_eq!((flags, id, payload), (1, 0, b"window!!".to_vec()));
+                    break;
+                }
+                assert_eq!(
+                    (kind, id),
+                    (8, 0),
+                    "unconsumed data must not earn stream credit"
+                );
+                connection_credit += u32::from_be_bytes(payload.try_into().unwrap());
+            }
+            assert!(connection_credit >= 32_768);
+            write_frame(&mut client, 1, 5, 3, &headers(3, "/fast", Some(0)));
+            assert_response(&mut client, 3, b"0");
+            assert!(!fixture.seen.contains(&Event::Chunk(1, 16_384)));
+
+            fixture.gate.shutdown();
+            loop {
+                let (kind, _, id, payload) = read_frame(&mut client);
+                assert_eq!(kind, 8);
+                if id == 1 {
+                    assert!(u32::from_be_bytes(payload.try_into().unwrap()) >= 4);
+                    break;
+                }
+            }
+            write_frame(&mut client, 0, 1, 1, b"tail");
+            assert_response(&mut client, 1, b"65539");
+        }
+    }
+
+    #[test]
+    fn consumed_chunks_release_the_aggregate_request_budget_before_response_completion() {
+        for mode in 0..3 {
+            let mut fixture =
+                Fixture::spawn(mode, config().with_http2_max_buffered_request_bytes(8), 128);
+            let mut client = fixture.connect();
+            write_frame(&mut client, 1, 4, 1, &headers(1, "/consume", None));
+            fixture.await_event(Event::Started(1, true, None));
+            write_frame(&mut client, 0, 0, 1, b"12345678");
+            fixture.await_event(Event::Chunk(1, 8));
+            write_frame(&mut client, 1, 4, 3, &headers(3, "/consume", None));
+            write_frame(&mut client, 0, 1, 3, b"abcdefgh");
+            assert_response(&mut client, 3, b"8");
+            write_frame(&mut client, 0, 1, 1, b"end");
+            assert_response(&mut client, 1, b"11");
+        }
+    }
+
+    #[test]
+    fn padding_returns_receive_credit_without_consuming_the_application_budget() {
+        for mode in 0..3 {
+            let mut settings = config().with_http2_max_buffered_request_bytes(8);
+            settings.parse_limits.max_request_size = 8;
+            let mut fixture = Fixture::spawn(mode, settings, 8);
+            let mut client = fixture.connect();
+            write_frame(&mut client, 1, 4, 1, &headers(1, "/gated", None));
+            fixture.await_event(Event::Started(1, true, None));
+            let mut padding = [0; 256];
+            padding[0] = 255;
+            for _ in 0..128 {
+                write_frame(&mut client, 0, 8, 1, &padding);
+            }
+            write_frame(&mut client, 6, 0, 0, b"padding!");
+            let mut credit = [0_u32; 2];
+            loop {
+                let (kind, flags, id, payload) = read_frame(&mut client);
+                if kind == 6 {
+                    assert_eq!((flags, id, payload), (1, 0, b"padding!".to_vec()));
+                    break;
+                }
+                assert_eq!(kind, 8);
+                credit[usize::try_from(id).unwrap()] +=
+                    u32::from_be_bytes(payload.try_into().unwrap());
+            }
+            assert_eq!(credit, [32_768, 32_768]);
+            fixture.seen.extend(fixture.events.try_iter());
+            assert!(
+                !fixture
+                    .seen
+                    .iter()
+                    .any(|event| matches!(event, Event::Chunk(1, _)))
+            );
+            write_frame(&mut client, 0, 1, 1, &[]);
+            fixture.gate.shutdown();
+            assert_response(&mut client, 1, b"0");
+            fixture.await_event(Event::Finished(1, 0));
+        }
+    }
+
+    #[test]
+    fn streaming_length_and_body_limit_failures_reset_only_the_affected_request() {
+        for mode in 0..3 {
+            for (length, payload, code) in [
+                (Some(6), b"short".as_slice(), 1),
+                (Some(4), b"long!".as_slice(), 1),
+                (None, b"123456789".as_slice(), 1),
+            ] {
+                let mut settings = config().with_body_streaming_threshold(0);
+                settings.parse_limits.max_request_size = 8;
+                let mut fixture = Fixture::spawn(mode, settings, 8);
+                let mut client = fixture.connect();
+                write_frame(&mut client, 1, 4, 1, &headers(1, "/consume", length));
+                fixture.await_event(Event::Started(1, true, length));
+                write_frame(&mut client, 0, 1, 1, payload);
+                assert_reset(&mut client, 1, code);
+                fixture.assert_cancelled(1, false);
+                write_frame(&mut client, 1, 5, 3, &headers(3, "/fast", Some(0)));
+                assert_response(&mut client, 3, b"0");
+            }
+        }
+    }
+
+    #[test]
+    fn request_trailers_finish_streaming_and_preserve_compression_state() {
+        for mode in 0..3 {
+            let mut fixture = Fixture::spawn(mode, config(), 128);
+            let mut client = fixture.connect();
+            write_frame(&mut client, 1, 4, 1, &headers(1, "/consume", None));
+            fixture.await_event(Event::Started(1, true, None));
+            write_frame(&mut client, 0, 0, 1, b"data");
+            fixture.await_event(Event::Chunk(1, 4));
+            // Literal with incremental indexing: x-proof: retained.
+            write_frame(&mut client, 1, 5, 1, b"\x40\x07x-proof\x08retained");
+            assert_response(&mut client, 1, b"4");
+            let mut next = headers(3, "/fast", Some(0));
+            next.push(0xbe); // The trailer's dynamic table entry must survive.
+            write_frame(&mut client, 1, 5, 3, &next);
+            assert_response(&mut client, 3, b"0");
+        }
+    }
+
+    #[test]
+    fn early_response_revokes_upload_and_late_frames_cannot_restart_its_finalizer() {
+        for mode in 0..3 {
+            let mut fixture = Fixture::spawn(mode, config(), 128);
+            let mut client = fixture.connect();
+            write_frame(&mut client, 1, 4, 1, &headers(1, "/early", None));
+            fixture.await_event(Event::Started(1, true, None));
+            assert_response(&mut client, 1, b"early");
+            assert_reset(&mut client, 1, 8);
+            fixture.await_event(Event::Revoked(1, true));
+
+            // These frames were in flight when the client received CANCEL.
+            // The first request remains in its gated finalizer throughout.
+            write_frame(&mut client, 0, 0, 1, b"late body");
+            write_frame(&mut client, 1, 5, 1, b"\x40\x07x-proof\x08retained");
+            let mut next = headers(3, "/fast", Some(0));
+            next.push(0xbe);
+            write_frame(&mut client, 1, 5, 3, &next);
+            assert_response(&mut client, 3, b"0");
+            fixture.gate.shutdown();
+            fixture.await_event(Event::Cleaned(1));
+            fixture.seen.extend(fixture.events.try_iter());
+            for event in [
+                Event::Started(1, true, None),
+                Event::Background(1),
+                Event::Cleaned(1),
+            ] {
+                assert_eq!(
+                    fixture.seen.iter().filter(|seen| **seen == event).count(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reset_deadline_and_shutdown_revoke_escaped_input_before_cleanup() {
+        for mode in 0..3 {
+            for reason in ["reset", "deadline", "shutdown"] {
+                let mut fixture = Fixture::spawn(
+                    mode,
+                    config().with_request_read_timeout(Duration::from_millis(300)),
+                    128,
+                );
+                let mut client = fixture.connect();
+                let started = Instant::now();
+                write_frame(&mut client, 1, 4, 1, &headers(1, "/retain", None));
+                fixture.await_event(Event::Started(1, true, None));
+                write_frame(&mut client, 0, 0, 1, b"unread");
+                match reason {
+                    "reset" => write_frame(&mut client, 3, 0, 1, &rst_stream_payload(8)),
+                    "deadline" => {
+                        assert_reset(&mut client, 1, 8);
+                        assert!(started.elapsed() >= Duration::from_millis(150));
+                        assert!(started.elapsed() < Duration::from_secs(2));
+                    }
+                    "shutdown" => {
+                        fixture.server.shutdown();
+                        assert_eq!(
+                            fixture
+                                .finished
+                                .recv_timeout(Duration::from_secs(3))
+                                .unwrap(),
+                            0
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+                fixture.assert_cancelled(1, true);
+                if reason != "shutdown" {
+                    write_frame(&mut client, 1, 5, 3, &headers(3, "/fast", Some(0)));
+                    assert_response(&mut client, 3, b"0");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn known_small_bodies_and_explicit_buffering_wait_for_the_complete_upload() {
+        for mode in 0..3 {
+            for (threshold, length) in [(65_536, Some(4)), (usize::MAX, None)] {
+                let mut fixture =
+                    Fixture::spawn(mode, config().with_body_streaming_threshold(threshold), 128);
+                let mut client = fixture.connect();
+                write_frame(&mut client, 1, 4, 1, &headers(1, "/consume", length));
+                write_frame(&mut client, 0, 0, 1, b"ab");
+                write_frame(&mut client, 6, 0, 0, b"buffered");
+                assert_eq!(read_frame(&mut client), (6, 1, 0, b"buffered".to_vec()));
+                assert!(
+                    fixture.events.try_iter().next().is_none(),
+                    "buffered handler ran before END_STREAM"
+                );
+                write_frame(&mut client, 0, 1, 1, b"cd");
+                assert_response(&mut client, 1, b"4");
+                fixture.await_event(Event::Started(1, false, Some(4)));
+            }
         }
     }
 }

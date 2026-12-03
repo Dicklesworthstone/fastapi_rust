@@ -5,9 +5,7 @@
 
 use fastapi_rust::prelude::*;
 use fastapi_rust::testing::TestClient;
-use fastapi_rust::{
-    OAuth2BearerError, OAuth2PasswordBearerConfig, ResponseBody, StateContainer,
-};
+use fastapi_rust::{OAuth2BearerError, OAuth2PasswordBearerConfig, ResponseBody, StateContainer};
 use serde_json::{Value, json};
 
 struct ReadOrders;
@@ -39,15 +37,13 @@ impl IntoResponse for AuthError {
             Self::InvalidToken => Response::with_status(StatusCode::UNAUTHORIZED)
                 .header("www-authenticate", b"Bearer".to_vec())
                 .body(ResponseBody::Bytes(b"invalid token".to_vec())),
-            Self::InsufficientScopes(required) => {
-                Response::with_status(StatusCode::FORBIDDEN)
-                    .header(
-                        "www-authenticate",
-                        format!("Bearer error=\"insufficient_scope\", scope=\"{required}\"")
-                            .into_bytes(),
-                    )
-                    .body(ResponseBody::Bytes(b"insufficient scopes".to_vec()))
-            }
+            Self::InsufficientScopes(required) => Response::with_status(StatusCode::FORBIDDEN)
+                .header(
+                    "www-authenticate",
+                    format!("Bearer error=\"insufficient_scope\", scope=\"{required}\"")
+                        .into_bytes(),
+                )
+                .body(ResponseBody::Bytes(b"insufficient scopes".to_vec())),
         }
     }
 }
@@ -77,10 +73,7 @@ impl FromDependency for CurrentUser {
         OAuth2PasswordBearer::security_metadata_with_state(state)
     }
 
-    async fn from_dependency(
-        ctx: &RequestContext,
-        req: &mut Request,
-    ) -> Result<Self, Self::Error> {
+    async fn from_dependency(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         // Optional credential extraction treats another supported auth scheme
         // as absent while preserving malformed Bearer credential rejections.
         let token = Option::<OAuth2PasswordBearer>::from_request(ctx, req)
@@ -127,10 +120,7 @@ impl FromDependency for AuditedUser {
         Security::<CurrentUser, AuditOrders>::security_metadata_with_state(state)
     }
 
-    async fn from_dependency(
-        ctx: &RequestContext,
-        req: &mut Request,
-    ) -> Result<Self, Self::Error> {
+    async fn from_dependency(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         let user = Security::<CurrentUser, AuditOrders>::from_request(ctx, req).await?;
         Ok(Self(user.into_inner()))
     }

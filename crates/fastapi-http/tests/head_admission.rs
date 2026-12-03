@@ -297,7 +297,9 @@ mod streaming_uploads {
     }
 
     fn chunked_head(path: &str) -> String {
-        format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n")
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
     }
 
     fn head(client: &mut TcpStream) -> String {
@@ -370,8 +372,8 @@ mod streaming_uploads {
         let mut body = vec![b'x'; 96 * 1024];
         body.insert(0, b'"');
         body.push(b'"');
-        let request_head = chunked_head("/json")
-            .replace("\r\n\r\n", "\r\nExpect: 100-continue\r\n\r\n");
+        let request_head =
+            chunked_head("/json").replace("\r\n\r\n", "\r\nExpect: 100-continue\r\n\r\n");
         let chunk_header = format!("{:X};part=\"one\"\r\n", body.len());
         let ending = b"\r\n0\r\nX-Checksum: yes\r\n\r\n";
         let exact_wire_size = request_head.len() + chunk_header.len() + body.len() + ending.len();
@@ -489,7 +491,9 @@ mod streaming_uploads {
                 .recv_timeout(CLIENT_READ_TIMEOUT)
                 .expect("small decoded body reaches the extractor");
             client
-                .write_all(b"0\r\nX-Padding: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n")
+                .write_all(
+                    b"0\r\nX-Padding: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n",
+                )
                 .unwrap();
             let (head, _) = response(&mut client);
             assert!(head.starts_with("HTTP/1.1 413"), "{mode:?}: {head}");
@@ -528,7 +532,9 @@ mod streaming_uploads {
                     "{mode:?}: a failed upload cannot terminate its response successfully"
                 );
                 assert!(
-                    !tail.windows(b"HTTP/1.1 400".len()).any(|bytes| bytes == b"HTTP/1.1 400"),
+                    !tail
+                        .windows(b"HTTP/1.1 400".len())
+                        .any(|bytes| bytes == b"HTTP/1.1 400"),
                     "a response that already started cannot be replaced by a second status"
                 );
                 fixture.cleanup();

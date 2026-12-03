@@ -346,12 +346,18 @@ impl ChunkedDecoder {
     }
 
     fn account_wire(&mut self, count: usize) -> Result<(), BodyError> {
-        let size = self.wire_consumed.checked_add(count).ok_or(BodyError::TooLarge {
-            size: usize::MAX,
-            max: self.max_wire_size,
-        })?;
+        let size = self
+            .wire_consumed
+            .checked_add(count)
+            .ok_or(BodyError::TooLarge {
+                size: usize::MAX,
+                max: self.max_wire_size,
+            })?;
         if size > self.max_wire_size {
-            return Err(BodyError::TooLarge { size, max: self.max_wire_size });
+            return Err(BodyError::TooLarge {
+                size,
+                max: self.max_wire_size,
+            });
         }
         self.wire_consumed = size;
         Ok(())
@@ -365,7 +371,9 @@ impl ChunkedDecoder {
                 max: self.max_wire_size,
             });
         }
-        Ok(ChunkedStep::NeedMore(wanted.min(self.max_wire_size - received)))
+        Ok(ChunkedStep::NeedMore(
+            wanted.min(self.max_wire_size - received),
+        ))
     }
 
     /// Scan only bytes not examined by earlier polls. A pending CR is revisited
@@ -375,7 +383,10 @@ impl ChunkedDecoder {
             let byte = input[index];
             if byte == b'\r' {
                 if index > self.max_line_len {
-                    return Err(BodyError::TooLarge { size: index.saturating_add(1), max: self.max_line_len });
+                    return Err(BodyError::TooLarge {
+                        size: index.saturating_add(1),
+                        max: self.max_line_len,
+                    });
                 }
                 if let Some(next) = input.get(index + 1) {
                     if *next != b'\n' {
@@ -391,7 +402,10 @@ impl ChunkedDecoder {
                 return Err(Self::invalid("bare LF in chunk metadata"));
             }
             if index >= self.max_line_len {
-                return Err(BodyError::TooLarge { size: index.saturating_add(1), max: self.max_line_len });
+                return Err(BodyError::TooLarge {
+                    size: index.saturating_add(1),
+                    max: self.max_line_len,
+                });
             }
             self.line_scanned = index + 1;
         }
@@ -413,20 +427,30 @@ impl ChunkedDecoder {
                     return self.need_more(input.len(), 1);
                 };
                 let (size, extension_bytes) = parse_chunk_size_line(&input[..end])?;
-                self.extension_bytes = self.extension_bytes.checked_add(extension_bytes)
-                    .ok_or(BodyError::TooLarge { size: usize::MAX, max: self.max_metadata_size })?;
+                self.extension_bytes = self.extension_bytes.checked_add(extension_bytes).ok_or(
+                    BodyError::TooLarge {
+                        size: usize::MAX,
+                        max: self.max_metadata_size,
+                    },
+                )?;
                 if self.extension_bytes > self.max_metadata_size {
                     return Err(BodyError::TooLarge {
                         size: self.extension_bytes,
                         max: self.max_metadata_size,
                     });
                 }
-                let announced = self.bytes_decoded.checked_add(size).ok_or(BodyError::TooLarge {
-                    size: usize::MAX,
-                    max: self.max_size,
-                })?;
+                let announced =
+                    self.bytes_decoded
+                        .checked_add(size)
+                        .ok_or(BodyError::TooLarge {
+                            size: usize::MAX,
+                            max: self.max_size,
+                        })?;
                 if announced > self.max_size {
-                    return Err(BodyError::TooLarge { size: announced, max: self.max_size });
+                    return Err(BodyError::TooLarge {
+                        size: announced,
+                        max: self.max_size,
+                    });
                 }
                 self.account_wire(end + 2)?;
                 self.state = if size == 0 {
@@ -446,7 +470,9 @@ impl ChunkedDecoder {
                 self.state = if count == remaining {
                     ChunkedState::ChunkDataEnd
                 } else {
-                    ChunkedState::ChunkData { remaining: remaining - count }
+                    ChunkedState::ChunkData {
+                        remaining: remaining - count,
+                    }
                 };
                 Ok(ChunkedStep::Data(count))
             }
@@ -474,8 +500,13 @@ impl ChunkedDecoder {
                     }
                     return self.need_more(input.len(), 1);
                 };
-                self.trailer_bytes = self.trailer_bytes.checked_add(end + 2)
-                    .ok_or(BodyError::TooLarge { size: usize::MAX, max: self.max_metadata_size })?;
+                self.trailer_bytes =
+                    self.trailer_bytes
+                        .checked_add(end + 2)
+                        .ok_or(BodyError::TooLarge {
+                            size: usize::MAX,
+                            max: self.max_metadata_size,
+                        })?;
                 if self.trailer_bytes > self.max_metadata_size {
                     return Err(BodyError::TooLarge {
                         size: self.trailer_bytes,
@@ -488,8 +519,13 @@ impl ChunkedDecoder {
                     return Ok(ChunkedStep::Skip(2));
                 }
                 validate_trailer_line(&input[..end])?;
-                self.trailer_count = self.trailer_count.checked_add(1)
-                    .ok_or(BodyError::TooLarge { size: usize::MAX, max: self.max_trailer_count })?;
+                self.trailer_count =
+                    self.trailer_count
+                        .checked_add(1)
+                        .ok_or(BodyError::TooLarge {
+                            size: usize::MAX,
+                            max: self.max_trailer_count,
+                        })?;
                 if self.trailer_count > self.max_trailer_count {
                     return Err(BodyError::TooLarge {
                         size: self.trailer_count,
@@ -521,8 +557,23 @@ impl ChunkedDecoder {
 
 fn is_chunk_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
-        || matches!(byte, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*'
-            | b'+' | b'-' | b'.' | b'^' | b'_' | b'\x60' | b'|' | b'~')
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'\x60'
+                | b'|'
+                | b'~'
+        )
 }
 
 fn skip_chunk_bws(line: &[u8], position: &mut usize) {
@@ -544,7 +595,9 @@ fn parse_chunk_size_line(line: &[u8]) -> Result<(usize, usize), BodyError> {
             b'A'..=b'F' => *byte - b'A' + 10,
             _ => break,
         };
-        size = size.checked_mul(16).and_then(|value| value.checked_add(usize::from(digit)))
+        size = size
+            .checked_mul(16)
+            .and_then(|value| value.checked_add(usize::from(digit)))
             .ok_or_else(|| ChunkedDecoder::invalid("chunk size overflows usize"))?;
         position += 1;
     }
@@ -560,7 +613,10 @@ fn parse_chunk_size_line(line: &[u8]) -> Result<(usize, usize), BodyError> {
         position += 1;
         skip_chunk_bws(line, &mut position);
         let name_start = position;
-        while line.get(position).is_some_and(|byte| is_chunk_token_byte(*byte)) {
+        while line
+            .get(position)
+            .is_some_and(|byte| is_chunk_token_byte(*byte))
+        {
             position += 1;
         }
         if position == name_start {
@@ -579,7 +635,9 @@ fn parse_chunk_size_line(line: &[u8]) -> Result<(usize, usize), BodyError> {
             position += 1;
             loop {
                 let Some(byte) = line.get(position).copied() else {
-                    return Err(ChunkedDecoder::invalid("unterminated chunk extension value"));
+                    return Err(ChunkedDecoder::invalid(
+                        "unterminated chunk extension value",
+                    ));
                 };
                 position += 1;
                 if byte == b'"' {
@@ -593,8 +651,11 @@ fn parse_chunk_size_line(line: &[u8]) -> Result<(usize, usize), BodyError> {
                         return Err(ChunkedDecoder::invalid("invalid chunk extension escape"));
                     }
                     position += 1;
-                } else if byte != b'\t' && byte != b' ' && byte != b'!'
-                    && !(b'#'..=b'[').contains(&byte) && !(b']'..=b'~').contains(&byte)
+                } else if byte != b'\t'
+                    && byte != b' '
+                    && byte != b'!'
+                    && !(b'#'..=b'[').contains(&byte)
+                    && !(b']'..=b'~').contains(&byte)
                     && byte < 0x80
                 {
                     return Err(ChunkedDecoder::invalid("invalid chunk extension value"));
@@ -602,7 +663,10 @@ fn parse_chunk_size_line(line: &[u8]) -> Result<(usize, usize), BodyError> {
             }
         } else {
             let value_start = position;
-            while line.get(position).is_some_and(|byte| is_chunk_token_byte(*byte)) {
+            while line
+                .get(position)
+                .is_some_and(|byte| is_chunk_token_byte(*byte))
+            {
                 position += 1;
             }
             if position == value_start {
@@ -624,15 +688,31 @@ fn validate_trailer_line(line: &[u8]) -> Result<(), BodyError> {
     if name.is_empty() || !name.iter().all(|byte| is_chunk_token_byte(*byte)) {
         return Err(ChunkedDecoder::invalid("invalid chunk trailer name"));
     }
-    if line[colon + 1..].iter().any(|byte| (*byte < b' ' && *byte != b'\t') || *byte == 0x7f) {
+    if line[colon + 1..]
+        .iter()
+        .any(|byte| (*byte < b' ' && *byte != b'\t') || *byte == 0x7f)
+    {
         return Err(ChunkedDecoder::invalid("invalid chunk trailer value"));
     }
     const FORBIDDEN: &[&[u8]] = &[
-        b"content-length", b"transfer-encoding", b"host", b"connection", b"trailer",
-        b"upgrade", b"expect", b"authorization", b"proxy-authorization", b"cookie",
-        b"content-encoding", b"content-type", b"content-range",
+        b"content-length",
+        b"transfer-encoding",
+        b"host",
+        b"connection",
+        b"trailer",
+        b"upgrade",
+        b"expect",
+        b"authorization",
+        b"proxy-authorization",
+        b"cookie",
+        b"content-encoding",
+        b"content-type",
+        b"content-range",
     ];
-    if FORBIDDEN.iter().any(|field| name.eq_ignore_ascii_case(field)) {
+    if FORBIDDEN
+        .iter()
+        .any(|field| name.eq_ignore_ascii_case(field))
+    {
         return Err(ChunkedDecoder::invalid("forbidden chunk trailer field"));
     }
     Ok(())
@@ -690,7 +770,10 @@ impl<'a> ChunkedReader<'a> {
     pub fn decode_all(&mut self) -> Result<Vec<u8>, BodyError> {
         let mut output = Vec::with_capacity(self.initial_capacity);
         loop {
-            match self.decoder.step(&self.buffer[self.position..], usize::MAX)? {
+            match self
+                .decoder
+                .step(&self.buffer[self.position..], usize::MAX)?
+            {
                 ChunkedStep::Skip(count) => self.position += count,
                 ChunkedStep::Data(count) => {
                     output.extend_from_slice(&self.buffer[self.position..self.position + count]);
@@ -698,7 +781,10 @@ impl<'a> ChunkedReader<'a> {
                 }
                 ChunkedStep::Complete => return Ok(output),
                 ChunkedStep::NeedMore(_) => {
-                    return Err(BodyError::Incomplete { received: self.position, expected: None });
+                    return Err(BodyError::Incomplete {
+                        received: self.position,
+                        expected: None,
+                    });
                 }
             }
         }
@@ -761,7 +847,11 @@ pub fn parse_body_with_consumed(
     config: &BodyConfig,
 ) -> Result<(Option<Vec<u8>>, usize), BodyError> {
     parse_body_with_consumed_and_limits(
-        buffer, body_length, config, usize::MAX, &ParseLimits::default(),
+        buffer,
+        body_length,
+        config,
+        usize::MAX,
+        &ParseLimits::default(),
     )
 }
 
@@ -778,7 +868,10 @@ pub(crate) fn parse_body_with_consumed_and_limits(
         BodyLength::None => Ok((None, 0)),
         BodyLength::ContentLength(len) => {
             if len > max_wire_size {
-                return Err(BodyError::TooLarge { size: len, max: max_wire_size });
+                return Err(BodyError::TooLarge {
+                    size: len,
+                    max: max_wire_size,
+                });
             }
             if len == 0 {
                 return Ok((Some(Vec::new()), 0));
@@ -797,7 +890,6 @@ pub(crate) fn parse_body_with_consumed_and_limits(
         }),
     }
 }
-
 
 /// Validates body size against Content-Length header before reading.
 ///
@@ -831,6 +923,7 @@ pub fn validate_content_length(
 use asupersync::io::AsyncRead;
 use asupersync::stream::Stream;
 use fastapi_core::RequestBodyStreamError;
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
@@ -839,6 +932,230 @@ use std::task::{Context, Poll, Waker};
 ///
 /// Bodies larger than this will be streamed rather than buffered entirely.
 pub const DEFAULT_STREAMING_THRESHOLD: usize = 64 * 1024;
+
+/// Connection-owned delivery queue for a multiplexed request. Only the
+/// connection reads frames; the application returns receive credit by taking
+/// chunks. The HTTP/2 receive window bounds the queued payload independently
+/// of the application's total body-size limit.
+pub(crate) struct H2IncomingBodyOwner {
+    state: Arc<Mutex<H2IncomingBodyState>>,
+}
+
+struct H2IncomingBodyState {
+    chunks: VecDeque<Vec<u8>>,
+    queued: usize,
+    released: usize,
+    ended: bool,
+    consumer_open: bool,
+    error: Option<RequestBodyStreamError>,
+    consumer: Option<Waker>,
+    owner: Option<Waker>,
+}
+
+struct H2IncomingBodyStream {
+    state: Arc<Mutex<H2IncomingBodyState>>,
+    terminal: bool,
+}
+
+impl H2IncomingBodyOwner {
+    pub(crate) fn new(content_length: Option<usize>) -> (Self, fastapi_core::Body) {
+        let state = Arc::new(Mutex::new(H2IncomingBodyState {
+            chunks: VecDeque::new(),
+            queued: 0,
+            released: 0,
+            ended: false,
+            consumer_open: true,
+            error: None,
+            consumer: None,
+            owner: None,
+        }));
+        let stream = H2IncomingBodyStream {
+            state: Arc::clone(&state),
+            terminal: false,
+        };
+        let body = match content_length {
+            Some(length) => fastapi_core::Body::streaming_with_size(stream, length),
+            None => fastapi_core::Body::streaming(stream),
+        };
+        (Self { state }, body)
+    }
+
+    /// Enqueue already-validated payload. Empty DATA carries no application
+    /// chunk, and tiny frames share a bounded allocation instead of allocating
+    /// one queue entry per byte. Padding is accounted by the transport.
+    pub(crate) fn push(&self, data: &[u8]) {
+        const CHUNK_SIZE: usize = 16 * 1024;
+        let consumer = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.ended || data.is_empty() {
+                return;
+            }
+            if !state.consumer_open {
+                state.released += data.len();
+                return;
+            }
+            state.queued += data.len();
+            let mut remaining = data;
+            if let Some(tail) = state.chunks.back_mut() {
+                let take = remaining.len().min(CHUNK_SIZE - tail.len());
+                tail.extend_from_slice(&remaining[..take]);
+                remaining = &remaining[take..];
+            }
+            for chunk in remaining.chunks(CHUNK_SIZE) {
+                state.chunks.push_back(chunk.to_vec());
+            }
+            state.consumer.take()
+        };
+        if let Some(waker) = consumer {
+            waker.wake();
+        }
+    }
+
+    pub(crate) fn complete(&self) {
+        let consumer = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.ended = true;
+            state.consumer.take()
+        };
+        if let Some(waker) = consumer {
+            waker.wake();
+        }
+    }
+
+    /// Returns newly consumed/discarded payload and registers the connection's
+    /// wakeup even when the handler has moved its body to another future.
+    pub(crate) fn take_released(&self, task: &Context<'_>) -> usize {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .owner
+            .as_ref()
+            .is_none_or(|waker| !waker.will_wake(task.waker()))
+        {
+            state.owner = Some(task.waker().clone());
+        }
+        std::mem::take(&mut state.released)
+    }
+
+    /// Revoke escaped readers before dependency cleanup. Undelivered bytes
+    /// must never appear as a successful EOF after reset, timeout or shutdown.
+    pub(crate) fn fail(&self, error: RequestBodyStreamError) {
+        let (consumer, owner) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.error.get_or_insert(error);
+            state.ended = true;
+            state.chunks.clear();
+            let queued = std::mem::take(&mut state.queued);
+            state.released += queued;
+            (state.consumer.take(), state.owner.take())
+        };
+        if let Some(waker) = consumer {
+            waker.wake();
+        }
+        if let Some(waker) = owner {
+            waker.wake();
+        }
+    }
+}
+
+impl Drop for H2IncomingBodyOwner {
+    fn drop(&mut self) {
+        let incomplete = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            !state.ended || state.queued != 0
+        };
+        if incomplete {
+            self.fail(RequestBodyStreamError::ConnectionClosed);
+        } else {
+            let (consumer, owner) = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (state.consumer.take(), state.owner.take())
+            };
+            drop(owner);
+            if let Some(waker) = consumer {
+                waker.wake();
+            }
+        }
+    }
+}
+
+impl Stream for H2IncomingBodyStream {
+    type Item = Result<Vec<u8>, RequestBodyStreamError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.terminal {
+            return Poll::Ready(None);
+        }
+        let (result, owner) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(error) = state.error.clone() {
+                (Poll::Ready(Some(Err(error))), None)
+            } else if let Some(chunk) = state.chunks.pop_front() {
+                state.queued -= chunk.len();
+                state.released += chunk.len();
+                (Poll::Ready(Some(Ok(chunk))), state.owner.take())
+            } else if state.ended {
+                (Poll::Ready(None), None)
+            } else {
+                if state
+                    .consumer
+                    .as_ref()
+                    .is_none_or(|waker| !waker.will_wake(task.waker()))
+                {
+                    state.consumer = Some(task.waker().clone());
+                }
+                (Poll::Pending, None)
+            }
+        };
+        if matches!(result, Poll::Ready(None | Some(Err(_)))) {
+            self.terminal = true;
+        }
+        if let Some(waker) = owner {
+            waker.wake();
+        }
+        result
+    }
+}
+
+impl Drop for H2IncomingBodyStream {
+    fn drop(&mut self) {
+        let (owner, consumer) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.consumer_open = false;
+            state.chunks.clear();
+            let queued = std::mem::take(&mut state.queued);
+            state.released += queued;
+            (state.owner.take(), state.consumer.take())
+        };
+        drop(consumer);
+        if let Some(waker) = owner {
+            waker.wake();
+        }
+    }
+}
 
 /// Configuration for async body streaming.
 #[derive(Debug, Clone)]
@@ -1236,7 +1553,10 @@ where
     ) -> (Self, fastapi_core::Body) {
         Self::from_decoder(
             IncomingBodyDecoder::ContentLength(AsyncContentLengthStream::new(
-                initial_buffer, reader, length, config,
+                initial_buffer,
+                reader,
+                length,
+                config,
             )),
             Some(length),
         )
@@ -1251,7 +1571,11 @@ where
     ) -> (Self, fastapi_core::Body) {
         Self::from_decoder(
             IncomingBodyDecoder::Chunked(AsyncChunkedStream::with_limits(
-                initial_buffer, reader, config, max_wire_size, limits,
+                initial_buffer,
+                reader,
+                config,
+                max_wire_size,
+                limits,
             )),
             None,
         )
@@ -1280,17 +1604,29 @@ where
     }
 
     pub(crate) fn is_complete(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.error.is_none()
-            && state.decoder.as_ref().is_some_and(IncomingBodyDecoder::is_complete)
+            && state
+                .decoder
+                .as_ref()
+                .is_some_and(IncomingBodyDecoder::is_complete)
     }
 
     /// Arrival is independent of application consumption. This only succeeds
     /// after complete, valid framing fits both the decoded and wire budgets.
     pub(crate) fn is_fully_buffered(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.error.is_none()
-            && state.decoder.as_ref().is_some_and(IncomingBodyDecoder::is_fully_buffered)
+            && state
+                .decoder
+                .as_ref()
+                .is_some_and(IncomingBodyDecoder::is_fully_buffered)
     }
 
     pub(crate) fn error(&self) -> Option<RequestBodyStreamError> {
@@ -1305,13 +1641,23 @@ where
     /// boundary, or the decoder has failed. Prebuffered arrival can separately
     /// stop a read deadline through `is_fully_buffered`.
     pub(crate) fn poll_finished(&self, task: &mut Context<'_>) -> Poll<()> {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.error.is_some()
-            || state.decoder.as_ref().is_none_or(IncomingBodyDecoder::is_complete)
+            || state
+                .decoder
+                .as_ref()
+                .is_none_or(IncomingBodyDecoder::is_complete)
         {
             return Poll::Ready(());
         }
-        if state.finished.as_ref().is_none_or(|waker| !waker.will_wake(task.waker())) {
+        if state
+            .finished
+            .as_ref()
+            .is_none_or(|waker| !waker.will_wake(task.waker()))
+        {
             state.finished = Some(task.waker().clone());
         }
         Poll::Pending
@@ -1321,7 +1667,10 @@ where
     /// Call before request cleanup, whether response delivery succeeded or not.
     pub(crate) fn finish(&mut self) -> Option<IncomingBodyParts<R>> {
         let (decoder, error, finished, consumer) = {
-            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (
                 state.decoder.take()?,
                 state.error.clone(),
@@ -1337,15 +1686,27 @@ where
         if let Some(waker) = consumer {
             waker.wake();
         }
-        Some(IncomingBodyParts { reader, unread, complete, error })
+        Some(IncomingBodyParts {
+            reader,
+            unread,
+            complete,
+            error,
+        })
     }
 }
 
 impl<R> Drop for IncomingBodyOwner<R> {
     fn drop(&mut self) {
         let (decoder, finished, consumer) = {
-            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            (state.decoder.take(), state.finished.take(), state.consumer.take())
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                state.decoder.take(),
+                state.finished.take(),
+                state.consumer.take(),
+            )
         };
         // Do not retain the socket through an escaped application stream, or
         // invoke a reader destructor or waker while holding the shared mutex.
@@ -1370,14 +1731,24 @@ where
             return Poll::Ready(None);
         }
         let (result, finished, needs_wake) = {
-            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let result = match state.decoder.as_mut() {
                 Some(decoder) => decoder.poll_next(task),
                 None => Poll::Ready(Some(Err(RequestBodyStreamError::ConnectionClosed))),
             };
-            let needs_wake = state.decoder.as_mut().is_some_and(IncomingBodyDecoder::take_needs_wake);
+            let needs_wake = state
+                .decoder
+                .as_mut()
+                .is_some_and(IncomingBodyDecoder::take_needs_wake);
             if result.is_pending() {
-                if state.consumer.as_ref().is_none_or(|waker| !waker.will_wake(task.waker())) {
+                if state
+                    .consumer
+                    .as_ref()
+                    .is_none_or(|waker| !waker.will_wake(task.waker()))
+                {
                     state.consumer = Some(task.waker().clone());
                 }
             } else {
@@ -1387,7 +1758,10 @@ where
                 state.error = Some(error.clone());
             }
             let finished = if state.error.is_some()
-                || state.decoder.as_ref().is_none_or(IncomingBodyDecoder::is_complete)
+                || state
+                    .decoder
+                    .as_ref()
+                    .is_none_or(IncomingBodyDecoder::is_complete)
             {
                 state.finished.take()
             } else {
@@ -1439,7 +1813,13 @@ where
     /// they are never compared directly with the decoded-body size limit.
     /// Framing and decoded-size errors are reported when the stream is polled.
     pub fn new(initial_buffer: Vec<u8>, reader: R, config: &StreamingBodyConfig) -> Self {
-        Self::with_limits(initial_buffer, reader, config, usize::MAX, &ParseLimits::default())
+        Self::with_limits(
+            initial_buffer,
+            reader,
+            config,
+            usize::MAX,
+            &ParseLimits::default(),
+        )
     }
 
     /// Construct a stream, rejecting violations already visible in buffered input.
@@ -1524,7 +1904,10 @@ where
     }
 
     fn into_parts(mut self) -> (R, Vec<u8>) {
-        let reader = self.reader.take().expect("incoming chunked body retains its reader");
+        let reader = self
+            .reader
+            .take()
+            .expect("incoming chunked body retains its reader");
         self.buffer.drain(..self.position);
         (reader, self.buffer)
     }
@@ -1586,14 +1969,20 @@ where
         if let Some(error) = self.pending_error.take() {
             return Poll::Ready(Some(Err(error)));
         }
-        if matches!(self.decoder.state, ChunkedState::Complete | ChunkedState::Error) {
+        if matches!(
+            self.decoder.state,
+            ChunkedState::Complete | ChunkedState::Error
+        ) {
             return Poll::Ready(None);
         }
 
         // Metadata-only input must also give the timeout/cancellation future a
         // chance to run, even when every underlying read is immediately ready.
         for _ in 0..64 {
-            match self.decoder.step(&self.buffer[self.position..], self.chunk_size) {
+            match self
+                .decoder
+                .step(&self.buffer[self.position..], self.chunk_size)
+            {
                 Ok(ChunkedStep::Skip(count)) => self.position += count,
                 Ok(ChunkedStep::Data(count)) => {
                     let data = self.buffer[self.position..self.position + count].to_vec();
@@ -1693,6 +2082,143 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn h2_body_delivers_prefix_before_end_and_reclaims_only_consumed_payload() {
+        let (owner, body) = H2IncomingBodyOwner::new(Some(6));
+        let (mut stream, length) = body.into_stream().unwrap();
+        assert_eq!(length, Some(6));
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(stream.as_mut().poll_next(&mut task).is_pending());
+        owner.push(b"abc");
+        assert_eq!(owner.take_released(&task), 0);
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(Some(Ok(bytes))) if bytes == b"abc"
+        ));
+        assert_eq!(owner.take_released(&task), 3);
+        assert_eq!(owner.take_released(&task), 0);
+        assert!(stream.as_mut().poll_next(&mut task).is_pending());
+        owner.push(b"def");
+        owner.complete();
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(Some(Ok(bytes))) if bytes == b"def"
+        ));
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(None)
+        ));
+        assert_eq!(owner.take_released(&task), 3);
+    }
+
+    #[test]
+    fn h2_body_coalesces_tiny_frames_and_never_yields_empty_data() {
+        let (owner, body) = H2IncomingBodyOwner::new(None);
+        let (mut stream, _) = body.into_stream().unwrap();
+        let mut task = Context::from_waker(Waker::noop());
+        owner.push(b"");
+        assert!(stream.as_mut().poll_next(&mut task).is_pending());
+        for _ in 0..65_535 {
+            owner.push(b"x");
+        }
+        assert_eq!(owner.state.lock().unwrap().chunks.len(), 4);
+        let mut received = 0;
+        for expected in [16_384, 16_384, 16_384, 16_383] {
+            let Poll::Ready(Some(Ok(bytes))) = stream.as_mut().poll_next(&mut task) else {
+                panic!("expected queued DATA");
+            };
+            assert_eq!(bytes, vec![b'x'; expected]);
+            received += bytes.len();
+        }
+        assert_eq!(received, 65_535);
+        assert_eq!(owner.take_released(&task), received);
+        assert!(stream.as_mut().poll_next(&mut task).is_pending());
+        owner.complete();
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(None)
+        ));
+    }
+
+    #[test]
+    fn h2_body_revocation_drops_queued_data_and_preserves_first_failure() {
+        let (owner, body) = H2IncomingBodyOwner::new(None);
+        let (mut escaped, _) = body.into_stream().unwrap();
+        let mut task = Context::from_waker(Waker::noop());
+        owner.push(b"undelivered");
+        let error = RequestBodyStreamError::InvalidFraming("short upload".to_owned());
+        owner.fail(error.clone());
+        owner.fail(RequestBodyStreamError::ConnectionClosed);
+        assert_eq!(owner.take_released(&task), 11);
+        drop(owner);
+        assert!(matches!(
+            escaped.as_mut().poll_next(&mut task),
+            Poll::Ready(Some(Err(actual))) if actual == error
+        ));
+        assert!(matches!(
+            escaped.as_mut().poll_next(&mut task),
+            Poll::Ready(None)
+        ));
+    }
+
+    #[test]
+    fn h2_body_owner_drop_revokes_even_completed_but_unconsumed_uploads() {
+        for completed in [false, true] {
+            let (owner, body) = H2IncomingBodyOwner::new(Some(1));
+            let (mut escaped, _) = body.into_stream().unwrap();
+            owner.push(b"x");
+            if completed {
+                owner.complete();
+            }
+            drop(owner);
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                escaped.as_mut().poll_next(&mut task),
+                Poll::Ready(Some(Err(RequestBodyStreamError::ConnectionClosed)))
+            ));
+            assert!(matches!(
+                escaped.as_mut().poll_next(&mut task),
+                Poll::Ready(None)
+            ));
+        }
+    }
+
+    #[test]
+    fn h2_body_consumer_drop_reclaims_queued_and_later_discarded_payload() {
+        let (owner, body) = H2IncomingBodyOwner::new(None);
+        let task = Context::from_waker(Waker::noop());
+        owner.push(b"abc");
+        drop(body);
+        assert_eq!(owner.take_released(&task), 3);
+        owner.push(b"later");
+        assert_eq!(owner.take_released(&task), 5);
+        assert_eq!(owner.state.lock().unwrap().queued, 0);
+        assert!(owner.state.lock().unwrap().chunks.is_empty());
+    }
+
+    #[test]
+    fn h2_body_releases_registered_task_wakers_on_completion_and_revocation() {
+        struct WakeCounter;
+        impl std::task::Wake for WakeCounter {
+            fn wake(self: Arc<Self>) {}
+        }
+        for completed in [false, true] {
+            let (owner, body) = H2IncomingBodyOwner::new(None);
+            let (mut stream, _) = body.into_stream().unwrap();
+            let counter = Arc::new(WakeCounter);
+            let waker = Waker::from(Arc::clone(&counter));
+            let mut task = Context::from_waker(&waker);
+            assert_eq!(owner.take_released(&task), 0);
+            assert!(stream.as_mut().poll_next(&mut task).is_pending());
+            assert_eq!(Arc::strong_count(&counter), 4);
+            if completed {
+                owner.complete();
+            }
+            drop(owner);
+            assert_eq!(Arc::strong_count(&counter), 2);
+        }
+    }
 
     // ========================================================================
     // BodyConfig Tests
@@ -2604,11 +3130,14 @@ mod tests {
             let mut reader = ChunkedReader::new(&input, &BodyConfig::new().with_max_size(1));
             assert_eq!(reader.decode_all().unwrap(), b"a");
             assert_eq!(reader.bytes_consumed(), wire.len());
-            assert!(AsyncChunkedStream::try_new(
-                input.clone(),
-                Cursor::new(Vec::<u8>::new()),
-                &StreamingBodyConfig::new().with_max_size(1),
-            ).is_ok());
+            assert!(
+                AsyncChunkedStream::try_new(
+                    input.clone(),
+                    Cursor::new(Vec::<u8>::new()),
+                    &StreamingBodyConfig::new().with_max_size(1),
+                )
+                .is_ok()
+            );
 
             let mut stream = AsyncChunkedStream::new(
                 input,
@@ -2616,7 +3145,10 @@ mod tests {
                 &StreamingBodyConfig::new().with_max_size(1),
             );
             assert!(stream.is_fully_buffered());
-            assert_eq!(collect_chunked_test_stream(Pin::new(&mut stream)).unwrap(), b"a");
+            assert_eq!(
+                collect_chunked_test_stream(Pin::new(&mut stream)).unwrap(),
+                b"a"
+            );
             assert!(stream.is_complete());
             let (socket, unread) = stream.into_parts();
             assert_eq!(socket.position(), 0);
@@ -2656,7 +3188,9 @@ mod tests {
         for wire in malformed {
             assert!(matches!(
                 AsyncChunkedStream::try_new(
-                    wire.to_vec(), Cursor::new(Vec::<u8>::new()), &StreamingBodyConfig::new(),
+                    wire.to_vec(),
+                    Cursor::new(Vec::<u8>::new()),
+                    &StreamingBodyConfig::new(),
                 ),
                 Err(RequestBodyStreamError::InvalidFraming(_))
             ));
@@ -2677,22 +3211,31 @@ mod tests {
                     "stream accepted malformed framing at split {split}: {wire:?}: {result:?}"
                 );
                 let mut task = Context::from_waker(Waker::noop());
-                assert!(matches!(Pin::new(&mut stream).poll_next(&mut task), Poll::Ready(None)));
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_next(&mut task),
+                    Poll::Ready(None)
+                ));
             }
         }
 
-        assert!(AsyncChunkedStream::try_new(
-            b"1;tag=\"open".to_vec(),
-            Cursor::new(Vec::<u8>::new()),
-            &StreamingBodyConfig::new(),
-        ).is_ok());
+        assert!(
+            AsyncChunkedStream::try_new(
+                b"1;tag=\"open".to_vec(),
+                Cursor::new(Vec::<u8>::new()),
+                &StreamingBodyConfig::new(),
+            )
+            .is_ok()
+        );
         assert!(matches!(
             AsyncChunkedStream::try_new(
                 b"3\r\n".to_vec(),
                 Cursor::new(Vec::<u8>::new()),
                 &StreamingBodyConfig::new().with_max_size(2),
             ),
-            Err(RequestBodyStreamError::TooLarge { received: 3, max: 2 })
+            Err(RequestBodyStreamError::TooLarge {
+                received: 3,
+                max: 2
+            })
         ));
 
         let overflow = format!("{:x}0\r\n", usize::MAX);
@@ -2710,7 +3253,9 @@ mod tests {
         let pipeline = b"GET /next HTTP/1.1\r\nHost: example.test\r\n\r\n";
         let mut input = wire.to_vec();
         input.extend_from_slice(pipeline);
-        let config = StreamingBodyConfig::new().with_chunk_size(2).with_max_size(5);
+        let config = StreamingBodyConfig::new()
+            .with_chunk_size(2)
+            .with_max_size(5);
         for split in 0..=input.len() {
             let (mut owner, body) = IncomingBodyOwner::chunked(
                 input[..split].to_vec(),
@@ -2719,21 +3264,30 @@ mod tests {
                 wire.len(),
                 &ParseLimits::default(),
             );
-            assert_eq!(owner.is_fully_buffered(), split >= wire.len(), "split {split}");
+            assert_eq!(
+                owner.is_fully_buffered(),
+                split >= wire.len(),
+                "split {split}"
+            );
             let (mut stream, length) = body.into_stream().unwrap();
             assert_eq!(length, None);
-            assert_eq!(collect_chunked_test_stream(stream.as_mut()).unwrap(), b"abcde");
+            assert_eq!(
+                collect_chunked_test_stream(stream.as_mut()).unwrap(),
+                b"abcde"
+            );
             assert!(owner.is_complete());
             assert!(owner.is_fully_buffered());
 
             let parts = owner.finish().unwrap();
             assert!(parts.complete);
             assert_eq!(parts.error, None);
-            assert_eq!(parts.reader.position() as usize, wire.len().saturating_sub(split));
-            let mut recovered_pipeline = parts.unread;
-            recovered_pipeline.extend_from_slice(
-                &parts.reader.get_ref()[parts.reader.position() as usize..],
+            assert_eq!(
+                parts.reader.position() as usize,
+                wire.len().saturating_sub(split)
             );
+            let mut recovered_pipeline = parts.unread;
+            recovered_pipeline
+                .extend_from_slice(&parts.reader.get_ref()[parts.reader.position() as usize..]);
             assert_eq!(recovered_pipeline, pipeline, "split {split}");
         }
     }
@@ -2863,7 +3417,10 @@ mod tests {
             incomplete.len(),
             &ParseLimits::default(),
         );
-        assert!(matches!(owner.error(), Some(RequestBodyStreamError::TooLarge { .. })));
+        assert!(matches!(
+            owner.error(),
+            Some(RequestBodyStreamError::TooLarge { .. })
+        ));
         let (mut stream, _) = body.into_stream().unwrap();
         assert!(matches!(
             collect_chunked_test_stream(stream.as_mut()),
@@ -2879,11 +3436,20 @@ mod tests {
             &ParseLimits::default(),
         );
         assert!(!owner.is_fully_buffered());
-        assert_eq!(owner.error(), Some(RequestBodyStreamError::TooLarge { received: 3, max: 2 }));
+        assert_eq!(
+            owner.error(),
+            Some(RequestBodyStreamError::TooLarge {
+                received: 3,
+                max: 2
+            })
+        );
         let (mut stream, _) = body.into_stream().unwrap();
         assert_eq!(
             collect_chunked_test_stream(stream.as_mut()),
-            Err(RequestBodyStreamError::TooLarge { received: 3, max: 2 })
+            Err(RequestBodyStreamError::TooLarge {
+                received: 3,
+                max: 2
+            })
         );
         assert!(!owner.finish().unwrap().complete);
     }
@@ -2895,25 +3461,41 @@ mod tests {
         let cases: Vec<(&[u8], ParseLimits)> = vec![
             (
                 b"1;extension=long\r\na\r\n0\r\n\r\n",
-                ParseLimits { max_header_line_len: 8, ..ParseLimits::default() },
+                ParseLimits {
+                    max_header_line_len: 8,
+                    ..ParseLimits::default()
+                },
             ),
             (
                 b"1;a=1\r\na\r\n1;b=2\r\nb\r\n0\r\n\r\n",
-                ParseLimits { max_headers_size: 5, ..ParseLimits::default() },
+                ParseLimits {
+                    max_headers_size: 5,
+                    ..ParseLimits::default()
+                },
             ),
             (
                 b"0\r\nX:a\r\nY:b\r\n\r\n",
-                ParseLimits { max_headers_size: 8, ..ParseLimits::default() },
+                ParseLimits {
+                    max_headers_size: 8,
+                    ..ParseLimits::default()
+                },
             ),
             (
                 b"0\r\nX:a\r\nY:b\r\n\r\n",
-                ParseLimits { max_header_count: 1, ..ParseLimits::default() },
+                ParseLimits {
+                    max_header_count: 1,
+                    ..ParseLimits::default()
+                },
             ),
         ];
         for (wire, limits) in cases {
             assert!(matches!(
                 parse_body_with_consumed_and_limits(
-                    wire, BodyLength::Chunked, &BodyConfig::new(), usize::MAX, &limits,
+                    wire,
+                    BodyLength::Chunked,
+                    &BodyConfig::new(),
+                    usize::MAX,
+                    &limits,
                 ),
                 Err(BodyError::TooLarge { .. })
             ));
@@ -2933,7 +3515,10 @@ mod tests {
             }
         }
 
-        let limits = ParseLimits { max_header_line_len: 8, ..ParseLimits::default() };
+        let limits = ParseLimits {
+            max_header_line_len: 8,
+            ..ParseLimits::default()
+        };
         let mut stream = AsyncChunkedStream::with_limits(
             Vec::new(),
             Cursor::new(b"1;never-ending-extension".to_vec()),
@@ -2960,7 +3545,10 @@ mod tests {
             usize::MAX,
             &ParseLimits::default(),
         );
-        assert!(matches!(owner.error(), Some(RequestBodyStreamError::InvalidFraming(_))));
+        assert!(matches!(
+            owner.error(),
+            Some(RequestBodyStreamError::InvalidFraming(_))
+        ));
         assert!(!owner.is_fully_buffered());
         let mut task = Context::from_waker(Waker::noop());
         assert!(owner.poll_finished(&mut task).is_ready());
@@ -2969,10 +3557,16 @@ mod tests {
             stream.as_mut().poll_next(&mut task),
             Poll::Ready(Some(Err(RequestBodyStreamError::InvalidFraming(_))))
         ));
-        assert!(matches!(stream.as_mut().poll_next(&mut task), Poll::Ready(None)));
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(None)
+        ));
         let parts = owner.finish().unwrap();
         assert!(!parts.complete);
-        assert!(matches!(parts.error, Some(RequestBodyStreamError::InvalidFraming(_))));
+        assert!(matches!(
+            parts.error,
+            Some(RequestBodyStreamError::InvalidFraming(_))
+        ));
         assert_eq!(parts.reader.position(), 0);
     }
 
@@ -2999,8 +3593,11 @@ mod tests {
                 eof: true,
             };
             let (mut owner, body) = IncomingBodyOwner::chunked(
-                b"1\r\n".to_vec(), reader, &StreamingBodyConfig::new(),
-                usize::MAX, &ParseLimits::default(),
+                b"1\r\n".to_vec(),
+                reader,
+                &StreamingBodyConfig::new(),
+                usize::MAX,
+                &ParseLimits::default(),
             );
             let (mut stream, _) = body.into_stream().unwrap();
             let error = collect_chunked_test_stream(stream.as_mut()).unwrap_err();
@@ -3029,8 +3626,11 @@ mod tests {
                 eof: false,
             };
             let (mut owner, body) = IncomingBodyOwner::chunked(
-                Vec::new(), reader, &StreamingBodyConfig::new(),
-                usize::MAX, &ParseLimits::default(),
+                Vec::new(),
+                reader,
+                &StreamingBodyConfig::new(),
+                usize::MAX,
+                &ParseLimits::default(),
             );
             let (mut escaped, _) = body.into_stream().unwrap();
             let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
@@ -3050,7 +3650,10 @@ mod tests {
                 escaped.as_mut().poll_next(&mut task),
                 Poll::Ready(Some(Err(RequestBodyStreamError::ConnectionClosed)))
             ));
-            assert!(matches!(escaped.as_mut().poll_next(&mut task), Poll::Ready(None)));
+            assert!(matches!(
+                escaped.as_mut().poll_next(&mut task),
+                Poll::Ready(None)
+            ));
         }
     }
 
@@ -3070,8 +3673,11 @@ mod tests {
             eof: false,
         };
         let mut stream = AsyncChunkedStream::new(
-            initial, reader,
-            &StreamingBodyConfig::new().with_max_size(size).with_chunk_size(4),
+            initial,
+            reader,
+            &StreamingBodyConfig::new()
+                .with_max_size(size)
+                .with_chunk_size(4),
         );
         let mut task = Context::from_waker(Waker::noop());
         assert!(matches!(
@@ -3085,7 +3691,9 @@ mod tests {
         let mut config = StreamingBodyConfig::new().with_max_size(3);
         config.chunk_size = 0;
         let mut stream = AsyncChunkedStream::new(
-            Vec::new(), Cursor::new(b"3\r\nabc\r\n0\r\n\r\n".to_vec()), &config,
+            Vec::new(),
+            Cursor::new(b"3\r\nabc\r\n0\r\n\r\n".to_vec()),
+            &config,
         );
         for byte in b"abc" {
             assert!(matches!(
@@ -3093,7 +3701,10 @@ mod tests {
                 Poll::Ready(Some(Ok(bytes))) if bytes == [*byte]
             ));
         }
-        assert!(matches!(Pin::new(&mut stream).poll_next(&mut task), Poll::Ready(None)));
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut task),
+            Poll::Ready(None)
+        ));
         assert!(stream.is_complete());
     }
 
@@ -3110,15 +3721,21 @@ mod tests {
 
         impl Wake for LockCheckingWake {
             fn wake(self: Arc<Self>) {
-                assert!(self.state.try_lock().is_ok(), "wake called with body mutex held");
+                assert!(
+                    self.state.try_lock().is_ok(),
+                    "wake called with body mutex held"
+                );
                 self.count.fetch_add(1, Ordering::SeqCst);
             }
         }
 
         let wire = format!("0;long=\"{}\"\r\n\r\n", "a".repeat(200)).into_bytes();
         let (mut owner, body) = IncomingBodyOwner::chunked(
-            Vec::new(), Cursor::new(wire.clone()), &StreamingBodyConfig::new(),
-            wire.len(), &ParseLimits::default(),
+            Vec::new(),
+            Cursor::new(wire.clone()),
+            &StreamingBodyConfig::new(),
+            wire.len(),
+            &ParseLimits::default(),
         );
         let (mut stream, _) = body.into_stream().unwrap();
         let wakes = Arc::new(LockCheckingWake {
@@ -3149,16 +3766,21 @@ mod tests {
         let wire = format!("0;pad=\"{}\"\r\n\r\n", "a".repeat(51)).into_bytes();
         assert_eq!(wire.len(), 63);
         let (mut owner, body) = IncomingBodyOwner::chunked(
-            Vec::new(), Cursor::new(wire.clone()), &StreamingBodyConfig::new(),
-            wire.len(), &ParseLimits::default(),
+            Vec::new(),
+            Cursor::new(wire.clone()),
+            &StreamingBodyConfig::new(),
+            wire.len(),
+            &ParseLimits::default(),
         );
         let (mut stream, _) = body.into_stream().unwrap();
         let mut task = Context::from_waker(Waker::noop());
         assert!(stream.as_mut().poll_next(&mut task).is_pending());
         assert!(owner.is_fully_buffered());
         assert!(!owner.is_complete());
-        assert!(matches!(stream.as_mut().poll_next(&mut task), Poll::Ready(None)));
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(None)
+        ));
         assert!(owner.finish().unwrap().complete);
     }
-
 }

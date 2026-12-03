@@ -1277,7 +1277,8 @@ mod tests {
 
     #[test]
     fn chunked_head_handoff_preserves_wire_budget_and_pipelined_tail() {
-        let head = b"POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let head =
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
         let body = b"4;part=one\r\nbody\r\n0\r\nX-Checksum: yes\r\n\r\n";
         let mut tail = b"GET /next HTTP/1.1\r\nHost: localhost\r\nX-Padding: ".to_vec();
         tail.extend_from_slice(&[b'x'; 4096]);

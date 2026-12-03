@@ -171,15 +171,16 @@ contain literal UTF-8, including any plus signs and percent escapes. A field
 name shared by the model and a file is rejected at route registration. Use
 `MultipartForm` for unstructured text and file parts.
 
-## Progressive HTTP/1 uploads
+## Progressive request uploads
 
-The HTTP/1 server hands Content-Length bodies larger than 64 KiB to the handler
-as `Body::Stream` after validating the request head. Chunked requests also stream
-immediately because their final length is unknown. The handler can process the
-first chunks while the client is still sending the rest. This applies to App,
-Handler, and closure serving. JSON extractors collect their bounded input before
-deserialization; multipart extractors can parse and spool incoming chunks without
-first buffering the complete HTTP body.
+The HTTP/1 and HTTP/2 servers hand known-length bodies larger than 64 KiB to the
+handler as `Body::Stream` after validating the request head. Chunked HTTP/1
+requests and HTTP/2 uploads without Content-Length stream immediately because
+their final length is unknown. The handler can process the first chunks while
+the client is still sending the rest. This applies to App, Handler, and closure
+serving. JSON extractors collect their bounded input before deserialization;
+multipart extractors can parse and spool incoming chunks without first buffering
+the complete HTTP body.
 
 Choose the threshold and limits when configuring the server and application:
 
@@ -190,7 +191,7 @@ use std::time::Duration;
 
 let body_limit = 32 * 1024 * 1024;
 let limits = ParseLimits {
-    // The wire limit includes the head, chunk framing, and trailers.
+    // For HTTP/1, the wire limit includes the head, chunk framing, and trailers.
     max_request_size: body_limit + 64 * 1024,
     ..ParseLimits::default()
 };
@@ -210,9 +211,9 @@ separate bounded metadata limits. Valid trailers are consumed and discarded;
 they do not overwrite the admitted request headers.
 
 A zero threshold streams every nonempty Content-Length body. Every threshold
-except `usize::MAX` enables streaming for chunked requests; `usize::MAX` keeps all
-HTTP/1 bodies buffered. Smaller Content-Length bodies and HTTP/2 bodies still
-use buffered delivery.
+except `usize::MAX` enables streaming for chunked HTTP/1 and unknown-length
+HTTP/2 requests; `usize::MAX` keeps all request bodies buffered. Smaller
+Content-Length bodies still use buffered delivery.
 
 Raw request handlers must handle all body variants. Synchronous
 `Body::into_bytes()` does not collect a stream. For example, this route counts
@@ -243,6 +244,8 @@ async fn upload_size(req: &mut Request) -> Result<Json<usize>, HttpError> {
 }
 ```
 
+### HTTP/1 completion and connection reuse
+
 The request arrival deadline continues while the handler or its response stream
 is active, including when application code stops polling the upload. A complete,
 validated body already received in the parser buffer is not subject to an arrival
@@ -259,6 +262,32 @@ before request cleanup, so background jobs and escaped streams cannot continue
 reading the socket or consume the next request. A response stream may consume the
 upload while writing its response; that response conservatively closes the
 connection if the upload was incomplete when response headers were prepared.
+
+### HTTP/2 flow control and ownership
+
+HTTP/2 keeps an independent body queue for each admitted stream. The connection
+reads and validates DATA frames; a handler receives only decoded payload chunks.
+Stream receive credit is replenished as the application takes those chunks,
+keeping an unread upload bounded by its 65,535-byte receive window. Connection
+credit is returned independently so a stalled consumer cannot prevent sibling
+requests from progressing. Padding is discarded and its credit returned without
+waiting for application reads.
+
+`ServerConfig::with_http2_max_buffered_request_bytes` also limits the aggregate
+payload queued across one connection. Streaming chunks stop counting against
+this transport budget when the application takes them. Buffered requests remain
+charged until their request finalization completes. The separate total body-size
+limit still applies throughout an upload, even when its queue has been consumed.
+Application code that retains delivered chunks owns that memory itself.
+
+Content-Length mismatches, oversized bodies, upload timeouts, and peer resets
+terminate the affected stream while leaving independent requests usable. The
+arrival deadline remains active after header dispatch and is not extended by
+other streams or control frames. Valid terminal trailers finish the body without
+overwriting its admitted headers. Returning an early response cancels the
+unfinished upload; retained body handles are revoked before background work and
+request cleanup. A response producer can consume the upload progressively while
+its response is being written.
 
 ## Next Steps
 

@@ -4629,7 +4629,10 @@ impl Middleware for ETagMiddleware {
 
             // Only a successful retrieval can be turned into a cache hit. A
             // handler may already have evaluated file preconditions (304/412).
-            if !matches!(response.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
+            if !matches!(
+                response.status(),
+                StatusCode::OK | StatusCode::PARTIAL_CONTENT
+            ) {
                 return response;
             }
 
@@ -13956,28 +13959,55 @@ mod rate_limit_tests {
         let mw = ETagMiddleware::new();
         let ctx = test_context();
         let mut req = Request::new(crate::request::Method::Get, "/data");
-        let partial = || Response::with_status(StatusCode::PARTIAL_CONTENT)
-            .with_etag("\"complete-representation\"")
-            .header("content-range", b"bytes 0-3/100".to_vec())
-            .header("content-length", b"4".to_vec())
-            .header("vary", b"Accept-Encoding".to_vec())
-            .header("cache-control", b"private".to_vec())
-            .header("content-location", b"/data".to_vec())
-            .body(ResponseBody::Bytes(b"data".to_vec()));
+        let partial = || {
+            Response::with_status(StatusCode::PARTIAL_CONTENT)
+                .with_etag("\"complete-representation\"")
+                .header("content-range", b"bytes 0-3/100".to_vec())
+                .header("content-length", b"4".to_vec())
+                .header("vary", b"Accept-Encoding".to_vec())
+                .header("cache-control", b"private".to_vec())
+                .header("content-location", b"/data".to_vec())
+                .body(ResponseBody::Bytes(b"data".to_vec()))
+        };
         let original = futures_executor::block_on(mw.after(&ctx, &req, partial()));
         assert_eq!(original.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(original.headers().iter().filter(|(n, _)| n.eq_ignore_ascii_case("etag")).count(), 1);
+        assert_eq!(
+            original
+                .headers()
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case("etag"))
+                .count(),
+            1
+        );
         let untagged = partial().remove_header("etag");
         let response = futures_executor::block_on(mw.after(&ctx, &req, untagged));
-        assert!(response.headers().iter().all(|(n, _)| !n.eq_ignore_ascii_case("etag")));
-        req.headers_mut().insert("if-none-match", b"W/\"complete-representation\"".to_vec());
+        assert!(
+            response
+                .headers()
+                .iter()
+                .all(|(n, _)| !n.eq_ignore_ascii_case("etag"))
+        );
+        req.headers_mut()
+            .insert("if-none-match", b"W/\"complete-representation\"".to_vec());
         let cached = futures_executor::block_on(mw.after(&ctx, &req, partial()));
         assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
         assert!(cached.body_ref().is_empty());
         for name in ["etag", "vary", "cache-control", "content-location"] {
-            assert_eq!(cached.headers().iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).count(), 1);
+            assert_eq!(
+                cached
+                    .headers()
+                    .iter()
+                    .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+                    .count(),
+                1
+            );
         }
-        assert!(cached.headers().iter().all(|(n, _)| n != "content-range" && n != "content-length"));
+        assert!(
+            cached
+                .headers()
+                .iter()
+                .all(|(n, _)| n != "content-range" && n != "content-length")
+        );
     }
 
     #[test]

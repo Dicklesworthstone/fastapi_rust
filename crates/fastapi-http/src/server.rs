@@ -46,7 +46,8 @@
 //! ```
 
 use crate::body::{
-    DEFAULT_STREAMING_THRESHOLD, IncomingBodyOwner, IncomingBodyParts, StreamingBodyConfig,
+    DEFAULT_STREAMING_THRESHOLD, H2IncomingBodyOwner, IncomingBodyOwner, IncomingBodyParts,
+    StreamingBodyConfig,
 };
 use crate::connection::should_keep_alive;
 use crate::expect::{
@@ -223,12 +224,11 @@ pub struct ServerConfig {
     pub max_connections: usize,
     /// Read buffer size.
     pub read_buffer_size: usize,
-    /// Content-Length HTTP/1 bodies larger than this are delivered as a
-    /// `Body::Stream` after header admission. Chunked HTTP/1 bodies stream
-    /// immediately because their decoded length is unknown. Set to `usize::MAX`
-    /// to buffer both framing types, or zero to stream every nonempty known-length
-    /// body too. HTTP/2 bodies remain buffered. The total wire request limit and
-    /// the decoded application body limit both apply.
+    /// Known-length request bodies larger than this are delivered as a
+    /// `Body::Stream` after header admission. Chunked HTTP/1 and unknown-length
+    /// HTTP/2 bodies stream immediately. Set to `usize::MAX` to buffer all
+    /// request bodies, or zero to stream every nonempty known-length body too.
+    /// HTTP/1 wire limits and the decoded application body limit still apply.
     pub body_streaming_threshold: usize,
     /// HTTP parse limits.
     pub parse_limits: ParseLimits,
@@ -263,7 +263,10 @@ pub struct ServerConfig {
     /// Must be nonzero; advertised to peers in SETTINGS. Defaults to 16.
     pub http2_max_concurrent_streams: u32,
     /// Maximum request-body bytes retained across all HTTP/2 streams on one
-    /// connection, including requests whose handlers or responses are pending.
+    /// connection. Buffered requests count until their finalization completes;
+    /// streamed payload is released from this budget as the application takes
+    /// each chunk. Each unread streamed upload is also limited by its receive
+    /// window, so a stalled consumer cannot continually grow its queue.
     /// Defaults to 16 MiB. Zero permits only empty request bodies.
     pub http2_max_buffered_request_bytes: usize,
     /// Maximum requests per connection (0 = unlimited).
@@ -333,7 +336,7 @@ impl ServerConfig {
         self
     }
 
-    /// Select when HTTP/1 request bodies are streamed; usize::MAX disables it.
+    /// Select when request bodies are streamed; usize::MAX disables it.
     #[must_use]
     pub fn with_body_streaming_threshold(mut self, threshold: usize) -> Self {
         self.body_streaming_threshold = threshold;
@@ -962,6 +965,9 @@ struct H2PeerStreams<'a> {
 const H2_RECV_FRAME_SIZE: u32 = 16 * 1024;
 const MAX_RECENT_REFUSALS: usize = 64;
 const MAX_PENDING_H2_CONTROLS: usize = 64;
+// One received DATA can require connection credit and a stream reset. Optional
+// stream-credit scheduling must leave room for both immediate peer replies.
+const H2_PEER_REPLY_HEADROOM: usize = 2;
 
 struct H2ControlReply {
     frame_type: http2::FrameType,
@@ -1444,22 +1450,6 @@ fn check_h2_body_length(
     Ok(())
 }
 
-fn append_h2_body(
-    body: &mut Vec<u8>,
-    data: &[u8],
-    content_length: Option<usize>,
-    limit: usize,
-    end_stream: bool,
-) -> Result<(), http2::Http2Error> {
-    let received = body
-        .len()
-        .checked_add(data.len())
-        .ok_or(http2::Http2Error::Protocol("request body length overflow"))?;
-    check_h2_body_length(content_length, received, limit, end_stream)?;
-    body.extend_from_slice(data);
-    Ok(())
-}
-
 /// Whether the admitted peer is waiting for permission to send its body.
 fn h2_head_expectation(request: &mut Request, config: &ServerConfig) -> Result<bool, Response> {
     admit_host_header(request, config).map_err(|error| error.response())?;
@@ -1762,18 +1752,19 @@ impl Http1DispatchError {
     /// A final refusal is only safe before any response bytes have escaped.
     fn refusal_response(&self) -> Option<Response> {
         match self {
-            Self::RequestReadTimeout => Some(
-                Response::with_status(StatusCode::REQUEST_TIMEOUT)
-                    .body(fastapi_core::ResponseBody::Bytes(b"Request Timeout".to_vec())),
-            ),
+            Self::RequestReadTimeout => {
+                Some(Response::with_status(StatusCode::REQUEST_TIMEOUT).body(
+                    fastapi_core::ResponseBody::Bytes(b"Request Timeout".to_vec()),
+                ))
+            }
             Self::Body(RequestBodyStreamError::TooLarge { .. }) => {
                 Some(ExpectHandler::payload_too_large("Request body too large"))
             }
-            Self::Body(RequestBodyStreamError::InvalidFraming(_)) => Some(
-                Response::with_status(StatusCode::BAD_REQUEST).body(
+            Self::Body(RequestBodyStreamError::InvalidFraming(_)) => {
+                Some(Response::with_status(StatusCode::BAD_REQUEST).body(
                     fastapi_core::ResponseBody::Bytes(b"Malformed request body".to_vec()),
-                ),
-            ),
+                ))
+            }
             _ => None,
         }
     }
@@ -1991,12 +1982,9 @@ impl<'a> Http1RequestIo<'a> {
             .with_chunk_size(config.read_buffer_size)
             .with_max_size(streaming.max_body_size);
         let (owner, body) = match streaming.body_length {
-            BodyLength::ContentLength(length) => IncomingBodyOwner::content_length(
-                streaming.buffered,
-                reader,
-                length,
-                &body_config,
-            ),
+            BodyLength::ContentLength(length) => {
+                IncomingBodyOwner::content_length(streaming.buffered, reader, length, &body_config)
+            }
             BodyLength::Chunked => IncomingBodyOwner::chunked(
                 streaming.buffered,
                 reader,
@@ -2533,7 +2521,6 @@ enum H2StreamWork<'a, F> {
     Receiving {
         request: Request,
         body: Vec<u8>,
-        content_length: Option<usize>,
     },
     Handling {
         future: Pin<Box<CatchUnwind<F>>>,
@@ -2567,6 +2554,9 @@ struct H2ActiveStream<'a, F> {
     send_window: i64,
     receive_window: i64,
     received_since_update: u32,
+    incoming: Option<H2IncomingBodyOwner>,
+    content_length: Option<usize>,
+    received_bytes: usize,
     body_bytes: usize,
     read_started: u64,
     validate_completed_body: bool,
@@ -2700,6 +2690,7 @@ struct H2Multiplexer<'a, D, F> {
     buffered_request_bytes: usize,
     admitted: usize,
     last_admitted: u32,
+    next_input: usize,
     next_output: usize,
     pending_output: Option<(H2WriteOwner, usize)>,
     last_activity: Time,
@@ -2722,6 +2713,7 @@ impl<D, F> Drop for H2Multiplexer<'_, D, F> {
         drop(self.framed.take());
         let mut streams = std::mem::take(&mut self.streams);
         for stream in &mut streams {
+            drop(stream.incoming.take());
             discard_h2_work(stream.work.take());
         }
         if self.state.is_none() {
@@ -2761,6 +2753,13 @@ where
             started,
         )?;
         self.remember_closed(id);
+        if let Some(stream) = self.streams.iter_mut().find(|stream| stream.id == id) {
+            // Every locally generated reset closes receive admission at once,
+            // including producer errors and handler panics whose finalizers
+            // may remain pending. In-flight trailers still update shared HPACK.
+            stream.reset = true;
+            stream.continue_pending = false;
+        }
         Ok(())
     }
 
@@ -2769,6 +2768,17 @@ where
         self.buffered_request_bytes = self
             .buffered_request_bytes
             .saturating_sub(stream.body_bytes);
+    }
+
+    /// Revoke application input and reclaim queued memory before any request
+    /// finalizer. A reader moved into external state cannot retain this stream.
+    fn finish_input(&mut self, index: usize) {
+        if self.streams[index].incoming.take().is_some() {
+            self.buffered_request_bytes = self
+                .buffered_request_bytes
+                .saturating_sub(self.streams[index].body_bytes);
+            self.streams[index].body_bytes = 0;
+        }
     }
 
     fn context_finalizer(&self, ctx: RequestContext) -> H2StreamWork<'a, F> {
@@ -2780,6 +2790,7 @@ where
     }
 
     fn finalize(&mut self, index: usize, delivery: ResponseDelivery) {
+        self.finish_input(index);
         let work = self.streams[index].work.take();
         let Some(H2StreamWork::Responding {
             mut request,
@@ -2861,6 +2872,10 @@ where
     fn reset_stream(&mut self, index: usize) {
         self.streams[index].reset = true;
         self.streams[index].continue_pending = false;
+        if let Some(incoming) = &self.streams[index].incoming {
+            incoming.fail(RequestBodyStreamError::ConnectionClosed);
+        }
+        self.finish_input(index);
         match self.streams[index].work.as_ref() {
             Some(H2StreamWork::Handling { cancel, .. }) => cancel.shutdown(),
             Some(H2StreamWork::Responding { .. }) => {
@@ -2895,6 +2910,7 @@ where
             if preserve {
                 continue;
             }
+            self.finish_input(index);
             discard_h2_work(self.streams[index].work.take());
             if let Some(ctx) = self.streams[index].ctx.clone() {
                 self.streams[index].work = Some(self.context_finalizer(ctx));
@@ -2936,23 +2952,72 @@ where
             }
             let stream = &mut self.streams[index];
             stream.receive_window -= i64::from(length);
-            stream.received_since_update += length;
-            let increment = self
-                .peer
-                .flow_control
-                .stream_window_update(stream.received_since_update);
-            if increment != 0 {
-                stream.received_since_update = 0;
-                self.peer.queue_control(
-                    http2::FrameType::WindowUpdate,
-                    0,
-                    id,
-                    &increment.to_be_bytes(),
-                    started,
-                )?;
+            // Streamed payload returns credit only when its consumer takes a
+            // chunk. Connection credit above is independent so an unread
+            // upload cannot consume the receive capacity of its siblings.
+            if stream.incoming.is_none() {
+                self.release_stream_credit(index, length, started)?;
             }
         }
         Ok(true)
+    }
+
+    fn release_stream_credit(
+        &mut self,
+        index: usize,
+        consumed: u32,
+        started: Option<u64>,
+    ) -> Result<bool, ServerError> {
+        let stream = &mut self.streams[index];
+        stream.received_since_update += consumed;
+        if stream.reset || stream.remote_closed {
+            return Ok(false);
+        }
+        let increment = self
+            .peer
+            .flow_control
+            .stream_window_update(stream.received_since_update);
+        if increment != 0
+            && self.peer.controls.len() < MAX_PENDING_H2_CONTROLS - H2_PEER_REPLY_HEADROOM
+        {
+            stream.received_since_update = 0;
+            self.peer.queue_control(
+                http2::FrameType::WindowUpdate,
+                0,
+                stream.id,
+                &increment.to_be_bytes(),
+                started,
+            )?;
+            return Ok(true);
+        }
+        // Many independently gated consumers may release credit together.
+        // Keep it on the stream until the bounded control queue has room.
+        Ok(false)
+    }
+
+    fn reclaim_input(&mut self, task: &std::task::Context<'_>) -> Result<bool, ServerError> {
+        let mut reclaimed = false;
+        let count = self.streams.len();
+        let start = self.next_input;
+        for step in 0..count {
+            let index = (start + step) % count;
+            let released = self.streams[index]
+                .incoming
+                .as_ref()
+                .map_or(0, |incoming| incoming.take_released(task));
+            if released != 0 {
+                self.streams[index].body_bytes -= released;
+                self.buffered_request_bytes -= released;
+                reclaimed = true;
+            }
+            // The stream receive window bounds each unreported release.
+            // Retry previously deferred credit even without new consumption.
+            if self.release_stream_credit(index, released as u32, None)? {
+                self.next_input = (index + 1) % count;
+                reclaimed = true;
+            }
+        }
+        Ok(reclaimed)
     }
 
     fn receive_headers(
@@ -2975,23 +3040,40 @@ where
                 self.streams[index].remote_closed = true;
                 return Ok(());
             }
-            let Some(H2StreamWork::Receiving {
-                body,
-                content_length,
-                ..
-            }) = &self.streams[index].work
-            else {
+            if self.streams[index].remote_closed
+                || (self.streams[index].incoming.is_none()
+                    && !matches!(
+                        self.streams[index].work,
+                        Some(H2StreamWork::Receiving { .. })
+                    ))
+            {
                 return Err(
                     http2::Http2Error::Protocol("HEADERS on a closed request stream").into(),
                 );
-            };
-            if check_h2_body_length(*content_length, body.len(), self.body_limit, true).is_err() {
+            }
+            if check_h2_body_length(
+                self.streams[index].content_length,
+                self.streams[index].received_bytes,
+                self.body_limit,
+                true,
+            )
+            .is_err()
+            {
+                if let Some(incoming) = &self.streams[index].incoming {
+                    incoming.fail(RequestBodyStreamError::InvalidFraming(
+                        "HTTP/2 content-length does not match received payload".to_owned(),
+                    ));
+                }
                 self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
                 self.reset_stream(index);
                 return Ok(());
             }
             self.streams[index].remote_closed = true;
-            self.start_request(index);
+            if let Some(incoming) = &self.streams[index].incoming {
+                incoming.complete();
+            } else {
+                self.start_request(index);
+            }
             return Ok(());
         }
         if let Some(index) = self.peer.refused.iter().position(|&stream| stream == id) {
@@ -3038,6 +3120,19 @@ where
             },
         };
         let method = head.request.method();
+        let streaming = rejection.is_none()
+            && !end_stream
+            && self.peer.config.body_streaming_threshold != usize::MAX
+            && head
+                .content_length
+                .is_none_or(|length| length > self.peer.config.body_streaming_threshold);
+        let incoming = if streaming {
+            let (owner, body) = H2IncomingBodyOwner::new(head.content_length);
+            head.request.set_body(body);
+            Some(owner)
+        } else {
+            None
+        };
         let work = match rejection {
             Some(response) => H2StreamWork::Responding {
                 request: head.request,
@@ -3046,7 +3141,6 @@ where
             None => H2StreamWork::Receiving {
                 request: head.request,
                 body: Vec::new(),
-                content_length: head.content_length,
             },
         };
         let receiving = matches!(work, H2StreamWork::Receiving { .. });
@@ -3058,9 +3152,12 @@ where
             send_window: i64::from(self.peer.flow_control.peer_initial_window_size()),
             receive_window: i64::from(http2::DEFAULT_INITIAL_WINDOW_SIZE),
             received_since_update: 0,
+            incoming,
+            content_length: head.content_length,
+            received_bytes: 0,
             body_bytes: 0,
             read_started: started,
-            validate_completed_body: !end_stream,
+            validate_completed_body: !end_stream && !streaming,
             remote_closed: end_stream,
             continue_pending: expects_continue && !end_stream,
             wire_pending: false,
@@ -3068,7 +3165,7 @@ where
         });
         self.admitted += 1;
         self.last_admitted = id;
-        if receiving && end_stream {
+        if receiving && (end_stream || streaming) {
             self.start_request(self.streams.len() - 1);
         }
         Ok(())
@@ -3079,7 +3176,12 @@ where
         frame: http2::Frame,
         started: u64,
         refused_at_start: bool,
+        received_at: Time,
     ) -> Result<(), ServerError> {
+        // Arrival deadlines win over a simultaneously ready END_STREAM. Once
+        // a valid body has arrived, remote_closed stops this deadline even if
+        // its consumer has not taken the queued chunks yet.
+        self.expire_uploads(received_at)?;
         let id = frame.header.stream_id;
         match frame.header.frame_type() {
             http2::FrameType::Headers => self.receive_headers(&frame, started, refused_at_start),
@@ -3105,12 +3207,14 @@ where
                 if self.streams[index].reset {
                     return Ok(());
                 }
-                let Some(H2StreamWork::Receiving {
-                    body,
-                    content_length,
-                    ..
-                }) = &mut self.streams[index].work
-                else {
+                let streaming = self.streams[index].incoming.is_some();
+                if self.streams[index].remote_closed
+                    || (!streaming
+                        && !matches!(
+                            self.streams[index].work,
+                            Some(H2StreamWork::Receiving { .. })
+                        ))
+                {
                     // A head rejected before its upload completes never enters
                     // the application, even if DATA races the final response.
                     if !self.streams[index].remote_closed && self.streams[index].ctx.is_none() {
@@ -3120,7 +3224,37 @@ where
                     self.reset_wire(id, h2_error_code::STREAM_CLOSED, Some(started))?;
                     self.reset_stream(index);
                     return Ok(());
-                };
+                }
+                let received = self.streams[index].received_bytes.checked_add(data.len());
+                if received.is_none_or(|length| length > self.body_limit) {
+                    if let Some(incoming) = &self.streams[index].incoming {
+                        incoming.fail(RequestBodyStreamError::TooLarge {
+                            received: received.unwrap_or(usize::MAX),
+                            max: self.body_limit,
+                        });
+                    }
+                    self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
+                    self.reset_stream(index);
+                    return Ok(());
+                }
+                let received = received.expect("checked request body length");
+                if check_h2_body_length(
+                    self.streams[index].content_length,
+                    received,
+                    self.body_limit,
+                    end_stream,
+                )
+                .is_err()
+                {
+                    if let Some(incoming) = &self.streams[index].incoming {
+                        incoming.fail(RequestBodyStreamError::InvalidFraming(
+                            "HTTP/2 content-length does not match received payload".to_owned(),
+                        ));
+                    }
+                    self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
+                    self.reset_stream(index);
+                    return Ok(());
+                }
                 let next_total = self.buffered_request_bytes.checked_add(data.len());
                 if next_total
                     .is_none_or(|total| total > self.peer.config.http2_max_buffered_request_bytes)
@@ -3129,17 +3263,32 @@ where
                     self.reset_stream(index);
                     return Ok(());
                 }
-                if append_h2_body(body, data, *content_length, self.body_limit, end_stream).is_err()
+                if let Some(incoming) = &self.streams[index].incoming {
+                    incoming.push(data);
+                } else if let Some(H2StreamWork::Receiving { body, .. }) =
+                    &mut self.streams[index].work
                 {
-                    self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
-                    self.reset_stream(index);
-                    return Ok(());
+                    body.extend_from_slice(data);
                 }
                 self.buffered_request_bytes = next_total.expect("checked request byte budget");
                 self.streams[index].body_bytes += data.len();
+                self.streams[index].received_bytes = received;
                 if end_stream {
                     self.streams[index].remote_closed = true;
-                    self.start_request(index);
+                    if let Some(incoming) = &self.streams[index].incoming {
+                        incoming.complete();
+                    } else {
+                        self.start_request(index);
+                    }
+                }
+                if streaming {
+                    // The pad-length byte and padding never enter Body::Stream.
+                    // Recycle them without requiring application consumption.
+                    self.release_stream_credit(
+                        index,
+                        frame.header.length - data.len() as u32,
+                        Some(started),
+                    )?;
                 }
                 Ok(())
             }
@@ -3344,6 +3493,7 @@ where
                                 "HTTP/2 handler panicked: {}",
                                 panic_payload_message(payload.as_ref())
                             ));
+                            self.finish_input(index);
                             self.streams[index].work = Some(self.context_finalizer(ctx));
                             self.reset_wire(
                                 self.streams[index].id,
@@ -3553,9 +3703,12 @@ where
             .streams
             .iter()
             .filter_map(|stream| {
-                matches!(stream.work, Some(H2StreamWork::Receiving { .. }))
-                    .then(|| self.upload_deadline(stream))
-                    .flatten()
+                (!stream.remote_closed
+                    && !stream.reset
+                    && (stream.incoming.is_some()
+                        || matches!(stream.work, Some(H2StreamWork::Receiving { .. }))))
+                .then(|| self.upload_deadline(stream))
+                .flatten()
             })
             .min();
         let idle = (self.streams.is_empty()
@@ -3589,22 +3742,40 @@ where
     }
 
     fn expire_uploads(&mut self, now: Time) -> Result<bool, ServerError> {
-        let mut expired = false;
-        for index in (0..self.streams.len()).rev() {
-            if matches!(
-                self.streams[index].work,
-                Some(H2StreamWork::Receiving { .. })
-            ) && self
-                .upload_deadline(&self.streams[index])
-                .is_some_and(|deadline| now >= deadline)
-            {
-                let id = self.streams[index].id;
-                self.reset_wire(id, h2_error_code::CANCEL, None)?;
-                self.reset_stream(index);
-                expired = true;
-            }
+        let expired: Vec<_> = self
+            .streams
+            .iter()
+            .enumerate()
+            .filter_map(|(index, stream)| {
+                (!stream.remote_closed
+                    && !stream.reset
+                    && (stream.incoming.is_some()
+                        || matches!(stream.work, Some(H2StreamWork::Receiving { .. })))
+                    && self
+                        .upload_deadline(stream)
+                        .is_some_and(|deadline| now >= deadline))
+                .then_some(index)
+            })
+            .collect();
+        if expired.is_empty() {
+            return Ok(false);
         }
-        Ok(expired)
+        // Queued (not partially written) credit for an expiring stream is
+        // obsolete. Reclaim those control slots before queuing the cohort's
+        // resets, so our own credit scheduling cannot crowd out cancellation.
+        let streams = &self.streams;
+        self.peer.controls.retain(|reply| {
+            reply.frame_type != http2::FrameType::WindowUpdate
+                || !expired
+                    .iter()
+                    .any(|&index| streams[index].id == reply.stream_id)
+        });
+        for index in expired.into_iter().rev() {
+            let id = self.streams[index].id;
+            self.reset_wire(id, h2_error_code::CANCEL, None)?;
+            self.reset_stream(index);
+        }
+        Ok(true)
     }
 
     fn poll(&mut self, task: &mut std::task::Context<'_>) -> Poll<Result<(), ServerError>> {
@@ -3651,7 +3822,11 @@ where
     }
 
     fn poll_step(&mut self, task: &mut std::task::Context<'_>) -> Result<bool, ServerError> {
-        let mut progressed = false;
+        // Consumption may happen in a response producer or another owned
+        // child. Reclaim before admitting the next frame so already-released
+        // memory cannot cause a spurious aggregate-cap refusal.
+        let mut progressed = self.expire_uploads(current_time())?;
+        progressed |= self.reclaim_input(task)?;
         if self.pending_output.is_some() {
             match self
                 .framed
@@ -3679,6 +3854,12 @@ where
                 .peer
                 .response_read_started
                 .get_or_insert(self.last_activity.as_nanos());
+            if self
+                .io_deadline()
+                .is_some_and(|deadline| self.last_activity >= deadline)
+            {
+                return Err(h2_receive_timeout(true));
+            }
             self.peer.record_frame(&frame);
             if frame.header.frame_type() == http2::FrameType::Headers
                 && self.peer.partial_headers.is_none()
@@ -3696,7 +3877,7 @@ where
             if let Some((frame, _)) = self.peer.assemble(frame, None)? {
                 self.peer.response_read_started = None;
                 let refused_at_start = std::mem::take(&mut self.refuse_header);
-                self.receive(frame, started, refused_at_start)?;
+                self.receive(frame, started, refused_at_start, self.last_activity)?;
             }
             progressed = true;
         }
@@ -3708,6 +3889,7 @@ where
         // A complete peer reset wins over simultaneously ready handler/body
         // output, while input and blocked writes cannot starve application work.
         progressed |= self.poll_work(task)?;
+        progressed |= self.reclaim_input(task)?;
         if self.peer.config.max_requests_per_connection != 0
             && self.admitted >= self.peer.config.max_requests_per_connection
         {
@@ -3832,6 +4014,7 @@ where
         buffered_request_bytes: 0,
         admitted: 0,
         last_admitted: 0,
+        next_input: 0,
         next_output: 0,
         pending_output: None,
         last_activity: current_time(),
@@ -8244,6 +8427,379 @@ mod tests {
                 stream_id,
             },
             payload,
+        }
+    }
+
+    type H2TestFuture = Pin<Box<dyn Future<Output = (Request, Option<Response>)> + Send>>;
+    type H2TestDispatch = fn(RequestContext, Request, ShutdownReceiver, Time) -> H2TestFuture;
+
+    fn h2_pending_dispatch(
+        _ctx: RequestContext,
+        request: Request,
+        _cancel: ShutdownReceiver,
+        _deadline: Time,
+    ) -> H2TestFuture {
+        Box::pin(async move {
+            std::future::pending::<()>().await;
+            (request, None)
+        })
+    }
+
+    /// Exercise the actual connection state machine with observed arrival
+    /// times, without requiring socket scheduling to hit a deadline boundary.
+    fn h2_input_fixture<'a>(
+        cx: &'a Cx,
+        counter: &'a AtomicU64,
+        config: &'a ServerConfig,
+    ) -> (
+        H2Multiplexer<'a, H2TestDispatch, H2TestFuture>,
+        fastapi_core::request::RequestBodyStream,
+    ) {
+        let (incoming, body) = H2IncomingBodyOwner::new(None);
+        let (reader, _) = body.into_stream().unwrap();
+        let ctx = RequestContext::new(cx.clone(), 1);
+        let cancel = ShutdownController::new();
+        let request = Request::new(Method::Post, "/upload");
+        let future = h2_pending_dispatch(
+            ctx.clone(),
+            request,
+            cancel.subscribe(),
+            Time::from_secs(30),
+        );
+        let mut peer = H2PeerStreams::new(config, None);
+        peer.open(1).unwrap();
+        let connection = H2Multiplexer {
+            cx,
+            counter,
+            state: None,
+            framed: None,
+            peer,
+            streams: vec![H2ActiveStream {
+                id: 1,
+                method: Method::Post,
+                ctx: Some(ctx),
+                work: Some(H2StreamWork::Handling {
+                    future: Box::pin(CatchUnwind::new(future)),
+                    cancel,
+                }),
+                send_window: i64::from(http2::DEFAULT_INITIAL_WINDOW_SIZE),
+                receive_window: i64::from(http2::DEFAULT_INITIAL_WINDOW_SIZE),
+                received_since_update: 0,
+                incoming: Some(incoming),
+                content_length: None,
+                received_bytes: 0,
+                body_bytes: 0,
+                read_started: Time::from_secs(10).as_nanos(),
+                validate_completed_body: false,
+                remote_closed: false,
+                continue_pending: false,
+                wire_pending: false,
+                reset: false,
+            }],
+            dispatch: h2_pending_dispatch as H2TestDispatch,
+            body_limit: 1024,
+            handler_timeout_ms: None,
+            overrides: Arc::new(fastapi_core::DependencyOverrides::new()),
+            peer_max_frame_size: H2_RECV_FRAME_SIZE,
+            receive_window: i64::from(http2::DEFAULT_INITIAL_WINDOW_SIZE),
+            buffered_request_bytes: 0,
+            admitted: 1,
+            last_admitted: 1,
+            next_input: 0,
+            next_output: 0,
+            pending_output: None,
+            last_activity: Time::from_secs(10),
+            timer_deadline: None,
+            timer: None,
+            drain: None,
+            cancel: Box::pin(std::future::pending()),
+            aborting: false,
+            cleanup_deadline: None,
+            terminal_error: None,
+            goaway_queued: false,
+            refuse_header: false,
+        };
+        (connection, reader)
+    }
+
+    #[test]
+    fn h2_consumed_credit_waits_for_control_capacity_without_losing_updates() {
+        let cx = Cx::for_testing();
+        let counter = AtomicU64::new(2);
+        let config = ServerConfig::default().with_http2_max_concurrent_streams(128);
+        let (mut connection, _reader) = h2_input_fixture(&cx, &counter, &config);
+        let (mut second, _second_reader) = h2_input_fixture(&cx, &counter, &config);
+        let mut sibling = second.streams.pop().unwrap();
+        sibling.id = 3;
+        sibling.ctx = Some(RequestContext::new(cx.clone(), 3));
+        connection.streams.push(sibling);
+        for _ in 0..MAX_PENDING_H2_CONTROLS {
+            connection
+                .peer
+                .queue_control(http2::FrameType::Ping, 1, 0, b"pending!", None)
+                .unwrap();
+        }
+        assert!(!connection.release_stream_credit(0, 32_768, None).unwrap());
+        assert!(!connection.release_stream_credit(1, 32_768, None).unwrap());
+        assert_eq!(connection.streams[0].received_since_update, 32_768);
+        assert_eq!(connection.peer.controls.len(), MAX_PENDING_H2_CONTROLS);
+        for _ in 0..=H2_PEER_REPLY_HEADROOM {
+            connection.peer.controls.pop_front();
+        }
+        let task = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(connection.reclaim_input(&task).unwrap());
+        assert_eq!(connection.streams[0].received_since_update, 0);
+        assert_eq!(
+            connection.peer.controls.len(),
+            MAX_PENDING_H2_CONTROLS - H2_PEER_REPLY_HEADROOM
+        );
+        let reply = connection.peer.controls.back().unwrap();
+        assert_eq!(reply.frame_type, http2::FrameType::WindowUpdate);
+        assert_eq!(reply.stream_id, 1);
+        assert_eq!(&reply.payload[..4], &32_768_u32.to_be_bytes());
+        assert!(!connection.reclaim_input(&task).unwrap());
+        // Fresh consumption on the first stream cannot overtake an already
+        // waiting sibling when the next control slot becomes available.
+        assert!(!connection.release_stream_credit(0, 32_768, None).unwrap());
+        connection.peer.controls.pop_front();
+        assert!(connection.reclaim_input(&task).unwrap());
+        let reply = connection.peer.controls.back().unwrap();
+        assert_eq!(reply.stream_id, 3);
+        assert_eq!(connection.streams[0].received_since_update, 32_768);
+        assert_eq!(connection.streams[1].received_since_update, 0);
+    }
+
+    #[test]
+    fn h2_consumed_credit_preserves_peer_reply_and_deadline_capacity() {
+        for case in ["ping", "data_limit", "deadline"] {
+            let cx = Cx::for_testing();
+            let counter = AtomicU64::new(2);
+            let config = ServerConfig::default()
+                .with_http2_max_concurrent_streams(128)
+                .with_request_read_timeout(Duration::from_secs(1));
+            let (mut connection, _reader) = h2_input_fixture(&cx, &counter, &config);
+            for id in (3..128).step_by(2) {
+                let (mut other, reader) = h2_input_fixture(&cx, &counter, &config);
+                let mut stream = other.streams.pop().unwrap();
+                stream.id = id;
+                stream.ctx = Some(RequestContext::new(cx.clone(), u64::from(id)));
+                connection.peer.open(id).unwrap();
+                connection.streams.push(stream);
+                drop(reader);
+            }
+            // Sixty-four consumers have each released a half-window. Their
+            // application payload is no longer retained, but none of the
+            // resulting stream-credit frames has reached the wire yet.
+            connection.body_limit = 32_768;
+            for stream in &mut connection.streams {
+                stream.received_since_update = 32_768;
+                stream.received_bytes = 32_768;
+                stream.receive_window -= 32_768;
+            }
+            let task = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(connection.reclaim_input(&task).unwrap());
+            assert_eq!(
+                connection.peer.controls.len(),
+                MAX_PENDING_H2_CONTROLS - H2_PEER_REPLY_HEADROOM
+            );
+            let now = Time::from_secs(10);
+            match case {
+                "ping" => {
+                    connection
+                        .receive(
+                            h2_test_frame(http2::FrameType::Ping, 0, b"capacity".to_vec()),
+                            now.as_nanos(),
+                            false,
+                            now,
+                        )
+                        .unwrap();
+                    assert_eq!(connection.peer.controls.len(), MAX_PENDING_H2_CONTROLS - 1);
+                    assert_eq!(
+                        connection.peer.controls.back().unwrap().frame_type,
+                        http2::FrameType::Ping
+                    );
+                }
+                "data_limit" => {
+                    // The next legal-size DATA both earns connection credit
+                    // and exceeds its stream's total application body limit.
+                    assert_eq!(
+                        connection
+                            .peer
+                            .flow_control
+                            .data_received_connection(16_384),
+                        0
+                    );
+                    connection.receive_window -= 16_384;
+                    connection
+                        .receive(
+                            h2_test_frame(http2::FrameType::Data, 127, vec![b'x'; 16_384]),
+                            now.as_nanos(),
+                            false,
+                            now,
+                        )
+                        .unwrap();
+                    assert_eq!(connection.peer.controls.len(), MAX_PENDING_H2_CONTROLS);
+                    assert!(
+                        connection
+                            .peer
+                            .controls
+                            .iter()
+                            .any(|reply| reply.frame_type == http2::FrameType::WindowUpdate
+                                && reply.stream_id == 0)
+                    );
+                    let reset = connection.peer.controls.back().unwrap();
+                    assert_eq!(
+                        (reset.frame_type, reset.stream_id),
+                        (http2::FrameType::RstStream, 127)
+                    );
+                }
+                "deadline" => {
+                    assert!(connection.expire_uploads(Time::from_secs(11)).unwrap());
+                    assert_eq!(connection.peer.controls.len(), MAX_PENDING_H2_CONTROLS);
+                    assert!(
+                        connection
+                            .peer
+                            .controls
+                            .iter()
+                            .all(|reply| reply.frame_type == http2::FrameType::RstStream)
+                    );
+                    assert!(
+                        connection
+                            .streams
+                            .iter()
+                            .all(|stream| stream.reset && stream.incoming.is_none())
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn h2_late_final_data_and_trailers_cannot_erase_upload_deadlines() {
+        for trailers in [false, true] {
+            for late in [false, true] {
+                let cx = Cx::for_testing();
+                let counter = AtomicU64::new(2);
+                let config =
+                    ServerConfig::default().with_request_read_timeout(Duration::from_secs(1));
+                let (mut connection, mut reader) = h2_input_fixture(&cx, &counter, &config);
+                let mut frame = if trailers {
+                    h2_test_frame(http2::FrameType::Headers, 1, Vec::new())
+                } else {
+                    h2_test_frame(http2::FrameType::Data, 1, b"ok".to_vec())
+                };
+                frame.header.flags = if trailers { 5 } else { 1 };
+                let arrival = if late {
+                    Time::from_secs(11)
+                } else {
+                    Time::from_secs(10) + Duration::from_millis(999)
+                };
+                connection
+                    .receive(frame, arrival.as_nanos(), false, arrival)
+                    .unwrap();
+                let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+                assert_eq!(connection.streams[0].reset, late);
+                if late {
+                    assert!(connection.peer.controls.iter().any(|reply| {
+                        reply.frame_type == http2::FrameType::RstStream && reply.stream_id == 1
+                    }));
+                    assert!(matches!(
+                        reader.as_mut().poll_next(&mut task),
+                        Poll::Ready(Some(Err(RequestBodyStreamError::ConnectionClosed)))
+                    ));
+                } else {
+                    assert!(connection.streams[0].remote_closed);
+                    assert!(!connection.expire_uploads(Time::from_secs(60)).unwrap());
+                    if !trailers {
+                        assert!(matches!(
+                            reader.as_mut().poll_next(&mut task),
+                            Poll::Ready(Some(Ok(bytes))) if bytes == b"ok"
+                        ));
+                    }
+                    assert!(matches!(
+                        reader.as_mut().poll_next(&mut task),
+                        Poll::Ready(None)
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn h2_producer_errors_and_handler_panics_close_input_before_pending_cleanup() {
+        for handler_panic in [false, true] {
+            let cx = Cx::for_testing();
+            let counter = AtomicU64::new(2);
+            let config = ServerConfig::default().with_request_read_timeout(Duration::from_secs(1));
+            let (mut connection, mut reader) = h2_input_fixture(&cx, &counter, &config);
+            connection.streams[0]
+                .ctx
+                .as_ref()
+                .unwrap()
+                .cleanup_stack()
+                .push(Box::new(|| Box::pin(std::future::pending())));
+            discard_h2_work(connection.streams[0].work.take());
+            connection.streams[0].work = Some(if handler_panic {
+                let future: H2TestFuture = Box::pin(async {
+                    panic!("scripted handler panic during upload");
+                });
+                H2StreamWork::Handling {
+                    future: Box::pin(CatchUnwind::new(future)),
+                    cancel: ShutdownController::new(),
+                }
+            } else {
+                let producer = asupersync::stream::iter(std::iter::once_with(|| -> Vec<u8> {
+                    panic!("scripted producer failure during upload");
+                }));
+                let mut output = H2ResponseOutput::new(WireResponse::new(
+                    Method::Post,
+                    Response::ok().body(fastapi_core::ResponseBody::stream(producer)),
+                ));
+                output.headers = None;
+                H2StreamWork::Responding {
+                    request: Request::new(Method::Post, "/upload"),
+                    output,
+                }
+            });
+            let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(connection.poll_work(&mut task).unwrap());
+            assert!(connection.streams[0].reset);
+            assert!(matches!(
+                connection.streams[0].work,
+                Some(H2StreamWork::Finalizing(_))
+            ));
+            assert!(matches!(
+                reader.as_mut().poll_next(&mut task),
+                Poll::Ready(Some(Err(_)))
+            ));
+            let now = Time::from_secs(10);
+            connection
+                .receive(
+                    h2_test_frame(http2::FrameType::Data, 1, b"late".to_vec()),
+                    now.as_nanos(),
+                    false,
+                    now,
+                )
+                .unwrap();
+            let mut trailers = h2_test_frame(
+                http2::FrameType::Headers,
+                1,
+                b"\x40\x07x-proof\x03yes".to_vec(),
+            );
+            trailers.header.flags = 5;
+            connection
+                .receive(trailers, now.as_nanos(), false, now)
+                .unwrap();
+            assert_eq!(
+                connection.peer.decoder.decode(&[0xbe]).unwrap(),
+                vec![(b"x-proof".to_vec(), b"yes".to_vec())]
+            );
+            assert!(matches!(
+                connection.streams[0].work,
+                Some(H2StreamWork::Finalizing(_))
+            ));
+            assert_eq!(connection.buffered_request_bytes, 0);
         }
     }
 

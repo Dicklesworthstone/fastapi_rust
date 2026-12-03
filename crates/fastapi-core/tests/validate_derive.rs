@@ -453,7 +453,13 @@ fn decimal_multiples_match_decimal_json_values_at_the_field_precision() {
         value: Option<T>,
     }
     assert!(Generic { value: Some(6u64) }.validate().is_ok());
-    assert!(Generic { value: Some(5.5f32) }.validate().is_err());
+    assert!(
+        Generic {
+            value: Some(5.5f32)
+        }
+        .validate()
+        .is_err()
+    );
     #[derive(Validate)]
     struct Prices {
         #[validate(multiple_of = 0.1)]
