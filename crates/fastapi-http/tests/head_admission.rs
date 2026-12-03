@@ -142,7 +142,10 @@ mod streaming_uploads {
                     parsed
                         .headers_mut()
                         .insert("content-type", b"application/json".to_vec());
-                    parsed.set_body(Body::streaming_with_size(input, length.unwrap()));
+                    parsed.set_body(match length {
+                        Some(length) => Body::streaming_with_size(input, length),
+                        None => Body::streaming(input),
+                    });
                     match Json::<String>::from_request(&ctx, &mut parsed).await {
                         Ok(value) => Response::ok()
                             .body(ResponseBody::Bytes(value.0.len().to_string().into_bytes())),
@@ -251,6 +254,14 @@ mod streaming_uploads {
             client
         }
 
+        fn start_chunked(&self, path: &str, prefix: &[u8]) -> TcpStream {
+            let mut client = connect(self.addr);
+            client.set_write_timeout(Some(CLIENT_READ_TIMEOUT)).unwrap();
+            client.write_all(chunked_head(path).as_bytes()).unwrap();
+            client.write_all(prefix).unwrap();
+            client
+        }
+
         fn cleanup(&self) {
             self.cleaned
                 .recv_timeout(CLIENT_READ_TIMEOUT)
@@ -283,6 +294,10 @@ mod streaming_uploads {
         ServerConfig::new("127.0.0.1:0")
             .with_keep_alive_timeout(Duration::from_secs(5))
             .with_drain_timeout(Duration::from_millis(100))
+    }
+
+    fn chunked_head(path: &str) -> String {
+        format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n")
     }
 
     fn head(client: &mut TcpStream) -> String {
@@ -351,39 +366,243 @@ mod streaming_uploads {
     }
 
     #[test]
+    fn chunked_json_progresses_after_continue_and_reuses_the_connection() {
+        let mut body = vec![b'x'; 96 * 1024];
+        body.insert(0, b'"');
+        body.push(b'"');
+        let request_head = chunked_head("/json")
+            .replace("\r\n\r\n", "\r\nExpect: 100-continue\r\n\r\n");
+        let chunk_header = format!("{:X};part=\"one\"\r\n", body.len());
+        let ending = b"\r\n0\r\nX-Checksum: yes\r\n\r\n";
+        let exact_wire_size = request_head.len() + chunk_header.len() + body.len() + ending.len();
+        for mode in MODES {
+            let fixture = Fixture::spawn(
+                mode,
+                streaming_config().with_parse_limits(ParseLimits {
+                    max_request_size: exact_wire_size,
+                    ..ParseLimits::default()
+                }),
+            );
+            let mut client = connect(fixture.addr);
+            client.set_write_timeout(Some(CLIENT_READ_TIMEOUT)).unwrap();
+            client.write_all(request_head.as_bytes()).unwrap();
+            assert_eq!(head(&mut client), "HTTP/1.1 100 Continue\r\n\r\n");
+            client.write_all(chunk_header.as_bytes()).unwrap();
+            client.write_all(&body[..32]).unwrap();
+            let seen = fixture
+                .progress
+                .recv_timeout(CLIENT_READ_TIMEOUT)
+                .expect("chunk payload must stream before the full chunk arrives");
+            assert!(seen > 0 && seen <= 32, "{mode:?}");
+            client.write_all(&body[32..]).unwrap();
+            let mut tail = ending.to_vec();
+            tail.extend_from_slice(
+                b"GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+            client.write_all(&tail).unwrap();
+            let (first, result) = response(&mut client);
+            assert!(first.starts_with("HTTP/1.1 200"), "{mode:?}: {first}");
+            assert_eq!(result, (96 * 1024).to_string().as_bytes());
+            let (next, result) = response(&mut client);
+            assert!(next.starts_with("HTTP/1.1 200"));
+            assert_eq!(result, b"next");
+            fixture.cleanup();
+            assert_eq!(fixture.probe.bytes.load(Ordering::SeqCst), body.len());
+            assert!(fixture.probe.largest_chunk.load(Ordering::SeqCst) <= 8192);
+            assert!(fixture.probe.background.load(Ordering::SeqCst));
+            fixture.stop(client);
+        }
+    }
+
+    #[test]
+    fn late_chunked_framing_and_forbidden_trailers_refuse_before_response_output() {
+        for mode in MODES {
+            for invalid in [
+                b"G\r\n".as_slice(),
+                b"0\r\nHost: other.example\r\n\r\n".as_slice(),
+            ] {
+                let fixture = Fixture::spawn(mode, streaming_config());
+                let mut client = fixture.start_chunked("/json", b"1\r\n\"\r\n");
+                fixture
+                    .progress
+                    .recv_timeout(CLIENT_READ_TIMEOUT)
+                    .expect("valid prefix reaches the extractor");
+                client.write_all(invalid).unwrap();
+                let (head, _) = response(&mut client);
+                assert!(head.starts_with("HTTP/1.1 400"), "{mode:?}: {head}");
+                assert!(head.to_ascii_lowercase().contains("connection: close"));
+                fixture.cleanup();
+                assert!(!fixture.probe.background.load(Ordering::SeqCst));
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+                assert!(closed(&mut client).is_empty());
+                fixture.stop(client);
+            }
+        }
+    }
+
+    #[test]
+    fn chunked_decoded_limit_is_enforced_after_progress_without_waiting_for_excess_data() {
+        let cap = fastapi_http::BodyConfig::default().max_size();
+        let mut prefix = format!("{cap:X}\r\n").into_bytes();
+        prefix.push(b'"');
+        prefix.extend_from_slice(&[b'x'; 31]);
+        let remaining = vec![b'x'; cap - 32];
+        for mode in MODES {
+            let fixture = Fixture::spawn(
+                mode,
+                streaming_config().with_parse_limits(ParseLimits {
+                    max_request_size: cap * 2,
+                    ..ParseLimits::default()
+                }),
+            );
+            let mut client = fixture.start_chunked("/json", &prefix);
+            fixture
+                .progress
+                .recv_timeout(CLIENT_READ_TIMEOUT)
+                .expect("first chunk must stream before completion");
+            client.write_all(&remaining).unwrap();
+            // The next chunk would exceed the decoded cap. Its data never
+            // arrives, so refusal must happen from the declared chunk length.
+            client.write_all(b"\r\n1\r\n").unwrap();
+            let (head, _) = response(&mut client);
+            assert!(head.starts_with("HTTP/1.1 413"), "{mode:?}: {head}");
+            fixture.cleanup();
+            assert_eq!(fixture.probe.bytes.load(Ordering::SeqCst), cap);
+            assert!(!fixture.probe.background.load(Ordering::SeqCst));
+            fixture.stop(client);
+        }
+    }
+
+    #[test]
+    fn chunked_framing_counts_toward_wire_limit_separately_from_decoded_data() {
+        for mode in MODES {
+            let fixture = Fixture::spawn(
+                mode,
+                streaming_config().with_parse_limits(ParseLimits {
+                    max_request_size: chunked_head("/json").len() + 32,
+                    ..ParseLimits::default()
+                }),
+            );
+            let mut client = fixture.start_chunked("/json", b"3\r\n\"x\"\r\n");
+            fixture
+                .progress
+                .recv_timeout(CLIENT_READ_TIMEOUT)
+                .expect("small decoded body reaches the extractor");
+            client
+                .write_all(b"0\r\nX-Padding: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n")
+                .unwrap();
+            let (head, _) = response(&mut client);
+            assert!(head.starts_with("HTTP/1.1 413"), "{mode:?}: {head}");
+            fixture.cleanup();
+            assert_eq!(fixture.probe.bytes.load(Ordering::SeqCst), 3);
+            assert!(!fixture.probe.background.load(Ordering::SeqCst));
+            fixture.stop(client);
+        }
+    }
+
+    #[test]
+    fn chunked_response_cannot_hide_truncated_or_malformed_terminal_framing() {
+        for mode in MODES {
+            for bad_trailer in [false, true] {
+                let fixture = Fixture::spawn(mode, streaming_config());
+                let mut client = fixture.start_chunked("/echo", b"6\r\nprefix");
+                fixture
+                    .progress
+                    .recv_timeout(CLIENT_READ_TIMEOUT)
+                    .expect("response consumes the partial chunk");
+                let head = head(&mut client);
+                assert!(head.starts_with("HTTP/1.1 200"));
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains("transfer-encoding: chunked")
+                );
+                if bad_trailer {
+                    client
+                        .write_all(b"\r\n0\r\nContent-Length: 0\r\n\r\n")
+                        .unwrap();
+                }
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+                let tail = closed(&mut client);
+                assert!(
+                    !tail.ends_with(b"0\r\n\r\n"),
+                    "{mode:?}: a failed upload cannot terminate its response successfully"
+                );
+                assert!(
+                    !tail.windows(b"HTTP/1.1 400".len()).any(|bytes| bytes == b"HTTP/1.1 400"),
+                    "a response that already started cannot be replaced by a second status"
+                );
+                fixture.cleanup();
+                assert!(!fixture.probe.background.load(Ordering::SeqCst));
+                fixture.stop(client);
+            }
+        }
+    }
+
+    #[test]
+    fn chunked_idle_deadline_cancels_a_handler_that_never_polls() {
+        for mode in MODES {
+            let fixture = Fixture::spawn(
+                mode,
+                streaming_config().with_keep_alive_timeout(Duration::from_millis(100)),
+            );
+            let mut client = fixture.start_chunked("/hold", b"6\r\nprefix\r\n");
+            assert_eq!(
+                fixture.progress.recv_timeout(CLIENT_READ_TIMEOUT).unwrap(),
+                0
+            );
+            assert!(closed(&mut client).is_empty());
+            fixture.cleanup();
+            assert!(!fixture.probe.background.load(Ordering::SeqCst));
+            fixture.stop(client);
+        }
+    }
+
+    #[test]
     fn early_response_closes_an_unconsumed_stream_and_still_reaches_the_client() {
         for mode in MODES {
-            let fixture = Fixture::spawn(mode, streaming_config());
-            let mut client = fixture.start("/early", 96 * 1024, b"prefix");
-            let (head, body) = response(&mut client);
-            assert!(head.starts_with("HTTP/1.1 403"));
-            assert!(head.to_ascii_lowercase().contains("connection: close"));
-            assert_eq!(body, b"rejected");
-            fixture.cleanup();
-            assert_eq!(fixture.probe.bytes.load(Ordering::SeqCst), 0);
-            client.shutdown(std::net::Shutdown::Write).unwrap();
-            assert!(closed(&mut client).is_empty());
-            fixture.stop(client);
+            for chunked in [false, true] {
+                let fixture = Fixture::spawn(mode, streaming_config());
+                let mut client = if chunked {
+                    fixture.start_chunked("/early", b"6\r\nprefix\r\n")
+                } else {
+                    fixture.start("/early", 96 * 1024, b"prefix")
+                };
+                let (head, body) = response(&mut client);
+                assert!(head.starts_with("HTTP/1.1 403"));
+                assert!(head.to_ascii_lowercase().contains("connection: close"));
+                assert_eq!(body, b"rejected");
+                fixture.cleanup();
+                assert_eq!(fixture.probe.bytes.load(Ordering::SeqCst), 0);
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+                assert!(closed(&mut client).is_empty());
+                fixture.stop(client);
+            }
         }
     }
 
     #[test]
     fn arrival_deadline_cancels_a_handler_that_never_polls_its_body() {
         for mode in MODES {
-            let fixture = Fixture::spawn(
-                mode,
-                streaming_config().with_request_read_timeout(Duration::from_millis(100)),
-            );
-            let mut client = fixture.start("/hold", 96 * 1024, b"prefix");
-            assert_eq!(
-                fixture.progress.recv_timeout(CLIENT_READ_TIMEOUT).unwrap(),
-                0
-            );
-            let (head, _) = response(&mut client);
-            assert!(head.starts_with("HTTP/1.1 408"), "{mode:?}: {head}");
-            fixture.cleanup();
-            assert!(!fixture.probe.background.load(Ordering::SeqCst));
-            fixture.stop(client);
+            for chunked in [false, true] {
+                let fixture = Fixture::spawn(
+                    mode,
+                    streaming_config().with_request_read_timeout(Duration::from_millis(100)),
+                );
+                let mut client = if chunked {
+                    fixture.start_chunked("/hold", b"6\r\nprefix\r\n")
+                } else {
+                    fixture.start("/hold", 96 * 1024, b"prefix")
+                };
+                assert_eq!(
+                    fixture.progress.recv_timeout(CLIENT_READ_TIMEOUT).unwrap(),
+                    0
+                );
+                let (head, _) = response(&mut client);
+                assert!(head.starts_with("HTTP/1.1 408"), "{mode:?}: {head}");
+                fixture.cleanup();
+                assert!(!fixture.probe.background.load(Ordering::SeqCst));
+                fixture.stop(client);
+            }
         }
     }
 
@@ -618,7 +837,14 @@ fn app_body_limit_rejects_declared_lengths_before_continue() {
 #[test]
 fn app_body_limit_rejects_chunked_overflow_before_chunk_data() {
     for mode in [Mode::App, Mode::AppConcurrent, Mode::Handler] {
-        let running = spawn_with_body_limit(mode, ServerConfig::new("127.0.0.1:0"), 4);
+        // This checks buffered pre-dispatch validation. Streaming dispatches an
+        // unknown-length head before later chunk sizes are available; the
+        // consuming-handler tests above exercise that progressive path.
+        let running = spawn_with_body_limit(
+            mode,
+            ServerConfig::new("127.0.0.1:0").with_body_streaming_threshold(usize::MAX),
+            4,
+        );
         // Refuse both an oversized first chunk and a later chunk whose declared
         // length takes the decoded total past the cap. Neither sends its data.
         for chunks in ["5\r\n", "2\r\nab\r\n3\r\n"] {
@@ -1175,6 +1401,10 @@ fn malformed_requests_get_a_final_status() {
             mode,
             ServerConfig::new("127.0.0.1:0")
                 .with_keep_alive_timeout(Duration::from_secs(10))
+                // This matrix tests parser refusals before dispatch, including
+                // malformed body framing. Progressive body failures are tested
+                // above after a consuming handler has received a valid prefix.
+                .with_body_streaming_threshold(usize::MAX)
                 .with_parse_limits(limits.clone()),
         );
         for (request, status) in &cases {

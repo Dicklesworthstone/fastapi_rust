@@ -53,7 +53,7 @@ use crate::expect::{
     CONTINUE_RESPONSE, ExpectHandler, ExpectResult, PreBodyValidator, PreBodyValidators,
 };
 use crate::http2;
-use crate::parser::{ParseError, ParseLimits, ParseStatus, Parser, StatefulParser};
+use crate::parser::{BodyLength, ParseError, ParseLimits, ParseStatus, Parser, StatefulParser};
 use crate::response::{ResponseWrite, ResponseWriter, WireResponse};
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use asupersync::net::{OwnedReadHalf, OwnedWriteHalf, TcpListener, TcpStream};
@@ -224,10 +224,11 @@ pub struct ServerConfig {
     /// Read buffer size.
     pub read_buffer_size: usize,
     /// Content-Length HTTP/1 bodies larger than this are delivered as a
-    /// `Body::Stream` after header admission. Set to `usize::MAX` to buffer
-    /// every request, or zero to stream every nonempty known-length body.
-    /// Chunked HTTP/1 and HTTP/2 bodies currently remain buffered. Both the
-    /// total request limit and the application body limit still apply.
+    /// `Body::Stream` after header admission. Chunked HTTP/1 bodies stream
+    /// immediately because their decoded length is unknown. Set to `usize::MAX`
+    /// to buffer both framing types, or zero to stream every nonempty known-length
+    /// body too. HTTP/2 bodies remain buffered. The total wire request limit and
+    /// the decoded application body limit both apply.
     pub body_streaming_threshold: usize,
     /// HTTP parse limits.
     pub parse_limits: ParseLimits,
@@ -332,7 +333,7 @@ impl ServerConfig {
         self
     }
 
-    /// Select when known-length HTTP/1 request bodies are streamed.
+    /// Select when HTTP/1 request bodies are streamed; usize::MAX disables it.
     #[must_use]
     pub fn with_body_streaming_threshold(mut self, threshold: usize) -> Self {
         self.body_streaming_threshold = threshold;
@@ -1616,9 +1617,16 @@ impl From<http2::Http2Error> for ServerError {
     }
 }
 
+struct Http1StreamingBody {
+    body_length: BodyLength,
+    max_body_size: usize,
+    max_wire_size: usize,
+    buffered: Vec<u8>,
+}
+
 struct Http1ParsedRequest {
     request: Request,
-    streaming: Option<(usize, Vec<u8>)>,
+    streaming: Option<Http1StreamingBody>,
 }
 
 fn parse_http1_request(
@@ -1634,7 +1642,12 @@ fn parse_http1_request(
         ParseStatus::Incomplete => {
             Ok(parser.take_streaming_head().map(|head| Http1ParsedRequest {
                 request: head.request,
-                streaming: Some((head.content_length, head.buffered)),
+                streaming: Some(Http1StreamingBody {
+                    body_length: head.body_length,
+                    max_body_size: head.max_body_size,
+                    max_wire_size: head.max_wire_size,
+                    buffered: head.buffered,
+                }),
             }))
         }
     }
@@ -1675,9 +1688,6 @@ struct Http1IncomingBody {
     owner: IncomingBodyOwner<Http1BodyReader>,
     last_read: Arc<AtomicU64>,
     started: u64,
-    // Receiving the full body in the header read already satisfies its arrival
-    // deadline, even when the application consumes that buffer more slowly.
-    arrived_in_buffer: bool,
 }
 
 enum Http1ResponseIo {
@@ -1749,6 +1759,25 @@ enum Http1BodyWait {
 }
 
 impl Http1DispatchError {
+    /// A final refusal is only safe before any response bytes have escaped.
+    fn refusal_response(&self) -> Option<Response> {
+        match self {
+            Self::RequestReadTimeout => Some(
+                Response::with_status(StatusCode::REQUEST_TIMEOUT)
+                    .body(fastapi_core::ResponseBody::Bytes(b"Request Timeout".to_vec())),
+            ),
+            Self::Body(RequestBodyStreamError::TooLarge { .. }) => {
+                Some(ExpectHandler::payload_too_large("Request body too large"))
+            }
+            Self::Body(RequestBodyStreamError::InvalidFraming(_)) => Some(
+                Response::with_status(StatusCode::BAD_REQUEST).body(
+                    fastapi_core::ResponseBody::Bytes(b"Malformed request body".to_vec()),
+                ),
+            ),
+            _ => None,
+        }
+    }
+
     fn into_server_error(self) -> ServerError {
         match self {
             Self::HandlerTimeout | Self::RequestReadTimeout => ServerError::Io(io::Error::new(
@@ -1762,8 +1791,11 @@ impl Http1DispatchError {
             Self::Body(RequestBodyStreamError::ConnectionClosed) => {
                 ServerError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "connection closed before Content-Length body completed",
+                    "connection closed before HTTP/1 request body completed",
                 ))
+            }
+            Self::Body(RequestBodyStreamError::InvalidFraming(detail)) => {
+                ServerError::Io(io::Error::new(io::ErrorKind::InvalidData, detail))
             }
             Self::Body(RequestBodyStreamError::Io(detail)) => {
                 ServerError::Io(io::Error::other(detail))
@@ -1779,7 +1811,10 @@ fn http1_body_wait(
     if let Some(error) = input.owner.error() {
         return Err(Http1DispatchError::Body(error));
     }
-    if input.arrived_in_buffer || input.owner.is_complete() {
+    // A complete encoded body already in memory has met its arrival deadline,
+    // even when the application consumes it more slowly. The decoder validates
+    // terminal framing and trailers before considering a chunked body complete.
+    if input.owner.is_complete() || input.owner.is_fully_buffered() {
         return Ok(Http1BodyWait::Complete);
     }
     let absolute = (!config.request_read_timeout.is_zero())
@@ -1871,7 +1906,15 @@ async fn http1_body_failure(
     loop {
         let deadline = match http1_body_wait(input, config) {
             Err(error) => return error,
-            Ok(Http1BodyWait::Complete) => return std::future::pending().await,
+            Ok(Http1BodyWait::Complete) => {
+                if input.owner.is_complete() {
+                    return std::future::pending().await;
+                }
+                // Arrival is complete but the application still owns buffered
+                // bytes. Keep observing decoder errors without an arrival timer.
+                std::future::poll_fn(|task| input.owner.poll_finished(task)).await;
+                continue;
+            }
             Ok(Http1BodyWait::Pending(deadline)) => deadline,
         };
         if let Some(deadline) = deadline {
@@ -1922,12 +1965,12 @@ impl<'a> Http1RequestIo<'a> {
     fn new(
         stream: TcpStream,
         request: &mut Request,
-        streaming: Option<(usize, Vec<u8>)>,
+        streaming: Option<Http1StreamingBody>,
         config: &'a ServerConfig,
         started: Option<u64>,
         metrics: Option<Arc<MetricsCounters>>,
     ) -> Self {
-        let Some((length, buffered)) = streaming else {
+        let Some(streaming) = streaming else {
             return Self {
                 output: Http1ResponseIo::Whole(stream),
                 input: None,
@@ -1935,7 +1978,6 @@ impl<'a> Http1RequestIo<'a> {
                 metrics,
             };
         };
-        let arrived_in_buffer = buffered.len() >= length;
         let (reader, writer) = stream.into_split();
         let last_read = Arc::new(AtomicU64::new(current_time().as_nanos()));
         let reader = Http1BodyReader {
@@ -1943,13 +1985,29 @@ impl<'a> Http1RequestIo<'a> {
             last_read: Arc::clone(&last_read),
             metrics: metrics.clone(),
         };
-        // The parser already checked both the application body cap and the
-        // complete request's wire size before admission.
+        // Known lengths were checked before admission. For chunked uploads the
+        // decoder applies independent decoded and encoded budgets progressively.
         let body_config = StreamingBodyConfig::new()
             .with_chunk_size(config.read_buffer_size)
-            .with_max_size(length);
-        let (owner, body) =
-            IncomingBodyOwner::content_length(buffered, reader, length, &body_config);
+            .with_max_size(streaming.max_body_size);
+        let (owner, body) = match streaming.body_length {
+            BodyLength::ContentLength(length) => IncomingBodyOwner::content_length(
+                streaming.buffered,
+                reader,
+                length,
+                &body_config,
+            ),
+            BodyLength::Chunked => IncomingBodyOwner::chunked(
+                streaming.buffered,
+                reader,
+                &body_config,
+                streaming.max_wire_size,
+                &config.parse_limits,
+            ),
+            BodyLength::None | BodyLength::Conflicting => {
+                unreachable!("parser only hands off admitted body framing")
+            }
+        };
         request.set_body(body);
         Self {
             output: Http1ResponseIo::Split(writer),
@@ -1957,7 +2015,6 @@ impl<'a> Http1RequestIo<'a> {
                 owner,
                 last_read,
                 started: started.unwrap_or_else(|| current_time().as_nanos()),
-                arrived_in_buffer,
             }),
             config,
             metrics,
@@ -1998,17 +2055,7 @@ impl<'a> Http1RequestIo<'a> {
         let (response, mut terminal) = match result {
             Ok(response) => (Some(response), None),
             Err(Http1DispatchError::HandlerTimeout) => (Some(request_timeout_response()), None),
-            Err(error @ Http1DispatchError::RequestReadTimeout) => (
-                Some(Response::with_status(StatusCode::REQUEST_TIMEOUT).body(
-                    fastapi_core::ResponseBody::Bytes(b"Request Timeout".to_vec()),
-                )),
-                Some(error.into_server_error()),
-            ),
-            Err(error @ Http1DispatchError::Body(RequestBodyStreamError::TooLarge { .. })) => (
-                Some(ExpectHandler::payload_too_large("Request body too large")),
-                Some(error.into_server_error()),
-            ),
-            Err(error) => (None, Some(error.into_server_error())),
+            Err(error) => (error.refusal_response(), Some(error.into_server_error())),
         };
         if terminal.as_ref().is_some_and(is_read_timeout)
             && let Some(metrics) = &self.metrics
@@ -2075,23 +2122,29 @@ impl<'a> Http1RequestIo<'a> {
                     }
                 }
                 Ok(Err(error)) => Err(ServerError::Io(error)),
-                Err(error @ Http1DispatchError::RequestReadTimeout) if bytes_written == 0 => {
-                    // The handler may finish just before the arrival deadline.
-                    // If no response bytes escaped, replace its result with 408.
+                Err(
+                    error @ (Http1DispatchError::RequestReadTimeout
+                    | Http1DispatchError::Body(RequestBodyStreamError::TooLarge { .. })
+                    | Http1DispatchError::Body(RequestBodyStreamError::InvalidFraming(_))),
+                ) if bytes_written == 0 => {
+                    // A body failure can race a ready handler or response stream.
+                    // Revoke input before replacing an unwritten response with
+                    // its 400, 408 or 413 refusal.
                     recovered = self.input.as_mut().and_then(|input| input.owner.finish());
                     self.input = None;
                     keep_alive = false;
-                    if let Some(metrics) = &self.metrics {
+                    if matches!(&error, Http1DispatchError::RequestReadTimeout)
+                        && let Some(metrics) = &self.metrics
+                    {
                         metrics.total_timed_out.fetch_add(1, Ordering::Relaxed);
                     }
-                    let timeout_response = Response::with_status(StatusCode::REQUEST_TIMEOUT)
-                        .header("connection", b"close".to_vec())
-                        .body(fastapi_core::ResponseBody::Bytes(
-                            b"Request Timeout".to_vec(),
-                        ));
+                    let refusal = error
+                        .refusal_response()
+                        .expect("matched body failure has a final refusal")
+                        .header("connection", b"close".to_vec());
                     match write_response(
                         &mut self.output,
-                        writer.write_for_method(request.method(), timeout_response),
+                        writer.write_for_method(request.method(), refusal),
                     )
                     .await
                     {
@@ -2377,7 +2430,7 @@ where
             state.retain_request(&ctx);
         }
         let result = incoming
-            .dispatch(&ctx, handler(ctx.clone(), &mut request))
+            .dispatch(&ctx, async { handler(ctx.clone(), &mut request).await })
             .await;
         let keep_alive = client_wants_keep_alive
             && !at_max_requests
@@ -6115,7 +6168,7 @@ impl TcpServer {
                 Some(Arc::clone(&self.metrics_counters)),
             );
             let result = incoming
-                .dispatch(&ctx, app.handle(&ctx, &mut request))
+                .dispatch(&ctx, async { app.handle(&ctx, &mut request).await })
                 .await;
             let keep_alive = client_wants_keep_alive
                 && (max_requests == 0 || requests_on_connection < max_requests)
@@ -6424,7 +6477,7 @@ impl TcpServer {
             );
             self.retain_request(&ctx);
             let result = incoming
-                .dispatch(&ctx, handler.call(&ctx, &mut request))
+                .dispatch(&ctx, async { handler.call(&ctx, &mut request).await })
                 .await;
             let keep_alive = client_wants_keep_alive
                 && (max_requests == 0 || requests_on_connection < max_requests)
@@ -7531,7 +7584,7 @@ mod tests {
 
     fn http1_input_fixture(
         bytes: Vec<u8>,
-        length: usize,
+        body_length: BodyLength,
         max: usize,
     ) -> (
         Http1IncomingBody,
@@ -7543,24 +7596,31 @@ mod tests {
         let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
         let (reader, writer) = TcpStream::try_from(server).unwrap().into_split();
-        let arrived_in_buffer = bytes.len() >= length;
         let last_read = Arc::new(AtomicU64::new(current_time().as_nanos()));
-        let (owner, body) = IncomingBodyOwner::content_length(
-            bytes,
-            Http1BodyReader {
+        let reader = Http1BodyReader {
+            reader,
+            last_read: Arc::clone(&last_read),
+            metrics: None,
+        };
+        let config = StreamingBodyConfig::new().with_max_size(max);
+        let (owner, body) = match body_length {
+            BodyLength::ContentLength(length) => {
+                IncomingBodyOwner::content_length(bytes, reader, length, &config)
+            }
+            BodyLength::Chunked => IncomingBodyOwner::chunked(
+                bytes,
                 reader,
-                last_read: Arc::clone(&last_read),
-                metrics: None,
-            },
-            length,
-            &StreamingBodyConfig::new().with_max_size(max),
-        );
+                &config,
+                usize::MAX,
+                &ParseLimits::default(),
+            ),
+            _ => panic!("fixture requires body framing"),
+        };
         (
             Http1IncomingBody {
                 owner,
                 last_read,
                 started: 0,
-                arrived_in_buffer,
             },
             body,
             writer,
@@ -7570,7 +7630,8 @@ mod tests {
 
     #[test]
     fn expired_upload_deadline_wins_before_ready_response_work() {
-        let (input, _body, _write, _client) = http1_input_fixture(vec![b'a'], 2, 2);
+        let (input, _body, _write, _client) =
+            http1_input_fixture(vec![b'a'], BodyLength::ContentLength(2), 2);
         let config = ServerConfig::new("127.0.0.1:0")
             .with_keep_alive_timeout(Duration::ZERO)
             .with_request_read_timeout(Duration::from_nanos(1));
@@ -7588,7 +7649,8 @@ mod tests {
 
     #[test]
     fn complete_initial_upload_buffer_has_no_application_consumption_deadline() {
-        let (input, _body, _write, _client) = http1_input_fixture(b"ab".to_vec(), 2, 2);
+        let (input, _body, _write, _client) =
+            http1_input_fixture(b"ab".to_vec(), BodyLength::ContentLength(2), 2);
         assert!(
             !input.owner.is_complete(),
             "application has not consumed the buffer"
@@ -7605,47 +7667,117 @@ mod tests {
     }
 
     #[test]
-    fn upload_deadline_after_dispatch_replaces_an_unwritten_response_with_408() {
-        use std::io::Read;
+    fn buffered_chunked_failure_wins_before_handler_invocation() {
+        for wire in [b"G\r\n".as_slice(), b"2\r\n".as_slice()] {
+            let (input, _body, _write, _client) =
+                http1_input_fixture(wire.to_vec(), BodyLength::Chunked, 1);
+            assert!(input.owner.error().is_some());
+            let config = ServerConfig::new("127.0.0.1:0");
+            let called = AtomicBool::new(false);
+            let mut operation = std::pin::pin!(with_http1_body(Some(&input), &config, async {
+                called.store(true, Ordering::SeqCst);
+                Response::ok()
+            }));
+            let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                operation.as_mut().poll(&mut task),
+                Poll::Ready(Err(Http1DispatchError::Body(
+                    RequestBodyStreamError::InvalidFraming(_)
+                        | RequestBodyStreamError::TooLarge { .. }
+                )))
+            ));
+            assert!(!called.load(Ordering::SeqCst));
+        }
+    }
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let (server, _) = listener.accept().unwrap();
-        client.shutdown(std::net::Shutdown::Write).unwrap();
+    #[test]
+    fn complete_chunked_buffer_has_no_application_consumption_deadline() {
+        let (input, _body, _write, _client) = http1_input_fixture(
+            b"1\r\na\r\n0\r\nX-Checksum: yes\r\n\r\n".to_vec(),
+            BodyLength::Chunked,
+            1,
+        );
+        assert!(!input.owner.is_complete());
         let config = ServerConfig::new("127.0.0.1:0")
             .with_keep_alive_timeout(Duration::ZERO)
             .with_request_read_timeout(Duration::from_nanos(1));
-        let mut request = Request::new(Method::Post, "/");
-        let incoming = Http1RequestIo::new(
-            TcpStream::try_from(server).unwrap(),
-            &mut request,
-            Some((2, vec![b'a'])),
-            &config,
-            Some(0),
-            None,
-        );
-        let ctx = RequestContext::new(Cx::for_testing(), 1);
-        let mut writer = ResponseWriter::new();
-        let result = block_on(incoming.finish_response(
-            &ctx,
-            &mut request,
-            Ok(Response::ok().body(fastapi_core::ResponseBody::Bytes(
-                b"must not escape".to_vec(),
-            ))),
-            true,
-            None,
-            &mut writer,
+        let mut operation = std::pin::pin!(with_http1_body(Some(&input), &config, async { 7 }));
+        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            operation.as_mut().poll(&mut task),
+            Poll::Ready(Ok(7))
         ));
-        assert!(
-            matches!(result, Err(ServerError::Io(error)) if error.kind() == io::ErrorKind::TimedOut)
-        );
-        let mut bytes = Vec::new();
-        client.read_to_end(&mut bytes).unwrap();
-        assert!(bytes.starts_with(b"HTTP/1.1 408"));
-        assert!(!String::from_utf8_lossy(&bytes).contains("must not escape"));
+    }
+
+    #[test]
+    fn late_upload_failure_replaces_an_unwritten_response_with_refusal() {
+        use std::io::Read;
+
+        for (body_length, buffered, max_body_size, expires, status) in [
+            (BodyLength::ContentLength(2), b"a".as_slice(), 2, true, 408),
+            (BodyLength::Chunked, b"G\r\n".as_slice(), 4, false, 400),
+            (
+                BodyLength::Chunked,
+                b"2\r\nab\r\n0\r\n\r\n".as_slice(),
+                1,
+                false,
+                413,
+            ),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let (server, _) = listener.accept().unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let config = ServerConfig::new("127.0.0.1:0")
+                .with_keep_alive_timeout(Duration::ZERO)
+                .with_request_read_timeout(if expires {
+                    Duration::from_nanos(1)
+                } else {
+                    Duration::ZERO
+                });
+            let mut request = Request::new(Method::Post, "/");
+            let incoming = Http1RequestIo::new(
+                TcpStream::try_from(server).unwrap(),
+                &mut request,
+                Some(Http1StreamingBody {
+                    body_length,
+                    max_body_size,
+                    max_wire_size: usize::MAX,
+                    buffered: buffered.to_vec(),
+                }),
+                &config,
+                Some(0),
+                None,
+            );
+            if !expires {
+                let (mut body, _) = request.take_body().into_stream().unwrap();
+                assert!(matches!(
+                    block_on(std::future::poll_fn(|task| body.as_mut().poll_next(task))),
+                    Some(Err(_))
+                ));
+                drop(body);
+            }
+            let ctx = RequestContext::new(Cx::for_testing(), 1);
+            let mut writer = ResponseWriter::new();
+            let result = block_on(incoming.finish_response(
+                &ctx,
+                &mut request,
+                Ok(Response::ok().body(fastapi_core::ResponseBody::Bytes(
+                    b"must not escape".to_vec(),
+                ))),
+                true,
+                None,
+                &mut writer,
+            ));
+            assert!(result.is_err());
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).unwrap();
+            assert!(bytes.starts_with(format!("HTTP/1.1 {status}").as_bytes()));
+            assert!(!String::from_utf8_lossy(&bytes).contains("must not escape"));
+        }
     }
 
     #[test]
@@ -7667,7 +7799,8 @@ mod tests {
         }
         // An immediate decoder failure makes this race deterministic: the
         // response encoder observes it and produces EOF within the same poll.
-        let (input, body, _write, _client) = http1_input_fixture(vec![b'a'], 1, 0);
+        let (input, body, _write, _client) =
+            http1_input_fixture(vec![b'a'], BodyLength::ContentLength(1), 0);
         let response = Response::ok().body(fastapi_core::ResponseBody::stream(SwallowError(
             body.into_stream().unwrap().0,
         )));

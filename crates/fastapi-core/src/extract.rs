@@ -210,6 +210,9 @@ async fn parse_multipart_limited(
             RequestBodyStreamError::ConnectionClosed => MultipartExtractError::BadRequest {
                 message: RequestBodyStreamError::ConnectionClosed.to_string(),
             },
+            RequestBodyStreamError::InvalidFraming(message) => {
+                MultipartExtractError::BadRequest { message }
+            }
             RequestBodyStreamError::Io(message) => MultipartExtractError::ReadError { message },
         }
     }
@@ -528,6 +531,9 @@ impl FromRequest for multipart::MultipartForm {
                     RequestBodyStreamError::ConnectionClosed => MultipartExtractError::BadRequest {
                         message: RequestBodyStreamError::ConnectionClosed.to_string(),
                     },
+                    RequestBodyStreamError::InvalidFraming(message) => {
+                        MultipartExtractError::BadRequest { message }
+                    }
                     RequestBodyStreamError::Io(message) => {
                         MultipartExtractError::ReadError { message }
                     }
@@ -8991,6 +8997,90 @@ mod optional_tests {
             )),
             Err(JsonExtractError::ReadError { .. })
         ));
+    }
+
+    #[test]
+    fn optional_bodies_reject_malformed_framing_after_empty_or_valid_prefixes() {
+        #[derive(serde::Deserialize)]
+        struct Input {
+            #[serde(rename = "value")]
+            _value: u32,
+        }
+
+        fn malformed_body(prefix: &[u8]) -> Body {
+            Body::streaming(asupersync::stream::iter([
+                Ok(prefix.to_vec()),
+                Err(RequestBodyStreamError::InvalidFraming(
+                    "invalid chunk trailer".into(),
+                )),
+            ]))
+        }
+
+        let ctx = test_context();
+        for prefix in [b"".as_slice(), br#"{"value":1}"#.as_slice()] {
+            let mut req = json_request("");
+            req.set_body(malformed_body(prefix));
+            let Err(error) =
+                futures_executor::block_on(Option::<Json<Input>>::from_request(&ctx, &mut req))
+            else {
+                panic!("malformed framing must not become an absent or successful JSON body");
+            };
+            assert!(matches!(
+                &error,
+                JsonExtractError::ReadError { message } if message.contains("invalid chunk trailer")
+            ));
+            assert_eq!(
+                error.into_response().status(),
+                crate::response::StatusCode::BAD_REQUEST
+            );
+        }
+
+        for prefix in [b"".as_slice(), b"value=1".as_slice()] {
+            let mut req = Request::new(Method::Post, "/test");
+            req.headers_mut().insert(
+                "content-type",
+                b"application/x-www-form-urlencoded".to_vec(),
+            );
+            req.set_body(malformed_body(prefix));
+            let Err(error) =
+                futures_executor::block_on(Option::<Form<Input>>::from_request(&ctx, &mut req))
+            else {
+                panic!("malformed framing must not become an absent or successful form body");
+            };
+            assert!(matches!(
+                &error.kind,
+                FormExtractErrorKind::ReadError(message) if message.contains("invalid chunk trailer")
+            ));
+            assert_eq!(
+                error.into_response().status(),
+                crate::response::StatusCode::BAD_REQUEST
+            );
+        }
+
+        let multipart =
+            b"--upload\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\n1\r\n--upload--\r\n";
+        for prefix in [b"".as_slice(), multipart.as_slice()] {
+            let mut req = Request::new(Method::Post, "/test");
+            req.headers_mut().insert(
+                "content-type",
+                b"multipart/form-data; boundary=upload".to_vec(),
+            );
+            req.set_body(malformed_body(prefix));
+            let Err(error) = futures_executor::block_on(
+                Option::<multipart::MultipartForm>::from_request(&ctx, &mut req),
+            ) else {
+                panic!("malformed framing must not become an absent or successful multipart body");
+            };
+            assert!(matches!(
+                &error,
+                MultipartExtractError::BadRequest { message }
+                    if message.contains("invalid chunk trailer")
+            ));
+            assert_eq!(
+                error.into_response().status(),
+                crate::response::StatusCode::BAD_REQUEST
+            );
+        }
     }
 
     #[test]

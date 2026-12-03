@@ -20,6 +20,8 @@ pub enum RequestBodyStreamError {
     TooLarge { received: usize, max: usize },
     /// The connection closed before the full body was read.
     ConnectionClosed,
+    /// The transport framing was malformed, such as an invalid chunk or trailer.
+    InvalidFraming(String),
     /// An I/O error occurred while reading the body.
     Io(String),
 }
@@ -32,6 +34,7 @@ impl fmt::Display for RequestBodyStreamError {
                 "request body too large: received {received} bytes (max {max})"
             ),
             Self::ConnectionClosed => write!(f, "connection closed while reading request body"),
+            Self::InvalidFraming(detail) => write!(f, "invalid request body framing: {detail}"),
             Self::Io(e) => write!(f, "I/O error while reading request body: {e}"),
         }
     }

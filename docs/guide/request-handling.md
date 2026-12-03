@@ -174,7 +174,8 @@ name shared by the model and a file is rejected at route registration. Use
 ## Progressive HTTP/1 uploads
 
 The HTTP/1 server hands Content-Length bodies larger than 64 KiB to the handler
-as `Body::Stream` after validating the request head. The handler can process the
+as `Body::Stream` after validating the request head. Chunked requests also stream
+immediately because their final length is unknown. The handler can process the
 first chunks while the client is still sending the rest. This applies to App,
 Handler, and closure serving. JSON extractors collect their bounded input before
 deserialization; multipart extractors can parse and spool incoming chunks without
@@ -189,7 +190,7 @@ use std::time::Duration;
 
 let body_limit = 32 * 1024 * 1024;
 let limits = ParseLimits {
-    // The wire limit also includes the request line and headers.
+    // The wire limit includes the head, chunk framing, and trailers.
     max_request_size: body_limit + 64 * 1024,
     ..ParseLimits::default()
 };
@@ -202,10 +203,16 @@ let app = App::builder()
     .build();
 ```
 
-Both limits are checked before accepting an oversized upload or sending
-`100 Continue`. A zero threshold streams every nonempty Content-Length body;
-`usize::MAX` keeps buffering enabled for every request. Smaller bodies, chunked
-HTTP/1 bodies, and HTTP/2 bodies currently use buffered delivery.
+A declared Content-Length is checked against both limits before dispatch or
+`100 Continue`. For chunked requests, the decoded payload and total encoded wire
+size are checked incrementally. Chunk-size lines, extensions, and trailers have
+separate bounded metadata limits. Valid trailers are consumed and discarded;
+they do not overwrite the admitted request headers.
+
+A zero threshold streams every nonempty Content-Length body. Every threshold
+except `usize::MAX` enables streaming for chunked requests; `usize::MAX` keeps all
+HTTP/1 bodies buffered. Smaller Content-Length bodies and HTTP/2 bodies still
+use buffered delivery.
 
 Raw request handlers must handle all body variants. Synchronous
 `Body::into_bytes()` does not collect a stream. For example, this route counts
@@ -237,8 +244,11 @@ async fn upload_size(req: &mut Request) -> Result<Json<usize>, HttpError> {
 ```
 
 The request arrival deadline continues while the handler or its response stream
-is active, including when application code stops polling the upload. A timeout
-before response output produces 408; after output begins, the connection closes
+is active, including when application code stops polling the upload. A complete,
+validated body already received in the parser buffer is not subject to an arrival
+deadline while the application consumes it. Before response output, malformed
+chunk framing produces 400, exceeded input limits produce 413, and an arrival
+timeout produces 408. After output begins, an input failure closes the connection
 without a successful response terminator. The handler deadline separately covers
 extraction, middleware, and function-scoped dependency teardown.
 

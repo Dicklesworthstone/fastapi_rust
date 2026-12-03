@@ -27,7 +27,7 @@
 //! let body = reader.read_all()?;
 //! ```
 
-use crate::parser::{BodyLength, ParseError};
+use crate::parser::{BodyLength, ParseError, ParseLimits};
 
 /// Default maximum body size (1MB).
 pub const DEFAULT_MAX_BODY_SIZE: usize = 1024 * 1024;
@@ -279,219 +279,429 @@ impl<'a> ContentLengthReader<'a> {
 // Chunked Transfer Encoding
 // ============================================================================
 
-/// State machine for chunked encoding parsing.
+/// State machine shared by buffered and streaming chunked bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChunkedState {
-    /// Expecting chunk size line.
     ChunkSize,
-    /// Reading chunk data.
     ChunkData { remaining: usize },
-    /// Expecting CRLF after chunk data.
     ChunkDataEnd,
-    /// Reading trailers (after final chunk).
     Trailers,
-    /// Complete.
+    Complete,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkedStep {
+    /// Framing bytes that the caller can discard.
+    Skip(usize),
+    /// Decoded body bytes at the beginning of the caller's input.
+    Data(usize),
+    /// Read at most this many bytes without crossing a message boundary.
+    NeedMore(usize),
     Complete,
 }
 
-/// Parses chunked transfer encoding.
-///
-/// Chunked encoding format:
-/// ```text
-/// chunk-size CRLF
-/// chunk-data CRLF
-/// ...
-/// 0 CRLF
-/// [trailers] CRLF
-/// ```
+/// Framing owns progress, but never stores or copies application data. Both
+/// body readers use this machine so grammar and limits remain identical.
+#[derive(Debug, Clone)]
+struct ChunkedDecoder {
+    state: ChunkedState,
+    bytes_decoded: usize,
+    wire_consumed: usize,
+    max_size: usize,
+    max_wire_size: usize,
+    max_line_len: usize,
+    max_metadata_size: usize,
+    max_trailer_count: usize,
+    extension_bytes: usize,
+    trailer_bytes: usize,
+    trailer_count: usize,
+    line_scanned: usize,
+}
+
+impl ChunkedDecoder {
+    fn new(max_size: usize, max_wire_size: usize, limits: &ParseLimits) -> Self {
+        Self {
+            state: ChunkedState::ChunkSize,
+            bytes_decoded: 0,
+            wire_consumed: 0,
+            max_size,
+            max_wire_size,
+            max_line_len: limits.max_header_line_len,
+            max_metadata_size: limits.max_headers_size,
+            max_trailer_count: limits.max_header_count,
+            extension_bytes: 0,
+            trailer_bytes: 0,
+            trailer_count: 0,
+            line_scanned: 0,
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.state == ChunkedState::Complete
+    }
+
+    fn invalid(detail: &'static str) -> BodyError {
+        BodyError::InvalidChunkedEncoding { detail }
+    }
+
+    fn account_wire(&mut self, count: usize) -> Result<(), BodyError> {
+        let size = self.wire_consumed.checked_add(count).ok_or(BodyError::TooLarge {
+            size: usize::MAX,
+            max: self.max_wire_size,
+        })?;
+        if size > self.max_wire_size {
+            return Err(BodyError::TooLarge { size, max: self.max_wire_size });
+        }
+        self.wire_consumed = size;
+        Ok(())
+    }
+
+    fn need_more(&self, buffered: usize, wanted: usize) -> Result<ChunkedStep, BodyError> {
+        let received = self.wire_consumed.saturating_add(buffered);
+        if received >= self.max_wire_size {
+            return Err(BodyError::TooLarge {
+                size: received.saturating_add(1),
+                max: self.max_wire_size,
+            });
+        }
+        Ok(ChunkedStep::NeedMore(wanted.min(self.max_wire_size - received)))
+    }
+
+    /// Scan only bytes not examined by earlier polls. A pending CR is revisited
+    /// when its following byte arrives. Bytes after the first CRLF are untouched.
+    fn line_end(&mut self, input: &[u8]) -> Result<Option<usize>, BodyError> {
+        for index in self.line_scanned..input.len() {
+            let byte = input[index];
+            if byte == b'\r' {
+                if index > self.max_line_len {
+                    return Err(BodyError::TooLarge { size: index.saturating_add(1), max: self.max_line_len });
+                }
+                if let Some(next) = input.get(index + 1) {
+                    if *next != b'\n' {
+                        return Err(Self::invalid("invalid CR in chunk metadata"));
+                    }
+                    self.line_scanned = 0;
+                    return Ok(Some(index));
+                }
+                self.line_scanned = index;
+                return Ok(None);
+            }
+            if byte == b'\n' {
+                return Err(Self::invalid("bare LF in chunk metadata"));
+            }
+            if index >= self.max_line_len {
+                return Err(BodyError::TooLarge { size: index.saturating_add(1), max: self.max_line_len });
+            }
+            self.line_scanned = index + 1;
+        }
+        Ok(None)
+    }
+
+    fn step(&mut self, input: &[u8], output_limit: usize) -> Result<ChunkedStep, BodyError> {
+        let result = self.step_inner(input, output_limit.max(1));
+        if result.is_err() {
+            self.state = ChunkedState::Error;
+        }
+        result
+    }
+
+    fn step_inner(&mut self, input: &[u8], output_limit: usize) -> Result<ChunkedStep, BodyError> {
+        match self.state {
+            ChunkedState::ChunkSize => {
+                let Some(end) = self.line_end(input)? else {
+                    return self.need_more(input.len(), 1);
+                };
+                let (size, extension_bytes) = parse_chunk_size_line(&input[..end])?;
+                self.extension_bytes = self.extension_bytes.checked_add(extension_bytes)
+                    .ok_or(BodyError::TooLarge { size: usize::MAX, max: self.max_metadata_size })?;
+                if self.extension_bytes > self.max_metadata_size {
+                    return Err(BodyError::TooLarge {
+                        size: self.extension_bytes,
+                        max: self.max_metadata_size,
+                    });
+                }
+                let announced = self.bytes_decoded.checked_add(size).ok_or(BodyError::TooLarge {
+                    size: usize::MAX,
+                    max: self.max_size,
+                })?;
+                if announced > self.max_size {
+                    return Err(BodyError::TooLarge { size: announced, max: self.max_size });
+                }
+                self.account_wire(end + 2)?;
+                self.state = if size == 0 {
+                    ChunkedState::Trailers
+                } else {
+                    ChunkedState::ChunkData { remaining: size }
+                };
+                Ok(ChunkedStep::Skip(end + 2))
+            }
+            ChunkedState::ChunkData { remaining } => {
+                let count = remaining.min(input.len()).min(output_limit);
+                if count == 0 {
+                    return self.need_more(0, remaining.min(output_limit));
+                }
+                self.account_wire(count)?;
+                self.bytes_decoded += count; // The announced total was checked above.
+                self.state = if count == remaining {
+                    ChunkedState::ChunkDataEnd
+                } else {
+                    ChunkedState::ChunkData { remaining: remaining - count }
+                };
+                Ok(ChunkedStep::Data(count))
+            }
+            ChunkedState::ChunkDataEnd => {
+                if input.first().is_some_and(|byte| *byte != b'\r')
+                    || input.get(1).is_some_and(|byte| *byte != b'\n')
+                {
+                    return Err(Self::invalid("expected CRLF after chunk data"));
+                }
+                if input.len() < 2 {
+                    return self.need_more(input.len(), 2 - input.len());
+                }
+                self.account_wire(2)?;
+                self.state = ChunkedState::ChunkSize;
+                Ok(ChunkedStep::Skip(2))
+            }
+            ChunkedState::Trailers => {
+                let Some(end) = self.line_end(input)? else {
+                    let received = self.trailer_bytes.saturating_add(input.len());
+                    if received >= self.max_metadata_size {
+                        return Err(BodyError::TooLarge {
+                            size: received.saturating_add(1),
+                            max: self.max_metadata_size,
+                        });
+                    }
+                    return self.need_more(input.len(), 1);
+                };
+                self.trailer_bytes = self.trailer_bytes.checked_add(end + 2)
+                    .ok_or(BodyError::TooLarge { size: usize::MAX, max: self.max_metadata_size })?;
+                if self.trailer_bytes > self.max_metadata_size {
+                    return Err(BodyError::TooLarge {
+                        size: self.trailer_bytes,
+                        max: self.max_metadata_size,
+                    });
+                }
+                if end == 0 {
+                    self.account_wire(2)?;
+                    self.state = ChunkedState::Complete;
+                    return Ok(ChunkedStep::Skip(2));
+                }
+                validate_trailer_line(&input[..end])?;
+                self.trailer_count = self.trailer_count.checked_add(1)
+                    .ok_or(BodyError::TooLarge { size: usize::MAX, max: self.max_trailer_count })?;
+                if self.trailer_count > self.max_trailer_count {
+                    return Err(BodyError::TooLarge {
+                        size: self.trailer_count,
+                        max: self.max_trailer_count,
+                    });
+                }
+                self.account_wire(end + 2)?;
+                Ok(ChunkedStep::Skip(end + 2))
+            }
+            ChunkedState::Complete => Ok(ChunkedStep::Complete),
+            ChunkedState::Error => Err(Self::invalid("chunk decoder has already failed")),
+        }
+    }
+
+    /// Probe buffered framing without copying payload bytes or changing progress.
+    fn buffered_status(&self, mut input: &[u8]) -> Result<bool, BodyError> {
+        let mut probe = self.clone();
+        loop {
+            match probe.step(input, usize::MAX)? {
+                ChunkedStep::Skip(count) | ChunkedStep::Data(count) => {
+                    input = &input[count..];
+                }
+                ChunkedStep::Complete => return Ok(true),
+                ChunkedStep::NeedMore(_) => return Ok(false),
+            }
+        }
+    }
+}
+
+fn is_chunk_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(byte, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*'
+            | b'+' | b'-' | b'.' | b'^' | b'_' | b'\x60' | b'|' | b'~')
+}
+
+fn skip_chunk_bws(line: &[u8], position: &mut usize) {
+    while matches!(line.get(*position), Some(b' ' | b'\t')) {
+        *position += 1;
+    }
+}
+
+/// RFC 9112 section 7.1.1: validate ignored extension syntax, including quoted
+/// strings and BWS. A size is strictly 1*HEXDIG; signs and surrounding whitespace
+/// without a following extension are not valid chunk sizes.
+fn parse_chunk_size_line(line: &[u8]) -> Result<(usize, usize), BodyError> {
+    let mut size = 0usize;
+    let mut position = 0;
+    while let Some(byte) = line.get(position) {
+        let digit = match *byte {
+            b'0'..=b'9' => *byte - b'0',
+            b'a'..=b'f' => *byte - b'a' + 10,
+            b'A'..=b'F' => *byte - b'A' + 10,
+            _ => break,
+        };
+        size = size.checked_mul(16).and_then(|value| value.checked_add(usize::from(digit)))
+            .ok_or_else(|| ChunkedDecoder::invalid("chunk size overflows usize"))?;
+        position += 1;
+    }
+    if position == 0 {
+        return Err(ChunkedDecoder::invalid("invalid hex chunk size"));
+    }
+    let size_digits = position;
+    while position < line.len() {
+        skip_chunk_bws(line, &mut position);
+        if line.get(position) != Some(&b';') {
+            return Err(ChunkedDecoder::invalid("invalid chunk extension separator"));
+        }
+        position += 1;
+        skip_chunk_bws(line, &mut position);
+        let name_start = position;
+        while line.get(position).is_some_and(|byte| is_chunk_token_byte(*byte)) {
+            position += 1;
+        }
+        if position == name_start {
+            return Err(ChunkedDecoder::invalid("invalid chunk extension name"));
+        }
+        let name_end = position;
+        skip_chunk_bws(line, &mut position);
+        if line.get(position) != Some(&b'=') {
+            // Whitespace here belongs to the next extension's BWS, if any.
+            position = name_end;
+            continue;
+        }
+        position += 1;
+        skip_chunk_bws(line, &mut position);
+        if line.get(position) == Some(&b'"') {
+            position += 1;
+            loop {
+                let Some(byte) = line.get(position).copied() else {
+                    return Err(ChunkedDecoder::invalid("unterminated chunk extension value"));
+                };
+                position += 1;
+                if byte == b'"' {
+                    break;
+                }
+                if byte == b'\\' {
+                    let Some(escaped) = line.get(position).copied() else {
+                        return Err(ChunkedDecoder::invalid("incomplete chunk extension escape"));
+                    };
+                    if escaped != b'\t' && !(b' '..=b'~').contains(&escaped) && escaped < 0x80 {
+                        return Err(ChunkedDecoder::invalid("invalid chunk extension escape"));
+                    }
+                    position += 1;
+                } else if byte != b'\t' && byte != b' ' && byte != b'!'
+                    && !(b'#'..=b'[').contains(&byte) && !(b']'..=b'~').contains(&byte)
+                    && byte < 0x80
+                {
+                    return Err(ChunkedDecoder::invalid("invalid chunk extension value"));
+                }
+            }
+        } else {
+            let value_start = position;
+            while line.get(position).is_some_and(|byte| is_chunk_token_byte(*byte)) {
+                position += 1;
+            }
+            if position == value_start {
+                return Err(ChunkedDecoder::invalid("invalid chunk extension value"));
+            }
+        }
+    }
+    Ok((size, line.len() - size_digits))
+}
+
+/// Trailer fields remain separate from the initial headers and are discarded.
+/// Reject malformed fields and fields whose late arrival could change framing,
+/// routing, authentication, or interpretation of the already delivered body.
+fn validate_trailer_line(line: &[u8]) -> Result<(), BodyError> {
+    let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+        return Err(ChunkedDecoder::invalid("chunk trailer has no colon"));
+    };
+    let name = &line[..colon];
+    if name.is_empty() || !name.iter().all(|byte| is_chunk_token_byte(*byte)) {
+        return Err(ChunkedDecoder::invalid("invalid chunk trailer name"));
+    }
+    if line[colon + 1..].iter().any(|byte| (*byte < b' ' && *byte != b'\t') || *byte == 0x7f) {
+        return Err(ChunkedDecoder::invalid("invalid chunk trailer value"));
+    }
+    const FORBIDDEN: &[&[u8]] = &[
+        b"content-length", b"transfer-encoding", b"host", b"connection", b"trailer",
+        b"upgrade", b"expect", b"authorization", b"proxy-authorization", b"cookie",
+        b"content-encoding", b"content-type", b"content-range",
+    ];
+    if FORBIDDEN.iter().any(|field| name.eq_ignore_ascii_case(field)) {
+        return Err(ChunkedDecoder::invalid("forbidden chunk trailer field"));
+    }
+    Ok(())
+}
+
+/// Parses chunked transfer encoding using the same framing machine as the
+/// streaming reader. The exact consumed byte count excludes pipelined requests.
 #[derive(Debug)]
 pub struct ChunkedReader<'a> {
     buffer: &'a [u8],
     position: usize,
-    state: ChunkedState,
-    total_size: usize,
-    config: BodyConfig,
+    decoder: ChunkedDecoder,
+    initial_capacity: usize,
 }
 
 impl<'a> ChunkedReader<'a> {
-    /// Create a new chunked reader.
-    ///
-    /// # Arguments
-    ///
-    /// * `buffer` - The buffer containing chunked body data
-    /// * `config` - Body reading configuration
+    /// Create a new chunked reader with default metadata limits.
     #[must_use]
     pub fn new(buffer: &'a [u8], config: &BodyConfig) -> Self {
+        Self::with_limits(buffer, config, usize::MAX, &ParseLimits::default())
+    }
+
+    pub(crate) fn with_limits(
+        buffer: &'a [u8],
+        config: &BodyConfig,
+        max_wire_size: usize,
+        limits: &ParseLimits,
+    ) -> Self {
         Self {
             buffer,
             position: 0,
-            state: ChunkedState::ChunkSize,
-            total_size: 0,
-            config: config.clone(),
+            decoder: ChunkedDecoder::new(config.max_size, max_wire_size, limits),
+            initial_capacity: config.initial_capacity.min(config.max_size),
         }
     }
 
     /// Returns true if parsing is complete.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.state == ChunkedState::Complete
+        self.decoder.is_complete()
     }
 
     /// Returns the total decoded body size so far.
     #[must_use]
     pub fn total_size(&self) -> usize {
-        self.total_size
-    }
-
-    /// Parse the chunk size line and return the size.
-    fn parse_chunk_size(&self) -> Result<(usize, usize), BodyError> {
-        let remaining = &self.buffer[self.position..];
-
-        // Find CRLF
-        let line_end =
-            remaining
-                .windows(2)
-                .position(|w| w == b"\r\n")
-                .ok_or(BodyError::Incomplete {
-                    received: self.position,
-                    expected: None,
-                })?;
-
-        let size_line = &remaining[..line_end];
-
-        // Parse hex size (ignore chunk extensions after semicolon)
-        let size_str = if let Some(semi) = size_line.iter().position(|&b| b == b';') {
-            &size_line[..semi]
-        } else {
-            size_line
-        };
-
-        let size_str =
-            std::str::from_utf8(size_str).map_err(|_| BodyError::InvalidChunkedEncoding {
-                detail: "invalid UTF-8 in chunk size",
-            })?;
-
-        let size = usize::from_str_radix(size_str.trim(), 16).map_err(|_| {
-            BodyError::InvalidChunkedEncoding {
-                detail: "invalid hex chunk size",
-            }
-        })?;
-
-        // Reject unreasonably large chunk sizes early to prevent DoS.
-        // Individual chunks over 16MB are almost certainly attacks.
-        const MAX_SINGLE_CHUNK: usize = 16 * 1024 * 1024;
-        if size > MAX_SINGLE_CHUNK {
-            return Err(BodyError::InvalidChunkedEncoding {
-                detail: "chunk size exceeds 16MB limit",
-            });
-        }
-
-        // bytes_consumed = size_line + CRLF
-        Ok((size, line_end + 2))
+        self.decoder.bytes_decoded
     }
 
     /// Decode all chunks into a single buffer.
     ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - The total size exceeds the configured limit
-    /// - The chunked encoding is malformed
-    /// - The buffer is incomplete
+    /// Returns an error for incomplete or malformed framing, or a body exceeding
+    /// the configured decoded, wire, or metadata limits.
     pub fn decode_all(&mut self) -> Result<Vec<u8>, BodyError> {
-        let mut output = Vec::with_capacity(self.config.initial_capacity);
-
+        let mut output = Vec::with_capacity(self.initial_capacity);
         loop {
-            match self.state {
-                ChunkedState::ChunkSize => {
-                    let (size, consumed) = self.parse_chunk_size()?;
-                    self.position += consumed;
-
-                    // Check size limit
-                    let new_total = self.total_size.saturating_add(size);
-                    if new_total > self.config.max_size {
-                        return Err(BodyError::TooLarge {
-                            size: new_total,
-                            max: self.config.max_size,
-                        });
-                    }
-
-                    if size == 0 {
-                        // Final chunk - transition to trailers
-                        self.state = ChunkedState::Trailers;
-                    } else {
-                        self.state = ChunkedState::ChunkData { remaining: size };
-                    }
+            match self.decoder.step(&self.buffer[self.position..], usize::MAX)? {
+                ChunkedStep::Skip(count) => self.position += count,
+                ChunkedStep::Data(count) => {
+                    output.extend_from_slice(&self.buffer[self.position..self.position + count]);
+                    self.position += count;
                 }
-                ChunkedState::ChunkData { remaining } => {
-                    let available = self.buffer.len().saturating_sub(self.position);
-                    if available < remaining {
-                        return Err(BodyError::Incomplete {
-                            received: self.total_size + (remaining - available),
-                            expected: None,
-                        });
-                    }
-
-                    // Copy chunk data
-                    let chunk_data = &self.buffer[self.position..self.position + remaining];
-                    output.extend_from_slice(chunk_data);
-                    self.position += remaining;
-                    self.total_size += remaining;
-
-                    self.state = ChunkedState::ChunkDataEnd;
-                }
-                ChunkedState::ChunkDataEnd => {
-                    // Expect CRLF
-                    let remaining = &self.buffer[self.position..];
-                    if remaining.len() < 2 {
-                        return Err(BodyError::Incomplete {
-                            received: self.total_size,
-                            expected: None,
-                        });
-                    }
-
-                    if &remaining[..2] != b"\r\n" {
-                        return Err(BodyError::InvalidChunkedEncoding {
-                            detail: "expected CRLF after chunk data",
-                        });
-                    }
-
-                    self.position += 2;
-                    self.state = ChunkedState::ChunkSize;
-                }
-                ChunkedState::Trailers => {
-                    // Skip trailers until empty line
-                    let remaining = &self.buffer[self.position..];
-
-                    // Look for CRLF (empty line) or trailer headers
-                    if remaining.starts_with(b"\r\n") {
-                        self.position += 2;
-                        self.state = ChunkedState::Complete;
-                    } else {
-                        // Find end of trailer line
-                        let line_end = remaining.windows(2).position(|w| w == b"\r\n");
-                        match line_end {
-                            Some(pos) => {
-                                // Skip this trailer
-                                self.position += pos + 2;
-                                // Stay in Trailers state to handle more trailers or final CRLF
-                            }
-                            None => {
-                                return Err(BodyError::Incomplete {
-                                    received: self.total_size,
-                                    expected: None,
-                                });
-                            }
-                        }
-                    }
-                }
-                ChunkedState::Complete => {
-                    break;
+                ChunkedStep::Complete => return Ok(output),
+                ChunkedStep::NeedMore(_) => {
+                    return Err(BodyError::Incomplete { received: self.position, expected: None });
                 }
             }
         }
-
-        Ok(output)
     }
 
     /// Returns the number of bytes consumed from the raw buffer.
@@ -550,9 +760,26 @@ pub fn parse_body_with_consumed(
     body_length: BodyLength,
     config: &BodyConfig,
 ) -> Result<(Option<Vec<u8>>, usize), BodyError> {
+    parse_body_with_consumed_and_limits(
+        buffer, body_length, config, usize::MAX, &ParseLimits::default(),
+    )
+}
+
+/// Parse with the connection's remaining wire budget and metadata limits.
+/// Buffered and streamed requests must enforce identical framing restrictions.
+pub(crate) fn parse_body_with_consumed_and_limits(
+    buffer: &[u8],
+    body_length: BodyLength,
+    config: &BodyConfig,
+    max_wire_size: usize,
+    limits: &ParseLimits,
+) -> Result<(Option<Vec<u8>>, usize), BodyError> {
     match body_length {
         BodyLength::None => Ok((None, 0)),
         BodyLength::ContentLength(len) => {
+            if len > max_wire_size {
+                return Err(BodyError::TooLarge { size: len, max: max_wire_size });
+            }
             if len == 0 {
                 return Ok((Some(Vec::new()), 0));
             }
@@ -561,7 +788,7 @@ pub fn parse_body_with_consumed(
             Ok((Some(body), len))
         }
         BodyLength::Chunked => {
-            let mut reader = ChunkedReader::new(buffer, config);
+            let mut reader = ChunkedReader::with_limits(buffer, config, max_wire_size, limits);
             let body = reader.decode_all()?;
             Ok((Some(body), reader.bytes_consumed()))
         }
@@ -570,6 +797,7 @@ pub fn parse_body_with_consumed(
         }),
     }
 }
+
 
 /// Validates body size against Content-Length header before reading.
 ///
@@ -915,8 +1143,68 @@ pub(crate) struct IncomingBodyOwner<R> {
     state: Arc<Mutex<IncomingBodyState<R>>>,
 }
 
+enum IncomingBodyDecoder<R> {
+    ContentLength(AsyncContentLengthStream<R>),
+    Chunked(AsyncChunkedStream<R>),
+}
+
+impl<R> IncomingBodyDecoder<R>
+where
+    R: AsyncRead + Unpin + Send + Sync + 'static,
+{
+    fn is_complete(&self) -> bool {
+        match self {
+            Self::ContentLength(decoder) => decoder.is_complete(),
+            Self::Chunked(decoder) => decoder.is_complete(),
+        }
+    }
+
+    fn is_fully_buffered(&self) -> bool {
+        match self {
+            Self::ContentLength(decoder) => {
+                !decoder.error
+                    && decoder.expected_size <= decoder.max_size
+                    && decoder.initial_remaining() >= decoder.remaining()
+            }
+            Self::Chunked(decoder) => decoder.is_fully_buffered(),
+        }
+    }
+
+    fn pending_error(&self) -> Option<RequestBodyStreamError> {
+        match self {
+            Self::ContentLength(_) => None,
+            Self::Chunked(decoder) => decoder.pending_error.clone(),
+        }
+    }
+
+    fn into_parts(self) -> (R, Vec<u8>) {
+        match self {
+            Self::ContentLength(decoder) => decoder.into_parts(),
+            Self::Chunked(decoder) => decoder.into_parts(),
+        }
+    }
+
+    fn poll_next(
+        &mut self,
+        task: &mut Context<'_>,
+    ) -> Poll<Option<Result<Vec<u8>, RequestBodyStreamError>>> {
+        match self {
+            Self::ContentLength(decoder) => Pin::new(decoder).poll_next(task),
+            // The owner wakes cooperative polls only after releasing its mutex.
+            Self::Chunked(decoder) => decoder.poll_next_inner(task),
+        }
+    }
+
+    fn take_needs_wake(&mut self) -> bool {
+        match self {
+            Self::ContentLength(_) => false,
+            Self::Chunked(decoder) => std::mem::take(&mut decoder.needs_wake),
+        }
+    }
+}
+
 struct IncomingBodyState<R> {
-    decoder: Option<AsyncContentLengthStream<R>>,
+    decoder: Option<IncomingBodyDecoder<R>>,
     error: Option<RequestBodyStreamError>,
     finished: Option<Waker>,
     consumer: Option<Waker>,
@@ -946,37 +1234,63 @@ where
         length: usize,
         config: &StreamingBodyConfig,
     ) -> (Self, fastapi_core::Body) {
-        let state = Arc::new(Mutex::new(IncomingBodyState {
-            decoder: Some(AsyncContentLengthStream::new(
-                initial_buffer,
-                reader,
-                length,
-                config,
+        Self::from_decoder(
+            IncomingBodyDecoder::ContentLength(AsyncContentLengthStream::new(
+                initial_buffer, reader, length, config,
             )),
-            error: None,
+            Some(length),
+        )
+    }
+
+    pub(crate) fn chunked(
+        initial_buffer: Vec<u8>,
+        reader: R,
+        config: &StreamingBodyConfig,
+        max_wire_size: usize,
+        limits: &ParseLimits,
+    ) -> (Self, fastapi_core::Body) {
+        Self::from_decoder(
+            IncomingBodyDecoder::Chunked(AsyncChunkedStream::with_limits(
+                initial_buffer, reader, config, max_wire_size, limits,
+            )),
+            None,
+        )
+    }
+
+    fn from_decoder(
+        decoder: IncomingBodyDecoder<R>,
+        length: Option<usize>,
+    ) -> (Self, fastapi_core::Body) {
+        let error = decoder.pending_error();
+        let state = Arc::new(Mutex::new(IncomingBodyState {
+            decoder: Some(decoder),
+            error,
             finished: None,
             consumer: None,
         }));
-        let body = fastapi_core::Body::streaming_with_size(
-            IncomingBodyStream {
-                state: Arc::clone(&state),
-                terminal: false,
-            },
-            length,
-        );
+        let stream = IncomingBodyStream {
+            state: Arc::clone(&state),
+            terminal: false,
+        };
+        let body = match length {
+            Some(length) => fastapi_core::Body::streaming_with_size(stream, length),
+            None => fastapi_core::Body::streaming(stream),
+        };
         (Self { state }, body)
     }
 
     pub(crate) fn is_complete(&self) -> bool {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.error.is_none()
-            && state
-                .decoder
-                .as_ref()
-                .is_some_and(AsyncContentLengthStream::is_complete)
+            && state.decoder.as_ref().is_some_and(IncomingBodyDecoder::is_complete)
+    }
+
+    /// Arrival is independent of application consumption. This only succeeds
+    /// after complete, valid framing fits both the decoded and wire budgets.
+    pub(crate) fn is_fully_buffered(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.error.is_none()
+            && state.decoder.as_ref().is_some_and(IncomingBodyDecoder::is_fully_buffered)
     }
 
     pub(crate) fn error(&self) -> Option<RequestBodyStreamError> {
@@ -987,27 +1301,17 @@ where
             .clone()
     }
 
-    /// Allow the connection to stop its absolute body-read deadline when the
-    /// last declared byte arrives. This is independent of the handler future,
-    /// so a handler which stops polling its input cannot suppress that deadline.
+    /// Notify the connection when body consumption has reached its framing
+    /// boundary, or the decoder has failed. Prebuffered arrival can separately
+    /// stop a read deadline through `is_fully_buffered`.
     pub(crate) fn poll_finished(&self, task: &mut Context<'_>) -> Poll<()> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.error.is_some()
-            || state
-                .decoder
-                .as_ref()
-                .is_none_or(AsyncContentLengthStream::is_complete)
+            || state.decoder.as_ref().is_none_or(IncomingBodyDecoder::is_complete)
         {
             return Poll::Ready(());
         }
-        if state
-            .finished
-            .as_ref()
-            .is_none_or(|waker| !waker.will_wake(task.waker()))
-        {
+        if state.finished.as_ref().is_none_or(|waker| !waker.will_wake(task.waker())) {
             state.finished = Some(task.waker().clone());
         }
         Poll::Pending
@@ -1017,10 +1321,7 @@ where
     /// Call before request cleanup, whether response delivery succeeded or not.
     pub(crate) fn finish(&mut self) -> Option<IncomingBodyParts<R>> {
         let (decoder, error, finished, consumer) = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (
                 state.decoder.take()?,
                 state.error.clone(),
@@ -1036,27 +1337,15 @@ where
         if let Some(waker) = consumer {
             waker.wake();
         }
-        Some(IncomingBodyParts {
-            reader,
-            unread,
-            complete,
-            error,
-        })
+        Some(IncomingBodyParts { reader, unread, complete, error })
     }
 }
 
 impl<R> Drop for IncomingBodyOwner<R> {
     fn drop(&mut self) {
         let (decoder, finished, consumer) = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                state.decoder.take(),
-                state.finished.take(),
-                state.consumer.take(),
-            )
+            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.decoder.take(), state.finished.take(), state.consumer.take())
         };
         // Do not retain the socket through an escaped application stream, or
         // invoke a reader destructor or waker while holding the shared mutex.
@@ -1080,21 +1369,15 @@ where
         if self.terminal {
             return Poll::Ready(None);
         }
-        let (result, finished) = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (result, finished, needs_wake) = {
+            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let result = match state.decoder.as_mut() {
-                Some(decoder) => Pin::new(decoder).poll_next(task),
+                Some(decoder) => decoder.poll_next(task),
                 None => Poll::Ready(Some(Err(RequestBodyStreamError::ConnectionClosed))),
             };
+            let needs_wake = state.decoder.as_mut().is_some_and(IncomingBodyDecoder::take_needs_wake);
             if result.is_pending() {
-                if state
-                    .consumer
-                    .as_ref()
-                    .is_none_or(|waker| !waker.will_wake(task.waker()))
-                {
+                if state.consumer.as_ref().is_none_or(|waker| !waker.will_wake(task.waker())) {
                     state.consumer = Some(task.waker().clone());
                 }
             } else {
@@ -1104,16 +1387,13 @@ where
                 state.error = Some(error.clone());
             }
             let finished = if state.error.is_some()
-                || state
-                    .decoder
-                    .as_ref()
-                    .is_none_or(AsyncContentLengthStream::is_complete)
+                || state.decoder.as_ref().is_none_or(IncomingBodyDecoder::is_complete)
             {
                 state.finished.take()
             } else {
                 None
             };
-            (result, finished)
+            (result, finished, needs_wake)
         };
         if matches!(result, Poll::Ready(None | Some(Err(_)))) {
             self.terminal = true;
@@ -1121,166 +1401,139 @@ where
         if let Some(waker) = finished {
             waker.wake();
         }
+        if needs_wake {
+            task.waker().wake_by_ref();
+        }
         result
     }
 }
 
-/// Parsing state for chunked encoding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AsyncChunkedState {
-    /// Parsing chunk size line.
-    ChunkSize,
-    /// Reading chunk data.
-    ChunkData { remaining: usize },
-    /// Expecting CRLF after chunk data.
-    ChunkDataEnd,
-    /// Reading trailers (after final chunk).
-    Trailers,
-    /// Complete.
-    Complete,
-    /// Error.
-    Error,
-}
-
-/// An async stream that reads a chunked-encoded body.
+/// An async stream that decodes a chunked request body progressively.
 ///
-/// This stream parses chunked transfer encoding on the fly,
-/// yielding decoded chunks as they become available.
-///
-/// # Chunked Encoding Format
-///
-/// ```text
-/// chunk-size CRLF
-/// chunk-data CRLF
-/// ...
-/// 0 CRLF
-/// [trailers] CRLF
-/// ```
+/// Framing and trailers are validated before reuse of the connection. Socket
+/// reads stop at the current framing/data boundary, and buffered pipeline bytes
+/// are retained separately from the decoded and aggregate encoded-body limits.
 pub struct AsyncChunkedStream<R> {
-    /// Reader for more data (used when buffer is exhausted).
-    #[allow(dead_code)]
     reader: Option<R>,
-    /// Parsing state.
-    state: AsyncChunkedState,
-    /// Total decoded bytes so far.
-    bytes_decoded: usize,
-    /// Maximum allowed size.
-    max_size: usize,
-    /// Chunk size for reads.
+    decoder: ChunkedDecoder,
     chunk_size: usize,
-    /// Read buffer (used when socket reads are needed).
-    #[allow(dead_code)]
     read_buffer: Vec<u8>,
-    /// Buffer for initial data from parser + any data read from socket.
     buffer: Vec<u8>,
-    /// Position in buffer.
     position: usize,
+    /// Initial input can already contain the whole body, even when the handler
+    /// has not consumed it. Cache the allocation-free framing probe once.
+    fully_buffered: bool,
+    /// Owner-backed streams defer cooperative wakeups until after unlocking.
+    needs_wake: bool,
+    /// An invalid buffered frame is observable before handler output begins.
+    pending_error: Option<RequestBodyStreamError>,
 }
 
 impl<R> AsyncChunkedStream<R>
 where
     R: AsyncRead + Unpin + Send + Sync + 'static,
 {
-    /// Create a new chunked stream.
+    /// Create a stream with a decoded-body limit and default metadata limits.
     ///
-    /// # Arguments
-    ///
-    /// * `initial_buffer` - Any bytes already buffered by the parser
-    /// * `reader` - The async reader for remaining bytes
-    /// * `config` - Streaming configuration
-    ///
-    /// # Panics
-    ///
-    /// Panics if `initial_buffer` exceeds `config.max_size`. Use `try_new` for
-    /// fallible construction.
+    /// Initial bytes may include encoded framing and later pipelined requests;
+    /// they are never compared directly with the decoded-body size limit.
+    /// Framing and decoded-size errors are reported when the stream is polled.
     pub fn new(initial_buffer: Vec<u8>, reader: R, config: &StreamingBodyConfig) -> Self {
-        assert!(
-            initial_buffer.len() <= config.max_size,
-            "initial buffer size {} exceeds max size {}",
-            initial_buffer.len(),
-            config.max_size
-        );
-        Self {
-            reader: Some(reader),
-            state: AsyncChunkedState::ChunkSize,
-            bytes_decoded: 0,
-            max_size: config.max_size,
-            chunk_size: config.chunk_size,
-            read_buffer: vec![0u8; config.chunk_size],
-            buffer: initial_buffer,
-            position: 0,
-        }
+        Self::with_limits(initial_buffer, reader, config, usize::MAX, &ParseLimits::default())
     }
 
-    /// Try to create a new chunked stream, returning error if initial buffer is too large.
+    /// Construct a stream, rejecting violations already visible in buffered input.
     ///
     /// # Errors
     ///
-    /// Returns error if `initial_buffer.len()` exceeds `config.max_size`.
+    /// Returns an error for known malformed framing or exceeded limits. Valid
+    /// incomplete input is accepted; subsequent errors are delivered by polling.
+    /// Encoded framing and pipelined bytes do not count toward the decoded cap.
     pub fn try_new(
         initial_buffer: Vec<u8>,
         reader: R,
         config: &StreamingBodyConfig,
     ) -> Result<Self, RequestBodyStreamError> {
-        if initial_buffer.len() > config.max_size {
-            return Err(RequestBodyStreamError::Io(format!(
-                "initial buffer size {} exceeds max size {}",
-                initial_buffer.len(),
-                config.max_size
-            )));
+        let mut stream = Self::new(initial_buffer, reader, config);
+        if let Some(error) = stream.pending_error.take() {
+            Err(error)
+        } else {
+            Ok(stream)
         }
-        Ok(Self {
-            reader: Some(reader),
-            state: AsyncChunkedState::ChunkSize,
-            bytes_decoded: 0,
-            max_size: config.max_size,
-            chunk_size: config.chunk_size,
-            read_buffer: vec![0u8; config.chunk_size],
-            buffer: initial_buffer,
-            position: 0,
-        })
     }
 
-    /// Create a chunked stream with default config.
+    fn with_limits(
+        initial_buffer: Vec<u8>,
+        reader: R,
+        config: &StreamingBodyConfig,
+        max_wire_size: usize,
+        limits: &ParseLimits,
+    ) -> Self {
+        let mut decoder = ChunkedDecoder::new(config.max_size, max_wire_size, limits);
+        let (fully_buffered, pending_error) = match decoder.buffered_status(&initial_buffer) {
+            Ok(complete) => (complete, None),
+            Err(error) => {
+                decoder.state = ChunkedState::Error;
+                (false, Some(Self::body_error(error)))
+            }
+        };
+        let chunk_size = config.chunk_size.max(1).min(config.max_size.max(1));
+        Self {
+            reader: Some(reader),
+            decoder,
+            chunk_size,
+            read_buffer: vec![0u8; chunk_size],
+            buffer: initial_buffer,
+            position: 0,
+            fully_buffered,
+            needs_wake: false,
+            pending_error,
+        }
+    }
+
+    /// Create a chunked stream with default configuration.
     pub fn with_defaults(initial_buffer: Vec<u8>, reader: R) -> Self {
         Self::new(initial_buffer, reader, &StreamingBodyConfig::default())
     }
 
-    /// Returns the total decoded bytes so far.
+    /// Returns the number of decoded bytes delivered so far.
     #[must_use]
     pub fn bytes_decoded(&self) -> usize {
-        self.bytes_decoded
+        self.decoder.bytes_decoded
     }
 
-    /// Returns true if the stream is complete.
+    /// Returns true after the final chunk and complete trailer terminator.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.state == AsyncChunkedState::Complete
+        self.decoder.is_complete()
     }
 
-    /// Get remaining buffer bytes.
-    fn buffer_remaining(&self) -> &[u8] {
-        &self.buffer[self.position..]
+    fn body_error(error: BodyError) -> RequestBodyStreamError {
+        match error {
+            BodyError::TooLarge { size, max } => RequestBodyStreamError::TooLarge {
+                received: size,
+                max,
+            },
+            error => RequestBodyStreamError::InvalidFraming(error.to_string()),
+        }
     }
 
-    /// Consume bytes from buffer.
-    fn consume(&mut self, n: usize) {
-        self.position += n;
+    fn is_fully_buffered(&self) -> bool {
+        self.decoder.state != ChunkedState::Error
+            && (self.fully_buffered || self.decoder.is_complete())
+    }
+
+    fn into_parts(mut self) -> (R, Vec<u8>) {
+        let reader = self.reader.take().expect("incoming chunked body retains its reader");
+        self.buffer.drain(..self.position);
+        (reader, self.buffer)
     }
 
     fn compact_buffer_if_needed(&mut self) {
-        if self.position == 0 {
-            return;
-        }
-        if self.position >= self.buffer.len() {
+        if self.position == self.buffer.len() {
             self.buffer.clear();
             self.position = 0;
-            return;
-        }
-
-        // Avoid unbounded growth: once we've consumed enough, shift the unread tail down.
-        let should_compact = self.position > 8 * 1024 || self.position > (self.buffer.len() / 2);
-        if should_compact {
+        } else if self.position > 8 * 1024 || self.position > self.buffer.len() / 2 {
             self.buffer.drain(..self.position);
             self.position = 0;
         }
@@ -1288,60 +1541,88 @@ where
 
     fn poll_read_more_sized(
         &mut self,
-        cx: &mut Context<'_>,
+        task: &mut Context<'_>,
         max_read: usize,
-    ) -> Poll<Result<usize, RequestBodyStreamError>> {
+    ) -> Poll<Result<(), RequestBodyStreamError>> {
         self.compact_buffer_if_needed();
-
         let max_read = max_read.min(self.read_buffer.len());
-        if max_read == 0 {
-            self.state = AsyncChunkedState::Error;
-            return Poll::Ready(Err(RequestBodyStreamError::Io(
-                "invalid read buffer size".to_string(),
-            )));
-        }
-
-        let mut reader = match self.reader.take() {
-            Some(r) => r,
-            None => {
-                self.state = AsyncChunkedState::Error;
-                return Poll::Ready(Err(RequestBodyStreamError::ConnectionClosed));
-            }
+        debug_assert!(max_read > 0, "decoder only requests nonempty reads");
+        let Some(mut reader) = self.reader.take() else {
+            self.decoder.state = ChunkedState::Error;
+            return Poll::Ready(Err(RequestBodyStreamError::ConnectionClosed));
         };
-
-        let read_result = {
-            let mut read_buf = asupersync::io::ReadBuf::new(&mut self.read_buffer[..max_read]);
-            match Pin::new(&mut reader).poll_read(cx, &mut read_buf) {
-                Poll::Ready(Ok(())) => {
-                    let filled = read_buf.filled();
-                    Poll::Ready(Ok(filled.len()))
-                }
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+        let result = {
+            let mut buffer = asupersync::io::ReadBuf::new(&mut self.read_buffer[..max_read]);
+            match Pin::new(&mut reader).poll_read(task, &mut buffer) {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(buffer.filled().len())),
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
                 Poll::Pending => Poll::Pending,
             }
         };
+        // Retain the transport on every path, including EOF, error and pending.
+        self.reader = Some(reader);
+        match result {
+            Poll::Ready(Ok(0)) => {
+                self.decoder.state = ChunkedState::Error;
+                Poll::Ready(Err(RequestBodyStreamError::ConnectionClosed))
+            }
+            Poll::Ready(Ok(count)) => {
+                self.buffer.extend_from_slice(&self.read_buffer[..count]);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => {
+                self.decoder.state = ChunkedState::Error;
+                Poll::Ready(Err(RequestBodyStreamError::Io(error.to_string())))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
 
-        match read_result {
-            Poll::Ready(Ok(n)) => {
-                if n == 0 {
-                    self.state = AsyncChunkedState::Error;
-                    self.reader = Some(reader);
-                    return Poll::Ready(Err(RequestBodyStreamError::ConnectionClosed));
+    fn poll_next_inner(
+        &mut self,
+        task: &mut Context<'_>,
+    ) -> Poll<Option<Result<Vec<u8>, RequestBodyStreamError>>> {
+        self.needs_wake = false;
+        if let Some(error) = self.pending_error.take() {
+            return Poll::Ready(Some(Err(error)));
+        }
+        if matches!(self.decoder.state, ChunkedState::Complete | ChunkedState::Error) {
+            return Poll::Ready(None);
+        }
+
+        // Metadata-only input must also give the timeout/cancellation future a
+        // chance to run, even when every underlying read is immediately ready.
+        for _ in 0..64 {
+            match self.decoder.step(&self.buffer[self.position..], self.chunk_size) {
+                Ok(ChunkedStep::Skip(count)) => self.position += count,
+                Ok(ChunkedStep::Data(count)) => {
+                    let data = self.buffer[self.position..self.position + count].to_vec();
+                    self.position += count;
+                    return Poll::Ready(Some(Ok(data)));
                 }
-                self.buffer.extend_from_slice(&self.read_buffer[..n]);
-                self.reader = Some(reader);
-                Poll::Ready(Ok(n))
-            }
-            Poll::Ready(Err(e)) => {
-                self.state = AsyncChunkedState::Error;
-                self.reader = Some(reader);
-                Poll::Ready(Err(RequestBodyStreamError::Io(e.to_string())))
-            }
-            Poll::Pending => {
-                self.reader = Some(reader);
-                Poll::Pending
+                Ok(ChunkedStep::Complete) => return Poll::Ready(None),
+                Ok(ChunkedStep::NeedMore(wanted)) => {
+                    match self.poll_read_more_sized(task, wanted) {
+                        Poll::Ready(Ok(())) => {}
+                        Poll::Ready(Err(error)) => return Poll::Ready(Some(Err(error))),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                Err(error) => return Poll::Ready(Some(Err(Self::body_error(error)))),
             }
         }
+        // The last permitted read may have received the terminal CRLF.
+        // Record arrival before yielding so a simultaneous deadline cannot
+        // mistake slow consumption of complete buffered framing for slow I/O.
+        match self.decoder.buffered_status(&self.buffer[self.position..]) {
+            Ok(complete) => self.fully_buffered |= complete,
+            Err(error) => {
+                self.decoder.state = ChunkedState::Error;
+                return Poll::Ready(Some(Err(Self::body_error(error))));
+            }
+        }
+        self.needs_wake = true;
+        Poll::Pending
     }
 }
 
@@ -1351,207 +1632,12 @@ where
 {
     type Item = Result<Vec<u8>, RequestBodyStreamError>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // Check if complete or error
-        if self.state == AsyncChunkedState::Complete || self.state == AsyncChunkedState::Error {
-            return Poll::Ready(None);
+    fn poll_next(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let result = self.poll_next_inner(task);
+        if std::mem::take(&mut self.needs_wake) {
+            task.waker().wake_by_ref();
         }
-
-        loop {
-            match self.state {
-                AsyncChunkedState::ChunkSize => {
-                    // Try to find chunk size line in buffer
-                    let remaining = self.buffer_remaining();
-                    if let Some(crlf_pos) = remaining.windows(2).position(|w| w == b"\r\n") {
-                        // Parse chunk size
-                        let size_line = &remaining[..crlf_pos];
-
-                        // Parse hex size (ignore extensions after semicolon)
-                        let size_str = if let Some(semi) = size_line.iter().position(|&b| b == b';')
-                        {
-                            &size_line[..semi]
-                        } else {
-                            size_line
-                        };
-
-                        let size_str = match std::str::from_utf8(size_str) {
-                            Ok(s) => s.trim(),
-                            Err(_) => {
-                                self.state = AsyncChunkedState::Error;
-                                return Poll::Ready(Some(Err(RequestBodyStreamError::Io(
-                                    "invalid UTF-8 in chunk size".to_string(),
-                                ))));
-                            }
-                        };
-
-                        let chunk_size = match usize::from_str_radix(size_str, 16) {
-                            Ok(s) => s,
-                            Err(_) => {
-                                self.state = AsyncChunkedState::Error;
-                                return Poll::Ready(Some(Err(RequestBodyStreamError::Io(
-                                    "invalid hex chunk size".to_string(),
-                                ))));
-                            }
-                        };
-
-                        // Enforce max size before consuming/streaming this chunk.
-                        if chunk_size > 0
-                            && self.bytes_decoded.saturating_add(chunk_size) > self.max_size
-                        {
-                            self.state = AsyncChunkedState::Error;
-                            let bytes_decoded = self.bytes_decoded;
-                            let max_size = self.max_size;
-                            return Poll::Ready(Some(Err(RequestBodyStreamError::TooLarge {
-                                received: bytes_decoded,
-                                max: max_size,
-                            })));
-                        }
-
-                        // Reject unreasonably large chunk sizes early
-                        const MAX_SINGLE_CHUNK: usize = 16 * 1024 * 1024;
-                        if chunk_size > MAX_SINGLE_CHUNK {
-                            self.state = AsyncChunkedState::Error;
-                            return Poll::Ready(Some(Err(RequestBodyStreamError::Io(
-                                "chunk size exceeds 16MB limit".to_string(),
-                            ))));
-                        }
-
-                        self.consume(crlf_pos + 2);
-
-                        if chunk_size == 0 {
-                            // Final chunk - transition to trailers (includes required CRLF)
-                            self.state = AsyncChunkedState::Trailers;
-                            continue;
-                        }
-
-                        self.state = AsyncChunkedState::ChunkData {
-                            remaining: chunk_size,
-                        };
-                        continue;
-                    }
-
-                    // Need more data from the reader (socket).
-                    //
-                    // Defensive cap: reject absurdly long chunk size lines without CRLF.
-                    const MAX_CHUNK_SIZE_LINE: usize = 1024;
-                    if remaining.len() > MAX_CHUNK_SIZE_LINE {
-                        self.state = AsyncChunkedState::Error;
-                        return Poll::Ready(Some(Err(RequestBodyStreamError::Io(
-                            "chunk size line too long".to_string(),
-                        ))));
-                    }
-
-                    // Read minimally to avoid consuming bytes beyond request boundaries
-                    // on keep-alive connections.
-                    match self.poll_read_more_sized(cx, 1) {
-                        Poll::Ready(Ok(_n)) => {}
-                        Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),
-                        Poll::Pending => return Poll::Pending,
-                    }
-                }
-                AsyncChunkedState::ChunkData { remaining } => {
-                    // Ensure we never yield bytes beyond max_size.
-                    if remaining > 0 && self.bytes_decoded >= self.max_size {
-                        self.state = AsyncChunkedState::Error;
-                        let bytes_decoded = self.bytes_decoded;
-                        let max_size = self.max_size;
-                        return Poll::Ready(Some(Err(RequestBodyStreamError::TooLarge {
-                            received: bytes_decoded,
-                            max: max_size,
-                        })));
-                    }
-
-                    // Read chunk data from buffer
-                    let buffer_remaining = self.buffer_remaining();
-                    let to_read = remaining.min(buffer_remaining.len()).min(self.chunk_size);
-
-                    if to_read > 0 {
-                        let chunk = buffer_remaining[..to_read].to_vec();
-                        self.consume(to_read);
-                        self.bytes_decoded += to_read;
-
-                        let new_remaining = remaining - to_read;
-                        if new_remaining == 0 {
-                            self.state = AsyncChunkedState::ChunkDataEnd;
-                        } else {
-                            self.state = AsyncChunkedState::ChunkData {
-                                remaining: new_remaining,
-                            };
-                        }
-
-                        return Poll::Ready(Some(Ok(chunk)));
-                    }
-
-                    // Need more data from the reader (socket).
-                    // Read at most the remaining bytes in this chunk to avoid read-ahead.
-                    let want = remaining.min(self.chunk_size).max(1);
-                    match self.poll_read_more_sized(cx, want) {
-                        Poll::Ready(Ok(_n)) => {}
-                        Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),
-                        Poll::Pending => return Poll::Pending,
-                    }
-                }
-                AsyncChunkedState::ChunkDataEnd => {
-                    // Expect CRLF
-                    let remaining = self.buffer_remaining();
-                    if remaining.len() >= 2 {
-                        if &remaining[..2] == b"\r\n" {
-                            self.consume(2);
-                            self.state = AsyncChunkedState::ChunkSize;
-                            continue;
-                        }
-                        self.state = AsyncChunkedState::Error;
-                        return Poll::Ready(Some(Err(RequestBodyStreamError::Io(
-                            "expected CRLF after chunk data".to_string(),
-                        ))));
-                    }
-
-                    // Need more data from the reader (socket).
-                    match self.poll_read_more_sized(cx, 1) {
-                        Poll::Ready(Ok(_n)) => {}
-                        Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),
-                        Poll::Pending => return Poll::Pending,
-                    }
-                }
-                AsyncChunkedState::Trailers => {
-                    // Skip trailers until empty line (CRLF). Trailers are not exposed to the app.
-                    //
-                    // Read minimally to avoid swallowing bytes that belong to the next request
-                    // on keep-alive connections.
-                    let remaining = self.buffer_remaining();
-
-                    if remaining.len() >= 2 && &remaining[..2] == b"\r\n" {
-                        self.consume(2);
-                        self.state = AsyncChunkedState::Complete;
-                        return Poll::Ready(None);
-                    }
-
-                    // Defensive cap: trailer lines must be reasonably bounded.
-                    const MAX_TRAILER_LINE: usize = 8 * 1024;
-                    if remaining.len() > MAX_TRAILER_LINE {
-                        self.state = AsyncChunkedState::Error;
-                        return Poll::Ready(Some(Err(RequestBodyStreamError::Io(
-                            "trailer line too long".to_string(),
-                        ))));
-                    }
-
-                    if let Some(crlf_pos) = remaining.windows(2).position(|w| w == b"\r\n") {
-                        // Skip one trailer line (header) and continue.
-                        self.consume(crlf_pos + 2);
-                        continue;
-                    }
-
-                    match self.poll_read_more_sized(cx, 1) {
-                        Poll::Ready(Ok(_n)) => {}
-                        Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),
-                        Poll::Pending => return Poll::Pending,
-                    }
-                }
-                AsyncChunkedState::Complete | AsyncChunkedState::Error => {
-                    return Poll::Ready(None);
-                }
-            }
-        }
+        result
     }
 }
 
@@ -1781,7 +1867,7 @@ mod tests {
 
     #[test]
     fn chunked_with_trailers() {
-        let body = b"5\r\nHello\r\n0\r\nTrailer: value\r\n\r\n";
+        let body = b"5\r\nHello\r\n0\r\nX-Checksum: value\r\n\r\n";
         let config = BodyConfig::default();
         let mut reader = ChunkedReader::new(body, &config);
 
@@ -2484,4 +2570,595 @@ mod tests {
 
         assert_eq!(collected, b"Hello, World!");
     }
+    fn collect_chunked_test_stream<S>(
+        mut stream: Pin<&mut S>,
+    ) -> Result<Vec<u8>, RequestBodyStreamError>
+    where
+        S: Stream<Item = Result<Vec<u8>, RequestBodyStreamError>> + ?Sized,
+    {
+        let mut task = Context::from_waker(Waker::noop());
+        let mut output = Vec::new();
+        for _ in 0..100_000 {
+            match stream.as_mut().poll_next(&mut task) {
+                Poll::Ready(Some(Ok(bytes))) => output.extend_from_slice(&bytes),
+                Poll::Ready(Some(Err(error))) => return Err(error),
+                Poll::Ready(None) => return Ok(output),
+                Poll::Pending => {}
+            }
+        }
+        panic!("chunked test stream failed to make bounded progress");
+    }
+
+    #[test]
+    fn chunked_shared_grammar_accepts_extensions_and_preserves_pipeline() {
+        use std::io::Cursor;
+
+        let bodies: &[&[u8]] = &[
+            b"1 ; flag ; name = token\r\na\r\n0\r\n\r\n",
+            b"1;name=\"quoted\\\"value\\\\tail\";empty=\"\"\r\na\r\n0;end=yes\r\n\r\n",
+            b"1\t;\tname\t=\t\"tab\tand\x80\\\x81\"\r\na\r\n0\r\nX-Trace: \tvalue\x80\r\n\r\n",
+        ];
+        for wire in bodies {
+            let mut input = wire.to_vec();
+            input.extend_from_slice(b"GET /next HTTP/1.1\r\n\r\n");
+            let mut reader = ChunkedReader::new(&input, &BodyConfig::new().with_max_size(1));
+            assert_eq!(reader.decode_all().unwrap(), b"a");
+            assert_eq!(reader.bytes_consumed(), wire.len());
+            assert!(AsyncChunkedStream::try_new(
+                input.clone(),
+                Cursor::new(Vec::<u8>::new()),
+                &StreamingBodyConfig::new().with_max_size(1),
+            ).is_ok());
+
+            let mut stream = AsyncChunkedStream::new(
+                input,
+                Cursor::new(Vec::<u8>::new()),
+                &StreamingBodyConfig::new().with_max_size(1),
+            );
+            assert!(stream.is_fully_buffered());
+            assert_eq!(collect_chunked_test_stream(Pin::new(&mut stream)).unwrap(), b"a");
+            assert!(stream.is_complete());
+            let (socket, unread) = stream.into_parts();
+            assert_eq!(socket.position(), 0);
+            assert_eq!(unread, b"GET /next HTTP/1.1\r\n\r\n");
+        }
+    }
+
+    #[test]
+    fn chunked_shared_grammar_rejects_malformed_extensions_and_trailers() {
+        use std::io::Cursor;
+
+        let malformed: &[&[u8]] = &[
+            b"+1\r\na\r\n0\r\n\r\n",
+            b" 1\r\na\r\n0\r\n\r\n",
+            b"1 \r\na\r\n0\r\n\r\n",
+            b"1;\r\na\r\n0\r\n\r\n",
+            b"1;=value\r\na\r\n0\r\n\r\n",
+            b"1;name=\r\na\r\n0\r\n\r\n",
+            b"1;name=\"unterminated\r\na\r\n0\r\n\r\n",
+            b"1;name=\"bad\\\x01\"\r\na\r\n0\r\n\r\n",
+            b"1;name=\"bad\x7f\"\r\na\r\n0\r\n\r\n",
+            b"1;name=not/value\r\na\r\n0\r\n\r\n",
+            b"1;name=\x80\r\na\r\n0\r\n\r\n",
+            b"1\n\r\na\r\n0\r\n\r\n",
+            b"1\rX\r\na\r\n0\r\n\r\n",
+            b"1\r\naX\n0\r\n\r\n",
+            b"0\r\nmissing-colon\r\n\r\n",
+            b"0\r\n folded: value\r\n\r\n",
+            b"0\r\nBad Name: value\r\n\r\n",
+            b"0\r\nX-Trace: bad\x00value\r\n\r\n",
+            b"0\r\nContent-Length: 1\r\n\r\n",
+            b"0\r\ntRaNsFeR-EnCoDiNg: chunked\r\n\r\n",
+            b"0\r\nHost: attacker.invalid\r\n\r\n",
+            b"0\r\nAuthorization: late\r\n\r\n",
+            b"0\r\nTrailer: Content-Length\r\n\r\n",
+        ];
+        for wire in malformed {
+            assert!(matches!(
+                AsyncChunkedStream::try_new(
+                    wire.to_vec(), Cursor::new(Vec::<u8>::new()), &StreamingBodyConfig::new(),
+                ),
+                Err(RequestBodyStreamError::InvalidFraming(_))
+            ));
+            let buffered = ChunkedReader::new(wire, &BodyConfig::new()).decode_all();
+            assert!(
+                matches!(&buffered, Err(BodyError::InvalidChunkedEncoding { .. })),
+                "buffered accepted malformed framing {wire:?}: {buffered:?}"
+            );
+            for split in [0, wire.len() / 2, wire.len()] {
+                let mut stream = AsyncChunkedStream::new(
+                    wire[..split].to_vec(),
+                    Cursor::new(wire[split..].to_vec()),
+                    &StreamingBodyConfig::new(),
+                );
+                let result = collect_chunked_test_stream(Pin::new(&mut stream));
+                assert!(
+                    matches!(&result, Err(RequestBodyStreamError::InvalidFraming(_))),
+                    "stream accepted malformed framing at split {split}: {wire:?}: {result:?}"
+                );
+                let mut task = Context::from_waker(Waker::noop());
+                assert!(matches!(Pin::new(&mut stream).poll_next(&mut task), Poll::Ready(None)));
+            }
+        }
+
+        assert!(AsyncChunkedStream::try_new(
+            b"1;tag=\"open".to_vec(),
+            Cursor::new(Vec::<u8>::new()),
+            &StreamingBodyConfig::new(),
+        ).is_ok());
+        assert!(matches!(
+            AsyncChunkedStream::try_new(
+                b"3\r\n".to_vec(),
+                Cursor::new(Vec::<u8>::new()),
+                &StreamingBodyConfig::new().with_max_size(2),
+            ),
+            Err(RequestBodyStreamError::TooLarge { received: 3, max: 2 })
+        ));
+
+        let overflow = format!("{:x}0\r\n", usize::MAX);
+        assert!(matches!(
+            ChunkedReader::new(overflow.as_bytes(), &BodyConfig::new()).decode_all(),
+            Err(BodyError::InvalidChunkedEncoding { .. })
+        ));
+    }
+
+    #[test]
+    fn incoming_chunked_body_recovers_reader_and_pipeline_at_every_split() {
+        use std::io::Cursor;
+
+        let wire = b"3 ; tag = \"a\\\"b\"\r\nabc\r\n2\r\nde\r\n0;done=yes\r\nX-Trace: ok\r\n\r\n";
+        let pipeline = b"GET /next HTTP/1.1\r\nHost: example.test\r\n\r\n";
+        let mut input = wire.to_vec();
+        input.extend_from_slice(pipeline);
+        let config = StreamingBodyConfig::new().with_chunk_size(2).with_max_size(5);
+        for split in 0..=input.len() {
+            let (mut owner, body) = IncomingBodyOwner::chunked(
+                input[..split].to_vec(),
+                Cursor::new(input[split..].to_vec()),
+                &config,
+                wire.len(),
+                &ParseLimits::default(),
+            );
+            assert_eq!(owner.is_fully_buffered(), split >= wire.len(), "split {split}");
+            let (mut stream, length) = body.into_stream().unwrap();
+            assert_eq!(length, None);
+            assert_eq!(collect_chunked_test_stream(stream.as_mut()).unwrap(), b"abcde");
+            assert!(owner.is_complete());
+            assert!(owner.is_fully_buffered());
+
+            let parts = owner.finish().unwrap();
+            assert!(parts.complete);
+            assert_eq!(parts.error, None);
+            assert_eq!(parts.reader.position() as usize, wire.len().saturating_sub(split));
+            let mut recovered_pipeline = parts.unread;
+            recovered_pipeline.extend_from_slice(
+                &parts.reader.get_ref()[parts.reader.position() as usize..],
+            );
+            assert_eq!(recovered_pipeline, pipeline, "split {split}");
+        }
+    }
+
+    #[test]
+    fn incoming_chunked_cancellation_preserves_partial_metadata_and_payload() {
+        use std::future::{Future, poll_fn};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let wire_tail = b"bc\r\n0\r\nX-End: yes\r\n\r\n";
+        let mut bytes = wire_tail.to_vec();
+        bytes.extend_from_slice(b"NEXT");
+        let available = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let reader = IncomingProbeReader {
+            bytes,
+            position: 0,
+            available: Arc::clone(&available),
+            drops: Arc::clone(&drops),
+            fail: false,
+            eof: false,
+        };
+        let (mut owner, body) = IncomingBodyOwner::chunked(
+            b"3\r\na".to_vec(),
+            reader,
+            &StreamingBodyConfig::new().with_max_size(3),
+            4 + wire_tail.len(),
+            &ParseLimits::default(),
+        );
+        let (mut stream, _) = body.into_stream().unwrap();
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(Some(Ok(bytes))) if bytes == b"a"
+        ));
+        {
+            let mut read = Box::pin(poll_fn(|task| stream.as_mut().poll_next(task)));
+            assert!(read.as_mut().poll(&mut task).is_pending());
+        }
+        assert!(!owner.is_complete());
+        assert!(!owner.is_fully_buffered());
+        available.store(usize::MAX, Ordering::SeqCst);
+        assert_eq!(collect_chunked_test_stream(stream.as_mut()).unwrap(), b"bc");
+        let parts = owner.finish().unwrap();
+        assert!(parts.complete);
+        assert_eq!(parts.reader.position, wire_tail.len());
+        assert!(parts.unread.is_empty());
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(parts);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // Cancellation while a quoted extension and CRLF are split must retain
+        // the line scanner's progress without losing or duplicating bytes.
+        let remaining = b"b\"\r\nx\r\n0\r\n\r\n";
+        let available = Arc::new(AtomicUsize::new(0));
+        let reader = IncomingProbeReader {
+            bytes: remaining.to_vec(),
+            position: 0,
+            available: Arc::clone(&available),
+            drops: Arc::new(AtomicUsize::new(0)),
+            fail: false,
+            eof: false,
+        };
+        let (mut owner, body) = IncomingBodyOwner::chunked(
+            b"1;tag=\"a".to_vec(),
+            reader,
+            &StreamingBodyConfig::new(),
+            usize::MAX,
+            &ParseLimits::default(),
+        );
+        let (mut stream, _) = body.into_stream().unwrap();
+        {
+            let mut read = Box::pin(poll_fn(|task| stream.as_mut().poll_next(task)));
+            assert!(read.as_mut().poll(&mut task).is_pending());
+        }
+        available.store(remaining.len(), Ordering::SeqCst);
+        assert_eq!(collect_chunked_test_stream(stream.as_mut()).unwrap(), b"x");
+        assert!(owner.finish().unwrap().complete);
+    }
+
+    #[test]
+    fn incoming_chunked_limits_exclude_pipeline_and_detect_exhausted_wire() {
+        use std::io::Cursor;
+
+        let wire = b"1\r\na\r\n1\r\nb\r\n0\r\nX-End: ok\r\n\r\n";
+        let config = StreamingBodyConfig::new().with_max_size(2);
+        for limit in 0..wire.len() {
+            let (mut owner, body) = IncomingBodyOwner::chunked(
+                Vec::new(),
+                Cursor::new(wire.to_vec()),
+                &config,
+                limit,
+                &ParseLimits::default(),
+            );
+            let (mut stream, _) = body.into_stream().unwrap();
+            assert!(matches!(
+                collect_chunked_test_stream(stream.as_mut()),
+                Err(RequestBodyStreamError::TooLarge { max, .. }) if max == limit
+            ));
+            assert!(!owner.is_fully_buffered());
+            let parts = owner.finish().unwrap();
+            assert!(!parts.complete);
+            assert!(parts.reader.position() as usize <= limit);
+        }
+
+        let mut input = wire.to_vec();
+        input.extend(std::iter::repeat_n(b'P', 32 * 1024));
+        let (mut owner, body) = IncomingBodyOwner::chunked(
+            input,
+            Cursor::new(Vec::<u8>::new()),
+            &config,
+            wire.len(),
+            &ParseLimits::default(),
+        );
+        assert!(owner.is_fully_buffered());
+        let (mut stream, _) = body.into_stream().unwrap();
+        assert_eq!(collect_chunked_test_stream(stream.as_mut()).unwrap(), b"ab");
+        let parts = owner.finish().unwrap();
+        assert!(parts.complete);
+        assert_eq!(parts.unread, vec![b'P'; 32 * 1024]);
+
+        let incomplete = b"1\r\na\r\n0\r\n";
+        let (mut owner, body) = IncomingBodyOwner::chunked(
+            incomplete.to_vec(),
+            Cursor::new(b"\r\nNEXT".to_vec()),
+            &config,
+            incomplete.len(),
+            &ParseLimits::default(),
+        );
+        assert!(matches!(owner.error(), Some(RequestBodyStreamError::TooLarge { .. })));
+        let (mut stream, _) = body.into_stream().unwrap();
+        assert!(matches!(
+            collect_chunked_test_stream(stream.as_mut()),
+            Err(RequestBodyStreamError::TooLarge { .. })
+        ));
+        assert_eq!(owner.finish().unwrap().reader.position(), 0);
+
+        let (mut owner, body) = IncomingBodyOwner::chunked(
+            b"3\r\nabc\r\n0\r\n\r\n".to_vec(),
+            Cursor::new(Vec::<u8>::new()),
+            &config,
+            usize::MAX,
+            &ParseLimits::default(),
+        );
+        assert!(!owner.is_fully_buffered());
+        assert_eq!(owner.error(), Some(RequestBodyStreamError::TooLarge { received: 3, max: 2 }));
+        let (mut stream, _) = body.into_stream().unwrap();
+        assert_eq!(
+            collect_chunked_test_stream(stream.as_mut()),
+            Err(RequestBodyStreamError::TooLarge { received: 3, max: 2 })
+        );
+        assert!(!owner.finish().unwrap().complete);
+    }
+
+    #[test]
+    fn chunked_metadata_limits_apply_to_buffered_and_incremental_inputs() {
+        use std::io::Cursor;
+
+        let cases: Vec<(&[u8], ParseLimits)> = vec![
+            (
+                b"1;extension=long\r\na\r\n0\r\n\r\n",
+                ParseLimits { max_header_line_len: 8, ..ParseLimits::default() },
+            ),
+            (
+                b"1;a=1\r\na\r\n1;b=2\r\nb\r\n0\r\n\r\n",
+                ParseLimits { max_headers_size: 5, ..ParseLimits::default() },
+            ),
+            (
+                b"0\r\nX:a\r\nY:b\r\n\r\n",
+                ParseLimits { max_headers_size: 8, ..ParseLimits::default() },
+            ),
+            (
+                b"0\r\nX:a\r\nY:b\r\n\r\n",
+                ParseLimits { max_header_count: 1, ..ParseLimits::default() },
+            ),
+        ];
+        for (wire, limits) in cases {
+            assert!(matches!(
+                parse_body_with_consumed_and_limits(
+                    wire, BodyLength::Chunked, &BodyConfig::new(), usize::MAX, &limits,
+                ),
+                Err(BodyError::TooLarge { .. })
+            ));
+            for split in [0, wire.len()] {
+                let mut stream = AsyncChunkedStream::with_limits(
+                    wire[..split].to_vec(),
+                    Cursor::new(wire[split..].to_vec()),
+                    &StreamingBodyConfig::new(),
+                    usize::MAX,
+                    &limits,
+                );
+                assert!(!stream.is_fully_buffered());
+                assert!(matches!(
+                    collect_chunked_test_stream(Pin::new(&mut stream)),
+                    Err(RequestBodyStreamError::TooLarge { .. })
+                ));
+            }
+        }
+
+        let limits = ParseLimits { max_header_line_len: 8, ..ParseLimits::default() };
+        let mut stream = AsyncChunkedStream::with_limits(
+            Vec::new(),
+            Cursor::new(b"1;never-ending-extension".to_vec()),
+            &StreamingBodyConfig::new(),
+            usize::MAX,
+            &limits,
+        );
+        assert!(matches!(
+            collect_chunked_test_stream(Pin::new(&mut stream)),
+            Err(RequestBodyStreamError::TooLarge { max: 8, .. })
+        ));
+        assert!(stream.buffer.len() <= 9);
+        assert_eq!(stream.into_parts().0.position(), 9);
+    }
+
+    #[test]
+    fn incoming_chunked_error_is_visible_before_output_and_emitted_once() {
+        use std::io::Cursor;
+
+        let (mut owner, body) = IncomingBodyOwner::chunked(
+            b"1\r\na\r\n0\r\nContent-Length: 1\r\n\r\n".to_vec(),
+            Cursor::new(Vec::<u8>::new()),
+            &StreamingBodyConfig::new(),
+            usize::MAX,
+            &ParseLimits::default(),
+        );
+        assert!(matches!(owner.error(), Some(RequestBodyStreamError::InvalidFraming(_))));
+        assert!(!owner.is_fully_buffered());
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(owner.poll_finished(&mut task).is_ready());
+        let (mut stream, _) = body.into_stream().unwrap();
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(Some(Err(RequestBodyStreamError::InvalidFraming(_))))
+        ));
+        assert!(matches!(stream.as_mut().poll_next(&mut task), Poll::Ready(None)));
+        let parts = owner.finish().unwrap();
+        assert!(!parts.complete);
+        assert!(matches!(parts.error, Some(RequestBodyStreamError::InvalidFraming(_))));
+        assert_eq!(parts.reader.position(), 0);
+    }
+
+    #[test]
+    fn incoming_chunked_keeps_reader_on_eof_error_and_revocation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        struct WakeCount(AtomicUsize);
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        for fail in [false, true] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let reader = IncomingProbeReader {
+                bytes: Vec::new(),
+                position: 0,
+                available: Arc::new(AtomicUsize::new(0)),
+                drops: Arc::clone(&drops),
+                fail,
+                eof: true,
+            };
+            let (mut owner, body) = IncomingBodyOwner::chunked(
+                b"1\r\n".to_vec(), reader, &StreamingBodyConfig::new(),
+                usize::MAX, &ParseLimits::default(),
+            );
+            let (mut stream, _) = body.into_stream().unwrap();
+            let error = collect_chunked_test_stream(stream.as_mut()).unwrap_err();
+            if fail {
+                assert!(matches!(&error, RequestBodyStreamError::Io(_)));
+            } else {
+                assert_eq!(error, RequestBodyStreamError::ConnectionClosed);
+            }
+            assert_eq!(owner.error(), Some(error));
+            assert!(!owner.is_fully_buffered());
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            let parts = owner.finish().unwrap();
+            assert!(!parts.complete);
+            drop(parts);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+
+        for recover in [false, true] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let reader = IncomingProbeReader {
+                bytes: Vec::new(),
+                position: 0,
+                available: Arc::new(AtomicUsize::new(0)),
+                drops: Arc::clone(&drops),
+                fail: false,
+                eof: false,
+            };
+            let (mut owner, body) = IncomingBodyOwner::chunked(
+                Vec::new(), reader, &StreamingBodyConfig::new(),
+                usize::MAX, &ParseLimits::default(),
+            );
+            let (mut escaped, _) = body.into_stream().unwrap();
+            let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut task = Context::from_waker(&waker);
+            assert!(escaped.as_mut().poll_next(&mut task).is_pending());
+            if recover {
+                let parts = owner.finish().unwrap();
+                assert!(!parts.complete);
+                drop(parts);
+            } else {
+                drop(owner);
+            }
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert!(matches!(
+                escaped.as_mut().poll_next(&mut task),
+                Poll::Ready(Some(Err(RequestBodyStreamError::ConnectionClosed)))
+            ));
+            assert!(matches!(escaped.as_mut().poll_next(&mut task), Poll::Ready(None)));
+        }
+    }
+
+    #[test]
+    fn chunked_large_announced_chunks_and_zero_chunk_config_stay_bounded() {
+        use std::io::Cursor;
+        use std::sync::atomic::AtomicUsize;
+
+        let size = 16 * 1024 * 1024 + 1;
+        let initial = format!("{size:x}\r\nhead").into_bytes();
+        let reader = IncomingProbeReader {
+            bytes: Vec::new(),
+            position: 0,
+            available: Arc::new(AtomicUsize::new(0)),
+            drops: Arc::new(AtomicUsize::new(0)),
+            fail: false,
+            eof: false,
+        };
+        let mut stream = AsyncChunkedStream::new(
+            initial, reader,
+            &StreamingBodyConfig::new().with_max_size(size).with_chunk_size(4),
+        );
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut task),
+            Poll::Ready(Some(Ok(bytes))) if bytes == b"head"
+        ));
+        assert_eq!(stream.bytes_decoded(), 4);
+        assert_eq!(stream.read_buffer.len(), 4);
+        assert!(Pin::new(&mut stream).poll_next(&mut task).is_pending());
+
+        let mut config = StreamingBodyConfig::new().with_max_size(3);
+        config.chunk_size = 0;
+        let mut stream = AsyncChunkedStream::new(
+            Vec::new(), Cursor::new(b"3\r\nabc\r\n0\r\n\r\n".to_vec()), &config,
+        );
+        for byte in b"abc" {
+            assert!(matches!(
+                Pin::new(&mut stream).poll_next(&mut task),
+                Poll::Ready(Some(Ok(bytes))) if bytes == [*byte]
+            ));
+        }
+        assert!(matches!(Pin::new(&mut stream).poll_next(&mut task), Poll::Ready(None)));
+        assert!(stream.is_complete());
+    }
+
+    #[test]
+    fn incoming_chunked_metadata_yields_and_wakes_after_unlocking() {
+        use std::io::Cursor;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        struct LockCheckingWake {
+            state: Arc<Mutex<IncomingBodyState<Cursor<Vec<u8>>>>>,
+            count: AtomicUsize,
+        }
+
+        impl Wake for LockCheckingWake {
+            fn wake(self: Arc<Self>) {
+                assert!(self.state.try_lock().is_ok(), "wake called with body mutex held");
+                self.count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let wire = format!("0;long=\"{}\"\r\n\r\n", "a".repeat(200)).into_bytes();
+        let (mut owner, body) = IncomingBodyOwner::chunked(
+            Vec::new(), Cursor::new(wire.clone()), &StreamingBodyConfig::new(),
+            wire.len(), &ParseLimits::default(),
+        );
+        let (mut stream, _) = body.into_stream().unwrap();
+        let wakes = Arc::new(LockCheckingWake {
+            state: Arc::clone(&owner.state),
+            count: AtomicUsize::new(0),
+        });
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task = Context::from_waker(&waker);
+        assert!(stream.as_mut().poll_next(&mut task).is_pending());
+        assert_eq!(wakes.count.load(Ordering::SeqCst), 1);
+        assert!(!owner.is_complete());
+        for _ in 0..10 {
+            if matches!(stream.as_mut().poll_next(&mut task), Poll::Ready(None)) {
+                break;
+            }
+        }
+        assert!(owner.is_complete());
+        assert!(owner.is_fully_buffered());
+        assert!(owner.finish().unwrap().complete);
+    }
+
+    #[test]
+    fn incoming_chunked_marks_arrival_when_final_framing_read_yields() {
+        use std::io::Cursor;
+
+        // The final LF arrives in the poll's last permitted framing/read step.
+        // The stream yields before consuming it, but the arrival timer must stop.
+        let wire = format!("0;pad=\"{}\"\r\n\r\n", "a".repeat(51)).into_bytes();
+        assert_eq!(wire.len(), 63);
+        let (mut owner, body) = IncomingBodyOwner::chunked(
+            Vec::new(), Cursor::new(wire.clone()), &StreamingBodyConfig::new(),
+            wire.len(), &ParseLimits::default(),
+        );
+        let (mut stream, _) = body.into_stream().unwrap();
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(stream.as_mut().poll_next(&mut task).is_pending());
+        assert!(owner.is_fully_buffered());
+        assert!(!owner.is_complete());
+        assert!(matches!(stream.as_mut().poll_next(&mut task), Poll::Ready(None)));
+        assert!(owner.finish().unwrap().complete);
+    }
+
 }
