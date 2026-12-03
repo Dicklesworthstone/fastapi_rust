@@ -136,6 +136,7 @@ async fn optional_body_present(
             let mut stream = stream
                 .into_inner()
                 .unwrap_or_else(|error| error.into_inner());
+            let mut empty_chunks = 0usize;
             loop {
                 let next = std::future::poll_fn(|task| stream.as_mut().poll_next(task)).await;
                 let Some(chunk) = next else {
@@ -154,6 +155,13 @@ async fn optional_body_present(
                 }
                 if chunk.is_empty() {
                     let _ = ctx.checkpoint();
+                    empty_chunks += 1;
+                    if empty_chunks == 32 {
+                        // An always-ready stream of empty chunks must return
+                        // control so deadlines and other requests can run.
+                        empty_chunks = 0;
+                        asupersync::runtime::yield_now().await;
+                    }
                     continue;
                 }
                 let prefixed = PrefixedBodyStream {
@@ -9099,6 +9107,61 @@ mod optional_tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn optional_forms_yield_while_probing_ready_empty_chunks() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Wake, Waker};
+
+        #[derive(serde::Deserialize)]
+        struct Input {
+            value: u32,
+        }
+
+        struct WakeCount(AtomicUsize);
+
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        const EMPTY_CHUNKS: usize = 1024;
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let empty_counter = Arc::clone(&consumed);
+        let chunks = (0..EMPTY_CHUNKS)
+            .map(move |_| {
+                empty_counter.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            })
+            .chain([Ok(b"value=".to_vec()), Ok(b"42".to_vec())]);
+        let ctx = test_context();
+        let mut req = Request::new(Method::Post, "/test");
+        req.headers_mut().insert(
+            "content-type",
+            b"application/x-www-form-urlencoded".to_vec(),
+        );
+        req.set_body(Body::streaming(asupersync::stream::iter(chunks)));
+        let mut extraction = Box::pin(Option::<Form<Input>>::from_request(&ctx, &mut req));
+        let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task_cx = Context::from_waker(&waker);
+
+        // The first poll must yield before draining a finite, always-ready
+        // prefix, and arrange another poll without depending on body I/O.
+        assert!(extraction.as_mut().poll(&mut task_cx).is_pending());
+        assert!((1..EMPTY_CHUNKS).contains(&consumed.load(Ordering::SeqCst)));
+        assert!(wakes.0.load(Ordering::SeqCst) > 0);
+
+        let input = futures_executor::block_on(extraction).unwrap().unwrap();
+        assert_eq!(input.value, 42);
+        assert_eq!(consumed.load(Ordering::SeqCst), EMPTY_CHUNKS);
     }
 
     #[test]

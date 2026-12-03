@@ -835,8 +835,14 @@ fn spawn_cleanup_server(
         })
         .build();
     match mode {
-        0 => spawn_server(app),
-        1 => spawn_server_handler(&(Arc::new(app) as Arc<dyn fastapi_core::Handler>)),
+        0 => spawn_server_with_config(
+            app,
+            ServerConfig::new("127.0.0.1:0").with_http2_max_concurrent_streams(1),
+        ),
+        1 => spawn_server_handler_with_config(
+            &(Arc::new(app) as Arc<dyn fastapi_core::Handler>),
+            ServerConfig::new("127.0.0.1:0").with_http2_max_concurrent_streams(1),
+        ),
         _ => spawn_cleanup_closure(Arc::clone(events), gate),
     }
 }
@@ -950,7 +956,9 @@ fn spawn_cleanup_closure(
     events: Arc<std::sync::Mutex<Vec<&'static str>>>,
     gate: Option<Arc<BodyGate>>,
 ) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
-    let server = Arc::new(TcpServer::new(ServerConfig::new("127.0.0.1:0")));
+    let server = Arc::new(TcpServer::new(
+        ServerConfig::new("127.0.0.1:0").with_http2_max_concurrent_streams(1),
+    ));
     let thread_server = Arc::clone(&server);
     let (addr_tx, addr_rx) = mpsc::channel();
     let server_thread = std::thread::spawn(move || {
@@ -1520,7 +1528,7 @@ mod stream_failures {
 
 mod receive_limits {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn echo(request: &mut Request, calls: &AtomicUsize) -> Response {
         calls.fetch_add(1, Ordering::SeqCst);
@@ -1651,6 +1659,22 @@ mod receive_limits {
         assert_eq!(read_data_body(stream, stream_id), expected);
     }
 
+    fn assert_reset(stream: &mut TcpStream, stream_id: u32, code: u32) -> usize {
+        let mut acknowledged_pings = 0;
+        loop {
+            let (kind, flags, id, payload) = read_frame(stream);
+            if kind == 0x6 {
+                assert_eq!((flags, id), (1, 0));
+                assert_eq!(payload, b"progress");
+                acknowledged_pings += 1;
+                continue;
+            }
+            assert_eq!((kind, flags, id), (0x3, 0, stream_id));
+            assert_eq!(payload, code.to_be_bytes());
+            return acknowledged_pings;
+        }
+    }
+
     fn expect_headers(length: Option<usize>, expectation: &[u8]) -> Vec<u8> {
         let mut block = headers(length);
         fastapi_http::http2::hpack_encode_literal_without_indexing(
@@ -1722,8 +1746,12 @@ mod receive_limits {
                 .unwrap();
             assert!(fields.contains(&(b":status".to_vec(), b"417".to_vec())));
             assert!(!read_data_body(&mut stream, 1).is_empty());
-            closed(&mut stream);
+            assert_reset(&mut stream, 1, 0x8);
             assert_eq!(calls.load(Ordering::SeqCst), 0, "mode {mode}");
+            write_frame(&mut stream, 0x1, 0x5, 3, &headers(Some(0)));
+            assert_echo(&mut stream, 3, b"ok:");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "mode {mode}");
+            stream.shutdown(Shutdown::Both).unwrap();
             stop(&server, addr, thread);
         }
     }
@@ -1768,13 +1796,18 @@ mod receive_limits {
                 let status = if denied_host { b"400" } else { b"403" };
                 assert!(decoded.contains(&(b":status".to_vec(), status.to_vec())));
                 assert!(!read_data_body(&mut stream, 1).is_empty());
-                closed(&mut stream);
+                assert_reset(&mut stream, 1, 0x8);
+                // This policy rejects every route. A PING proves that only
+                // the refused upload closed, without bypassing that policy.
+                write_frame(&mut stream, 0x6, 0, 0, b"policy?!");
+                assert_eq!(read_frame(&mut stream), (0x6, 1, 0, b"policy?!".to_vec()));
                 assert_eq!(calls.load(Ordering::SeqCst), 0, "mode {mode}");
                 assert_eq!(
                     validations.load(Ordering::SeqCst),
                     usize::from(!denied_host),
                     "Host policy must run before custom validators"
                 );
+                stream.shutdown(Shutdown::Both).unwrap();
                 stop(&server, addr, thread);
             }
         }
@@ -1991,6 +2024,7 @@ mod receive_limits {
                 (3, false, &[(b"a", false), (b"b", true)]),
             ];
             for &(length, end_headers, data) in invalid {
+                let calls_before = calls.load(Ordering::SeqCst);
                 let mut stream = handshake(addr);
                 write_frame(
                     &mut stream,
@@ -2002,12 +2036,16 @@ mod receive_limits {
                 for &(chunk, end_stream) in data {
                     write_frame(&mut stream, 0x0, u8::from(end_stream), 1, chunk);
                 }
-                closed(&mut stream);
+                assert_reset(&mut stream, 1, 0x1);
                 assert_eq!(
                     calls.load(Ordering::SeqCst),
-                    3,
+                    calls_before,
                     "mode {mode}, length {length}"
                 );
+                write_frame(&mut stream, 0x1, 0x5, 3, &headers(Some(0)));
+                assert_echo(&mut stream, 3, b"ok:");
+                assert_eq!(calls.load(Ordering::SeqCst), calls_before + 1);
+                stream.shutdown(Shutdown::Both).unwrap();
             }
             stop(&server, addr, thread);
         }
@@ -2042,18 +2080,26 @@ mod receive_limits {
                 .unwrap();
             assert!(fields.contains(&(b":status".to_vec(), b"413".to_vec())));
             assert!(!read_data_body(&mut stream, 1).is_empty());
-            closed(&mut stream);
+            assert_reset(&mut stream, 1, 0x8);
             assert_eq!(calls.load(Ordering::SeqCst), 0, "mode {mode}");
+            write_frame(&mut stream, 0x1, 0x5, 3, &headers(Some(0)));
+            assert_echo(&mut stream, 3, b"ok:");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "mode {mode}");
+            stream.shutdown(Shutdown::Both).unwrap();
 
             let mut stream = handshake(addr);
             write_frame(&mut stream, 0x1, 0x4, 1, &headers(None));
             write_frame(&mut stream, 0x0, 0x1, 1, b"abcd");
-            closed(&mut stream);
+            assert_reset(&mut stream, 1, 0x1);
             assert_eq!(
                 calls.load(Ordering::SeqCst),
-                0,
+                1,
                 "unannounced body, mode {mode}"
             );
+            write_frame(&mut stream, 0x1, 0x5, 3, &headers(Some(0)));
+            assert_echo(&mut stream, 3, b"ok:");
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "mode {mode}");
+            stream.shutdown(Shutdown::Both).unwrap();
             stop(&server, addr, thread);
         }
     }
@@ -2114,6 +2160,7 @@ mod receive_limits {
                 "body",
                 "partial data",
             ] {
+                let calls_before = calls.load(Ordering::SeqCst);
                 let mut stream = if matches!(phase, "preface" | "settings" | "partial settings") {
                     connect(addr)
                 } else {
@@ -2145,12 +2192,32 @@ mod receive_limits {
                     }
                     _ => unreachable!(),
                 }
-                closed(&mut stream);
+                if phase == "body" {
+                    assert_reset(&mut stream, 1, 0x8);
+                } else {
+                    // An incomplete frame or field section cannot be isolated
+                    // from the connection's framing and compression state.
+                    closed(&mut stream);
+                }
                 assert!(
                     started.elapsed() >= Duration::from_millis(100),
                     "mode {mode}, {phase}: must wait for the actual read deadline"
                 );
-                assert_eq!(calls.load(Ordering::SeqCst), 0, "mode {mode}, {phase}");
+                assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "mode {mode}, {phase}: the 250 ms read deadline must remain bounded"
+                );
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    calls_before,
+                    "mode {mode}, {phase}"
+                );
+                if phase == "body" {
+                    write_frame(&mut stream, 0x1, 0x5, 3, &headers(Some(0)));
+                    assert_echo(&mut stream, 3, b"ok:");
+                    assert_eq!(calls.load(Ordering::SeqCst), calls_before + 1);
+                    stream.shutdown(Shutdown::Both).unwrap();
+                }
             }
             stop(&server, addr, thread);
         }
@@ -2168,9 +2235,15 @@ mod receive_limits {
             let started = Instant::now();
             write_frame(&mut stream, 0x1, 0x4, 1, &headers(Some(2)));
             let mut writer = stream.try_clone().unwrap();
+            let stop_sending = Arc::new(AtomicBool::new(false));
+            let sender_stop = Arc::clone(&stop_sending);
             let sender = std::thread::spawn(move || {
                 let ping = wire_frame(0x6, 0, 0, b"progress");
+                let mut sent_pings = 0;
                 for index in 0..30 {
+                    if sender_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let packet = if index == 3 {
                         // Some real body progress still cannot reset the total budget.
                         wire_frame(0x0, 0, 1, b"a")
@@ -2180,19 +2253,31 @@ mod receive_limits {
                     if writer.write_all(&packet).is_err() {
                         break;
                     }
+                    if index != 3 {
+                        sent_pings += 1;
+                    }
                     std::thread::sleep(Duration::from_millis(50));
                 }
+                sent_pings
             });
-            closed(&mut stream);
+            let acknowledged_pings = assert_reset(&mut stream, 1, 0x8);
             let elapsed = started.elapsed();
-            sender.join().unwrap();
-            stop(&server, addr, thread);
+            stop_sending.store(true, Ordering::SeqCst);
+            let sent_pings = sender.join().unwrap();
+            for _ in acknowledged_pings..sent_pings {
+                assert_eq!(read_frame(&mut stream), (0x6, 1, 0, b"progress".to_vec()));
+            }
             assert!(elapsed >= Duration::from_millis(200), "mode {mode}");
             assert!(
                 elapsed < Duration::from_secs(1),
                 "mode {mode}: continued control frames extended the 400 ms deadline to {elapsed:?}"
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
+            write_frame(&mut stream, 0x1, 0x5, 3, &headers(Some(0)));
+            assert_echo(&mut stream, 3, b"ok:");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            stream.shutdown(Shutdown::Both).unwrap();
+            stop(&server, addr, thread);
         }
     }
 
@@ -2317,7 +2402,14 @@ fn read_frame(stream: &mut TcpStream) -> (u8, u8, u32, Vec<u8>) {
 }
 
 fn spawn_server(app: App) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
-    let server = Arc::new(TcpServer::new(ServerConfig::new("127.0.0.1:0")));
+    spawn_server_with_config(app, ServerConfig::new("127.0.0.1:0"))
+}
+
+fn spawn_server_with_config(
+    app: App,
+    config: ServerConfig,
+) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
+    let server = Arc::new(TcpServer::new(config));
     let app = Arc::new(app);
     let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
 
@@ -2349,7 +2441,14 @@ fn spawn_server(app: App) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandl
 fn spawn_server_handler(
     handler: &Arc<dyn fastapi_core::Handler>,
 ) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
-    let server = Arc::new(TcpServer::new(ServerConfig::new("127.0.0.1:0")));
+    spawn_server_handler_with_config(handler, ServerConfig::new("127.0.0.1:0"))
+}
+
+fn spawn_server_handler_with_config(
+    handler: &Arc<dyn fastapi_core::Handler>,
+    config: ServerConfig,
+) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
+    let server = Arc::new(TcpServer::new(config));
     let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
 
     let server_thread = {
@@ -4305,7 +4404,7 @@ fn http2_server_settings_includes_max_concurrent_streams() {
                 let id = u16::from_be_bytes([chunk[0], chunk[1]]);
                 let value = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
                 if id == 0x3 {
-                    assert_eq!(value, 1, "SETTINGS_MAX_CONCURRENT_STREAMS should be 1");
+                    assert_eq!(value, 16, "advertise the default concurrent-stream limit");
                     found_max_concurrent = true;
                 }
             }
@@ -4449,7 +4548,11 @@ mod request_header_admission {
         calls: Arc<AtomicUsize>,
         respond: fn(&mut Request, &AtomicUsize) -> Response,
     ) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
-        let server = Arc::new(TcpServer::new(ServerConfig::new("127.0.0.1:0")));
+        // Exercise the explicit one-stream admission policy, independently of
+        // the production default that now admits concurrent requests.
+        let server = Arc::new(TcpServer::new(
+            ServerConfig::new("127.0.0.1:0").with_http2_max_concurrent_streams(1),
+        ));
         let (addr_tx, addr_rx) = mpsc::channel();
         let server_thread = {
             let server = Arc::clone(&server);
@@ -4781,6 +4884,7 @@ mod request_header_admission {
             let calls = Arc::new(AtomicUsize::new(0));
             let (server, addr, thread) = spawn_admission_server(mode, Arc::clone(&calls));
             for (case, flags, length, name, value) in cases {
+                let calls_before = calls.load(Ordering::SeqCst);
                 let mut stream = connect_h2(addr);
                 let mut headers = request_headers();
                 headers.push((b"content-length".to_vec(), length.as_bytes().to_vec()));
@@ -4793,8 +4897,33 @@ mod request_header_admission {
                     value.as_bytes(),
                 );
                 write_frame(&mut stream, 0x1, flags, 1, &trailers);
-                assert_connection_closed(&mut stream);
-                assert_eq!(calls.load(Ordering::SeqCst), 0, "{mode:?}: {case}");
+                if case == "incomplete body" {
+                    assert_eq!(
+                        read_frame(&mut stream),
+                        (0x3, 0, 1, rst_stream_payload(0x1).to_vec()),
+                        "{mode:?}: truncated body must reset only its stream"
+                    );
+                } else {
+                    assert_connection_closed(&mut stream);
+                }
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    calls_before,
+                    "{mode:?}: {case}"
+                );
+                if case == "incomplete body" {
+                    send_headers(&mut stream, 3, &request_headers());
+                    let fields = fastapi_http::http2::HpackDecoder::new()
+                        .decode(&read_header_block(&mut stream, 3))
+                        .unwrap();
+                    assert!(fields.contains(&(b":status".to_vec(), b"200".to_vec())));
+                    assert_eq!(
+                        read_data_body(&mut stream, 3),
+                        b"host=localhost\ncookie=<absent>\naccept=<absent>\ncontent-length=<absent>"
+                    );
+                    assert_eq!(calls.load(Ordering::SeqCst), calls_before + 1);
+                    stream.shutdown(Shutdown::Both).unwrap();
+                }
             }
             server.shutdown();
             drop(TcpStream::connect(addr));
@@ -5141,12 +5270,20 @@ mod pending_peer_controls {
                     })
                     .build();
                 if mode == 0 {
-                    spawn_server(app)
+                    spawn_server_with_config(
+                        app,
+                        ServerConfig::new("127.0.0.1:0").with_http2_max_concurrent_streams(1),
+                    )
                 } else {
-                    spawn_server_handler(&(Arc::new(app) as Arc<dyn fastapi_core::Handler>))
+                    spawn_server_handler_with_config(
+                        &(Arc::new(app) as Arc<dyn fastapi_core::Handler>),
+                        ServerConfig::new("127.0.0.1:0").with_http2_max_concurrent_streams(1),
+                    )
                 }
             } else {
-                let server = Arc::new(TcpServer::new(ServerConfig::new("127.0.0.1:0")));
+                let server = Arc::new(TcpServer::new(
+                    ServerConfig::new("127.0.0.1:0").with_http2_max_concurrent_streams(1),
+                ));
                 let thread_server = Arc::clone(&server);
                 let (addr_tx, addr_rx) = mpsc::channel();
                 let thread = std::thread::spawn(move || {
@@ -5514,6 +5651,7 @@ mod blocked_response_writes {
             let server = Arc::new(TcpServer::new(
                 ServerConfig::new("127.0.0.1:0")
                     .with_request_read_timeout(read_timeout)
+                    .with_http2_max_concurrent_streams(1)
                     .with_drain_timeout(Duration::from_millis(200)),
             ));
             let thread_server = Arc::clone(&server);
@@ -5733,6 +5871,609 @@ mod blocked_response_writes {
                 .expect("incomplete PING header");
             fixture.await_cleanup();
             fixture.stop(client);
+        }
+    }
+}
+
+mod multiplexed_streams {
+    use super::*;
+    use asupersync::signal::ShutdownController;
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::pin::Pin;
+
+    type Event = (u32, &'static str);
+    const LARGE_BYTES: usize = 131_089;
+
+    struct WorkGuard(u32, mpsc::Sender<Event>);
+
+    impl Drop for WorkGuard {
+        fn drop(&mut self) {
+            let _ = self.1.send((self.0, "dropped"));
+        }
+    }
+
+    fn response(
+        ctx: &RequestContext,
+        request: &mut Request,
+        gate: Arc<ShutdownController>,
+        events: mpsc::Sender<Event>,
+    ) -> Pin<Box<dyn Future<Output = Response> + Send>> {
+        let id = std::str::from_utf8(request.headers().get("x-stream").unwrap())
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        let path = request.path().to_owned();
+        let body = match request.body() {
+            fastapi_core::Body::Bytes(bytes) => bytes.as_slice(),
+            fastapi_core::Body::Empty | fastapi_core::Body::Stream { .. } => &[],
+        };
+        let echo = [
+            request.headers().get("x-proof").unwrap_or(b"-"),
+            b":".as_slice(),
+            body,
+        ]
+        .concat();
+        if path == "/function" {
+            let function_events = events.clone();
+            let function_gate = Arc::clone(&gate);
+            ctx.function_cleanup_stack().push(Box::new(move || {
+                Box::pin(async move {
+                    let _ = function_events.send((id, "function started"));
+                    function_gate.subscribe().wait().await;
+                    let _ = function_events.send((id, "function finished"));
+                })
+            }));
+        }
+        let cleanup_events = events.clone();
+        ctx.cleanup_stack().push(Box::new(move || {
+            Box::pin(async move {
+                let _ = cleanup_events.send((id, "cleanup"));
+            })
+        }));
+        let background_events = events.clone();
+        let background = fastapi_core::BackgroundTasks::new();
+        background.add(move || {
+            let _ = background_events.send((id, "background"));
+        });
+        request.insert_extension(background);
+        let parent_cancelled = ctx.cx().is_cancel_requested();
+        Box::pin(async move {
+            let _guard = WorkGuard(id, events.clone());
+            events.send((id, "started")).unwrap();
+            let body = match path.as_str() {
+                "/slow" => {
+                    gate.subscribe().wait().await;
+                    b"released".to_vec()
+                }
+                "/never" => std::future::pending::<Vec<u8>>().await,
+                "/large" => vec![0x5a; LARGE_BYTES],
+                "/echo" => echo,
+                "/function" => b"after function teardown".to_vec(),
+                _ if parent_cancelled => b"sibling context cancelled".to_vec(),
+                _ => b"fast".to_vec(),
+            };
+            Response::ok().body(ResponseBody::Bytes(body))
+        })
+    }
+
+    struct Fixture {
+        server: Arc<TcpServer>,
+        addr: SocketAddr,
+        gate: Arc<ShutdownController>,
+        events: mpsc::Receiver<Event>,
+        seen: Vec<Event>,
+        finished: mpsc::Receiver<u64>,
+        release: Option<mpsc::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Fixture {
+        fn spawn(mode: u8, timeout: Duration) -> Self {
+            Self::spawn_config(
+                mode,
+                ServerConfig::new("127.0.0.1:0")
+                    .with_request_timeout(asupersync::Time::from_millis(
+                        u64::try_from(timeout.as_millis()).unwrap(),
+                    ))
+                    .with_request_read_timeout(Duration::from_secs(5))
+                    .with_drain_timeout(Duration::from_millis(150)),
+            )
+        }
+
+        fn spawn_config(mode: u8, config: ServerConfig) -> Self {
+            let server = Arc::new(TcpServer::new(config));
+            let gate = Arc::new(ShutdownController::new());
+            let (events_tx, events) = mpsc::channel();
+            let (addr_tx, addr_rx) = mpsc::channel();
+            let (finished_tx, finished) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let thread_server = Arc::clone(&server);
+            let handler_gate = Arc::clone(&gate);
+            let thread = std::thread::spawn(move || {
+                let runtime = http2_test_runtime();
+                runtime.block_on(async move {
+                    let cx = runtime_cx();
+                    let listener = asupersync::net::TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind multiplex server");
+                    addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                    if mode == 2 {
+                        let _ = thread_server
+                            .serve_on_concurrent(&cx, listener, move |ctx, request| {
+                                response(
+                                    &ctx,
+                                    request,
+                                    Arc::clone(&handler_gate),
+                                    events_tx.clone(),
+                                )
+                            })
+                            .await;
+                    } else {
+                        let handler = move |ctx: &RequestContext, request: &mut Request| {
+                            response(ctx, request, Arc::clone(&handler_gate), events_tx.clone())
+                        };
+                        let app = Arc::new(
+                            App::builder()
+                                .get("/slow", handler.clone())
+                                .get("/never", handler.clone())
+                                .get("/large", handler.clone())
+                                .get("/fast", handler.clone())
+                                .get("/function", handler.clone())
+                                .post("/echo", handler)
+                                .build(),
+                        );
+                        if mode == 0 {
+                            let _ = thread_server
+                                .serve_on_app_concurrent(&cx, listener, app)
+                                .await;
+                        } else {
+                            let _ = thread_server.serve_on_handler(&cx, listener, app).await;
+                        }
+                    }
+                    finished_tx
+                        .send(thread_server.current_connections())
+                        .unwrap();
+                });
+                // Keep the runtime alive so its destruction cannot hide leaked work.
+                let _ = released.recv();
+            });
+            Self {
+                server,
+                addr: addr_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                gate,
+                events,
+                seen: Vec::new(),
+                finished,
+                release: Some(release),
+                thread: Some(thread),
+            }
+        }
+
+        fn connect(&self, window: u32) -> TcpStream {
+            let mut client = TcpStream::connect(self.addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            h2_handshake_with_window(&mut client, window);
+            client
+        }
+
+        fn await_event(&mut self, event: Event) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !self.seen.contains(&event) {
+                self.seen.push(
+                    self.events
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .unwrap_or_else(|error| {
+                            panic!("missing {event:?}, saw {:?}: {error}", self.seen)
+                        }),
+                );
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.server.shutdown();
+            self.gate.shutdown();
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+            if let Some(thread) = self.thread.take() {
+                let result = thread.join();
+                if !std::thread::panicking() {
+                    result.expect("multiplex server thread");
+                }
+            }
+        }
+    }
+
+    fn headers(id: u32, path: &str) -> Vec<u8> {
+        let mut block = Vec::new();
+        let id = id.to_string();
+        for (name, value) in [
+            (":method", if path == "/echo" { "POST" } else { "GET" }),
+            (":scheme", "http"),
+            (":path", path),
+            (":authority", "localhost"),
+            ("x-stream", id.as_str()),
+        ] {
+            fastapi_http::http2::hpack_encode_literal_without_indexing(
+                &mut block,
+                name.as_bytes(),
+                value.as_bytes(),
+            );
+        }
+        block
+    }
+
+    #[derive(Default)]
+    struct Received {
+        status: String,
+        body: Vec<u8>,
+        ended: bool,
+    }
+
+    fn receive_until(client: &mut TcpStream, replies: &mut BTreeMap<u32, Received>, ids: &[u32]) {
+        while !ids
+            .iter()
+            .all(|id| replies.get(id).is_some_and(|reply| reply.ended))
+        {
+            let (kind, flags, id, payload) = read_frame(client);
+            match kind {
+                1 => {
+                    assert_ne!(flags & 4, 0, "small response headers must fit one frame");
+                    let fields = fastapi_http::http2::HpackDecoder::new()
+                        .decode(&payload)
+                        .unwrap();
+                    let status = fields.iter().find(|(name, _)| name == b":status").unwrap();
+                    let reply = replies.entry(id).or_default();
+                    reply.status = String::from_utf8(status.1.clone()).unwrap();
+                    reply.ended |= flags & 1 != 0;
+                }
+                0 => {
+                    let reply = replies.entry(id).or_default();
+                    assert!(!reply.ended, "data after END_STREAM");
+                    reply.body.extend_from_slice(&payload);
+                    reply.ended = flags & 1 != 0;
+                    if !payload.is_empty() {
+                        let credit = window_update_payload(u32::try_from(payload.len()).unwrap());
+                        write_frame(client, 8, 0, 0, &credit);
+                        write_frame(client, 8, 0, id, &credit);
+                    }
+                }
+                4 | 8 => {}
+                _ => panic!(
+                    "unexpected frame during concurrent dispatch: {:?}",
+                    (kind, flags, id, payload)
+                ),
+            }
+        }
+    }
+
+    fn receive_reset(client: &mut TcpStream, expected_id: u32, expected_code: u32) {
+        loop {
+            let (kind, _, id, payload) = read_frame(client);
+            if matches!(kind, 4 | 8) {
+                continue;
+            }
+            assert_eq!((kind, id), (3, expected_id));
+            assert_eq!(payload, expected_code.to_be_bytes());
+            return;
+        }
+    }
+
+    #[test]
+    fn two_pending_handlers_are_polled_before_either_completes_in_every_dispatch_mode() {
+        for mode in 0..3 {
+            let mut fixture = Fixture::spawn(mode, Duration::from_secs(10));
+            let mut client = fixture.connect(65_535);
+            for id in [1, 3] {
+                write_frame(&mut client, 1, 5, id, &headers(id, "/slow"));
+            }
+            fixture.await_event((1, "started"));
+            fixture.await_event((3, "started"));
+            fixture.gate.shutdown();
+            let mut replies = BTreeMap::new();
+            receive_until(&mut client, &mut replies, &[1, 3]);
+            for id in [1, 3] {
+                assert_eq!(replies[&id].status, "200");
+                assert_eq!(replies[&id].body, b"released");
+                fixture.await_event((id, "cleanup"));
+            }
+        }
+    }
+
+    #[test]
+    fn zero_window_stream_does_not_block_fragmented_peer_headers_body_or_hpack() {
+        for mode in 0..3 {
+            let fixture = Fixture::spawn(mode, Duration::from_secs(10));
+            let mut client = fixture.connect(0);
+            let mut first = headers(1, "/large");
+            first.extend_from_slice(b"\x40\x07x-proof\x06shared");
+            write_frame(&mut client, 1, 5, 1, &first);
+            let mut second = headers(3, "/echo");
+            second.push(0xbe); // Dynamic entry introduced by the still-active stream 1.
+            fastapi_http::http2::hpack_encode_literal_without_indexing(
+                &mut second,
+                b"content-length",
+                b"3",
+            );
+            let split = second.len() / 2;
+            write_frame(&mut client, 1, 0, 3, &second[..split]);
+            write_frame(&mut client, 9, 4, 3, &second[split..]);
+            write_frame(&mut client, 0, 1, 3, b"abc");
+            write_frame(&mut client, 8, 0, 3, &window_update_payload(1024));
+            let mut replies = BTreeMap::new();
+            receive_until(&mut client, &mut replies, &[3]);
+            assert_eq!(replies[&3].status, "200");
+            assert_eq!(replies[&3].body, b"shared:abc");
+            assert!(
+                replies
+                    .get(&1)
+                    .is_none_or(|reply| reply.body.is_empty() && !reply.ended)
+            );
+            write_frame(&mut client, 8, 0, 1, &window_update_payload(65_535));
+            receive_until(&mut client, &mut replies, &[1]);
+            assert_eq!(replies[&1].body, vec![0x5a; LARGE_BYTES]);
+        }
+    }
+
+    #[test]
+    fn resetting_one_handler_preserves_siblings_and_connection_reuse() {
+        for mode in 0..3 {
+            let mut fixture = Fixture::spawn(mode, Duration::from_secs(10));
+            let mut client = fixture.connect(65_535);
+            for id in [1, 3] {
+                write_frame(&mut client, 1, 5, id, &headers(id, "/never"));
+                fixture.await_event((id, "started"));
+            }
+            write_frame(&mut client, 3, 0, 1, &rst_stream_payload(8));
+            fixture.await_event((1, "cleanup"));
+            assert!(fixture.seen.contains(&(1, "dropped")));
+            assert!(!fixture.seen.contains(&(1, "background")));
+            assert!(!fixture.seen.contains(&(3, "dropped")));
+            write_frame(&mut client, 1, 5, 5, &headers(5, "/fast"));
+            let mut replies = BTreeMap::new();
+            receive_until(&mut client, &mut replies, &[5]);
+            assert_eq!(replies[&5].body, b"fast");
+            write_frame(&mut client, 3, 0, 3, &rst_stream_payload(8));
+            fixture.await_event((3, "cleanup"));
+            assert!(!fixture.seen.contains(&(3, "background")));
+        }
+    }
+
+    #[test]
+    fn handler_timeout_does_not_cancel_a_siblings_unfinished_upload() {
+        for mode in 0..3 {
+            let fixture = Fixture::spawn(mode, Duration::from_millis(250));
+            let mut client = fixture.connect(65_535);
+            write_frame(&mut client, 1, 5, 1, &headers(1, "/never"));
+            write_frame(&mut client, 1, 4, 3, &headers(3, "/echo"));
+            let mut replies = BTreeMap::new();
+            receive_until(&mut client, &mut replies, &[1]);
+            assert_eq!(replies[&1].status, "504");
+            write_frame(&mut client, 0, 1, 3, b"after timeout");
+            receive_until(&mut client, &mut replies, &[3]);
+            assert_eq!(replies[&3].status, "200");
+            assert_eq!(replies[&3].body, b"-:after timeout");
+        }
+    }
+
+    #[test]
+    fn aggregate_request_budget_refuses_only_the_excess_upload_and_is_reusable() {
+        for mode in 0..3 {
+            let mut fixture = Fixture::spawn_config(
+                mode,
+                ServerConfig::new("127.0.0.1:0")
+                    .with_http2_max_buffered_request_bytes(8)
+                    .with_drain_timeout(Duration::from_millis(150)),
+            );
+            let mut client = fixture.connect(65_535);
+            write_frame(&mut client, 1, 4, 1, &headers(1, "/slow"));
+            write_frame(&mut client, 0, 1, 1, b"123456");
+            fixture.await_event((1, "started"));
+
+            // The six bytes stay charged while their handler is pending. A
+            // second otherwise valid upload cannot exceed the shared cap.
+            write_frame(&mut client, 1, 4, 3, &headers(3, "/echo"));
+            write_frame(&mut client, 0, 1, 3, b"abc");
+            receive_reset(&mut client, 3, 7);
+            fixture.seen.extend(fixture.events.try_iter());
+            assert!(!fixture.seen.contains(&(3, "started")));
+            assert!(!fixture.seen.contains(&(1, "dropped")));
+
+            fixture.gate.shutdown();
+            let mut replies = BTreeMap::new();
+            receive_until(&mut client, &mut replies, &[1]);
+            assert_eq!(replies[&1].body, b"released");
+            fixture.await_event((1, "cleanup"));
+
+            // Cleanup releases the retained bytes so the full cap is usable
+            // by a later stream on this same connection.
+            write_frame(&mut client, 1, 4, 5, &headers(5, "/echo"));
+            write_frame(&mut client, 0, 1, 5, b"12345678");
+            receive_until(&mut client, &mut replies, &[5]);
+            assert_eq!(replies[&5].status, "200");
+            assert_eq!(replies[&5].body, b"-:12345678");
+        }
+    }
+
+    #[test]
+    fn function_teardown_precedes_response_without_blocking_a_sibling() {
+        for mode in 0..3 {
+            let mut fixture = Fixture::spawn(mode, Duration::from_secs(10));
+            let mut client = fixture.connect(65_535);
+            write_frame(&mut client, 1, 5, 1, &headers(1, "/function"));
+            fixture.await_event((1, "function started"));
+            write_frame(&mut client, 1, 5, 3, &headers(3, "/fast"));
+            let mut replies = BTreeMap::new();
+            receive_until(&mut client, &mut replies, &[3]);
+            assert_eq!(replies[&3].body, b"fast");
+            assert!(
+                !replies.contains_key(&1),
+                "function teardown precedes response headers"
+            );
+
+            fixture.gate.shutdown();
+            receive_until(&mut client, &mut replies, &[1]);
+            assert_eq!(replies[&1].status, "200");
+            assert_eq!(replies[&1].body, b"after function teardown");
+            fixture.await_event((1, "cleanup"));
+            let function = fixture
+                .seen
+                .iter()
+                .position(|event| *event == (1, "function finished"))
+                .unwrap();
+            let request = fixture
+                .seen
+                .iter()
+                .position(|event| *event == (1, "cleanup"))
+                .unwrap();
+            assert!(function < request);
+        }
+    }
+
+    #[test]
+    fn function_teardown_timeout_resumes_cleanup_and_preserves_siblings() {
+        for mode in 0..3 {
+            let mut fixture = Fixture::spawn(mode, Duration::from_millis(250));
+            let mut client = fixture.connect(65_535);
+            write_frame(&mut client, 1, 5, 1, &headers(1, "/function"));
+            fixture.await_event((1, "function started"));
+            write_frame(&mut client, 1, 4, 3, &headers(3, "/echo"));
+            let mut replies = BTreeMap::new();
+            receive_until(&mut client, &mut replies, &[1]);
+            assert_eq!(
+                replies[&1].status, "504",
+                "function teardown shares the handler deadline"
+            );
+            write_frame(&mut client, 0, 1, 3, b"still live");
+            receive_until(&mut client, &mut replies, &[3]);
+            assert_eq!(replies[&3].status, "200");
+            assert_eq!(replies[&3].body, b"-:still live");
+            fixture.seen.extend(fixture.events.try_iter());
+            assert!(!fixture.seen.contains(&(1, "function finished")));
+
+            fixture.gate.shutdown();
+            fixture.await_event((1, "cleanup"));
+            for stage in ["function started", "function finished", "cleanup"] {
+                assert_eq!(
+                    fixture
+                        .seen
+                        .iter()
+                        .filter(|event| **event == (1, stage))
+                        .count(),
+                    1,
+                    "interrupted function teardown must resume exactly once: {stage}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_streams_preserve_pending_siblings_and_new_dispatch() {
+        for mode in 0..3 {
+            for failure in ["length", "zero window", "window overflow", "data after end"] {
+                let mut fixture = Fixture::spawn(mode, Duration::from_secs(10));
+                let mut client = fixture.connect(65_535);
+                write_frame(&mut client, 1, 5, 1, &headers(1, "/never"));
+                fixture.await_event((1, "started"));
+                let ended = failure == "data after end";
+                let mut bad = headers(3, if ended { "/never" } else { "/echo" });
+                if failure == "length" {
+                    fastapi_http::http2::hpack_encode_literal_without_indexing(
+                        &mut bad,
+                        b"content-length",
+                        b"2",
+                    );
+                }
+                write_frame(&mut client, 1, if ended { 5 } else { 4 }, 3, &bad);
+                let code = match failure {
+                    "length" => {
+                        write_frame(&mut client, 0, 1, 3, b"abc");
+                        1
+                    }
+                    "zero window" => {
+                        write_frame(&mut client, 8, 0, 3, &0_u32.to_be_bytes());
+                        1
+                    }
+                    "window overflow" => {
+                        write_frame(&mut client, 8, 0, 3, &0x7fff_ffff_u32.to_be_bytes());
+                        3
+                    }
+                    "data after end" => {
+                        fixture.await_event((3, "started"));
+                        write_frame(&mut client, 0, 1, 3, b"late");
+                        5
+                    }
+                    _ => unreachable!(),
+                };
+                receive_reset(&mut client, 3, code);
+                if ended {
+                    fixture.await_event((3, "cleanup"));
+                    assert!(!fixture.seen.contains(&(3, "background")));
+                }
+                write_frame(&mut client, 1, 5, 5, &headers(5, "/fast"));
+                let mut replies = BTreeMap::new();
+                receive_until(&mut client, &mut replies, &[5]);
+                assert_eq!(replies[&5].body, b"fast", "mode {mode}, {failure}");
+                fixture.seen.extend(fixture.events.try_iter());
+                assert!(!fixture.seen.contains(&(1, "dropped")));
+                if !ended {
+                    assert!(!fixture.seen.contains(&(3, "started")));
+                }
+                write_frame(&mut client, 3, 0, 1, &rst_stream_payload(8));
+                fixture.await_event((1, "cleanup"));
+            }
+        }
+    }
+
+    #[test]
+    fn force_shutdown_drops_and_cleans_every_active_stream_before_returning() {
+        for mode in 0..3 {
+            let mut fixture = Fixture::spawn(mode, Duration::from_secs(30));
+            let mut client = fixture.connect(65_535);
+            for id in [1, 3] {
+                write_frame(&mut client, 1, 5, id, &headers(id, "/never"));
+                fixture.await_event((id, "started"));
+            }
+            fixture.server.shutdown();
+            assert_eq!(
+                fixture
+                    .finished
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap(),
+                0
+            );
+            fixture.seen.extend(fixture.events.try_iter());
+            for id in [1, 3] {
+                let dropped = fixture
+                    .seen
+                    .iter()
+                    .position(|event| *event == (id, "dropped"))
+                    .unwrap();
+                let cleaned = fixture
+                    .seen
+                    .iter()
+                    .position(|event| *event == (id, "cleanup"))
+                    .unwrap();
+                assert!(dropped < cleaned);
+                assert_eq!(
+                    fixture
+                        .seen
+                        .iter()
+                        .filter(|event| **event == (id, "cleanup"))
+                        .count(),
+                    1
+                );
+                assert!(!fixture.seen.contains(&(id, "background")));
+            }
+            assert_connection_closed(&mut client);
         }
     }
 }

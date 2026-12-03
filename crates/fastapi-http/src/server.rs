@@ -246,6 +246,13 @@ pub struct ServerConfig {
     /// then parsed as HTTP/1.1, and its `PRI` method gets 501 Not
     /// Implemented and a close.
     pub http2_prior_knowledge: bool,
+    /// Maximum simultaneously admitted HTTP/2 streams on one connection.
+    /// Must be nonzero; advertised to peers in SETTINGS. Defaults to 16.
+    pub http2_max_concurrent_streams: u32,
+    /// Maximum request-body bytes retained across all HTTP/2 streams on one
+    /// connection, including requests whose handlers or responses are pending.
+    /// Defaults to 16 MiB. Zero permits only empty request bodies.
+    pub http2_max_buffered_request_bytes: usize,
     /// Maximum requests per connection (0 = unlimited).
     pub max_requests_per_connection: usize,
     /// Grace period for in-flight connections on shutdown.
@@ -276,6 +283,8 @@ impl ServerConfig {
             keep_alive_timeout: Duration::from_secs(DEFAULT_KEEP_ALIVE_TIMEOUT_SECS),
             request_read_timeout: Duration::ZERO,
             http2_prior_knowledge: true,
+            http2_max_concurrent_streams: 16,
+            http2_max_buffered_request_bytes: 16 * 1024 * 1024,
             max_requests_per_connection: DEFAULT_MAX_REQUESTS_PER_CONNECTION,
             drain_timeout: Duration::from_secs(DEFAULT_DRAIN_TIMEOUT_SECS),
             pre_body_validators: PreBodyValidators::new(),
@@ -403,6 +412,25 @@ impl ServerConfig {
     #[must_use]
     pub fn with_http2_prior_knowledge(mut self, enabled: bool) -> Self {
         self.http2_prior_knowledge = enabled;
+        self
+    }
+
+    /// Set the per-connection HTTP/2 stream admission limit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `limit` is zero.
+    #[must_use]
+    pub fn with_http2_max_concurrent_streams(mut self, limit: u32) -> Self {
+        assert!(limit != 0, "HTTP/2 concurrency must be nonzero");
+        self.http2_max_concurrent_streams = limit;
+        self
+    }
+
+    /// Bound the combined request bodies retained by an HTTP/2 connection.
+    #[must_use]
+    pub fn with_http2_max_buffered_request_bytes(mut self, limit: usize) -> Self {
+        self.http2_max_buffered_request_bytes = limit;
         self
     }
 
@@ -1851,8 +1879,15 @@ async fn finish_owned_request(
         }
     }
 
+    finish_retained_context(state, ctx).await;
+    written.map(|_| ())
+}
+
+/// Finish dependency cleanup after the request and its abandoned work have
+/// been dropped, or after successful response/background completion.
+async fn finish_retained_context(state: Option<&ConnectionState>, ctx: &RequestContext) {
     if let Some(state) = state {
-        state.finalizing.store(true, Ordering::Release);
+        state.begin_finalization(ctx.request_id());
     }
     let pending = ctx.function_cleanup_stack().len() + ctx.cleanup_stack().len();
     let completed = ctx.run_request_cleanups().await;
@@ -1860,14 +1895,1355 @@ async fn finish_owned_request(
         ctx.trace("Dependency cleanup callback panicked; remaining callbacks were attempted");
     }
     if let Some(state) = state {
-        state
-            .request
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        state.finalizing.store(false, Ordering::Release);
+        state.release_request(ctx.request_id());
     }
-    written.map(|_| ())
+}
+
+/// A request and its application work always have one connection-owned slot.
+/// The future owns the request while it borrows it for handler dispatch; a
+/// stream reset races that borrow and returns the request for finalization.
+struct H2OwnedRequest(Option<Request>);
+
+impl H2OwnedRequest {
+    fn as_mut(&mut self) -> &mut Request {
+        self.0.as_mut().expect("owned HTTP/2 request")
+    }
+
+    fn take(&mut self) -> Request {
+        self.0.take().expect("owned HTTP/2 request")
+    }
+}
+
+impl Drop for H2OwnedRequest {
+    fn drop(&mut self) {
+        if let Some(mut request) = self.0.take() {
+            if let Some(tasks) = App::take_background_tasks(&mut request) {
+                tasks.discard_all();
+            }
+            // A cancelled handler can already be unwinding. Request extensions
+            // must not turn an isolated user destructor panic into a double panic.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(request)));
+        }
+    }
+}
+
+enum H2StreamWork<'a, F> {
+    Receiving {
+        request: Request,
+        body: Vec<u8>,
+        content_length: Option<usize>,
+    },
+    Handling {
+        future: Pin<Box<CatchUnwind<F>>>,
+        cancel: ShutdownController,
+    },
+    Responding {
+        request: Request,
+        output: H2ResponseOutput,
+    },
+    Finalizing(Pin<Box<dyn Future<Output = Result<(), ServerError>> + Send + 'a>>),
+}
+
+fn discard_h2_work<F>(work: Option<H2StreamWork<'_, F>>) {
+    match work {
+        Some(H2StreamWork::Responding { request, output }) => {
+            let request = H2OwnedRequest(Some(request));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(output)));
+            drop(request);
+        }
+        work => {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(work)));
+        }
+    }
+}
+
+struct H2ActiveStream<'a, F> {
+    id: u32,
+    method: Method,
+    ctx: Option<RequestContext>,
+    work: Option<H2StreamWork<'a, F>>,
+    send_window: i64,
+    receive_window: i64,
+    received_since_update: u32,
+    body_bytes: usize,
+    read_started: u64,
+    validate_completed_body: bool,
+    remote_closed: bool,
+    continue_pending: bool,
+    wire_pending: bool,
+    reset: bool,
+}
+
+struct H2ResponseOutput {
+    headers: Option<Vec<u8>>,
+    body: fastapi_core::ResponseBody,
+    chunk: Option<Vec<u8>>,
+    offset: usize,
+    eof: bool,
+}
+
+impl H2ResponseOutput {
+    fn new(response: WireResponse) -> Self {
+        let WireResponse {
+            status,
+            mut headers,
+            body,
+        } = response;
+        let body = body.unwrap_or(fastapi_core::ResponseBody::Empty);
+        if matches!(body, fastapi_core::ResponseBody::Bytes(_))
+            && !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        {
+            headers.push((
+                "content-length".to_owned(),
+                body.len().to_string().into_bytes(),
+            ));
+        }
+        let mut block = Vec::new();
+        http2::hpack_encode_literal_without_indexing(
+            &mut block,
+            b":status",
+            status.as_u16().to_string().as_bytes(),
+        );
+        for (name, value) in headers {
+            if !is_h2_forbidden_header_name(&name) {
+                http2::hpack_encode_literal_without_indexing(
+                    &mut block,
+                    name.to_ascii_lowercase().as_bytes(),
+                    &value,
+                );
+            }
+        }
+        let (body, chunk, eof) = match body {
+            fastapi_core::ResponseBody::Empty => (fastapi_core::ResponseBody::Empty, None, true),
+            fastapi_core::ResponseBody::Bytes(bytes) => {
+                let chunk = (!bytes.is_empty()).then_some(bytes);
+                (fastapi_core::ResponseBody::Empty, chunk, true)
+            }
+            body @ fastapi_core::ResponseBody::Stream(_) => (body, None, false),
+        };
+        Self {
+            headers: Some(block),
+            body,
+            chunk,
+            offset: 0,
+            eof,
+        }
+    }
+
+    fn ends_at_headers(&self) -> bool {
+        self.eof && self.chunk.is_none()
+    }
+
+    fn poll_chunk(&mut self, task: &mut std::task::Context<'_>) -> Poll<Result<(), StreamError>> {
+        if self.headers.is_some() || self.chunk.is_some() || self.eof {
+            return Poll::Ready(Ok(()));
+        }
+        let fastapi_core::ResponseBody::Stream(stream) = &mut self.body else {
+            self.eof = true;
+            return Poll::Ready(Ok(()));
+        };
+        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fastapi_core::response::poll_body_chunk(stream, task)
+        }));
+        let polled = match polled {
+            Ok(polled) => polled,
+            Err(payload) => {
+                return Poll::Ready(Err(StreamError::Io(io::Error::other(format!(
+                    "HTTP/2 response body panicked: {}",
+                    panic_payload_message(payload.as_ref())
+                )))));
+            }
+        };
+        match polled {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(chunk))) => {
+                self.chunk = Some(chunk);
+                self.offset = 0;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Err(error)),
+            Poll::Ready(None) => {
+                self.eof = true;
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum H2WriteOwner {
+    Control,
+    WindowUpdate { stream: u32, increment: u32 },
+    Continue(u32),
+    Response { stream: u32, ends: bool },
+}
+
+/// One socket owner drives all request and response streams. Child futures
+/// remain inside this future; no task can outlive the connection owner.
+struct H2Multiplexer<'a, D, F> {
+    cx: &'a Cx,
+    counter: &'a AtomicU64,
+    state: Option<&'a ConnectionState>,
+    framed: Option<http2::FramedH2>,
+    peer: H2PeerStreams<'a>,
+    streams: Vec<H2ActiveStream<'a, F>>,
+    dispatch: D,
+    body_limit: usize,
+    handler_timeout_ms: Option<u64>,
+    overrides: Arc<fastapi_core::DependencyOverrides>,
+    peer_max_frame_size: u32,
+    receive_window: i64,
+    buffered_request_bytes: usize,
+    admitted: usize,
+    last_admitted: u32,
+    next_output: usize,
+    pending_output: Option<(H2WriteOwner, usize)>,
+    last_activity: Time,
+    timer_deadline: Option<Time>,
+    timer: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    drain: Option<Pin<Box<dyn Future<Output = ()> + Send + 'a>>>,
+    cancel: Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+    aborting: bool,
+    cleanup_deadline: Option<Time>,
+    terminal_error: Option<ServerError>,
+    goaway_queued: bool,
+    refuse_header: bool,
+}
+
+impl<D, F> Drop for H2Multiplexer<'_, D, F> {
+    fn drop(&mut self) {
+        // The outer connection owner may force-drop us when no cleanup has
+        // started yet. Release the socket and each child separately so one
+        // application destructor cannot skip sibling drops before fallback cleanup.
+        drop(self.framed.take());
+        let mut streams = std::mem::take(&mut self.streams);
+        for stream in &mut streams {
+            discard_h2_work(stream.work.take());
+        }
+        if self.state.is_none() {
+            // Without an outer ConnectionState there is no fallback owner.
+            // Dropping finalizers above first restores any interrupted cleanup
+            // to its stack; explicitly drain it to break retained-context cycles.
+            for stream in streams {
+                if let Some(ctx) = stream.ctx {
+                    ctx.discard_cleanups();
+                }
+            }
+        }
+    }
+}
+
+impl<'a, D, F> H2Multiplexer<'a, D, F>
+where
+    D: Fn(RequestContext, Request, ShutdownReceiver, Time) -> F,
+    F: Future<Output = (Request, Option<Response>)> + 'a,
+{
+    fn remember_closed(&mut self, id: u32) {
+        if self.peer.refused.contains(&id) {
+            return;
+        }
+        if self.peer.refused.len() == MAX_RECENT_REFUSALS {
+            self.peer.refused.remove(0);
+        }
+        self.peer.refused.push(id);
+    }
+
+    fn reset_wire(&mut self, id: u32, code: u32, started: Option<u64>) -> Result<(), ServerError> {
+        self.peer.queue_control(
+            http2::FrameType::RstStream,
+            0,
+            id,
+            &code.to_be_bytes(),
+            started,
+        )?;
+        self.remember_closed(id);
+        Ok(())
+    }
+
+    fn remove_stream(&mut self, index: usize) {
+        let stream = self.streams.remove(index);
+        self.buffered_request_bytes = self
+            .buffered_request_bytes
+            .saturating_sub(stream.body_bytes);
+    }
+
+    fn context_finalizer(&self, ctx: RequestContext) -> H2StreamWork<'a, F> {
+        let state = self.state;
+        H2StreamWork::Finalizing(Box::pin(async move {
+            finish_retained_context(state, &ctx).await;
+            Ok(())
+        }))
+    }
+
+    fn finalize(&mut self, index: usize, delivery: ResponseDelivery) {
+        let work = self.streams[index].work.take();
+        let Some(H2StreamWork::Responding {
+            mut request,
+            output,
+        }) = work
+        else {
+            return;
+        };
+        // Producer destructors run before background work or dependency cleanup.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(output)));
+        if let Some(ctx) = self.streams[index].ctx.clone() {
+            let state = self.state;
+            let mut request = H2OwnedRequest(Some(request));
+            self.streams[index].work = Some(H2StreamWork::Finalizing(Box::pin(async move {
+                finish_owned_request(state, &ctx, request.as_mut(), Ok(delivery)).await
+            })));
+        } else {
+            if let Some(tasks) = App::take_background_tasks(&mut request) {
+                tasks.discard_all();
+            }
+            self.remove_stream(index);
+        }
+    }
+
+    fn start_request(&mut self, index: usize) {
+        let Some(H2StreamWork::Receiving {
+            mut request, body, ..
+        }) = self.streams[index].work.take()
+        else {
+            return;
+        };
+        if self.streams[index].validate_completed_body {
+            request.set_body(fastapi_core::Body::Bytes(body));
+        }
+        let response = self.streams[index]
+            .validate_completed_body
+            .then(|| {
+                self.peer
+                    .config
+                    .pre_body_validators
+                    .validate_all(&request)
+                    .err()
+            })
+            .flatten();
+        if let Some(response) = response {
+            self.streams[index].work = Some(H2StreamWork::Responding {
+                request,
+                output: H2ResponseOutput::new(WireResponse::new(
+                    self.streams[index].method,
+                    response,
+                )),
+            });
+            return;
+        }
+        let deadline = request_deadline_for_handler(
+            self.cx.now(),
+            self.peer.config.request_timeout,
+            self.handler_timeout_ms,
+        );
+        let ctx = RequestContext::with_overrides_and_body_limit(
+            request_cx_from_parent(self.cx, Budget::new().with_deadline(deadline)),
+            self.counter.fetch_add(1, Ordering::Relaxed),
+            Arc::clone(&self.overrides),
+            self.body_limit,
+        )
+        .with_deadline(deadline);
+        if let Some(state) = self.state {
+            state.retain_request(&ctx);
+        }
+        let cancel = ShutdownController::new();
+        let future = (self.dispatch)(ctx.clone(), request, cancel.subscribe(), deadline);
+        self.streams[index].ctx = Some(ctx);
+        self.streams[index].work = Some(H2StreamWork::Handling {
+            future: Box::pin(CatchUnwind::new(future)),
+            cancel,
+        });
+    }
+
+    fn reset_stream(&mut self, index: usize) {
+        self.streams[index].reset = true;
+        self.streams[index].continue_pending = false;
+        match self.streams[index].work.as_ref() {
+            Some(H2StreamWork::Handling { cancel, .. }) => cancel.shutdown(),
+            Some(H2StreamWork::Responding { .. }) => {
+                self.finalize(index, ResponseDelivery::PeerReset)
+            }
+            Some(H2StreamWork::Receiving { .. }) => self.remove_stream(index),
+            Some(H2StreamWork::Finalizing(_)) | None => {}
+        }
+    }
+
+    /// Stop every application owner before polling any retained finalizer.
+    /// Wire tails are retained on stream reset, but the socket itself is
+    /// released on connection abort before dependency cleanup begins.
+    fn abort(&mut self, error: Option<ServerError>) {
+        if self.aborting {
+            return;
+        }
+        let forced = error.is_none();
+        self.aborting = true;
+        self.terminal_error = error;
+        self.cleanup_deadline = Some(current_time() + self.peer.config.drain_timeout);
+        drop(self.framed.take());
+        self.pending_output = None;
+        self.peer.controls.clear();
+        for index in (0..self.streams.len()).rev() {
+            let preserve = matches!(self.streams[index].work, Some(H2StreamWork::Finalizing(_)))
+                && (!forced
+                    || self.streams[index].ctx.as_ref().is_some_and(|ctx| {
+                        self.state
+                            .is_some_and(|state| state.is_finalizing(ctx.request_id()))
+                    }));
+            if preserve {
+                continue;
+            }
+            discard_h2_work(self.streams[index].work.take());
+            if let Some(ctx) = self.streams[index].ctx.clone() {
+                self.streams[index].work = Some(self.context_finalizer(ctx));
+            } else {
+                self.remove_stream(index);
+            }
+        }
+    }
+
+    fn receive_data_credit(
+        &mut self,
+        id: u32,
+        length: u32,
+        started: Option<u64>,
+    ) -> Result<bool, ServerError> {
+        if i64::from(length) > self.receive_window {
+            return Err(http2::Http2Error::Protocol("connection receive window exceeded").into());
+        }
+        self.receive_window -= i64::from(length);
+        let increment = self.peer.flow_control.data_received_connection(length);
+        if increment != 0 {
+            self.peer.queue_control(
+                http2::FrameType::WindowUpdate,
+                0,
+                0,
+                &increment.to_be_bytes(),
+                started,
+            )?;
+        }
+        if let Some(index) = self
+            .streams
+            .iter()
+            .position(|stream| stream.id == id && !stream.reset)
+        {
+            if i64::from(length) > self.streams[index].receive_window {
+                self.reset_wire(id, h2_error_code::FLOW_CONTROL_ERROR, started)?;
+                self.reset_stream(index);
+                return Ok(false);
+            }
+            let stream = &mut self.streams[index];
+            stream.receive_window -= i64::from(length);
+            stream.received_since_update += length;
+            let increment = self
+                .peer
+                .flow_control
+                .stream_window_update(stream.received_since_update);
+            if increment != 0 {
+                stream.received_since_update = 0;
+                self.peer.queue_control(
+                    http2::FrameType::WindowUpdate,
+                    0,
+                    id,
+                    &increment.to_be_bytes(),
+                    started,
+                )?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn receive_headers(
+        &mut self,
+        frame: &http2::Frame,
+        started: u64,
+        refused_at_start: bool,
+    ) -> Result<(), ServerError> {
+        let id = frame.header.stream_id;
+        if let Some(index) = self.streams.iter().position(|stream| stream.id == id) {
+            self.peer.request_trailers(frame)?;
+            if self.streams[index].reset
+                || (!self.streams[index].remote_closed
+                    && self.streams[index].ctx.is_none()
+                    && matches!(
+                        self.streams[index].work,
+                        Some(H2StreamWork::Responding { .. })
+                    ))
+            {
+                self.streams[index].remote_closed = true;
+                return Ok(());
+            }
+            let Some(H2StreamWork::Receiving {
+                body,
+                content_length,
+                ..
+            }) = &self.streams[index].work
+            else {
+                return Err(
+                    http2::Http2Error::Protocol("HEADERS on a closed request stream").into(),
+                );
+            };
+            if check_h2_body_length(*content_length, body.len(), self.body_limit, true).is_err() {
+                self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
+                self.reset_stream(index);
+                return Ok(());
+            }
+            self.streams[index].remote_closed = true;
+            self.start_request(index);
+            return Ok(());
+        }
+        if let Some(index) = self.peer.refused.iter().position(|&stream| stream == id) {
+            let (ends, _) = self.peer.headers(frame)?;
+            if !ends {
+                return Err(http2::Http2Error::Protocol("trailers must end the stream").into());
+            }
+            self.peer.refused.remove(index);
+            return Ok(());
+        }
+        self.peer.open(id)?;
+        // Decode even refused field sections at their original wire position.
+        let (end_stream, fields) = self.peer.headers(frame)?;
+        if refused_at_start
+            || self.peer.draining
+            || self.streams.len() >= self.peer.config.http2_max_concurrent_streams as usize
+            || (self.peer.config.max_requests_per_connection != 0
+                && self.admitted >= self.peer.config.max_requests_per_connection)
+        {
+            self.reset_wire(id, h2_error_code::REFUSED_STREAM, Some(started))?;
+            return Ok(());
+        }
+        let mut head = request_from_h2_headers(fields)?;
+        let rejection = if head
+            .content_length
+            .is_some_and(|length| length > self.body_limit)
+        {
+            Some(ExpectHandler::payload_too_large(format!(
+                "request body exceeds maximum {}",
+                self.body_limit
+            )))
+        } else {
+            if check_h2_body_length(head.content_length, 0, self.body_limit, end_stream).is_err() {
+                self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
+                return Ok(());
+            }
+            None
+        };
+        let (rejection, expects_continue) = match rejection {
+            Some(response) => (Some(response), false),
+            None => match h2_head_expectation(&mut head.request, self.peer.config) {
+                Ok(expects) => (None, expects),
+                Err(response) => (Some(response), false),
+            },
+        };
+        let method = head.request.method();
+        let work = match rejection {
+            Some(response) => H2StreamWork::Responding {
+                request: head.request,
+                output: H2ResponseOutput::new(WireResponse::new(method, response)),
+            },
+            None => H2StreamWork::Receiving {
+                request: head.request,
+                body: Vec::new(),
+                content_length: head.content_length,
+            },
+        };
+        let receiving = matches!(work, H2StreamWork::Receiving { .. });
+        self.streams.push(H2ActiveStream {
+            id,
+            method,
+            ctx: None,
+            work: Some(work),
+            send_window: i64::from(self.peer.flow_control.peer_initial_window_size()),
+            receive_window: i64::from(http2::DEFAULT_INITIAL_WINDOW_SIZE),
+            received_since_update: 0,
+            body_bytes: 0,
+            read_started: started,
+            validate_completed_body: !end_stream,
+            remote_closed: end_stream,
+            continue_pending: expects_continue && !end_stream,
+            wire_pending: false,
+            reset: false,
+        });
+        self.admitted += 1;
+        self.last_admitted = id;
+        if receiving && end_stream {
+            self.start_request(self.streams.len() - 1);
+        }
+        Ok(())
+    }
+
+    fn receive(
+        &mut self,
+        frame: http2::Frame,
+        started: u64,
+        refused_at_start: bool,
+    ) -> Result<(), ServerError> {
+        let id = frame.header.stream_id;
+        match frame.header.frame_type() {
+            http2::FrameType::Headers => self.receive_headers(&frame, started, refused_at_start),
+            http2::FrameType::Data => {
+                if id == 0 {
+                    return Err(http2::Http2Error::Protocol("DATA must not be on stream 0").into());
+                }
+                let (data, end_stream) = extract_data_payload(frame.header.flags, &frame.payload)?;
+                if !self.receive_data_credit(id, frame.header.length, Some(started))? {
+                    return Ok(());
+                }
+                let Some(index) = self.streams.iter().position(|stream| stream.id == id) else {
+                    if id > self.peer.highest_opened {
+                        return Err(http2::Http2Error::Protocol("DATA on an idle stream").into());
+                    }
+                    // DATA already in flight after a reset still consumes
+                    // connection credit, but cannot allocate a request body.
+                    if !self.peer.refused.contains(&id) {
+                        self.reset_wire(id, h2_error_code::STREAM_CLOSED, Some(started))?;
+                    }
+                    return Ok(());
+                };
+                if self.streams[index].reset {
+                    return Ok(());
+                }
+                let Some(H2StreamWork::Receiving {
+                    body,
+                    content_length,
+                    ..
+                }) = &mut self.streams[index].work
+                else {
+                    // A head rejected before its upload completes never enters
+                    // the application, even if DATA races the final response.
+                    if !self.streams[index].remote_closed && self.streams[index].ctx.is_none() {
+                        self.streams[index].remote_closed = end_stream;
+                        return Ok(());
+                    }
+                    self.reset_wire(id, h2_error_code::STREAM_CLOSED, Some(started))?;
+                    self.reset_stream(index);
+                    return Ok(());
+                };
+                let next_total = self.buffered_request_bytes.checked_add(data.len());
+                if next_total
+                    .is_none_or(|total| total > self.peer.config.http2_max_buffered_request_bytes)
+                {
+                    self.reset_wire(id, h2_error_code::REFUSED_STREAM, Some(started))?;
+                    self.reset_stream(index);
+                    return Ok(());
+                }
+                if append_h2_body(body, data, *content_length, self.body_limit, end_stream).is_err()
+                {
+                    self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
+                    self.reset_stream(index);
+                    return Ok(());
+                }
+                self.buffered_request_bytes = next_total.expect("checked request byte budget");
+                self.streams[index].body_bytes += data.len();
+                if end_stream {
+                    self.streams[index].remote_closed = true;
+                    self.start_request(index);
+                }
+                Ok(())
+            }
+            http2::FrameType::Settings => {
+                if !validate_settings_frame(id, frame.header.flags, &frame.payload)? {
+                    // Apply every INITIAL_WINDOW_SIZE occurrence in order,
+                    // including its delta to every admitted stream.
+                    if !frame.payload.len().is_multiple_of(6) {
+                        return Err(http2::Http2Error::Protocol(
+                            "SETTINGS length must be a multiple of 6",
+                        )
+                        .into());
+                    }
+                    for setting in frame.payload.as_chunks::<6>().0 {
+                        let previous = self.peer.flow_control.peer_initial_window_size();
+                        apply_peer_settings(
+                            &mut self.peer.flow_control,
+                            None,
+                            &mut self.peer_max_frame_size,
+                            setting,
+                        )?;
+                        let delta = i64::from(self.peer.flow_control.peer_initial_window_size())
+                            - i64::from(previous);
+                        if delta != 0 {
+                            for stream in &mut self.streams {
+                                if stream.reset
+                                    || matches!(stream.work, Some(H2StreamWork::Finalizing(_)))
+                                {
+                                    continue;
+                                }
+                                let next = stream.send_window + delta;
+                                if next > MAX_FLOW_CONTROL_WINDOW {
+                                    return Err(http2::Http2Error::Protocol(
+                                        "SETTINGS causes stream send-window overflow",
+                                    )
+                                    .into());
+                                }
+                                stream.send_window = next;
+                            }
+                        }
+                    }
+                    self.peer.queue_control(
+                        http2::FrameType::Settings,
+                        1,
+                        0,
+                        &[],
+                        Some(started),
+                    )?;
+                }
+                Ok(())
+            }
+            http2::FrameType::WindowUpdate => {
+                if frame.payload.len() != 4 {
+                    return Err(http2::Http2Error::Protocol(
+                        "WINDOW_UPDATE payload must be 4 bytes",
+                    )
+                    .into());
+                }
+                if id != 0 && id > self.peer.highest_opened {
+                    return Err(
+                        http2::Http2Error::Protocol("WINDOW_UPDATE on an idle stream").into(),
+                    );
+                }
+                let increment = u32::from_be_bytes(
+                    frame.payload[..4]
+                        .try_into()
+                        .expect("validated window update"),
+                ) & 0x7fff_ffff;
+                if increment == 0 {
+                    if id == 0 {
+                        return Err(http2::Http2Error::Protocol(
+                            "connection WINDOW_UPDATE increment must be nonzero",
+                        )
+                        .into());
+                    }
+                    self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
+                    if let Some(index) = self.streams.iter().position(|stream| stream.id == id) {
+                        self.reset_stream(index);
+                    }
+                    return Ok(());
+                }
+                if id == 0 {
+                    apply_send_conn_window_update(&mut self.peer.flow_control, increment)?;
+                } else if let Some(index) = self.streams.iter().position(|stream| stream.id == id) {
+                    if self.streams[index].reset
+                        || matches!(self.streams[index].work, Some(H2StreamWork::Finalizing(_)))
+                    {
+                        return Ok(());
+                    }
+                    let next = self.streams[index].send_window + i64::from(increment);
+                    if next > MAX_FLOW_CONTROL_WINDOW {
+                        self.reset_wire(id, h2_error_code::FLOW_CONTROL_ERROR, Some(started))?;
+                        self.reset_stream(index);
+                        return Ok(());
+                    }
+                    self.streams[index].send_window = next;
+                }
+                Ok(())
+            }
+            http2::FrameType::RstStream => {
+                validate_rst_stream_payload(id, &frame.payload)?;
+                if id > self.peer.highest_opened {
+                    return Err(http2::Http2Error::Protocol("RST_STREAM on an idle stream").into());
+                }
+                if let Some(index) = self.streams.iter().position(|stream| stream.id == id) {
+                    self.remember_closed(id);
+                    self.reset_stream(index);
+                }
+                Ok(())
+            }
+            http2::FrameType::Ping => {
+                if id != 0 || frame.payload.len() != 8 {
+                    return Err(http2::Http2Error::Protocol("invalid PING frame").into());
+                }
+                if frame.header.flags & 1 == 0 {
+                    self.peer.queue_control(
+                        http2::FrameType::Ping,
+                        1,
+                        0,
+                        &frame.payload,
+                        Some(started),
+                    )?;
+                }
+                Ok(())
+            }
+            http2::FrameType::Goaway => {
+                if !self.peer.receive_goaway(&frame)? {
+                    return Err(
+                        http2::Http2Error::Protocol("peer sent GOAWAY with an error").into(),
+                    );
+                }
+                Ok(())
+            }
+            http2::FrameType::Priority => {
+                validate_priority_payload(id, &frame.payload).map_err(Into::into)
+            }
+            http2::FrameType::Unknown => Ok(()),
+            _ => Err(http2::Http2Error::Protocol("unexpected HTTP/2 frame").into()),
+        }
+    }
+
+    fn poll_work(&mut self, task: &mut std::task::Context<'_>) -> Result<bool, ServerError> {
+        enum Ready {
+            Handler(std::thread::Result<(Request, Option<Response>)>),
+            SourceError(StreamError),
+            Finalized(Result<(), ServerError>),
+            Chunk,
+        }
+        let mut progressed = false;
+        let mut index = 0;
+        while index < self.streams.len() {
+            let wire_pending = self.streams[index].wire_pending;
+            let ready = match self.streams[index].work.as_mut() {
+                Some(H2StreamWork::Handling { future, .. }) => match future.as_mut().poll(task) {
+                    Poll::Ready(result) => Some(Ready::Handler(result)),
+                    Poll::Pending => None,
+                },
+                Some(H2StreamWork::Responding { output, .. })
+                    if !wire_pending
+                        && output.headers.is_none()
+                        && output.chunk.is_none()
+                        && !output.eof =>
+                {
+                    match output.poll_chunk(task) {
+                        Poll::Ready(Ok(())) => Some(Ready::Chunk),
+                        Poll::Ready(Err(error)) => Some(Ready::SourceError(error)),
+                        Poll::Pending => None,
+                    }
+                }
+                Some(H2StreamWork::Finalizing(future)) => match future.as_mut().poll(task) {
+                    Poll::Ready(result) => Some(Ready::Finalized(result)),
+                    Poll::Pending => None,
+                },
+                _ => None,
+            };
+            let Some(ready) = ready else {
+                index += 1;
+                continue;
+            };
+            progressed = true;
+            match ready {
+                Ready::Handler(result) => {
+                    let old = self.streams[index].work.take();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(old)));
+                    match result {
+                        Ok((request, response)) => {
+                            let cancelled = self.streams[index].reset || response.is_none();
+                            self.streams[index].work = Some(H2StreamWork::Responding {
+                                request,
+                                output: H2ResponseOutput::new(WireResponse::new(
+                                    self.streams[index].method,
+                                    response.unwrap_or_else(Response::ok),
+                                )),
+                            });
+                            if cancelled {
+                                self.finalize(index, ResponseDelivery::PeerReset);
+                            }
+                        }
+                        Err(payload) => {
+                            let ctx = self.streams[index].ctx.clone().expect("handler context");
+                            ctx.trace(&format!(
+                                "HTTP/2 handler panicked: {}",
+                                panic_payload_message(payload.as_ref())
+                            ));
+                            self.streams[index].work = Some(self.context_finalizer(ctx));
+                            self.reset_wire(
+                                self.streams[index].id,
+                                h2_error_code::INTERNAL_ERROR,
+                                None,
+                            )?;
+                        }
+                    }
+                }
+                Ready::SourceError(error) => {
+                    let code = if matches!(error, StreamError::Cancelled) {
+                        h2_error_code::CANCEL
+                    } else {
+                        h2_error_code::INTERNAL_ERROR
+                    };
+                    self.reset_wire(self.streams[index].id, code, None)?;
+                    self.finalize(index, ResponseDelivery::SourceFailed(error));
+                }
+                Ready::Finalized(result) => {
+                    self.remove_stream(index);
+                    result?;
+                    continue;
+                }
+                Ready::Chunk => {}
+            }
+            index += 1;
+        }
+        Ok(progressed)
+    }
+
+    fn finish_write(&mut self) -> Result<(), ServerError> {
+        let Some((owner, bytes)) = self.pending_output.take() else {
+            return Ok(());
+        };
+        self.peer.record_bytes_out(bytes);
+        self.peer.pending_control_started = None;
+        match owner {
+            H2WriteOwner::Control => {}
+            H2WriteOwner::WindowUpdate {
+                stream: 0,
+                increment,
+            } => {
+                self.receive_window += i64::from(increment);
+            }
+            H2WriteOwner::WindowUpdate { stream, increment } => {
+                if let Some(active) = self.streams.iter_mut().find(|active| active.id == stream) {
+                    active.receive_window += i64::from(increment);
+                }
+            }
+            H2WriteOwner::Continue(id) => {
+                if let Some(stream) = self.streams.iter_mut().find(|stream| stream.id == id) {
+                    stream.wire_pending = false;
+                }
+            }
+            H2WriteOwner::Response { stream: id, ends } => {
+                if let Some(index) = self.streams.iter().position(|stream| stream.id == id) {
+                    self.streams[index].wire_pending = false;
+                    if ends && !self.streams[index].reset {
+                        if !self.streams[index].remote_closed {
+                            // Rejecting a request head may finish before its
+                            // upload. Reset that half without closing siblings.
+                            self.reset_wire(id, h2_error_code::CANCEL, None)?;
+                        }
+                        self.finalize(index, ResponseDelivery::Complete);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn queue_output(&mut self) -> Result<bool, ServerError> {
+        let Some(framed) = self.framed.as_mut() else {
+            return Ok(false);
+        };
+        if self.pending_output.is_some() {
+            return Ok(false);
+        }
+        if let Some(reply) = self.peer.controls.pop_front() {
+            framed.queue_frame(
+                reply.frame_type,
+                reply.flags,
+                reply.stream_id,
+                &reply.payload[..reply.payload_len],
+            )?;
+            let owner = if reply.frame_type == http2::FrameType::WindowUpdate {
+                H2WriteOwner::WindowUpdate {
+                    stream: reply.stream_id,
+                    increment: u32::from_be_bytes(
+                        reply.payload[..4].try_into().expect("window reply"),
+                    ),
+                }
+            } else {
+                H2WriteOwner::Control
+            };
+            self.peer.pending_control_started = reply.started;
+            self.pending_output = Some((owner, framed.pending_write_len()));
+            return Ok(true);
+        }
+        let count = self.streams.len();
+        for step in 0..count {
+            let index = (self.next_output + step) % count;
+            let stream = &mut self.streams[index];
+            if stream.reset || stream.wire_pending {
+                continue;
+            }
+            let owner = if stream.continue_pending {
+                framed.queue_header_block(stream.id, false, b"\x08\x03100")?;
+                stream.continue_pending = false;
+                H2WriteOwner::Continue(stream.id)
+            } else if let Some(H2StreamWork::Responding { output, .. }) = &mut stream.work {
+                if let Some(headers) = output.headers.take() {
+                    let ends = output.ends_at_headers();
+                    framed.queue_header_block(stream.id, ends, &headers)?;
+                    H2WriteOwner::Response {
+                        stream: stream.id,
+                        ends,
+                    }
+                } else if let Some(chunk) = &output.chunk {
+                    let allowed = (chunk.len() - output.offset)
+                        .min(usize::try_from(stream.send_window.max(0)).unwrap_or(0))
+                        .min(
+                            usize::try_from(self.peer.flow_control.send_conn_window().max(0))
+                                .unwrap_or(0),
+                        )
+                        .min(self.peer_max_frame_size as usize)
+                        // A large peer MAX_FRAME_SIZE must not turn one stream
+                        // into an unbounded connection write or starve siblings.
+                        .min(H2_RECV_FRAME_SIZE as usize);
+                    if allowed == 0 {
+                        continue;
+                    }
+                    let end = output.offset + allowed;
+                    let ends = output.eof && end == chunk.len();
+                    framed.queue_frame(
+                        http2::FrameType::Data,
+                        u8::from(ends),
+                        stream.id,
+                        &chunk[output.offset..end],
+                    )?;
+                    output.offset = end;
+                    if end == chunk.len() {
+                        output.chunk = None;
+                        output.offset = 0;
+                    }
+                    stream.send_window -= allowed as i64;
+                    self.peer
+                        .flow_control
+                        .consume_send_conn_window(allowed as u32);
+                    H2WriteOwner::Response {
+                        stream: stream.id,
+                        ends,
+                    }
+                } else if output.eof {
+                    framed.queue_frame(http2::FrameType::Data, 1, stream.id, &[])?;
+                    H2WriteOwner::Response {
+                        stream: stream.id,
+                        ends: true,
+                    }
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            stream.wire_pending = true;
+            self.pending_output = Some((owner, framed.pending_write_len()));
+            self.next_output = (index + 1) % count;
+            return Ok(true);
+        }
+        if self.peer.draining && self.streams.is_empty() && !self.goaway_queued {
+            let mut payload = [0; 8];
+            payload[..4].copy_from_slice(&self.last_admitted.to_be_bytes());
+            framed.queue_frame(http2::FrameType::Goaway, 0, 0, &payload)?;
+            self.pending_output = Some((H2WriteOwner::Control, framed.pending_write_len()));
+            self.goaway_queued = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn upload_deadline(&self, stream: &H2ActiveStream<'_, F>) -> Option<Time> {
+        (!self.peer.config.request_read_timeout.is_zero())
+            .then(|| Time::from_nanos(stream.read_started) + self.peer.config.request_read_timeout)
+    }
+
+    fn io_deadline(&self) -> Option<Time> {
+        let started = self.peer.pending_io_started()?;
+        let config = self.peer.config;
+        let limit = match (
+            config.request_read_timeout.is_zero(),
+            config.keep_alive_timeout.is_zero(),
+        ) {
+            (true, true) => return None,
+            (true, false) => config.keep_alive_timeout,
+            (false, true) => config.request_read_timeout,
+            (false, false) => config.request_read_timeout.min(config.keep_alive_timeout),
+        };
+        Some(Time::from_nanos(started) + limit)
+    }
+
+    fn next_deadline(&self) -> Option<Time> {
+        if self.aborting {
+            return self.cleanup_deadline;
+        }
+        let upload = self
+            .streams
+            .iter()
+            .filter_map(|stream| {
+                matches!(stream.work, Some(H2StreamWork::Receiving { .. }))
+                    .then(|| self.upload_deadline(stream))
+                    .flatten()
+            })
+            .min();
+        let idle = (self.streams.is_empty()
+            && self.peer.response_read_started.is_none()
+            && !self.peer.config.keep_alive_timeout.is_zero())
+        .then(|| self.last_activity + self.peer.config.keep_alive_timeout);
+        upload
+            .into_iter()
+            .chain(self.io_deadline())
+            .chain(idle)
+            .min()
+    }
+
+    fn poll_timer(&mut self, task: &mut std::task::Context<'_>) {
+        let deadline = self.next_deadline();
+        if deadline != self.timer_deadline {
+            self.timer_deadline = deadline;
+            self.timer = deadline.map(|deadline| {
+                Box::pin(async move {
+                    let _ = timeout_at(deadline, std::future::pending::<()>()).await;
+                }) as Pin<Box<dyn Future<Output = ()> + Send>>
+            });
+        }
+        if let Some(timer) = &mut self.timer
+            && timer.as_mut().poll(task).is_ready()
+        {
+            self.timer = None;
+            self.timer_deadline = None;
+            task.waker().wake_by_ref();
+        }
+    }
+
+    fn expire_uploads(&mut self, now: Time) -> Result<bool, ServerError> {
+        let mut expired = false;
+        for index in (0..self.streams.len()).rev() {
+            if matches!(
+                self.streams[index].work,
+                Some(H2StreamWork::Receiving { .. })
+            ) && self
+                .upload_deadline(&self.streams[index])
+                .is_some_and(|deadline| now >= deadline)
+            {
+                let id = self.streams[index].id;
+                self.reset_wire(id, h2_error_code::CANCEL, None)?;
+                self.reset_stream(index);
+                expired = true;
+            }
+        }
+        Ok(expired)
+    }
+
+    fn poll(&mut self, task: &mut std::task::Context<'_>) -> Poll<Result<(), ServerError>> {
+        // Bound each turn even when socket I/O and application work are all
+        // immediately ready. Every turn services input and every child once.
+        for _ in 0..32 {
+            if self.state.is_some_and(ConnectionState::is_aborting) {
+                self.abort(None);
+            }
+            if self.aborting {
+                if let Err(error) = self.poll_work(task) {
+                    self.terminal_error.get_or_insert(error);
+                }
+                if self.streams.is_empty()
+                    || self
+                        .cleanup_deadline
+                        .is_some_and(|deadline| current_time() >= deadline)
+                {
+                    return Poll::Ready(self.terminal_error.take().map_or(Ok(()), Err));
+                }
+                self.poll_timer(task);
+                return Poll::Pending;
+            }
+            if !self.peer.draining {
+                let cancelled = self.cancel.as_mut().poll(task).is_ready();
+                let draining = self
+                    .drain
+                    .as_mut()
+                    .is_some_and(|wait| wait.as_mut().poll(task).is_ready());
+                self.peer.draining |= cancelled || draining;
+            }
+            let step = self.poll_step(task);
+            match step {
+                Ok(done) if done => return Poll::Ready(Ok(())),
+                Ok(_) => {
+                    self.poll_timer(task);
+                    return Poll::Pending;
+                }
+                Err(error) => self.abort(Some(error)),
+            }
+        }
+        task.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    fn poll_step(&mut self, task: &mut std::task::Context<'_>) -> Result<bool, ServerError> {
+        let mut progressed = false;
+        if self.pending_output.is_some() {
+            match self
+                .framed
+                .as_mut()
+                .expect("live H2 socket")
+                .poll_flush_frame(task)
+            {
+                Poll::Ready(result) => {
+                    result?;
+                    self.finish_write()?;
+                    progressed = true;
+                }
+                Poll::Pending => {}
+            }
+        }
+        let framed = self.framed.as_mut().expect("live H2 socket");
+        let incoming = framed.poll_read_frame(task, H2_RECV_FRAME_SIZE);
+        if self.peer.response_read_started.is_none() && framed.has_buffered_read() {
+            self.peer.response_read_started = Some(current_time().as_nanos());
+        }
+        if let Poll::Ready(result) = incoming {
+            let frame = result?;
+            self.last_activity = current_time();
+            let started = *self
+                .peer
+                .response_read_started
+                .get_or_insert(self.last_activity.as_nanos());
+            self.peer.record_frame(&frame);
+            if frame.header.frame_type() == http2::FrameType::Headers
+                && self.peer.partial_headers.is_none()
+            {
+                self.refuse_header = !self
+                    .streams
+                    .iter()
+                    .any(|stream| stream.id == frame.header.stream_id)
+                    && (self.peer.draining
+                        || self.streams.len()
+                            >= self.peer.config.http2_max_concurrent_streams as usize
+                        || (self.peer.config.max_requests_per_connection != 0
+                            && self.admitted >= self.peer.config.max_requests_per_connection));
+            }
+            if let Some((frame, _)) = self.peer.assemble(frame, None)? {
+                self.peer.response_read_started = None;
+                let refused_at_start = std::mem::take(&mut self.refuse_header);
+                self.receive(frame, started, refused_at_start)?;
+            }
+            progressed = true;
+        }
+        let now = current_time();
+        if self.io_deadline().is_some_and(|deadline| now >= deadline) {
+            return Err(h2_receive_timeout(true));
+        }
+        progressed |= self.expire_uploads(now)?;
+        // A complete peer reset wins over simultaneously ready handler/body
+        // output, while input and blocked writes cannot starve application work.
+        progressed |= self.poll_work(task)?;
+        if self.peer.config.max_requests_per_connection != 0
+            && self.admitted >= self.peer.config.max_requests_per_connection
+        {
+            self.peer.draining = true;
+        }
+        progressed |= self.queue_output()?;
+        if self.peer.draining
+            && self.streams.is_empty()
+            && self.goaway_queued
+            && self.pending_output.is_none()
+            && self.peer.controls.is_empty()
+        {
+            return Ok(true);
+        }
+        if self.streams.is_empty()
+            && self.peer.response_read_started.is_none()
+            && !self.peer.config.keep_alive_timeout.is_zero()
+            && now >= self.last_activity + self.peer.config.keep_alive_timeout
+        {
+            return Err(ServerError::KeepAliveTimeout);
+        }
+        if progressed {
+            task.waker().wake_by_ref();
+        }
+        Ok(false)
+    }
+}
+
+struct H2ConnectionConfig<'a> {
+    config: &'a ServerConfig,
+    preface_started: Option<u64>,
+    state: Option<&'a ConnectionState>,
+    server: Option<&'a TcpServer>,
+    body_limit: usize,
+    handler_timeout_ms: Option<u64>,
+    overrides: Arc<fastapi_core::DependencyOverrides>,
+}
+
+async fn multiplex_http2<'a, D, F>(
+    cx: &'a Cx,
+    counter: &'a AtomicU64,
+    stream: TcpStream,
+    options: H2ConnectionConfig<'a>,
+    dispatch: D,
+) -> Result<(), ServerError>
+where
+    D: Fn(RequestContext, Request, ShutdownReceiver, Time) -> F,
+    F: Future<Output = (Request, Option<Response>)> + 'a,
+{
+    let H2ConnectionConfig {
+        config,
+        preface_started,
+        state,
+        server,
+        body_limit,
+        handler_timeout_ms,
+        overrides,
+    } = options;
+    if config.http2_max_concurrent_streams == 0 {
+        return Err(ServerError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HTTP/2 concurrency must be nonzero",
+        )));
+    }
+    let mut framed = http2::FramedH2::new(stream, Vec::new());
+    let mut peer = H2PeerStreams::new(config, server);
+    let mut peer_max_frame_size = H2_RECV_FRAME_SIZE;
+    let mut started = preface_started;
+    let first = read_h2_frame(&mut framed, H2_RECV_FRAME_SIZE, config, &mut started).await?;
+    peer.record_frame(&first);
+    if first.header.frame_type() != http2::FrameType::Settings
+        || first.header.stream_id != 0
+        || first.header.flags & 1 != 0
+    {
+        return Err(http2::Http2Error::Protocol("expected client SETTINGS after preface").into());
+    }
+    apply_peer_settings(
+        &mut peer.flow_control,
+        None,
+        &mut peer_max_frame_size,
+        &first.payload,
+    )?;
+    let mut settings = [0; 6];
+    settings[..2].copy_from_slice(&SETTINGS_MAX_CONCURRENT_STREAMS.to_be_bytes());
+    settings[2..].copy_from_slice(&config.http2_max_concurrent_streams.to_be_bytes());
+    h2_receive_io(
+        config,
+        started,
+        framed.write_frame(http2::FrameType::Settings, 0, 0, &settings),
+    )
+    .await?;
+    peer.record_frame_out(settings.len());
+    h2_receive_io(
+        config,
+        started,
+        framed.write_frame(http2::FrameType::Settings, 1, 0, &[]),
+    )
+    .await?;
+    peer.record_frame_out(0);
+    let drain = server
+        .map(|server| Arc::clone(&server.draining))
+        .or_else(|| state.map(|state| Arc::clone(&state.draining)))
+        .map(|controller| {
+            let mut receiver = controller.subscribe();
+            Box::pin(async move {
+                receiver.wait().await;
+            }) as Pin<Box<dyn Future<Output = ()> + Send>>
+        });
+    let mut connection = H2Multiplexer {
+        cx,
+        counter,
+        state,
+        framed: Some(framed),
+        peer,
+        streams: Vec::new(),
+        dispatch,
+        body_limit,
+        handler_timeout_ms,
+        overrides,
+        peer_max_frame_size,
+        receive_window: i64::from(http2::DEFAULT_INITIAL_WINDOW_SIZE),
+        buffered_request_bytes: 0,
+        admitted: 0,
+        last_admitted: 0,
+        next_output: 0,
+        pending_output: None,
+        last_activity: current_time(),
+        timer_deadline: None,
+        timer: None,
+        drain,
+        cancel: Box::pin(cx.cancelled()),
+        aborting: false,
+        cleanup_deadline: None,
+        terminal_error: None,
+        goaway_queued: false,
+        refuse_header: false,
+    };
+    std::future::poll_fn(|task| connection.poll(task)).await
 }
 
 async fn process_connection_http2<H, Fut>(
@@ -1883,343 +3259,41 @@ where
     H: Fn(RequestContext, &mut Request) -> Fut,
     Fut: Future<Output = Response>,
 {
-    const FLAG_ACK: u8 = 0x1;
-
-    let mut framed = http2::FramedH2::new(stream, Vec::new());
-    let mut peer = H2PeerStreams::new(config, None);
-    let mut peer_max_frame_size: u32 = 16 * 1024;
-
-    let mut handshake_started = preface_started;
-    let first = read_h2_frame(
-        &mut framed,
-        H2_RECV_FRAME_SIZE,
-        config,
-        &mut handshake_started,
-    )
-    .await?;
-    if first.header.frame_type() != http2::FrameType::Settings
-        || first.header.stream_id != 0
-        || (first.header.flags & FLAG_ACK) != 0
-    {
-        return Err(http2::Http2Error::Protocol("expected client SETTINGS after preface").into());
-    }
-    apply_peer_settings(
-        &mut peer.flow_control,
-        None,
-        &mut peer_max_frame_size,
-        &first.payload,
-    )?;
-
-    h2_receive_io(
-        config,
-        handshake_started,
-        framed.write_frame(http2::FrameType::Settings, 0, 0, SERVER_SETTINGS_PAYLOAD),
-    )
-    .await?;
-    h2_receive_io(
-        config,
-        handshake_started,
-        framed.write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[]),
-    )
-    .await?;
-
-    let default_body_limit = config.parse_limits.max_request_size;
-    let mut last_stream_id: u32 = 0;
-
-    loop {
-        if peer.draining
-            || cx.is_cancel_requested()
-            || state.is_some_and(ConnectionState::is_draining)
-        {
-            let _ = send_goaway(&mut framed, last_stream_id, h2_error_code::NO_ERROR).await;
-            return Ok(());
-        }
-
-        let mut request_started = None;
-        let frame = peer
-            .next_request_frame(&mut framed, None, &mut request_started)
-            .await?;
-        match frame.header.frame_type() {
-            http2::FrameType::Settings => {
-                let is_ack = validate_settings_frame(
-                    frame.header.stream_id,
-                    frame.header.flags,
-                    &frame.payload,
-                )?;
-                if is_ack {
-                    continue;
-                }
-                apply_peer_settings(
-                    &mut peer.flow_control,
-                    None,
-                    &mut peer_max_frame_size,
-                    &frame.payload,
-                )?;
-                h2_receive_io(
-                    config,
-                    request_started,
-                    framed.write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[]),
-                )
-                .await?;
-            }
-            http2::FrameType::Ping => {
-                if frame.header.stream_id != 0 || frame.payload.len() != 8 {
-                    return Err(http2::Http2Error::Protocol("invalid PING frame").into());
-                }
-                if (frame.header.flags & FLAG_ACK) == 0 {
-                    h2_receive_io(
-                        config,
-                        request_started,
-                        framed.write_frame(http2::FrameType::Ping, FLAG_ACK, 0, &frame.payload),
+    let handler = &handler;
+    multiplex_http2(
+        cx,
+        request_counter,
+        stream,
+        H2ConnectionConfig {
+            config,
+            preface_started,
+            state,
+            server: None,
+            body_limit: config.parse_limits.max_request_size,
+            handler_timeout_ms: None,
+            overrides: Arc::new(fastapi_core::DependencyOverrides::new()),
+        },
+        move |ctx, request, mut cancelled, deadline| {
+            let mut request = H2OwnedRequest(Some(request));
+            async move {
+                let response = {
+                    let mut cancelled = std::pin::pin!(cancelled.wait());
+                    until_stopped(
+                        cancelled.as_mut(),
+                        timeout_at(deadline, async {
+                            let response = handler(ctx.clone(), request.as_mut()).await;
+                            ctx.run_function_cleanups().await;
+                            response
+                        }),
                     )
-                    .await?;
-                }
-            }
-            http2::FrameType::Goaway => {
-                return Ok(());
-            }
-            http2::FrameType::PushPromise => {
-                return Err(
-                    http2::Http2Error::Protocol("PUSH_PROMISE not supported by server").into(),
-                );
-            }
-            http2::FrameType::Headers => {
-                let stream_id = frame.header.stream_id;
-                let Some((head, end_stream)) = peer
-                    .receive_request_head(
-                        &mut framed,
-                        &frame,
-                        &mut peer_max_frame_size,
-                        default_body_limit,
-                        request_started,
-                    )
-                    .await?
-                else {
-                    return Ok(());
+                    .await
+                    .map(|result| result.unwrap_or_else(|_| request_timeout_response()))
                 };
-                last_stream_id = stream_id;
-                let H2RequestHead {
-                    mut request,
-                    content_length,
-                } = head;
-                let request_method = request.method();
-
-                if !end_stream {
-                    let mut body = Vec::new();
-                    let mut stream_reset = false;
-                    let mut stream_received: u32 = 0;
-                    loop {
-                        let f = peer
-                            .next_request_frame(&mut framed, Some(stream_id), &mut request_started)
-                            .await?;
-                        match f.header.frame_type() {
-                            http2::FrameType::Data if f.header.stream_id == 0 => {
-                                return Err(http2::Http2Error::Protocol(
-                                    "DATA must not be on stream 0",
-                                )
-                                .into());
-                            }
-                            http2::FrameType::Data if f.header.stream_id == stream_id => {
-                                let (data, data_end_stream) =
-                                    extract_data_payload(f.header.flags, &f.payload)?;
-                                append_h2_body(
-                                    &mut body,
-                                    data,
-                                    content_length,
-                                    default_body_limit,
-                                    data_end_stream,
-                                )?;
-
-                                // Flow control: track received data and send
-                                // WINDOW_UPDATEs to prevent sender stalling.
-                                // Padding counts toward flow control, but not Content-Length.
-                                let data_len = f.header.length;
-                                stream_received += data_len;
-                                let conn_inc = peer.flow_control.data_received_connection(data_len);
-                                let stream_inc =
-                                    peer.flow_control.stream_window_update(stream_received);
-                                if stream_inc > 0 {
-                                    stream_received = 0;
-                                }
-                                h2_receive_io(
-                                    config,
-                                    request_started,
-                                    send_window_updates(
-                                        &mut framed,
-                                        conn_inc,
-                                        stream_id,
-                                        stream_inc,
-                                    ),
-                                )
-                                .await?;
-
-                                if data_end_stream {
-                                    break;
-                                }
-                            }
-                            http2::FrameType::Headers if f.header.stream_id == stream_id => {
-                                peer.request_trailers(&f)?;
-                                check_h2_body_length(
-                                    content_length,
-                                    body.len(),
-                                    default_body_limit,
-                                    true,
-                                )?;
-                                break;
-                            }
-                            http2::FrameType::RstStream => {
-                                validate_rst_stream_payload(f.header.stream_id, &f.payload)?;
-                                if f.header.stream_id == stream_id {
-                                    stream_reset = true;
-                                    break;
-                                }
-                            }
-                            http2::FrameType::PushPromise => {
-                                return Err(http2::Http2Error::Protocol(
-                                    "PUSH_PROMISE not supported by server",
-                                )
-                                .into());
-                            }
-                            http2::FrameType::Settings
-                            | http2::FrameType::Ping
-                            | http2::FrameType::Goaway
-                            | http2::FrameType::WindowUpdate
-                            | http2::FrameType::Priority
-                            | http2::FrameType::Unknown => {
-                                if f.header.frame_type() == http2::FrameType::Goaway {
-                                    return Ok(());
-                                }
-                                if f.header.frame_type() == http2::FrameType::Priority {
-                                    validate_priority_payload(f.header.stream_id, &f.payload)?;
-                                }
-                                if f.header.frame_type() == http2::FrameType::WindowUpdate {
-                                    apply_peer_window_update_for_send(
-                                        &mut peer.flow_control,
-                                        &mut peer.send_window,
-                                        stream_id,
-                                        f.header.stream_id,
-                                        &f.payload,
-                                    )?;
-                                }
-                                if f.header.frame_type() == http2::FrameType::Ping {
-                                    if f.header.stream_id != 0 || f.payload.len() != 8 {
-                                        return Err(http2::Http2Error::Protocol(
-                                            "invalid PING frame",
-                                        )
-                                        .into());
-                                    }
-                                    if (f.header.flags & FLAG_ACK) == 0 {
-                                        h2_receive_io(
-                                            config,
-                                            request_started,
-                                            framed.write_frame(
-                                                http2::FrameType::Ping,
-                                                FLAG_ACK,
-                                                0,
-                                                &f.payload,
-                                            ),
-                                        )
-                                        .await?;
-                                    }
-                                }
-                                if f.header.frame_type() == http2::FrameType::Settings {
-                                    let is_ack = validate_settings_frame(
-                                        f.header.stream_id,
-                                        f.header.flags,
-                                        &f.payload,
-                                    )?;
-                                    if !is_ack {
-                                        apply_peer_settings(
-                                            &mut peer.flow_control,
-                                            Some(&mut peer.send_window),
-                                            &mut peer_max_frame_size,
-                                            &f.payload,
-                                        )?;
-                                        h2_receive_io(
-                                            config,
-                                            request_started,
-                                            framed.write_frame(
-                                                http2::FrameType::Settings,
-                                                FLAG_ACK,
-                                                0,
-                                                &[],
-                                            ),
-                                        )
-                                        .await?;
-                                    }
-                                }
-                            }
-                            _ => {
-                                return Err(http2::Http2Error::Protocol(
-                                    "unsupported frame while reading request body",
-                                )
-                                .into());
-                            }
-                        }
-                    }
-                    if stream_reset {
-                        continue;
-                    }
-                    request.set_body(fastapi_core::Body::Bytes(body));
-                }
-
-                let request_id = request_counter.fetch_add(1, Ordering::Relaxed);
-                let deadline = request_deadline_at(cx.now(), config.request_timeout);
-                let request_budget = Budget::new().with_deadline(deadline);
-                let request_cx = request_cx_from_parent(cx, request_budget);
-                let ctx = RequestContext::new(request_cx, request_id).with_deadline(deadline);
-
-                // Preserve the completed-body validator pass, as on HTTP/1.1.
-                if !end_stream
-                    && let Err(response) = config.pre_body_validators.validate_all(&request)
-                {
-                    write_h2_response(
-                        &mut framed,
-                        WireResponse::new(request_method, response),
-                        stream_id,
-                        &mut peer_max_frame_size,
-                        &mut peer,
-                    )
-                    .await?;
-                    continue;
-                }
-
-                // A cloned Cx does not carry the per-request budget. Race the
-                // handler explicitly, dropping it before sending a timeout.
-                // The complete request body is already consumed, so only this
-                // stream times out and the connection remains reusable.
-                if let Some(state) = state {
-                    state.retain_request(&ctx);
-                }
-                let written = dispatch_h2_response(
-                    &mut framed,
-                    &mut peer,
-                    stream_id,
-                    &mut peer_max_frame_size,
-                    request_method,
-                    &ctx,
-                    handler(ctx.clone(), &mut request),
-                )
-                .await;
-                finish_owned_request(state, &ctx, &mut request, written).await?;
+                (request.take(), response)
             }
-            http2::FrameType::WindowUpdate => {
-                validate_window_update_payload(&frame.payload)?;
-                let increment = u32::from_be_bytes([
-                    frame.payload[0],
-                    frame.payload[1],
-                    frame.payload[2],
-                    frame.payload[3],
-                ]) & 0x7FFF_FFFF;
-                if frame.header.stream_id == 0 {
-                    apply_send_conn_window_update(&mut peer.flow_control, increment)?;
-                }
-            }
-            _ => {
-                handle_h2_idle_frame(&frame)?;
-            }
-        }
-    }
+        },
+    )
+    .await
 }
 
 /// Poll the admitted stream's application work while continuing to service its
@@ -2795,10 +3869,14 @@ pub struct TcpServer {
 
 #[derive(Default)]
 struct ConnectionState {
-    request: Mutex<Option<RequestContext>>,
-    finalizing: AtomicBool,
+    requests: Mutex<std::collections::BTreeMap<u64, RetainedRequest>>,
     abort: ShutdownController,
     draining: Arc<ShutdownController>,
+}
+
+struct RetainedRequest {
+    context: RequestContext,
+    finalizing: bool,
 }
 
 impl ConnectionState {
@@ -2810,11 +3888,64 @@ impl ConnectionState {
     }
 
     fn retain_request(&self, ctx: &RequestContext) {
-        *self
-            .request
+        self.requests
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ctx.clone());
-        self.finalizing.store(false, Ordering::Release);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(ctx.request_id())
+            .or_insert_with(|| RetainedRequest {
+                context: ctx.clone(),
+                finalizing: false,
+            });
+    }
+
+    fn begin_finalization(&self, request_id: u64) {
+        if let Some(request) = self
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&request_id)
+        {
+            request.finalizing = true;
+        }
+    }
+
+    fn release_request(&self, request_id: u64) {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&request_id);
+    }
+
+    fn is_finalizing(&self, request_id: u64) -> bool {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&request_id)
+            .is_some_and(|request| request.finalizing)
+    }
+
+    fn has_finalizers(&self) -> bool {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|request| request.finalizing)
+    }
+
+    fn take_requests(&self) -> Vec<RequestContext> {
+        std::mem::take(
+            &mut *self
+                .requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_values()
+        .map(|request| request.context)
+        .collect()
+    }
+
+    fn is_aborting(&self) -> bool {
+        self.abort.is_shutting_down()
     }
 
     fn is_draining(&self) -> bool {
@@ -2898,7 +4029,7 @@ async fn wait_during_drain(interval: Duration) {
 }
 
 /// A forced connection close drops I/O and handler futures before finalizing
-/// their retained request. Cleanup gets a separate bounded grace period;
+/// their retained requests. Cleanup gets a separate bounded grace period;
 /// callbacks that do not complete within it are dropped with the connection.
 async fn run_connection_task<F>(
     cx: &Cx,
@@ -2923,7 +4054,7 @@ where
 
     // A callback already running in finish_owned_request must retain its future:
     // its cleanup stack may have transferred callbacks into that future.
-    if outcome.is_none() && state.finalizing.load(Ordering::Acquire) {
+    if outcome.is_none() && state.has_finalizers() {
         outcome = timeout_at(cleanup_deadline, connection.as_mut()).await.ok();
     }
     // User-owned handler or body futures can panic in Drop as well as poll.
@@ -2934,17 +4065,38 @@ where
         outcome = Some(Err(payload));
     }
 
-    let request = state
-        .request
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    if let Some(ctx) = request
-        && timeout_at(cleanup_deadline, ctx.run_request_cleanups())
-            .await
-            .is_err()
-    {
-        ctx.discard_cleanups();
+    // Poll every request's remaining cleanup within the same budget. A stalled
+    // callback on one HTTP/2 stream must not prevent siblings from finalizing.
+    let retained = state.take_requests();
+    let mut cleanups: Vec<_> = retained
+        .iter()
+        .map(|ctx| Some(Box::pin(ctx.run_request_cleanups())))
+        .collect();
+    let cleanup = std::future::poll_fn(|task| {
+        let mut pending = false;
+        for cleanup in &mut cleanups {
+            if let Some(future) = cleanup {
+                if future.as_mut().poll(task).is_ready() {
+                    *cleanup = None;
+                } else {
+                    pending = true;
+                }
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    });
+    let cleanup_timed_out = timeout_at(cleanup_deadline, cleanup).await.is_err();
+    // Interrupted cleanup futures return pending callbacks to their stacks.
+    // Drop those futures before explicitly breaking any retained-context cycle.
+    drop(cleanups);
+    if cleanup_timed_out {
+        for ctx in &retained {
+            ctx.discard_cleanups();
+        }
         cx.trace("Connection cleanup exceeded its shutdown cleanup budget");
     }
 
@@ -4436,382 +5588,8 @@ impl TcpServer {
         preface_started: Option<u64>,
         app: &App,
     ) -> Result<(), ServerError> {
-        const FLAG_ACK: u8 = 0x1;
-
-        let mut framed = http2::FramedH2::new(stream, Vec::new());
-        let mut peer = H2PeerStreams::new(&self.config, Some(self));
-        let mut peer_max_frame_size: u32 = 16 * 1024;
-
-        let mut handshake_started = preface_started;
-        let first = read_h2_frame(
-            &mut framed,
-            H2_RECV_FRAME_SIZE,
-            &self.config,
-            &mut handshake_started,
-        )
-        .await?;
-        self.record_bytes_in((http2::FrameHeader::LEN + first.payload.len()) as u64);
-
-        if first.header.frame_type() != http2::FrameType::Settings
-            || first.header.stream_id != 0
-            || (first.header.flags & FLAG_ACK) != 0
-        {
-            return Err(
-                http2::Http2Error::Protocol("expected client SETTINGS after preface").into(),
-            );
-        }
-
-        apply_peer_settings(
-            &mut peer.flow_control,
-            None,
-            &mut peer_max_frame_size,
-            &first.payload,
-        )?;
-
-        // Send server SETTINGS (empty for now) and ACK the client's SETTINGS.
-        h2_receive_io(
-            &self.config,
-            handshake_started,
-            framed.write_frame(http2::FrameType::Settings, 0, 0, SERVER_SETTINGS_PAYLOAD),
-        )
-        .await?;
-        self.record_bytes_out(http2::FrameHeader::LEN as u64);
-
-        h2_receive_io(
-            &self.config,
-            handshake_started,
-            framed.write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[]),
-        )
-        .await?;
-        self.record_bytes_out(http2::FrameHeader::LEN as u64);
-        let mut last_stream_id: u32 = 0;
-
-        loop {
-            if peer.draining || cx.is_cancel_requested() || self.is_draining() {
-                let _ = send_goaway(&mut framed, last_stream_id, h2_error_code::NO_ERROR).await;
-                return Ok(());
-            }
-
-            let mut request_started = None;
-            let frame = peer
-                .next_request_frame(&mut framed, None, &mut request_started)
-                .await?;
-
-            match frame.header.frame_type() {
-                http2::FrameType::Settings => {
-                    let is_ack = validate_settings_frame(
-                        frame.header.stream_id,
-                        frame.header.flags,
-                        &frame.payload,
-                    )?;
-                    if is_ack {
-                        // ACK for our SETTINGS.
-                        continue;
-                    }
-                    apply_peer_settings(
-                        &mut peer.flow_control,
-                        None,
-                        &mut peer_max_frame_size,
-                        &frame.payload,
-                    )?;
-                    // ACK peer SETTINGS.
-                    h2_receive_io(
-                        &self.config,
-                        request_started,
-                        framed.write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[]),
-                    )
-                    .await?;
-                    self.record_bytes_out(http2::FrameHeader::LEN as u64);
-                }
-                http2::FrameType::Ping => {
-                    // Respond to pings to avoid clients stalling.
-                    if frame.header.stream_id != 0 || frame.payload.len() != 8 {
-                        return Err(http2::Http2Error::Protocol("invalid PING frame").into());
-                    }
-                    if (frame.header.flags & FLAG_ACK) == 0 {
-                        h2_receive_io(
-                            &self.config,
-                            request_started,
-                            framed.write_frame(http2::FrameType::Ping, FLAG_ACK, 0, &frame.payload),
-                        )
-                        .await?;
-                        self.record_bytes_out((http2::FrameHeader::LEN + 8) as u64);
-                    }
-                }
-                http2::FrameType::Goaway => {
-                    return Ok(());
-                }
-                http2::FrameType::PushPromise => {
-                    return Err(http2::Http2Error::Protocol(
-                        "PUSH_PROMISE not supported by server",
-                    )
-                    .into());
-                }
-                http2::FrameType::Headers => {
-                    let stream_id = frame.header.stream_id;
-                    let body_limit = app
-                        .config()
-                        .max_body_size
-                        .min(self.config.parse_limits.max_request_size);
-                    let Some((head, end_stream)) = peer
-                        .receive_request_head(
-                            &mut framed,
-                            &frame,
-                            &mut peer_max_frame_size,
-                            body_limit,
-                            request_started,
-                        )
-                        .await?
-                    else {
-                        return Ok(());
-                    };
-                    last_stream_id = stream_id;
-                    let H2RequestHead {
-                        mut request,
-                        content_length,
-                    } = head;
-                    let request_method = request.method();
-
-                    if !end_stream {
-                        let mut body = Vec::new();
-                        let mut stream_reset = false;
-                        let mut stream_received: u32 = 0;
-                        loop {
-                            let f = peer
-                                .next_request_frame(
-                                    &mut framed,
-                                    Some(stream_id),
-                                    &mut request_started,
-                                )
-                                .await?;
-                            match f.header.frame_type() {
-                                http2::FrameType::Data if f.header.stream_id == 0 => {
-                                    return Err(http2::Http2Error::Protocol(
-                                        "DATA must not be on stream 0",
-                                    )
-                                    .into());
-                                }
-                                http2::FrameType::Data if f.header.stream_id == stream_id => {
-                                    let (data, data_end_stream) =
-                                        extract_data_payload(f.header.flags, &f.payload)?;
-                                    append_h2_body(
-                                        &mut body,
-                                        data,
-                                        content_length,
-                                        body_limit,
-                                        data_end_stream,
-                                    )?;
-
-                                    // Flow control: track received data and send
-                                    // WINDOW_UPDATEs to prevent sender stalling.
-                                    // Padding counts toward flow control, not Content-Length.
-                                    let data_len = f.header.length;
-                                    stream_received += data_len;
-                                    let conn_inc =
-                                        peer.flow_control.data_received_connection(data_len);
-                                    let stream_inc =
-                                        peer.flow_control.stream_window_update(stream_received);
-                                    if stream_inc > 0 {
-                                        stream_received = 0;
-                                    }
-                                    h2_receive_io(
-                                        &self.config,
-                                        request_started,
-                                        send_window_updates(
-                                            &mut framed,
-                                            conn_inc,
-                                            stream_id,
-                                            stream_inc,
-                                        ),
-                                    )
-                                    .await?;
-
-                                    if data_end_stream {
-                                        break;
-                                    }
-                                }
-                                http2::FrameType::Headers if f.header.stream_id == stream_id => {
-                                    peer.request_trailers(&f)?;
-                                    check_h2_body_length(
-                                        content_length,
-                                        body.len(),
-                                        body_limit,
-                                        true,
-                                    )?;
-                                    break;
-                                }
-                                http2::FrameType::RstStream => {
-                                    validate_rst_stream_payload(f.header.stream_id, &f.payload)?;
-                                    if f.header.stream_id == stream_id {
-                                        stream_reset = true;
-                                        break;
-                                    }
-                                }
-                                http2::FrameType::PushPromise => {
-                                    return Err(http2::Http2Error::Protocol(
-                                        "PUSH_PROMISE not supported by server",
-                                    )
-                                    .into());
-                                }
-                                http2::FrameType::Settings
-                                | http2::FrameType::Ping
-                                | http2::FrameType::Goaway
-                                | http2::FrameType::WindowUpdate
-                                | http2::FrameType::Priority
-                                | http2::FrameType::Unknown => {
-                                    if f.header.frame_type() == http2::FrameType::Goaway {
-                                        return Ok(());
-                                    }
-                                    if f.header.frame_type() == http2::FrameType::Priority {
-                                        validate_priority_payload(f.header.stream_id, &f.payload)?;
-                                    }
-                                    if f.header.frame_type() == http2::FrameType::WindowUpdate {
-                                        apply_peer_window_update_for_send(
-                                            &mut peer.flow_control,
-                                            &mut peer.send_window,
-                                            stream_id,
-                                            f.header.stream_id,
-                                            &f.payload,
-                                        )?;
-                                    }
-                                    if f.header.frame_type() == http2::FrameType::Ping {
-                                        if f.header.stream_id != 0 || f.payload.len() != 8 {
-                                            return Err(http2::Http2Error::Protocol(
-                                                "invalid PING frame",
-                                            )
-                                            .into());
-                                        }
-                                        if (f.header.flags & FLAG_ACK) == 0 {
-                                            h2_receive_io(
-                                                &self.config,
-                                                request_started,
-                                                framed.write_frame(
-                                                    http2::FrameType::Ping,
-                                                    FLAG_ACK,
-                                                    0,
-                                                    &f.payload,
-                                                ),
-                                            )
-                                            .await?;
-                                            self.record_bytes_out(
-                                                (http2::FrameHeader::LEN + 8) as u64,
-                                            );
-                                        }
-                                    }
-                                    if f.header.frame_type() == http2::FrameType::Settings {
-                                        let is_ack = validate_settings_frame(
-                                            f.header.stream_id,
-                                            f.header.flags,
-                                            &f.payload,
-                                        )?;
-                                        if !is_ack {
-                                            apply_peer_settings(
-                                                &mut peer.flow_control,
-                                                Some(&mut peer.send_window),
-                                                &mut peer_max_frame_size,
-                                                &f.payload,
-                                            )?;
-                                            h2_receive_io(
-                                                &self.config,
-                                                request_started,
-                                                framed.write_frame(
-                                                    http2::FrameType::Settings,
-                                                    FLAG_ACK,
-                                                    0,
-                                                    &[],
-                                                ),
-                                            )
-                                            .await?;
-                                            self.record_bytes_out(http2::FrameHeader::LEN as u64);
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    return Err(http2::Http2Error::Protocol(
-                                        "unsupported frame while reading request body",
-                                    )
-                                    .into());
-                                }
-                            }
-                        }
-                        if stream_reset {
-                            continue;
-                        }
-                        request.set_body(fastapi_core::Body::Bytes(body));
-                    }
-
-                    let request_id = self.request_counter.fetch_add(1, Ordering::Relaxed);
-                    let deadline = request_deadline_for_handler(
-                        cx.now(),
-                        self.config.request_timeout,
-                        Some(app.config().request_timeout_ms),
-                    );
-                    let request_budget = Budget::new().with_deadline(deadline);
-                    let request_cx = request_cx_from_parent(cx, request_budget);
-                    let overrides = app.dependency_overrides();
-                    let ctx = RequestContext::with_overrides_and_body_limit(
-                        request_cx,
-                        request_id,
-                        overrides,
-                        app.config().max_body_size,
-                    )
-                    .with_deadline(deadline);
-
-                    // Preserve the completed-body validator pass, as on HTTP/1.1.
-                    if !end_stream
-                        && let Err(response) =
-                            self.config.pre_body_validators.validate_all(&request)
-                    {
-                        write_h2_response(
-                            &mut framed,
-                            WireResponse::new(request_method, response),
-                            stream_id,
-                            &mut peer_max_frame_size,
-                            &mut peer,
-                        )
-                        .await?;
-                        continue;
-                    }
-
-                    self.retain_request(&ctx);
-                    let written = dispatch_h2_response(
-                        &mut framed,
-                        &mut peer,
-                        stream_id,
-                        &mut peer_max_frame_size,
-                        request_method,
-                        &ctx,
-                        app.handle(&ctx, &mut request),
-                    )
-                    .await;
-                    finish_owned_request(
-                        self.connection_state.as_deref(),
-                        &ctx,
-                        &mut request,
-                        written,
-                    )
-                    .await?;
-
-                    // Yield to keep cancellation responsive.
-                    asupersync::runtime::yield_now().await;
-                }
-                http2::FrameType::WindowUpdate => {
-                    validate_window_update_payload(&frame.payload)?;
-                    let increment = u32::from_be_bytes([
-                        frame.payload[0],
-                        frame.payload[1],
-                        frame.payload[2],
-                        frame.payload[3],
-                    ]) & 0x7FFF_FFFF;
-                    if frame.header.stream_id == 0 {
-                        apply_send_conn_window_update(&mut peer.flow_control, increment)?;
-                    }
-                }
-                _ => {
-                    handle_h2_idle_frame(&frame)?;
-                }
-            }
-        }
+        self.handle_connection_handler_http2(cx, stream, preface_started, app)
+            .await
     }
 
     async fn handle_connection_handler_http2(
@@ -4821,378 +5599,47 @@ impl TcpServer {
         preface_started: Option<u64>,
         handler: &dyn fastapi_core::Handler,
     ) -> Result<(), ServerError> {
-        const FLAG_ACK: u8 = 0x1;
-
-        let mut framed = http2::FramedH2::new(stream, Vec::new());
-        let mut peer = H2PeerStreams::new(&self.config, Some(self));
-        let mut peer_max_frame_size: u32 = 16 * 1024;
-
-        let mut handshake_started = preface_started;
-        let first = read_h2_frame(
-            &mut framed,
-            H2_RECV_FRAME_SIZE,
-            &self.config,
-            &mut handshake_started,
-        )
-        .await?;
-        self.record_bytes_in((http2::FrameHeader::LEN + first.payload.len()) as u64);
-
-        if first.header.frame_type() != http2::FrameType::Settings
-            || first.header.stream_id != 0
-            || (first.header.flags & FLAG_ACK) != 0
-        {
-            return Err(
-                http2::Http2Error::Protocol("expected client SETTINGS after preface").into(),
-            );
-        }
-
-        apply_peer_settings(
-            &mut peer.flow_control,
-            None,
-            &mut peer_max_frame_size,
-            &first.payload,
-        )?;
-
-        h2_receive_io(
-            &self.config,
-            handshake_started,
-            framed.write_frame(http2::FrameType::Settings, 0, 0, SERVER_SETTINGS_PAYLOAD),
-        )
-        .await?;
-        self.record_bytes_out(http2::FrameHeader::LEN as u64);
-
-        h2_receive_io(
-            &self.config,
-            handshake_started,
-            framed.write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[]),
-        )
-        .await?;
-        self.record_bytes_out(http2::FrameHeader::LEN as u64);
-
         let server_limit = self.config.parse_limits.max_request_size;
         let body_limit = handler
             .max_body_size()
             .unwrap_or(server_limit)
             .min(server_limit);
-        let mut last_stream_id: u32 = 0;
-
-        loop {
-            if peer.draining || cx.is_cancel_requested() || self.is_draining() {
-                let _ = send_goaway(&mut framed, last_stream_id, h2_error_code::NO_ERROR).await;
-                return Ok(());
-            }
-
-            let mut request_started = None;
-            let frame = peer
-                .next_request_frame(&mut framed, None, &mut request_started)
-                .await?;
-
-            match frame.header.frame_type() {
-                http2::FrameType::Settings => {
-                    let is_ack = validate_settings_frame(
-                        frame.header.stream_id,
-                        frame.header.flags,
-                        &frame.payload,
-                    )?;
-                    if is_ack {
-                        continue;
-                    }
-                    apply_peer_settings(
-                        &mut peer.flow_control,
-                        None,
-                        &mut peer_max_frame_size,
-                        &frame.payload,
-                    )?;
-                    h2_receive_io(
-                        &self.config,
-                        request_started,
-                        framed.write_frame(http2::FrameType::Settings, FLAG_ACK, 0, &[]),
-                    )
-                    .await?;
-                    self.record_bytes_out(http2::FrameHeader::LEN as u64);
-                }
-                http2::FrameType::Ping => {
-                    if frame.header.stream_id != 0 || frame.payload.len() != 8 {
-                        return Err(http2::Http2Error::Protocol("invalid PING frame").into());
-                    }
-                    if (frame.header.flags & FLAG_ACK) == 0 {
-                        h2_receive_io(
-                            &self.config,
-                            request_started,
-                            framed.write_frame(http2::FrameType::Ping, FLAG_ACK, 0, &frame.payload),
+        multiplex_http2(
+            cx,
+            &self.request_counter,
+            stream,
+            H2ConnectionConfig {
+                config: &self.config,
+                preface_started,
+                state: self.connection_state.as_deref(),
+                server: Some(self),
+                body_limit,
+                handler_timeout_ms: handler.request_timeout_ms(),
+                overrides: handler
+                    .dependency_overrides()
+                    .unwrap_or_else(|| Arc::new(fastapi_core::DependencyOverrides::new())),
+            },
+            move |ctx, request, mut cancelled, deadline| {
+                let mut request = H2OwnedRequest(Some(request));
+                async move {
+                    let response = {
+                        let mut cancelled = std::pin::pin!(cancelled.wait());
+                        until_stopped(
+                            cancelled.as_mut(),
+                            timeout_at(deadline, async {
+                                let response = handler.call(&ctx, request.as_mut()).await;
+                                ctx.run_function_cleanups().await;
+                                response
+                            }),
                         )
-                        .await?;
-                        self.record_bytes_out((http2::FrameHeader::LEN + 8) as u64);
-                    }
-                }
-                http2::FrameType::Goaway => {
-                    return Ok(());
-                }
-                http2::FrameType::PushPromise => {
-                    return Err(http2::Http2Error::Protocol(
-                        "PUSH_PROMISE not supported by server",
-                    )
-                    .into());
-                }
-                http2::FrameType::Headers => {
-                    let stream_id = frame.header.stream_id;
-                    let Some((head, end_stream)) = peer
-                        .receive_request_head(
-                            &mut framed,
-                            &frame,
-                            &mut peer_max_frame_size,
-                            body_limit,
-                            request_started,
-                        )
-                        .await?
-                    else {
-                        return Ok(());
+                        .await
+                        .map(|result| result.unwrap_or_else(|_| request_timeout_response()))
                     };
-                    last_stream_id = stream_id;
-                    let H2RequestHead {
-                        mut request,
-                        content_length,
-                    } = head;
-                    let request_method = request.method();
-
-                    if !end_stream {
-                        let mut body = Vec::new();
-                        let mut stream_reset = false;
-                        let mut stream_received: u32 = 0;
-                        loop {
-                            let f = peer
-                                .next_request_frame(
-                                    &mut framed,
-                                    Some(stream_id),
-                                    &mut request_started,
-                                )
-                                .await?;
-                            match f.header.frame_type() {
-                                http2::FrameType::Data if f.header.stream_id == 0 => {
-                                    return Err(http2::Http2Error::Protocol(
-                                        "DATA must not be on stream 0",
-                                    )
-                                    .into());
-                                }
-                                http2::FrameType::Data if f.header.stream_id == stream_id => {
-                                    let (data, data_end_stream) =
-                                        extract_data_payload(f.header.flags, &f.payload)?;
-                                    append_h2_body(
-                                        &mut body,
-                                        data,
-                                        content_length,
-                                        body_limit,
-                                        data_end_stream,
-                                    )?;
-
-                                    // Flow control: track received data and send
-                                    // WINDOW_UPDATEs to prevent sender stalling.
-                                    // Padding counts toward flow control, not Content-Length.
-                                    let data_len = f.header.length;
-                                    stream_received += data_len;
-                                    let conn_inc =
-                                        peer.flow_control.data_received_connection(data_len);
-                                    let stream_inc =
-                                        peer.flow_control.stream_window_update(stream_received);
-                                    if stream_inc > 0 {
-                                        stream_received = 0;
-                                    }
-                                    h2_receive_io(
-                                        &self.config,
-                                        request_started,
-                                        send_window_updates(
-                                            &mut framed,
-                                            conn_inc,
-                                            stream_id,
-                                            stream_inc,
-                                        ),
-                                    )
-                                    .await?;
-
-                                    if data_end_stream {
-                                        break;
-                                    }
-                                }
-                                http2::FrameType::Headers if f.header.stream_id == stream_id => {
-                                    peer.request_trailers(&f)?;
-                                    check_h2_body_length(
-                                        content_length,
-                                        body.len(),
-                                        body_limit,
-                                        true,
-                                    )?;
-                                    break;
-                                }
-                                http2::FrameType::RstStream => {
-                                    validate_rst_stream_payload(f.header.stream_id, &f.payload)?;
-                                    if f.header.stream_id == stream_id {
-                                        stream_reset = true;
-                                        break;
-                                    }
-                                }
-                                http2::FrameType::PushPromise => {
-                                    return Err(http2::Http2Error::Protocol(
-                                        "PUSH_PROMISE not supported by server",
-                                    )
-                                    .into());
-                                }
-                                http2::FrameType::Settings
-                                | http2::FrameType::Ping
-                                | http2::FrameType::Goaway
-                                | http2::FrameType::WindowUpdate
-                                | http2::FrameType::Priority
-                                | http2::FrameType::Unknown => {
-                                    if f.header.frame_type() == http2::FrameType::Goaway {
-                                        return Ok(());
-                                    }
-                                    if f.header.frame_type() == http2::FrameType::Priority {
-                                        validate_priority_payload(f.header.stream_id, &f.payload)?;
-                                    }
-                                    if f.header.frame_type() == http2::FrameType::WindowUpdate {
-                                        apply_peer_window_update_for_send(
-                                            &mut peer.flow_control,
-                                            &mut peer.send_window,
-                                            stream_id,
-                                            f.header.stream_id,
-                                            &f.payload,
-                                        )?;
-                                    }
-                                    if f.header.frame_type() == http2::FrameType::Ping {
-                                        if f.header.stream_id != 0 || f.payload.len() != 8 {
-                                            return Err(http2::Http2Error::Protocol(
-                                                "invalid PING frame",
-                                            )
-                                            .into());
-                                        }
-                                        if (f.header.flags & FLAG_ACK) == 0 {
-                                            h2_receive_io(
-                                                &self.config,
-                                                request_started,
-                                                framed.write_frame(
-                                                    http2::FrameType::Ping,
-                                                    FLAG_ACK,
-                                                    0,
-                                                    &f.payload,
-                                                ),
-                                            )
-                                            .await?;
-                                            self.record_bytes_out(
-                                                (http2::FrameHeader::LEN + 8) as u64,
-                                            );
-                                        }
-                                    }
-                                    if f.header.frame_type() == http2::FrameType::Settings {
-                                        let is_ack = validate_settings_frame(
-                                            f.header.stream_id,
-                                            f.header.flags,
-                                            &f.payload,
-                                        )?;
-                                        if !is_ack {
-                                            apply_peer_settings(
-                                                &mut peer.flow_control,
-                                                Some(&mut peer.send_window),
-                                                &mut peer_max_frame_size,
-                                                &f.payload,
-                                            )?;
-                                            h2_receive_io(
-                                                &self.config,
-                                                request_started,
-                                                framed.write_frame(
-                                                    http2::FrameType::Settings,
-                                                    FLAG_ACK,
-                                                    0,
-                                                    &[],
-                                                ),
-                                            )
-                                            .await?;
-                                            self.record_bytes_out(http2::FrameHeader::LEN as u64);
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    return Err(http2::Http2Error::Protocol(
-                                        "unsupported frame while reading request body",
-                                    )
-                                    .into());
-                                }
-                            }
-                        }
-                        if stream_reset {
-                            continue;
-                        }
-                        request.set_body(fastapi_core::Body::Bytes(body));
-                    }
-
-                    let request_id = self.request_counter.fetch_add(1, Ordering::Relaxed);
-                    let deadline = request_deadline_for_handler(
-                        cx.now(),
-                        self.config.request_timeout,
-                        handler.request_timeout_ms(),
-                    );
-                    let request_budget = Budget::new().with_deadline(deadline);
-                    let request_cx = request_cx_from_parent(cx, request_budget);
-
-                    let overrides = handler
-                        .dependency_overrides()
-                        .unwrap_or_else(|| Arc::new(fastapi_core::DependencyOverrides::new()));
-
-                    let ctx = RequestContext::with_overrides_and_body_limit(
-                        request_cx, request_id, overrides, body_limit,
-                    )
-                    .with_deadline(deadline);
-
-                    // Preserve the completed-body validator pass, as on HTTP/1.1.
-                    if !end_stream
-                        && let Err(response) =
-                            self.config.pre_body_validators.validate_all(&request)
-                    {
-                        write_h2_response(
-                            &mut framed,
-                            WireResponse::new(request_method, response),
-                            stream_id,
-                            &mut peer_max_frame_size,
-                            &mut peer,
-                        )
-                        .await?;
-                        continue;
-                    }
-
-                    self.retain_request(&ctx);
-                    let written = dispatch_h2_response(
-                        &mut framed,
-                        &mut peer,
-                        stream_id,
-                        &mut peer_max_frame_size,
-                        request_method,
-                        &ctx,
-                        handler.call(&ctx, &mut request),
-                    )
-                    .await;
-                    finish_owned_request(
-                        self.connection_state.as_deref(),
-                        &ctx,
-                        &mut request,
-                        written,
-                    )
-                    .await?;
+                    (request.take(), response)
                 }
-                http2::FrameType::WindowUpdate => {
-                    validate_window_update_payload(&frame.payload)?;
-                    let increment = u32::from_be_bytes([
-                        frame.payload[0],
-                        frame.payload[1],
-                        frame.payload[2],
-                        frame.payload[3],
-                    ]) & 0x7FFF_FFFF;
-                    if frame.header.stream_id == 0 {
-                        apply_send_conn_window_update(&mut peer.flow_control, increment)?;
-                    }
-                }
-                _ => {
-                    handle_h2_idle_frame(&frame)?;
-                }
-            }
-        }
+            },
+        )
+        .await
     }
 
     /// Handles a single connection using the Handler trait.
@@ -6505,6 +6952,86 @@ mod tests {
             .build()
             .expect("test runtime must build");
         rt.block_on(f)
+    }
+
+    #[test]
+    fn connection_cleanup_polls_siblings_when_one_request_cleanup_stalls() {
+        block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let state = ConnectionState::default();
+            let first = RequestContext::new(cx.clone(), 1);
+            let second = RequestContext::new(cx.clone(), 2);
+            let started = Arc::new(AtomicBool::new(false));
+            let completed = Arc::new(AtomicBool::new(false));
+            let first_started = Arc::clone(&started);
+            let resource = Arc::new(());
+            let abandoned_resource = Arc::downgrade(&resource);
+            let retained_first = first.clone();
+            first.function_cleanup_stack().push(Box::new(move || {
+                Box::pin(async move {
+                    // Cancellation requeues this future on its own context.
+                    // The final owner must explicitly break that cycle.
+                    let _retained = (retained_first, resource);
+                    first_started.store(true, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                })
+            }));
+            let second_completed = Arc::clone(&completed);
+            second.cleanup_stack().push(Box::new(move || {
+                Box::pin(async move {
+                    second_completed.store(true, Ordering::SeqCst);
+                })
+            }));
+            state.retain_request(&first);
+            state.retain_request(&second);
+            let abort = state.abort.subscribe();
+            state.abort.shutdown();
+            run_connection_task(
+                &cx,
+                &state,
+                abort,
+                Duration::from_millis(50),
+                std::future::pending::<Result<(), ServerError>>(),
+            )
+            .await
+            .unwrap();
+            assert!(started.load(Ordering::SeqCst));
+            assert!(completed.load(Ordering::SeqCst));
+            assert!(abandoned_resource.upgrade().is_none());
+            assert!(first.function_cleanup_stack().is_empty());
+            assert!(state.take_requests().is_empty());
+        });
+    }
+
+    #[test]
+    fn multiplexed_body_panic_becomes_a_stream_source_error() {
+        struct PanickingBody;
+
+        impl Stream for PanickingBody {
+            type Item = Vec<u8>;
+
+            fn poll_next(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                panic!("intentional HTTP/2 body poll panic");
+            }
+        }
+
+        let mut output = H2ResponseOutput::new(WireResponse::new(
+            Method::Get,
+            Response::ok().body(fastapi_core::ResponseBody::stream(PanickingBody)),
+        ));
+        let _ = output.headers.take();
+        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+        let Poll::Ready(Err(StreamError::Io(error))) = output.poll_chunk(&mut task) else {
+            panic!("a producer panic must be an isolated stream error");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("intentional HTTP/2 body poll panic")
+        );
     }
 
     #[test]
