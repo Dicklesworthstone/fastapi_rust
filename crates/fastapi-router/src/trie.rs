@@ -693,7 +693,18 @@ impl Route {
         // Keep this pure (no core deps) while producing a safe identifier for OpenAPI.
         let method_prefix = method.as_str().to_ascii_lowercase();
         let path_part = sanitize_operation_id(&path);
-        let operation_id = format!("{method_prefix}_{path_part}");
+        let terminal_slashes = terminal_slash_count(&path);
+        let operation_id = if path.is_empty() {
+            // An empty mounted child selects the bare prefix; '/' selects its
+            // slash form. Keep those generated names distinct before mounting.
+            format!("{method_prefix}_{path_part}__empty")
+        } else if terminal_slashes > 0 {
+            // The sanitizer never emits consecutive underscores, reserving
+            // this suffix without changing existing slash-free or root IDs.
+            format!("{method_prefix}_{path_part}__slash{terminal_slashes}")
+        } else {
+            format!("{method_prefix}_{path_part}")
+        };
         let path_params = extract_path_params(&path);
         Self {
             path,
@@ -1062,9 +1073,7 @@ impl Router {
         let prefix = prefix.trim_end_matches('/');
 
         for route in child.routes {
-            let child_path = if route.path == "/" {
-                String::new()
-            } else if route.path.starts_with('/') {
+            let child_path = if route.path.is_empty() || route.path.starts_with('/') {
                 route.path.clone()
             } else {
                 format!("/{}", route.path)
@@ -1175,7 +1184,14 @@ impl Router {
         };
 
         let mut params = Vec::new();
-        let index = Self::walk(&self.root, path, ranges, &mut params, &mut select)?;
+        let index = Self::walk(
+            &self.root,
+            path,
+            ranges,
+            usize::from(path.starts_with('/')),
+            &mut params,
+            &mut select,
+        )?;
         Some(RouteMatch {
             route: &self.routes[index],
             params,
@@ -1188,6 +1204,7 @@ impl Router {
         node: &'a Node,
         path: &'a str,
         ranges: &[(usize, usize)],
+        remaining_start: usize,
         params: &mut Vec<(&'a str, &'a str)>,
         select: &mut impl FnMut(&Node) -> Option<usize>,
     ) -> Option<usize> {
@@ -1198,7 +1215,8 @@ impl Router {
 
         // Static segments take priority over parameters.
         if let Some(child) = node.find_static(segment)
-            && let Some(found) = Self::walk(child, path, tail, params, select)
+            && let Some(found) =
+                Self::walk(child, path, tail, (end + 1).min(path.len()), params, select)
         {
             return Some(found);
         }
@@ -1207,11 +1225,16 @@ impl Router {
             let Some(ref info) = child.param else {
                 continue;
             };
-            if info.converter == Converter::Path || !info.converter.matches(segment) {
+            if segment.is_empty()
+                || info.converter == Converter::Path
+                || !info.converter.matches(segment)
+            {
                 continue;
             }
             params.push((info.name.as_str(), segment));
-            if let Some(found) = Self::walk(child, path, tail, params, select) {
+            if let Some(found) =
+                Self::walk(child, path, tail, (end + 1).min(path.len()), params, select)
+            {
                 return Some(found);
             }
             params.pop();
@@ -1223,8 +1246,10 @@ impl Router {
                 && info.converter == Converter::Path
                 && let Some(index) = select(child)
             {
-                let last_end = tail.last().map_or(end, |&(_, end)| end);
-                params.push((info.name.as_str(), &path[start..last_end]));
+                // A catch-all owns the entire remainder after the preceding
+                // separator, including repeated and terminal slashes. Segment
+                // normalization must not alter the captured application value.
+                params.push((info.name.as_str(), &path[remaining_start..]));
                 return Some(index);
             }
         }
@@ -1244,7 +1269,8 @@ enum PathSegment<'a> {
 }
 
 fn parse_path(path: &str) -> Vec<PathSegment<'_>> {
-    path.split('/')
+    let mut segments: Vec<_> = path
+        .split('/')
         .filter(|s| !s.is_empty())
         .map(|s| {
             if s.starts_with('{') && s.ends_with('}') {
@@ -1273,7 +1299,18 @@ fn parse_path(path: &str) -> Vec<PathSegment<'_>> {
                 PathSegment::Static(s)
             }
         })
-        .collect()
+        .collect();
+    // Empty interior segments retain their existing normalization. Terminal
+    // separators are route identity: /items, /items/ and /items// are distinct.
+    segments.extend((0..terminal_slash_count(path)).map(|_| PathSegment::Static("")));
+    segments
+}
+
+fn terminal_slash_count(path: &str) -> usize {
+    let without_slashes = path.trim_end_matches('/');
+    let count = path.len() - without_slashes.len();
+    // The leading slash in the root path is not a trailing path segment.
+    count.saturating_sub(usize::from(without_slashes.is_empty()))
 }
 
 fn validate_path_segments(
@@ -1302,6 +1339,7 @@ fn validate_path_segments(
 struct SegmentRangeIter<'a> {
     bytes: &'a [u8],
     idx: usize,
+    terminal_slashes: usize,
 }
 
 impl<'a> SegmentRangeIter<'a> {
@@ -1309,6 +1347,7 @@ impl<'a> SegmentRangeIter<'a> {
         Self {
             bytes: path.as_bytes(),
             idx: 0,
+            terminal_slashes: terminal_slash_count(path),
         }
     }
 }
@@ -1323,6 +1362,10 @@ impl Iterator for SegmentRangeIter<'_> {
             self.idx += 1;
         }
         if self.idx >= self.bytes.len() {
+            if self.terminal_slashes > 0 {
+                self.terminal_slashes -= 1;
+                return Some((self.bytes.len(), self.bytes.len()));
+            }
             return None;
         }
         let start = self.idx;
@@ -1336,7 +1379,7 @@ impl Iterator for SegmentRangeIter<'_> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         // Estimate: at most one segment per 2 bytes (e.g., "/a/b/c")
         let remaining = self.bytes.len().saturating_sub(self.idx);
-        (0, Some(remaining / 2 + 1))
+        (0, Some(remaining / 2 + 1 + self.terminal_slashes))
     }
 }
 
@@ -1358,6 +1401,11 @@ fn paths_conflict(a: &str, b: &str) -> bool {
             ..
         })
     );
+    if !a_has_path && !b_has_path && terminal_slash_count(a) != terminal_slash_count(b) {
+        // Distinct terminal forms cannot select the same concrete path. Their
+        // parameter names and converters therefore need not share a trie slot.
+        return false;
+    }
     let min_len = a_segments.len().min(b_segments.len());
     let mut param_mismatch = false;
 
@@ -1416,6 +1464,138 @@ mod tests {
     /// Helper to create a route.
     fn route(method: Method, path: &str) -> Route {
         Route::new(method, path)
+    }
+
+    #[test]
+    fn terminal_slash_routes_register_independently() {
+        let mut router = Router::new();
+        router.add(route(Method::Get, "/items")).unwrap();
+        router.add(route(Method::Get, "/items/")).unwrap();
+        router.add(route(Method::Get, "/items//")).unwrap();
+
+        for path in ["/items", "/items/", "/items//"] {
+            let matched = router.match_path(path, Method::Get).unwrap();
+            assert_eq!(matched.route.path, path);
+        }
+        assert!(matches!(
+            router.lookup("/items///", Method::Get),
+            RouteLookup::NotFound
+        ));
+    }
+
+    #[test]
+    fn terminal_slash_methods_and_head_fallback_stay_on_the_exact_path() {
+        let mut router = Router::new();
+        router.add(route(Method::Get, "/items")).unwrap();
+        router.add(route(Method::Post, "/items/")).unwrap();
+
+        let matched = router.match_path("/items", Method::Head).unwrap();
+        assert_eq!(matched.route.path, "/items");
+        for (path, method, expected) in [
+            ("/items", Method::Post, "GET, HEAD"),
+            ("/items", Method::Options, "GET, HEAD"),
+            ("/items/", Method::Get, "POST"),
+            ("/items/", Method::Head, "POST"),
+            ("/items/", Method::Options, "POST"),
+        ] {
+            let RouteLookup::MethodNotAllowed { allowed } = router.lookup(path, method) else {
+                panic!("{method:?} {path} must retain its exact-path method set");
+            };
+            assert_eq!(allowed.header_value(), expected);
+        }
+    }
+
+    #[test]
+    fn terminal_slash_typed_parameters_preserve_captures_and_validation() {
+        let mut router = Router::new();
+        router.add(route(Method::Get, "/users/{id:int}/")).unwrap();
+        let matched = router.match_path("/users/42/", Method::Get).unwrap();
+        assert_eq!(matched.route.path, "/users/{id:int}/");
+        assert_eq!(matched.params, [("id", "42")]);
+        for path in ["/users/42", "/users/42//", "/users/nope/"] {
+            assert!(
+                matches!(router.lookup(path, Method::Get), RouteLookup::NotFound),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_slash_forms_allow_independent_parameter_names_and_converters() {
+        let mut router = Router::new();
+        router.add(route(Method::Get, "/items/{id:int}")).unwrap();
+        router.add(route(Method::Get, "/items/{slug}/")).unwrap();
+        let bare = router.match_path("/items/42", Method::Get).unwrap();
+        assert_eq!(bare.route.path, "/items/{id:int}");
+        assert_eq!(bare.params, [("id", "42")]);
+        let slash = router.match_path("/items/name/", Method::Get).unwrap();
+        assert_eq!(slash.route.path, "/items/{slug}/");
+        assert_eq!(slash.params, [("slug", "name")]);
+        assert!(matches!(
+            router.lookup("/items/name", Method::Get),
+            RouteLookup::NotFound
+        ));
+    }
+
+    #[test]
+    fn terminal_slash_generated_ids_are_distinct_and_explicit_ids_are_preserved() {
+        assert_eq!(route(Method::Get, "/items").operation_id, "get_items");
+        assert_eq!(route(Method::Get, "/").operation_id, "get_root");
+        let paths = ["/items", "/items/", "/items//", "/items__slash1"];
+        let ids: std::collections::HashSet<_> = paths
+            .iter()
+            .map(|path| route(Method::Get, path).operation_id)
+            .collect();
+        assert_eq!(ids.len(), paths.len());
+        assert_ne!(
+            route(Method::Get, "").operation_id,
+            route(Method::Get, "/").operation_id
+        );
+        let mut child = Router::new();
+        child
+            .add(route(Method::Get, "/").operation_id("chosen_root"))
+            .unwrap();
+        let mounted = Router::new().mount("/api", child).unwrap();
+        assert_eq!(
+            mounted
+                .match_path("/api/", Method::Get)
+                .unwrap()
+                .route
+                .operation_id,
+            "chosen_root"
+        );
+    }
+
+    #[test]
+    fn catch_all_retains_every_terminal_slash_in_the_captured_path() {
+        let mut router = Router::new();
+        router
+            .add(route(Method::Get, "/files/{path:path}"))
+            .unwrap();
+        for tail in ["report.txt/", "reports//2026///", "/reports///", "a/b"] {
+            let path = format!("/files/{tail}");
+            let matched = router.match_path(&path, Method::Get).unwrap();
+            assert_eq!(matched.route.path, "/files/{path:path}");
+            assert_eq!(matched.params, [("path", tail)]);
+        }
+    }
+
+    #[test]
+    fn terminal_slashes_preserve_root_and_existing_interior_normalization() {
+        let mut router = Router::new();
+        router.add(route(Method::Get, "/")).unwrap();
+        router.add(route(Method::Get, "/a/b")).unwrap();
+        assert_eq!(router.match_path("/", Method::Get).unwrap().route.path, "/");
+        assert_eq!(
+            router.match_path("//a//b", Method::Get).unwrap().route.path,
+            "/a/b"
+        );
+        for path in ["//", "///", "/a/b/"] {
+            assert!(
+                matches!(router.lookup(path, Method::Get), RouteLookup::NotFound),
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -2028,11 +2208,7 @@ mod tests {
         let mut router = Router::new();
         router.add(route(Method::Get, "/users")).unwrap();
 
-        // Path with trailing slash should not match (strict matching)
-        // Note: The router treats /users and /users/ differently
-        let m = router.match_path("/users/", Method::Get);
-        // This depends on implementation - let's test actual behavior
-        assert!(m.is_none() || m.is_some());
+        assert!(router.match_path("/users/", Method::Get).is_none());
     }
 
     #[test]
@@ -2318,11 +2494,16 @@ mod tests {
     #[test]
     fn parse_leading_trailing_slashes() {
         let segments = parse_path("///users///");
-        assert_eq!(segments.len(), 1);
+        assert_eq!(segments.len(), 4);
         match &segments[0] {
             PathSegment::Static(s) => assert_eq!(*s, "users"),
             _ => panic!("Expected static segment"),
         }
+        assert!(
+            segments[1..]
+                .iter()
+                .all(|segment| matches!(segment, PathSegment::Static("")))
+        );
     }
 
     #[test]
@@ -3164,9 +3345,64 @@ mod tests {
 
         let parent = Router::new().mount("/api", child).unwrap();
 
-        // Root of child is at prefix
-        let m = parent.match_path("/api", Method::Get).unwrap();
-        assert_eq!(m.route.path, "/api");
+        let m = parent.match_path("/api/", Method::Get).unwrap();
+        assert_eq!(m.route.path, "/api/");
+        assert!(parent.match_path("/api", Method::Get).is_none());
+    }
+
+    #[test]
+    fn mount_distinguishes_empty_child_path_from_declared_root_slash() {
+        let mut bare = Router::new();
+        bare.add(route(Method::Get, "")).unwrap();
+        let mut root = Router::new();
+        root.add(route(Method::Get, "/")).unwrap();
+        let parent = Router::new()
+            .mount("/users", bare)
+            .unwrap()
+            .mount("/users", root)
+            .unwrap();
+        for path in ["/users", "/users/"] {
+            assert_eq!(
+                parent.match_path(path, Method::Get).unwrap().route.path,
+                path
+            );
+        }
+        assert_ne!(
+            parent
+                .match_path("/users", Method::Get)
+                .unwrap()
+                .route
+                .operation_id,
+            parent
+                .match_path("/users/", Method::Get)
+                .unwrap()
+                .route
+                .operation_id,
+        );
+        let mut root = Router::new();
+        root.add(route(Method::Get, "/")).unwrap();
+        let parent = Router::new().mount("", root).unwrap();
+        assert_eq!(parent.match_path("/", Method::Get).unwrap().route.path, "/");
+    }
+
+    #[test]
+    fn trailing_slash_does_not_become_an_empty_parameter_or_wildcard_suffix() {
+        let mut router = Router::new();
+        router.add(route(Method::Get, "/items/{id}")).unwrap();
+        assert!(matches!(
+            router.lookup("/items/", Method::Get),
+            RouteLookup::NotFound
+        ));
+        assert!(matches!(
+            router.lookup("/items//", Method::Get),
+            RouteLookup::NotFound
+        ));
+        for path in ["/files/{*path}/", "/files/{path:path}//"] {
+            assert!(matches!(
+                Router::new().add(route(Method::Get, path)),
+                Err(RouteAddError::InvalidPath(_))
+            ));
+        }
     }
 
     #[test]
@@ -3405,18 +3641,12 @@ mod tests {
         assert!(m.is_some());
         assert_eq!(m.unwrap().route.path, "/users");
 
-        // With trailing slash does NOT match /users (strict)
-        // Note: Current implementation filters empty segments, so /users/ = /users
-        // This test documents actual behavior
-        let m = router.match_path("/users/", Method::Get);
-        if let Some(m) = m {
-            // If it matches, verify which path matched
-            assert!(m.route.path == "/users" || m.route.path == "/users/");
-        }
+        assert!(router.match_path("/users/", Method::Get).is_none());
 
         // /items/ registered with trailing slash
         let m = router.match_path("/items/", Method::Get);
         assert!(m.is_some());
+        assert!(router.match_path("/items", Method::Get).is_none());
     }
 
     #[test]
@@ -3429,12 +3659,8 @@ mod tests {
         assert!(m.is_some());
         assert_eq!(m.unwrap().params[0], ("id", "123"));
 
-        // With trailing slash - behavior depends on implementation
-        let m = router.match_path("/users/123/", Method::Get);
-        // Document actual behavior
-        if let Some(m) = m {
-            assert_eq!(m.params[0].0, "id");
-        }
+        assert!(router.match_path("/users/123/", Method::Get).is_none());
+        assert!(router.match_path("/users/", Method::Get).is_none());
     }
 
     #[test]
@@ -3442,17 +3668,14 @@ mod tests {
         let mut router = Router::new();
         router.add(route(Method::Get, "/api/v1/users")).unwrap();
 
-        // The router treats /path and /path/ as conflicting routes because
-        // empty segments are filtered out during parsing, making them
-        // structurally equivalent. This is the intended behavior.
-        let result = router.add(route(Method::Get, "/api/v1/users/"));
-        assert!(
-            matches!(result, Err(RouteAddError::Conflict(_))),
-            "Routes with and without trailing slash should conflict"
-        );
-
-        // Only one route was registered
-        assert_eq!(router.routes().len(), 1);
+        router.add(route(Method::Get, "/api/v1/users/")).unwrap();
+        assert_eq!(router.routes().len(), 2);
+        for path in ["/api/v1/users", "/api/v1/users/"] {
+            assert_eq!(
+                router.match_path(path, Method::Get).unwrap().route.path,
+                path
+            );
+        }
     }
 
     #[test]
@@ -3460,12 +3683,8 @@ mod tests {
         let mut router = Router::new();
         router.add(route(Method::Get, "/data")).unwrap();
 
-        // Multiple trailing slashes should be normalized
-        let m = router.match_path("/data//", Method::Get);
-        assert!(m.is_some()); // Empty segments filtered
-
-        let m = router.match_path("/data///", Method::Get);
-        assert!(m.is_some()); // Empty segments filtered
+        assert!(router.match_path("/data//", Method::Get).is_none());
+        assert!(router.match_path("/data///", Method::Get).is_none());
     }
 
     // -------------------------------------------------------------------------
@@ -3478,12 +3697,15 @@ mod tests {
         router.add(route(Method::Get, "/a/b/c")).unwrap();
 
         // Various empty segment patterns that should normalize to /a/b/c
-        let paths = vec!["/a//b/c", "/a/b//c", "//a/b/c", "/a/b/c//", "//a//b//c//"];
+        let paths = vec!["/a//b/c", "/a/b//c", "//a/b/c", "//a//b//c"];
 
         for path in paths {
             let m = router.match_path(path, Method::Get);
             assert!(m.is_some(), "Failed to match normalized path: {}", path);
             assert_eq!(m.unwrap().route.path, "/a/b/c");
+        }
+        for path in ["/a/b/c//", "//a//b//c//"] {
+            assert!(router.match_path(path, Method::Get).is_none());
         }
     }
 
@@ -3507,11 +3729,9 @@ mod tests {
         let mut router = Router::new();
         router.add(route(Method::Get, "/")).unwrap();
 
-        // Path with only slashes should match root
-        let paths = vec!["/", "//", "///", "////"];
-        for path in paths {
-            let m = router.match_path(path, Method::Get);
-            assert!(m.is_some(), "Failed to match root with: {}", path);
+        assert!(router.match_path("/", Method::Get).is_some());
+        for path in ["//", "///", "////"] {
+            assert!(router.match_path(path, Method::Get).is_none(), "{path}");
         }
     }
 

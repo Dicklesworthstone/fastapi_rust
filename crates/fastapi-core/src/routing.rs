@@ -42,6 +42,63 @@ pub enum TrailingSlashMode {
     MatchBoth,
 }
 
+impl TrailingSlashMode {
+    /// An alternate path is eligible only after exact routing returned 404.
+    /// The root is already canonical and must never redirect to an empty path.
+    pub(crate) fn alternate_path(self, path: &str) -> Option<std::borrow::Cow<'_, str>> {
+        if path.is_empty() || path == "/" || self == Self::Strict {
+            return None;
+        }
+        if let Some(without_slash) = path.strip_suffix('/') {
+            matches!(self, Self::Redirect | Self::MatchBoth)
+                .then_some(std::borrow::Cow::Borrowed(without_slash))
+        } else {
+            matches!(self, Self::RedirectWithSlash | Self::MatchBoth)
+                .then(|| std::borrow::Cow::Owned(format!("{path}/")))
+        }
+    }
+}
+
+/// Construct a local redirect from the decoded routing path, never an untrusted
+/// Host, forwarding header or raw request target. Query escapes remain intact.
+pub(crate) fn slash_redirect_location(
+    path: &str,
+    root_path: &str,
+    query: Option<&str>,
+) -> Option<String> {
+    // Browsers normalize dot segments, including percent-encoded dots. A
+    // redirect must not change which path is selected or escape the app prefix.
+    if path.split('/').any(|segment| matches!(segment, "." | "..")) {
+        return None;
+    }
+    let mut location = root_path.to_owned();
+    location.push('/');
+    // Preserve every decoded separator, but encode additional leading slashes
+    // when there is no configured prefix: // would change the URL authority.
+    let mut local_path = path.strip_prefix('/').unwrap_or(path);
+    if root_path.is_empty() {
+        while let Some(rest) = local_path.strip_prefix('/') {
+            location.push_str("%2F");
+            local_path = rest;
+        }
+    }
+    location.push_str(&url_encode_path_segment(local_path));
+    if let Some(query) = query {
+        location.push('?');
+        for byte in query.bytes() {
+            if (b'!'..=b'~').contains(&byte) && byte != b'#' {
+                location.push(char::from(byte));
+            } else {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                location.push('%');
+                location.push(char::from(HEX[usize::from(byte >> 4)]));
+                location.push(char::from(HEX[usize::from(byte & 0x0f)]));
+            }
+        }
+    }
+    Some(location)
+}
+
 /// Path parameter type converter.
 ///
 /// Converters validate and constrain path parameter values during matching.
@@ -859,13 +916,25 @@ impl UrlRegistry {
             }
         }
 
-        // Handle empty path (root route) - must have at least "/"
-        // If no segments but has root_path, still need trailing "/"
-        if path.is_empty() || (!has_segments && !self.root_path.is_empty()) {
+        let terminal_slashes = pattern
+            .pattern
+            .bytes()
+            .rev()
+            .take_while(|byte| *byte == b'/')
+            .count();
+        if has_segments {
+            path.extend(std::iter::repeat_n('/', terminal_slashes));
+        } else {
+            // Root routes have at least one separator. Preserve any further
+            // declared terminal segments without emitting a network-path URL.
             path.push('/');
-        }
-        if pattern.pattern.ends_with('/') && !path.ends_with('/') {
-            path.push('/');
+            for _ in 1..terminal_slashes {
+                if self.root_path.is_empty() {
+                    path.push_str("%2F");
+                } else {
+                    path.push('/');
+                }
+            }
         }
 
         // Add query parameters if any

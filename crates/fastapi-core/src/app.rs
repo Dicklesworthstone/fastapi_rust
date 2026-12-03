@@ -2384,12 +2384,20 @@ impl App {
         self.ws_routes.len()
     }
 
-    /// Returns true if a websocket route matches the given path.
+    /// Returns true if a WebSocket path can match or redirect under the
+    /// configured trailing-slash mode. Admission applies the same resolution.
     #[must_use]
     pub fn has_websocket_route(&self, path: &str) -> bool {
         matches!(
-            self.ws_router.lookup(path, Method::Get),
-            RouteLookup::Match(_)
+            resolve_app_route(
+                &self.ws_router,
+                path,
+                Method::Get,
+                self.config.trailing_slash_mode,
+                |route| self.ws_routes.iter().find(|entry| entry.path == route.path),
+            )
+            .target,
+            AppRouteTarget::Matched(Some(_)) | AppRouteTarget::Redirect(_)
         )
     }
 
@@ -2519,36 +2527,25 @@ impl App {
     /// bodies and background tasks.
     pub async fn handle(&self, ctx: &RequestContext, req: &mut Request) -> Response {
         self.prepare_request(req);
-        // Use the trie-based router for efficient matching with path parameter extraction
-        let handler = match self.router.lookup(req.path(), req.method()) {
-            RouteLookup::Match(route_match) => {
-                // Find the handler by matching the route path
-                let entry = self.routes.iter().find(|e| {
-                    e.method == route_match.route.method && e.path == route_match.route.path
-                });
-
-                // Store extracted path parameters in the request
-                if !route_match.params.is_empty() {
-                    let path_params = crate::extract::PathParams::from_pairs(
-                        route_match
-                            .params
-                            .iter()
-                            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                            .collect(),
-                    );
-                    req.insert_extension(path_params);
-                }
-
-                match entry {
-                    Some(entry) => RouteHandler::Matched(entry),
-                    // This should never happen if router and routes are in sync.
-                    None => RouteHandler::RoutingResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR,
-                        allow: None,
-                    },
-                }
-            }
-            RouteLookup::MethodNotAllowed { allowed } => {
+        let selected = resolve_app_route(
+            &self.router,
+            req.path(),
+            req.method(),
+            self.config.trailing_slash_mode,
+            |route| {
+                self.routes
+                    .iter()
+                    .find(|entry| entry.method == route.method && entry.path == route.path)
+            },
+        );
+        let handler = match selected.store_params(req) {
+            AppRouteTarget::Matched(Some(entry)) => RouteHandler::Matched(entry),
+            // This should never happen if router and routes are in sync.
+            AppRouteTarget::Matched(None) => RouteHandler::RoutingResponse {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                allow: None,
+            },
+            AppRouteTarget::MethodNotAllowed(allowed) => {
                 // Auto-handle `OPTIONS` by returning 204 with an `Allow` header.
                 // For other methods, return 405 with the `Allow` header.
                 if req.method() == Method::Options {
@@ -2568,7 +2565,8 @@ impl App {
                     }
                 }
             }
-            RouteLookup::NotFound => RouteHandler::RoutingResponse {
+            AppRouteTarget::Redirect(path) => RouteHandler::slash_redirect(req, &path),
+            AppRouteTarget::NotFound => RouteHandler::RoutingResponse {
                 status: StatusCode::NOT_FOUND,
                 allow: None,
             },
@@ -2613,37 +2611,27 @@ impl App {
     ) -> Response {
         self.prepare_request(req);
         let _ = req.take_extension::<AdmittedWebSocketRoute>();
-        let handler = match self.ws_router.lookup(req.path(), req.method()) {
-            RouteLookup::Match(route_match) => {
-                let entry = self
-                    .ws_routes
-                    .iter()
-                    .find(|e| e.path == route_match.route.path);
-
-                if !route_match.params.is_empty() {
-                    let path_params = crate::extract::PathParams::from_pairs(
-                        route_match
-                            .params
-                            .iter()
-                            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                            .collect(),
-                    );
-                    req.insert_extension(path_params);
-                }
-
-                match entry {
-                    Some(entry) => RouteHandler::WebSocketUpgrade { entry, accept },
-                    None => RouteHandler::RoutingResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR,
-                        allow: None,
-                    },
-                }
+        let selected = resolve_app_route(
+            &self.ws_router,
+            req.path(),
+            req.method(),
+            self.config.trailing_slash_mode,
+            |route| self.ws_routes.iter().find(|entry| entry.path == route.path),
+        );
+        let handler = match selected.store_params(req) {
+            AppRouteTarget::Matched(Some(entry)) => {
+                RouteHandler::WebSocketUpgrade { entry, accept }
             }
-            RouteLookup::MethodNotAllowed { allowed } => RouteHandler::RoutingResponse {
+            AppRouteTarget::Matched(None) => RouteHandler::RoutingResponse {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                allow: None,
+            },
+            AppRouteTarget::MethodNotAllowed(allowed) => RouteHandler::RoutingResponse {
                 status: StatusCode::METHOD_NOT_ALLOWED,
                 allow: Some(allowed.header_value()),
             },
-            RouteLookup::NotFound => RouteHandler::RoutingResponse {
+            AppRouteTarget::Redirect(path) => RouteHandler::slash_redirect(req, &path),
+            AppRouteTarget::NotFound => RouteHandler::RoutingResponse {
                 status: StatusCode::NOT_FOUND,
                 allow: None,
             },
@@ -2824,9 +2812,77 @@ impl Handler for App {
     }
 }
 
+/// Keep route identity borrowed from the application's registered entries while
+/// owning captures that may come from a temporary alternate path.
+struct AppRouteLookup<'a, T> {
+    target: AppRouteTarget<'a, T>,
+    params: Vec<(String, String)>,
+}
+
+enum AppRouteTarget<'a, T> {
+    Matched(Option<&'a T>),
+    MethodNotAllowed(fastapi_router::AllowedMethods),
+    Redirect(String),
+    NotFound,
+}
+
+impl<'a, T> AppRouteLookup<'a, T> {
+    fn from_lookup(lookup: RouteLookup<'_>, select: &impl Fn(&Route) -> Option<&'a T>) -> Self {
+        let (target, params) = match lookup {
+            RouteLookup::Match(matched) => (
+                AppRouteTarget::Matched(select(matched.route)),
+                matched
+                    .params
+                    .into_iter()
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                    .collect(),
+            ),
+            RouteLookup::MethodNotAllowed { allowed } => {
+                (AppRouteTarget::MethodNotAllowed(allowed), Vec::new())
+            }
+            RouteLookup::NotFound => (AppRouteTarget::NotFound, Vec::new()),
+        };
+        Self { target, params }
+    }
+
+    fn store_params(self, req: &mut Request) -> AppRouteTarget<'a, T> {
+        let _ = req.take_extension::<crate::extract::PathParams>();
+        if !self.params.is_empty() {
+            req.insert_extension(crate::extract::PathParams::from_pairs(self.params));
+        }
+        self.target
+    }
+}
+
+fn resolve_app_route<'a, T>(
+    router: &Router,
+    path: &str,
+    method: Method,
+    mode: crate::routing::TrailingSlashMode,
+    select: impl Fn(&Route) -> Option<&'a T>,
+) -> AppRouteLookup<'a, T> {
+    let exact = router.lookup(path, method);
+    if !matches!(exact, RouteLookup::NotFound) {
+        // A real path, including its 405/OPTIONS result or a catch-all match,
+        // always wins over routes reachable only through slash normalization.
+        return AppRouteLookup::from_lookup(exact, &select);
+    }
+    let Some(alternate) = mode.alternate_path(path) else {
+        return AppRouteLookup::from_lookup(exact, &select);
+    };
+    let mut selected = AppRouteLookup::from_lookup(router.lookup(&alternate, method), &select);
+    if mode != crate::routing::TrailingSlashMode::MatchBoth
+        && !matches!(selected.target, AppRouteTarget::NotFound)
+    {
+        selected.target = AppRouteTarget::Redirect(alternate.into_owned());
+    }
+    selected
+}
+
 /// Terminal dispatch so middleware can wrap both routes and routing responses.
 enum RouteHandler<'a> {
     Matched(&'a RouteEntry),
+    Redirect(String),
     PayloadTooLarge {
         size: usize,
         limit: usize,
@@ -2841,6 +2897,18 @@ enum RouteHandler<'a> {
     },
 }
 
+impl RouteHandler<'_> {
+    fn slash_redirect(req: &Request, path: &str) -> Self {
+        match crate::routing::slash_redirect_location(path, req.root_path(), req.query()) {
+            Some(location) => Self::Redirect(location),
+            None => Self::RoutingResponse {
+                status: StatusCode::NOT_FOUND,
+                allow: None,
+            },
+        }
+    }
+}
+
 impl<'a> Handler for RouteHandler<'a> {
     fn call<'b>(
         &'b self,
@@ -2852,6 +2920,10 @@ impl<'a> Handler for RouteHandler<'a> {
                 let handler = entry.handler.clone();
                 Box::pin(async move { handler(ctx, req).await })
             }
+            Self::Redirect(location) => Box::pin(std::future::ready(
+                Response::with_status(StatusCode::PERMANENT_REDIRECT)
+                    .header("location", location.as_bytes().to_vec()),
+            )),
             Self::PayloadTooLarge { size, limit } => {
                 let error = crate::error::HttpError::payload_too_large().with_detail(format!(
                     "Request body too large: {size} bytes exceeds {limit} byte limit"

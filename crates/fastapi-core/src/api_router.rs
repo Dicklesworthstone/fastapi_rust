@@ -765,6 +765,13 @@ impl APIRouter {
             .map(move |route| {
                 // Combine prefix with route path
                 let full_path = combine_paths(&prefix, &route.path);
+                // Intermediate router composition must preserve an empty child
+                // path; only the final application root becomes '/'.
+                let full_path = if full_path.is_empty() {
+                    "/".to_owned()
+                } else {
+                    full_path
+                };
 
                 // Clone dependencies for the wrapped handler
                 let deps: Vec<RouterDependency> = router_deps
@@ -796,7 +803,7 @@ impl APIRouter {
 /// Combines two path segments, handling slashes correctly.
 fn combine_paths(prefix: &str, path: &str) -> String {
     match (prefix.is_empty(), path.is_empty()) {
-        (true, true) => "/".to_string(),
+        (true, true) => String::new(),
         (true, false) => {
             if path.starts_with('/') {
                 path.to_string()
@@ -807,11 +814,13 @@ fn combine_paths(prefix: &str, path: &str) -> String {
         (false, true) => prefix.to_string(),
         (false, false) => {
             let prefix = prefix.trim_end_matches('/');
-            let path = path.trim_start_matches('/');
-            if path.is_empty() {
-                prefix.to_string()
+            let without_leading = path.trim_start_matches('/');
+            if without_leading.is_empty() {
+                // A child root '/' is a declared slash, while an empty child
+                // path selects the bare prefix. Keep those routes distinct.
+                format!("{prefix}{path}")
             } else {
-                format!("{}/{}", prefix, path)
+                format!("{prefix}/{without_leading}")
             }
         }
     }
@@ -995,10 +1004,14 @@ mod tests {
 
     #[test]
     fn test_combine_paths() {
-        assert_eq!(combine_paths("", ""), "/");
+        assert_eq!(combine_paths("", ""), "");
         assert_eq!(combine_paths("", "/users"), "/users");
         assert_eq!(combine_paths("", "users"), "/users");
         assert_eq!(combine_paths("/api", ""), "/api");
+        assert_eq!(combine_paths("/api", "/"), "/api/");
+        assert_eq!(combine_paths("/api/", "/"), "/api/");
+        assert_eq!(combine_paths("/api", "//"), "/api//");
+        assert_eq!(combine_paths("", "/"), "/");
         assert_eq!(combine_paths("/api", "/users"), "/api/users");
         assert_eq!(combine_paths("/api", "users"), "/api/users");
         assert_eq!(combine_paths("/api/", "/users"), "/api/users");

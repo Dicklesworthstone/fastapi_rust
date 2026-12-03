@@ -47,6 +47,59 @@ let app = App::builder()
 | PATCH | Partial resource update |
 | DELETE | Remove resource |
 
+## Trailing Slashes
+
+`AppConfig::trailing_slash_mode` controls the real application router, including
+WebSocket handshake routing. The default is `Strict`:
+
+| Mode | Behavior after no exact path matches |
+|------|--------------------------------------|
+| `Strict` | Return 404; `/items` and `/items/` are distinct routes. |
+| `Redirect` | Redirect `/items/` to a registered `/items` with 308. |
+| `RedirectWithSlash` | Redirect `/items` to a registered `/items/` with 308. |
+| `MatchBoth` | Dispatch either form to the registered route without a redirect. |
+
+```rust
+use fastapi::core::{App, AppConfig, Request, RequestContext, Response};
+use fastapi::core::routing::TrailingSlashMode;
+
+fn items(_: &RequestContext, _: &mut Request) -> std::future::Ready<Response> {
+    std::future::ready(Response::ok().body_text("items"))
+}
+
+let app = App::builder()
+    .config(AppConfig::new().trailing_slash_mode(TrailingSlashMode::RedirectWithSlash))
+    .get("/items/", items)
+    .build();
+```
+
+An exact path always wins, including an exact path's 405 response and automatic
+OPTIONS handling. For example, if GET `/items` and POST `/items/` are both
+registered, POST `/items` returns 405 instead of redirecting to the other route.
+HEAD keeps its normal explicit-HEAD or GET fallback behavior. A nonexistent
+route or invalid typed parameter such as `/items/not-an-integer/` does not
+redirect to `/items/{id:int}`.
+
+Redirects run through application middleware and retain the request method via
+308. Their `Location` contains the configured `root_path` and original query
+string, with path characters encoded safely. Host and forwarding headers do not
+choose the redirect destination. Paths containing dot segments are not redirected
+because URL normalization could change their destination. The root `/` never
+self-redirects. Catch-all parameters retain their complete remaining path,
+including repeated and trailing slashes.
+
+`MatchBoth` leaves the original request path and raw target intact. Extracted
+parameters still come from the selected route, and OpenAPI and reverse URL
+generation retain that route's declared canonical path. For included routers,
+`APIRouter::with_prefix("/users").get("", handler)` declares `/users`, while
+`.get("/", handler)` declares `/users/`.
+
+Earlier versions discarded terminal slashes inside the trie even when `Strict`
+was configured. Strict matching is now enforced, and both forms can be registered
+independently. Select `MatchBoth` when an existing application needs to continue
+accepting both forms. Repeated terminal slashes are distinct path segments rather
+than aliases for one slash.
+
 ## Handler Functions
 
 Handlers are functions that process requests and return responses:
