@@ -158,6 +158,20 @@ impl IntoResponse for DigestAuthError {
 impl FromRequest for DigestAuth {
     type Error = DigestAuthError;
 
+    fn is_missing(error: &Self::Error) -> bool {
+        matches!(error.kind, DigestAuthErrorKind::MissingHeader)
+    }
+
+    async fn from_request_optional(
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<Option<Self>, Self::Error> {
+        if crate::extract::has_other_authorization_scheme(req, "Digest") {
+            return Ok(None);
+        }
+        crate::extract::extract_optional::<Self>(ctx, req).await
+    }
+
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         let auth_header = req.headers().get("authorization").ok_or(DigestAuthError {
             kind: DigestAuthErrorKind::MissingHeader,

@@ -1102,17 +1102,16 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         }
         if first_multipart == Some(i) {
             arg_extracts.push(quote! {
-                    let mut __multipart = if #allow_absent_form && req.body().is_empty() && req.headers().get("content-type").is_none() {
-                        fastapi_core::MultipartForm::new()
+                    let __multipart_result = if #allow_absent_form {
+                        <fastapi_core::MultipartForm as fastapi_core::FromRequest>::from_request_optional(ctx, req)
+                            .await
+                            .map(|form| form.unwrap_or_else(fastapi_core::MultipartForm::new))
                     } else {
-                        match __extract_or_response(
-                            <fastapi_core::MultipartForm as fastapi_core::FromRequest>::from_request(ctx, req).await,
-                            ctx,
-                            req,
-                        ) {
-                            Ok(form) => form,
-                            Err(response) => return response,
-                        }
+                        <fastapi_core::MultipartForm as fastapi_core::FromRequest>::from_request(ctx, req).await
+                    };
+                    let mut __multipart = match __extract_or_response(__multipart_result, ctx, req) {
+                        Ok(form) => form,
+                        Err(response) => return response,
                     };
                 });
         }

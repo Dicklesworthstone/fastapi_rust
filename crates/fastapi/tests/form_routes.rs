@@ -220,6 +220,40 @@ fn form_bodies_in_served_openapi_match_the_handler_contract() {
     assert_eq!(response.text(), "hello");
 }
 
+#[test]
+fn optional_form_routes_preserve_media_validation_and_size_rejections() {
+    let client = TestClient::new(App::builder().route_entry(optional_form_route()).build());
+    let absent = client.post("/optional-form").send();
+    assert_eq!(absent.status(), StatusCode::OK);
+    assert_eq!(absent.text(), "");
+    let wrong_media = client
+        .post("/optional-form")
+        .json(&serde_json::json!({"name": "Ada"}))
+        .send();
+    assert_eq!(wrong_media.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let incomplete = client
+        .post("/optional-form")
+        .header_str("content-type", "application/x-www-form-urlencoded")
+        .body_str("other=value")
+        .send();
+    assert_eq!(incomplete.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        incomplete.json::<serde_json::Value>().unwrap()["detail"][0]["loc"],
+        serde_json::json!(["body", "name"])
+    );
+    let limited = TestClient::new(
+        App::builder()
+            .config(AppConfig::new().max_body_size(4))
+            .route_entry(optional_form_route())
+            .build(),
+    );
+    let oversized = limited
+        .post("/optional-form")
+        .header_str("content-type", "application/x-www-form-urlencoded")
+        .body_str("name=Ada")
+        .send();
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
 
 mod oauth2_password_forms {
     use super::*;
@@ -352,6 +386,17 @@ mod oauth2_password_forms {
         let response = client.post("/oauth2/token-optional").send();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(!response.json::<bool>().unwrap());
+        let response = client
+            .post("/oauth2/token-optional")
+            .header_str("content-type", "application/x-www-form-urlencoded")
+            .body_str("username=ada")
+            .send();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let response = client
+            .post("/oauth2/token-optional")
+            .json(&json!({"username": "ada", "password": "opaque"}))
+            .send();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
         let limited = TestClient::new(
             App::builder()
@@ -395,14 +440,19 @@ mod oauth2_password_forms {
             assert_eq!(body["content"].as_object().unwrap().len(), 1);
             let reference = &body["content"]["application/x-www-form-urlencoded"]["schema"]["$ref"];
             assert_eq!(reference, &json!(format!("#/components/schemas/{name}")));
-            let schema = doc.pointer(reference.as_str().unwrap().trim_start_matches('#')).unwrap();
+            let schema = doc
+                .pointer(reference.as_str().unwrap().trim_start_matches('#'))
+                .unwrap();
             let required = schema["required"].as_array().unwrap();
             assert!(required.contains(&json!("username")));
             assert!(required.contains(&json!("password")));
             assert_eq!(required.contains(&json!("grant_type")), strict);
             assert!(!required.contains(&json!("scope")));
             assert_eq!(schema["properties"]["scope"]["type"], "string");
-            assert_eq!(schema["properties"]["grant_type"]["enum"], json!(["password"]));
+            assert_eq!(
+                schema["properties"]["grant_type"]["enum"],
+                json!(["password"])
+            );
             assert!(schema["properties"].get("scopes").is_none());
             assert!(operation.get("security").is_none());
             if body_required {
@@ -625,7 +675,11 @@ mod file_parameters {
     }
 
     #[post("/annotated")]
-    async fn annotated(_cx: &Cx, meta: Valid<Form<AttachmentMetadata>>, file: UploadFile) -> Json<Value> {
+    async fn annotated(
+        _cx: &Cx,
+        meta: Valid<Form<AttachmentMetadata>>,
+        file: UploadFile,
+    ) -> Json<Value> {
         Json(json!([meta.name, meta.copies, meta.tags, file.filename]))
     }
 
@@ -635,63 +689,110 @@ mod file_parameters {
     }
 
     fn mixed() -> TestClient<App> {
-        TestClient::new(App::builder().openapi(fastapi_rust::OpenApiConfig::new())
-            .route_entry(annotated_route()).route_entry(file_first_route()).build())
+        TestClient::new(
+            App::builder()
+                .openapi(fastapi_rust::OpenApiConfig::new())
+                .route_entry(annotated_route())
+                .route_entry(file_first_route())
+                .build(),
+        )
     }
 
     #[test]
     fn multipart_model_and_file_share_the_request_regardless_of_argument_order() {
         let client = mixed();
-        let parts: &[(&str,Option<&str>,&[u8])] = &[
-            ("copies",None,b"3"), ("tags[]",None,b"first"), ("file",Some("x"), &[0,255]),
-            ("display-name",None,b"A+%2B"), ("tags",None,b"last"), ("copies",None,b"12"),
+        let parts: &[(&str, Option<&str>, &[u8])] = &[
+            ("copies", None, b"3"),
+            ("tags[]", None, b"first"),
+            ("file", Some("x"), &[0, 255]),
+            ("display-name", None, b"A+%2B"),
+            ("tags", None, b"last"),
+            ("copies", None, b"12"),
         ];
         let resp = send(&client, "/annotated", parts);
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.json::<Value>().unwrap(), json!(["A+%2B",12,["first","last"],"x"]));
-        assert_eq!(send(&client, "/file-first", parts).json::<Value>().unwrap(), json!(["A+%2B",2]));
+        assert_eq!(
+            resp.json::<Value>().unwrap(),
+            json!(["A+%2B", 12, ["first", "last"], "x"])
+        );
+        assert_eq!(
+            send(&client, "/file-first", parts).json::<Value>().unwrap(),
+            json!(["A+%2B", 2])
+        );
         // Omitting the declared text model's fields still runs typed form validation.
-        let resp = send(&client, "/file-first", &[("file",Some("x"), b"")]);
+        let resp = send(&client, "/file-first", &[("file", Some("x"), b"")]);
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[test]
     fn multipart_text_model_errors_preserve_validation_and_media_semantics() {
         let client = mixed();
-        for (name, copies, loc) in [
-            ("x","12","display-name"), ("valid","oops","copies"),
-        ] {
-            let resp = send(&client, "/annotated",&[
-                ("file",Some("x"),b""),("display-name",None,name.as_bytes()),("copies",None,copies.as_bytes())
-            ]);
+        for (name, copies, loc) in [("x", "12", "display-name"), ("valid", "oops", "copies")] {
+            let resp = send(
+                &client,
+                "/annotated",
+                &[
+                    ("file", Some("x"), b""),
+                    ("display-name", None, name.as_bytes()),
+                    ("copies", None, copies.as_bytes()),
+                ],
+            );
             assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-            assert_eq!(resp.json::<Value>().unwrap()["detail"][0]["loc"], json!(["body",loc]));
+            assert_eq!(
+                resp.json::<Value>().unwrap()["detail"][0]["loc"],
+                json!(["body", loc])
+            );
         }
         // File bytes can be arbitrary. Invalid UTF-8 in a text part is a read error.
-        assert_eq!(send(&client, "/annotated", &[("file",Some("x"), &[255]),("display-name",None,&[255]),("copies",None,b"2")]).status(), StatusCode::BAD_REQUEST);
-        assert_eq!(client.post("/annotated").header_str("content-type","application/x-www-form-urlencoded").body_str("copies=2").send().status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(
+            send(
+                &client,
+                "/annotated",
+                &[
+                    ("file", Some("x"), &[255]),
+                    ("display-name", None, &[255]),
+                    ("copies", None, b"2")
+                ]
+            )
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .post("/annotated")
+                .header_str("content-type", "application/x-www-form-urlencoded")
+                .body_str("copies=2")
+                .send()
+                .status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
     }
 
     #[test]
     fn multipart_openapi_combines_input_properties_and_rejects_ambiguous_names() {
         let doc: Value = mixed().get("/openapi.json").send().json().unwrap();
         let body = &doc["paths"]["/annotated"]["post"]["requestBody"];
-        assert_eq!(body["required"],true);
+        assert_eq!(body["required"], true);
         let schema = &body["content"]["multipart/form-data"]["schema"];
-        assert_eq!(schema["additionalProperties"],false);
-        assert_eq!(schema["properties"]["display-name"]["type"],"string");
-        assert_eq!(schema["properties"]["file"]["format"],"binary");
-        assert_eq!(schema["properties"]["copies"]["type"],"integer");
-        assert_eq!(schema["properties"]["tags"]["type"],"array");
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["properties"]["display-name"]["type"], "string");
+        assert_eq!(schema["properties"]["file"]["format"], "binary");
+        assert_eq!(schema["properties"]["copies"]["type"], "integer");
+        assert_eq!(schema["properties"]["tags"]["type"], "array");
         let required = schema["required"].as_array().unwrap();
-        assert_eq!(required.len(),3);
-        for name in ["display-name","copies","file"] { assert!(required.contains(&json!(name))); }
+        assert_eq!(required.len(), 3);
+        for name in ["display-name", "copies", "file"] {
+            assert!(required.contains(&json!(name)));
+        }
 
         #[post("/collision")]
-        async fn collision(_cx: &Cx, _meta: Form<AttachmentMetadata>, copies: UploadFile) -> Json<usize> {
+        async fn collision(
+            _cx: &Cx,
+            _meta: Form<AttachmentMetadata>,
+            copies: UploadFile,
+        ) -> Json<usize> {
             Json(copies.size())
         }
         assert!(std::panic::catch_unwind(collision_route).is_err());
     }
-
 }

@@ -41,7 +41,7 @@ let app = App::builder()
 
 - **Route `Result` errors and extractor rejections**: Macro routes (`#[get]`, `#[post]`, etc.) and fluent routes (`AppBuilder::get`/`post`/...) convert `Result<T, E>` errors (including type aliases and `-> impl IntoResponse`) and `FromRequest::Error` rejections by consulting the active `App`'s `ExceptionHandlers` registry before response middleware `after()` hooks and dependency cleanups run.
 - **Exact-type lookup**: Lookup matches the concrete Rust `TypeId` of the error (for extractors, the outer `FromRequest::Error` rejection type such as `PathExtractError` or `JsonExtractError`, rather than inferred HTTP status codes or inner `ValidationErrors`).
-- **Fallback and boundaries**: Unregistered errors (including response-valued errors that do not implement `std::error::Error` or `Sync`) fall back directly to their `IntoResponse::into_response` implementation. Already-converted `Response` values and successful responses are never reinterpreted, and `Option<T>` extractors continue to swallow extraction failures as `None`. Registries are scoped per `App` with no global cross-talk.
+- **Fallback and boundaries**: Unregistered errors (including response-valued errors that do not implement `std::error::Error` or `Sync`) fall back directly to their `IntoResponse::into_response` implementation. Already-converted `Response` values and successful responses are never reinterpreted. `Option<T>` extractors preserve the original rejection type and custom exception handler for invalid supplied input; only genuine absence becomes `None`. Registries are scoped per `App` with no global cross-talk.
 
 ## Error Response Pattern
 

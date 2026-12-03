@@ -15,6 +15,74 @@ use fastapi_core::{
     Response, ResponseBody, StatusCode, TestClient, TestFixture,
 };
 
+mod optional_upload_streams {
+    use super::*;
+    use fastapi_core::{Body, Json, RequestBodyStreamError, UploadFile};
+
+    #[fastapi_macros::post("/optional-upload-stream")]
+    async fn upload(file: Option<UploadFile>) -> Json<Option<usize>> {
+        Json(file.map(|file| file.size()))
+    }
+
+    fn send(body: Body, content_type: Option<&str>) -> Response {
+        let app = App::builder().route_entry(upload_route()).build();
+        let ctx = RequestContext::new(asupersync::Cx::for_testing(), 1);
+        let mut request = Request::new(Method::Post, "/optional-upload-stream");
+        if let Some(content_type) = content_type {
+            request
+                .headers_mut()
+                .insert("content-type", content_type.as_bytes().to_vec());
+        }
+        request.set_body(body);
+        futures_executor::block_on(app.handle(&ctx, &mut request))
+    }
+
+    #[test]
+    fn optional_file_macro_checks_streams_instead_of_trusting_zero_length_hints() {
+        let absent = send(
+            Body::streaming_with_size(asupersync::stream::iter([Ok(Vec::new())]), 0),
+            None,
+        );
+        assert_eq!(absent.status(), StatusCode::OK);
+        assert!(matches!(absent.body_ref(), ResponseBody::Bytes(bytes) if bytes == b"null"));
+
+        let failed = send(
+            Body::streaming_with_size(
+                asupersync::stream::iter([Err(RequestBodyStreamError::Io("read failed".into()))]),
+                0,
+            ),
+            None,
+        );
+        assert_eq!(failed.status(), StatusCode::BAD_REQUEST);
+        let unexpected = send(
+            Body::streaming_with_size(asupersync::stream::iter([Ok(b"actual body".to_vec())]), 0),
+            None,
+        );
+        assert_eq!(unexpected.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[test]
+    fn optional_file_macro_parses_nonempty_streams_and_preserves_multipart_failures() {
+        const CONTENT_TYPE: &str = "multipart/form-data; boundary=b";
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\nhello\r\n--b--\r\n";
+        let chunks = std::iter::once(Ok(Vec::new()))
+            .chain(body.chunks(3).map(|chunk| Ok(chunk.to_vec())))
+            .collect::<Vec<_>>();
+        let present = send(
+            Body::streaming_with_size(asupersync::stream::iter(chunks), 0),
+            Some(CONTENT_TYPE),
+        );
+        assert_eq!(present.status(), StatusCode::OK);
+        assert!(matches!(present.body_ref(), ResponseBody::Bytes(bytes) if bytes == b"5"));
+
+        let malformed = send(
+            Body::streaming_with_size(asupersync::stream::iter([Ok(b"broken".to_vec())]), 0),
+            Some(CONTENT_TYPE),
+        );
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
 // =============================================================================
 // Test Fixtures
 // =============================================================================

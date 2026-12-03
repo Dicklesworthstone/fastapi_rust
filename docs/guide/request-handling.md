@@ -66,6 +66,21 @@ async fn get_user(_cx: &Cx, id: Path<i64>, q: Query<Pagination>) -> StatusCode {
 }
 ```
 
+## Optional extractors
+
+`Option<T>` makes input optional while preserving errors for supplied input.
+An absent JSON body or JSON `null` becomes `None`; malformed JSON, invalid model
+fields, body-limit failures and read failures retain their original rejections.
+The same distinction applies to query models, forms, headers and cookies.
+`Option<Valid<T>>` still validates a supplied value, and optional request models
+retain their 422 response documentation. Path parameters remain required.
+
+Optional authentication accepts an absent credential or a different authorization
+scheme, allowing Basic and Bearer alternatives to coexist. Malformed credentials
+for the selected scheme still reject the request. Custom extractors propagate
+errors by default; implement `FromRequest::is_missing` for typed absence errors
+or `from_request_optional` when presence must be checked before parsing.
+
 ## Multiple JSON body parameters
 
 A single `Json<T>` parameter reads the entire JSON body. With two or more JSON
@@ -113,8 +128,8 @@ validation with error locations such as `["body", "item", "quantity"]`.
 Missing required fields and malformed supplied values return 422. In a shared
 body, `Option<Json<T>>` and `Option<Valid<Json<T>>>` accept missing or null fields;
 supplied invalid values still return an error. If all fields are optional, the
-entire body may be absent. These shared-body rules do not change existing
-single-extractor behavior.
+entire body may be absent. Single optional JSON extractors follow the same
+absence and invalid-input distinction.
 
 OpenAPI describes the combined object, each input model, nullable optional
 properties, and required fields. The request body is required when at least one

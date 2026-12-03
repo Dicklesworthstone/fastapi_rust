@@ -6,7 +6,7 @@
 use crate::context::RequestContext;
 use crate::error::{HttpError, ValidationError, ValidationErrors};
 use crate::multipart;
-use crate::request::{Body, Request, RequestBodyStreamError};
+use crate::request::{Body, Request, RequestBodyStream, RequestBodyStreamError};
 use crate::response::IntoResponse;
 use serde::de::{
     self, DeserializeOwned, Deserializer, IntoDeserializer, MapAccess, SeqAccess, Visitor,
@@ -74,6 +74,98 @@ async fn collect_body_limited(
                 let _ = ctx.checkpoint();
             }
             Ok(out)
+        }
+    }
+}
+
+/// Put a probed chunk back before the remaining request stream. Optional
+/// multipart extraction must preserve incremental parsing and spool-backed files.
+struct PrefixedBodyStream {
+    prefix: Option<Vec<u8>>,
+    stream: RequestBodyStream,
+}
+
+impl asupersync::stream::Stream for PrefixedBodyStream {
+    type Item = Result<Vec<u8>, RequestBodyStreamError>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        task: &mut Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if let Some(prefix) = this.prefix.take() {
+            std::task::Poll::Ready(Some(Ok(prefix)))
+        } else {
+            this.stream.as_mut().poll_next(task)
+        }
+    }
+}
+
+/// Determine actual body presence without trusting a length hint or buffering
+/// the entire stream. A transport failure or oversized prefix is never absence.
+async fn optional_body_present(
+    ctx: &RequestContext,
+    req: &mut Request,
+    limit: usize,
+) -> Result<bool, RequestBodyStreamError> {
+    match req.take_body() {
+        Body::Empty => Ok(false),
+        Body::Bytes(bytes) => {
+            if bytes.len() > limit {
+                return Err(RequestBodyStreamError::TooLarge {
+                    received: bytes.len(),
+                    max: limit,
+                });
+            }
+            let present = !bytes.is_empty();
+            req.set_body(Body::Bytes(bytes));
+            Ok(present)
+        }
+        Body::Stream {
+            stream,
+            content_length,
+        } => {
+            if let Some(length) = content_length
+                && length > limit
+            {
+                return Err(RequestBodyStreamError::TooLarge {
+                    received: length,
+                    max: limit,
+                });
+            }
+            let mut stream = stream
+                .into_inner()
+                .unwrap_or_else(|error| error.into_inner());
+            loop {
+                let next = std::future::poll_fn(|task| stream.as_mut().poll_next(task)).await;
+                let Some(chunk) = next else {
+                    return if content_length.is_some_and(|length| length > 0) {
+                        Err(RequestBodyStreamError::ConnectionClosed)
+                    } else {
+                        Ok(false)
+                    };
+                };
+                let chunk = chunk?;
+                if chunk.len() > limit {
+                    return Err(RequestBodyStreamError::TooLarge {
+                        received: chunk.len(),
+                        max: limit,
+                    });
+                }
+                if chunk.is_empty() {
+                    let _ = ctx.checkpoint();
+                    continue;
+                }
+                let prefixed = PrefixedBodyStream {
+                    prefix: Some(chunk),
+                    stream,
+                };
+                req.set_body(match content_length {
+                    Some(length) => Body::streaming_with_size(prefixed, length),
+                    None => Body::streaming(prefixed),
+                });
+                return Ok(true);
+            }
         }
     }
 }
@@ -214,8 +306,31 @@ pub trait FromRequest: Sized {
     type Error: IntoResponse;
 
     /// Whether extraction can return the framework's standard 422 validation
-    /// response. Optional extraction absorbs failures and retains the default.
+    /// response. Optional extraction preserves validation failures.
     const HAS_VALIDATION_RESPONSE: bool = false;
+
+    /// Whether an extraction error means that the requested input is absent.
+    ///
+    /// The default is false: wrapping a custom extractor in [`Option`] must not
+    /// silently discard its errors. Override this only for typed missing-input
+    /// errors, never malformed values, failed validation, or transport failures.
+    /// Extractors for a whole body or grouped parameters should override
+    /// [`Self::from_request_optional`] to distinguish an absent source from
+    /// missing required fields inside a supplied value.
+    fn is_missing(_error: &Self::Error) -> bool {
+        false
+    }
+
+    /// Extract an optional value while retaining the original rejection type.
+    ///
+    /// Returns `None` only for genuine absence. Custom extractors can override
+    /// this hook when absence must be determined before parsing their input.
+    fn from_request_optional(
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> impl Future<Output = Result<Option<Self>, Self::Error>> + Send {
+        extract_optional::<Self>(ctx, req)
+    }
 
     /// Describe authentication performed by this extractor for OpenAPI.
     ///
@@ -253,6 +368,51 @@ pub trait FromRequest: Sized {
         ctx: &RequestContext,
         req: &mut Request,
     ) -> impl Future<Output = Result<Self, Self::Error>> + Send;
+}
+
+pub(crate) async fn extract_optional<T: FromRequest>(
+    ctx: &RequestContext,
+    req: &mut Request,
+) -> Result<Option<T>, T::Error> {
+    match T::from_request(ctx, req).await {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if T::is_missing(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Authorization is shared by several credential extractors. A different valid
+/// scheme means this credential was not supplied; malformed input for the
+/// selected scheme still reaches its typed parser and rejection.
+pub(crate) fn has_other_authorization_scheme(req: &Request, expected: &str) -> bool {
+    let Some(scheme) = req
+        .headers()
+        .get("authorization")
+        .and_then(|header| std::str::from_utf8(header).ok())
+        .and_then(|header| header.split_ascii_whitespace().next())
+    else {
+        return false;
+    };
+    scheme.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    }) && !scheme.eq_ignore_ascii_case(expected)
 }
 
 // ============================================================================
@@ -336,6 +496,39 @@ impl IntoResponse for multipart::FileFieldError {
 
 impl FromRequest for multipart::MultipartForm {
     type Error = MultipartExtractError;
+
+    async fn from_request_optional(
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<Option<Self>, Self::Error> {
+        let limit = extractor_config::<multipart::MultipartConfig>(req)
+            .map_or(
+                multipart::DEFAULT_MAX_TOTAL_SIZE,
+                multipart::MultipartConfig::get_max_total_size,
+            )
+            .min(ctx.max_body_size());
+        let present =
+            optional_body_present(ctx, req, limit)
+                .await
+                .map_err(|error| match error {
+                    RequestBodyStreamError::TooLarge { received, max } => {
+                        MultipartExtractError::PayloadTooLarge {
+                            size: received,
+                            limit: max,
+                        }
+                    }
+                    RequestBodyStreamError::ConnectionClosed => MultipartExtractError::BadRequest {
+                        message: RequestBodyStreamError::ConnectionClosed.to_string(),
+                    },
+                    RequestBodyStreamError::Io(message) => {
+                        MultipartExtractError::ReadError { message }
+                    }
+                })?;
+        if !present {
+            return Ok(None);
+        }
+        Self::from_request(ctx, req).await.map(Some)
+    }
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         let _ = ctx.checkpoint();
@@ -555,7 +748,8 @@ mod multipart_extractor_tests {
 
 // Implement for Option to make extractors optional
 impl<T: FromRequest> FromRequest for Option<T> {
-    type Error = std::convert::Infallible;
+    type Error = T::Error;
+    const HAS_VALIDATION_RESPONSE: bool = T::HAS_VALIDATION_RESPONSE;
 
     fn validation_location() -> Vec<crate::error::LocItem> {
         T::validation_location()
@@ -578,7 +772,7 @@ impl<T: FromRequest> FromRequest for Option<T> {
     }
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
-        Ok(T::from_request(ctx, req).await.ok())
+        T::from_request_optional(ctx, req).await
     }
 }
 
@@ -803,6 +997,23 @@ impl<T: DeserializeOwned> FromRequest for Json<T> {
     type Error = JsonExtractError;
     const HAS_VALIDATION_RESPONSE: bool = true;
 
+    async fn from_request_optional(
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<Option<Self>, Self::Error> {
+        let bytes = read_json_body(ctx, req, true).await?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_slice::<Option<T>>(&bytes)
+            .map(|value| value.map(Json))
+            .map_err(|error| JsonExtractError::DeserializeError {
+                message: error.to_string(),
+                line: Some(error.line()),
+                column: Some(error.column()),
+            })
+    }
+
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         let bytes = read_json_body(ctx, req, false).await?;
         serde_json::from_slice(&bytes)
@@ -851,6 +1062,10 @@ async fn read_json_body(
     }
 
     let limit = config.limit.min(ctx.max_body_size());
+    let declared_nonempty = matches!(
+        req.body(),
+        Body::Stream { content_length: Some(length), .. } if *length > 0
+    );
     let bytes = collect_body_limited(ctx, req.take_body(), limit)
         .await
         .map_err(|error| match error {
@@ -865,6 +1080,11 @@ async fn read_json_body(
             },
         })?;
     let _ = ctx.checkpoint();
+    if allow_empty && bytes.is_empty() && declared_nonempty {
+        return Err(JsonExtractError::ReadError {
+            message: RequestBodyStreamError::ConnectionClosed.to_string(),
+        });
+    }
     if !bytes.is_empty()
         && let Some(error) = content_type_error
     {
@@ -2822,6 +3042,17 @@ impl<T: DeserializeOwned> FromRequest for Query<T> {
     type Error = QueryExtractError;
     const HAS_VALIDATION_RESPONSE: bool = true;
 
+    async fn from_request_optional(
+        _ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<Option<Self>, Self::Error> {
+        let params = req
+            .get_extension::<QueryParams>()
+            .cloned()
+            .unwrap_or_else(|| QueryParams::parse(req.query().unwrap_or_default()));
+        Option::<T>::deserialize(QueryDeserializer::new(&params)).map(|value| value.map(Query))
+    }
+
     fn validation_location() -> Vec<crate::error::LocItem> {
         vec![crate::error::LocItem::field("query")]
     }
@@ -4539,6 +4770,13 @@ where
 {
     type Error = StateExtractError;
 
+    fn is_missing(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            StateExtractError::MissingAppState | StateExtractError::MissingStateType { .. }
+        )
+    }
+
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         // Get the AppState from request extensions
         let app_state = req
@@ -4755,7 +4993,7 @@ mod state_tests {
 /// Use [`NamedHeader<T, N>`] to extract a request header whose name is supplied
 /// by a [`HeaderName`] marker. Required named headers return a 422 validation
 /// response when missing or invalid; `Option<NamedHeader<T, N>>` yields `None`
-/// on extraction failure.
+/// only when the header is missing. Invalid supplied values still return 422.
 ///
 /// # Example
 ///
@@ -5052,6 +5290,10 @@ where
 {
     type Error = HeaderExtractError;
     const HAS_VALIDATION_RESPONSE: bool = true;
+
+    fn is_missing(error: &Self::Error) -> bool {
+        matches!(error, HeaderExtractError::MissingHeader { .. })
+    }
 
     fn validation_location() -> Vec<crate::error::LocItem> {
         vec![
@@ -5385,6 +5627,20 @@ impl IntoResponse for OAuth2BearerError {
 impl FromRequest for OAuth2PasswordBearer {
     type Error = OAuth2BearerError;
 
+    fn is_missing(error: &Self::Error) -> bool {
+        error.kind == OAuth2BearerErrorKind::MissingHeader
+    }
+
+    async fn from_request_optional(
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<Option<Self>, Self::Error> {
+        if has_other_authorization_scheme(req, "Bearer") {
+            return Ok(None);
+        }
+        extract_optional::<Self>(ctx, req).await
+    }
+
     fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
         Some(OAuth2PasswordBearerConfig::default().metadata())
     }
@@ -5481,6 +5737,16 @@ impl FromRequest for OAuth2PasswordRequestForm {
     type Error = FormExtractError;
     const HAS_VALIDATION_RESPONSE: bool = true;
 
+    async fn from_request_optional(
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<Option<Self>, Self::Error> {
+        if !optional_form_present(ctx, req).await? {
+            return Ok(None);
+        }
+        Self::from_request(ctx, req).await.map(Some)
+    }
+
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         let Form(mut fields) =
             Form::<std::collections::BTreeMap<String, String>>::from_request(ctx, req).await?;
@@ -5571,6 +5837,16 @@ impl fmt::Debug for OAuth2PasswordRequestFormStrict {
 impl FromRequest for OAuth2PasswordRequestFormStrict {
     type Error = FormExtractError;
     const HAS_VALIDATION_RESPONSE: bool = true;
+
+    async fn from_request_optional(
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<Option<Self>, Self::Error> {
+        if !optional_form_present(ctx, req).await? {
+            return Ok(None);
+        }
+        Self::from_request(ctx, req).await.map(Some)
+    }
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         let form = OAuth2PasswordRequestForm::from_request(ctx, req).await?;
@@ -5859,6 +6135,20 @@ impl IntoResponse for BasicAuthError {
 impl FromRequest for BasicAuth {
     type Error = BasicAuthError;
 
+    fn is_missing(error: &Self::Error) -> bool {
+        error.kind == BasicAuthErrorKind::MissingHeader
+    }
+
+    async fn from_request_optional(
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<Option<Self>, Self::Error> {
+        if has_other_authorization_scheme(req, "Basic") {
+            return Ok(None);
+        }
+        extract_optional::<Self>(ctx, req).await
+    }
+
     fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
         Some(fastapi_openapi::SecurityMetadata::new(
             "BasicAuth",
@@ -6016,6 +6306,20 @@ impl IntoResponse for BearerTokenError {
 
 impl FromRequest for BearerToken {
     type Error = BearerTokenError;
+
+    fn is_missing(error: &Self::Error) -> bool {
+        error.kind == BearerTokenErrorKind::MissingHeader
+    }
+
+    async fn from_request_optional(
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<Option<Self>, Self::Error> {
+        if has_other_authorization_scheme(req, "Bearer") {
+            return Ok(None);
+        }
+        extract_optional::<Self>(ctx, req).await
+    }
 
     fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
         Some(fastapi_openapi::SecurityMetadata::new(
@@ -6215,6 +6519,8 @@ pub enum ApiKeyErrorKind {
     Missing,
     /// API key is empty.
     Empty,
+    /// The header carrying the key is not valid UTF-8.
+    InvalidUtf8,
 }
 
 impl ApiKeyError {
@@ -6237,6 +6543,16 @@ impl ApiKeyError {
             name: name.into(),
         }
     }
+
+    /// Create an invalid header encoding error.
+    #[must_use]
+    pub fn invalid_utf8(location: ApiKeyLocation, name: impl Into<String>) -> Self {
+        Self {
+            kind: ApiKeyErrorKind::InvalidUtf8,
+            location,
+            name: name.into(),
+        }
+    }
 }
 
 impl fmt::Display for ApiKeyError {
@@ -6252,6 +6568,13 @@ impl fmt::Display for ApiKeyError {
             }
             ApiKeyErrorKind::Empty => {
                 write!(f, "Empty API key in {} '{}'", location_name, self.name)
+            }
+            ApiKeyErrorKind::InvalidUtf8 => {
+                write!(
+                    f,
+                    "Invalid UTF-8 for API key in {} '{}'",
+                    location_name, self.name
+                )
             }
         }
     }
@@ -6274,6 +6597,10 @@ impl IntoResponse for ApiKeyError {
 impl FromRequest for ApiKey {
     type Error = ApiKeyError;
 
+    fn is_missing(error: &Self::Error) -> bool {
+        error.kind == ApiKeyErrorKind::Missing
+    }
+
     fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
         Some(ApiKeyConfig::default().metadata())
     }
@@ -6294,26 +6621,31 @@ impl FromRequest for ApiKey {
             });
 
         let key = match location {
-            ApiKeyLocation::Header => req
-                .headers()
-                .get(name)
-                .and_then(|value| std::str::from_utf8(value).ok())
-                .map(|value| value.trim().to_owned()),
+            ApiKeyLocation::Header => match req.headers().get(name) {
+                Some(value) => Some(
+                    std::str::from_utf8(value)
+                        .map_err(|_| ApiKeyError::invalid_utf8(location, name))?
+                        .trim()
+                        .to_owned(),
+                ),
+                None => None,
+            },
             ApiKeyLocation::Query => match req.get_extension::<QueryParams>() {
                 Some(params) => params.get(name).map(str::to_owned),
                 None => QueryParams::parse(req.query().unwrap_or_default())
                     .get(name)
                     .map(str::to_owned),
             },
-            ApiKeyLocation::Cookie => req
-                .headers()
-                .get("cookie")
-                .and_then(|value| std::str::from_utf8(value).ok())
-                .and_then(|header| {
+            ApiKeyLocation::Cookie => match req.headers().get("cookie") {
+                Some(value) => {
+                    let header = std::str::from_utf8(value)
+                        .map_err(|_| ApiKeyError::invalid_utf8(location, name))?;
                     parse_cookies(header)
                         .find(|(cookie_name, _)| *cookie_name == name)
                         .map(|(_, value)| value.to_owned())
-                }),
+                }
+                None => None,
+            },
         }
         .ok_or_else(|| ApiKeyError::missing(location, name))?;
 
@@ -6525,6 +6857,13 @@ where
     type Error = CookieExtractError;
     const HAS_VALIDATION_RESPONSE: bool = true;
 
+    fn is_missing(error: &Self::Error) -> bool {
+        matches!(
+            error.kind,
+            CookieExtractErrorKind::NoCookieHeader | CookieExtractErrorKind::NotFound
+        )
+    }
+
     fn validation_location() -> Vec<crate::error::LocItem> {
         vec![
             crate::error::LocItem::field("cookie"),
@@ -6542,7 +6881,7 @@ where
             .ok_or_else(|| CookieExtractError::no_header(cookie_name))?;
 
         let cookie_str = std::str::from_utf8(cookie_header)
-            .map_err(|_| CookieExtractError::not_found(cookie_name))?;
+            .map_err(|_| CookieExtractError::parse_error(cookie_name))?;
 
         // Parse cookies and find the one we want
         for (name, value) in parse_cookies(cookie_str) {
@@ -6852,12 +7191,37 @@ impl<T: DeserializeOwned + Send + Sync + 'static> MultipartTextFields for Form<T
     }
 }
 
+async fn optional_form_present(
+    ctx: &RequestContext,
+    req: &mut Request,
+) -> Result<bool, FormExtractError> {
+    let limit = DEFAULT_JSON_LIMIT.min(ctx.max_body_size());
+    optional_body_present(ctx, req, limit)
+        .await
+        .map_err(|error| match error {
+            RequestBodyStreamError::TooLarge { received, .. } => {
+                FormExtractError::payload_too_large(received, limit)
+            }
+            other => FormExtractError::read_error(other.to_string()),
+        })
+}
+
 impl<T> FromRequest for Form<T>
 where
     T: serde::de::DeserializeOwned + Send + Sync + 'static,
 {
     type Error = FormExtractError;
     const HAS_VALIDATION_RESPONSE: bool = true;
+
+    async fn from_request_optional(
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<Option<Self>, Self::Error> {
+        if !optional_form_present(ctx, req).await? {
+            return Ok(None);
+        }
+        Self::from_request(ctx, req).await.map(Some)
+    }
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         // Check content type
@@ -7047,6 +7411,21 @@ where
 {
     type Error = ValidExtractError<T::Error>;
     const HAS_VALIDATION_RESPONSE: bool = true;
+
+    fn is_missing(error: &Self::Error) -> bool {
+        matches!(error, ValidExtractError::Extract(error) if T::is_missing(error))
+    }
+
+    async fn from_request_optional(
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<Option<Self>, Self::Error> {
+        T::from_request_optional(ctx, req)
+            .await
+            .map_err(ValidExtractError::Extract)?
+            .map(Self::validate_value)
+            .transpose()
+    }
 
     fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
         T::security_metadata()
@@ -8308,6 +8687,40 @@ mod optional_tests {
     // --- Option<Json<T>> Tests ---
 
     #[test]
+    fn optional_rejects_present_malformed_json() {
+        let ctx = test_context();
+        let mut req = Request::new(Method::Post, "/test");
+        req.headers_mut()
+            .insert("content-type", b"application/json".to_vec());
+        req.set_body(Body::Bytes(b"{ malformed".to_vec()));
+
+        // Optional input may be absent. It must not turn present invalid input
+        // into absence and allow the handler to continue with a default value.
+        assert!(
+            futures_executor::block_on(Option::<Json<serde_json::Value>>::from_request(
+                &ctx, &mut req,
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn optional_rejects_present_invalid_query() {
+        #[derive(serde::Deserialize)]
+        struct Input {
+            #[serde(rename = "page")]
+            _page: u32,
+        }
+        let ctx = test_context();
+        let mut req = Request::new(Method::Get, "/test");
+        req.set_query(Some("page=invalid".to_owned()));
+        assert!(
+            futures_executor::block_on(Option::<Query<Input>>::from_request(&ctx, &mut req))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn optional_json_present_valid() {
         use serde::Deserialize;
 
@@ -8330,7 +8743,7 @@ mod optional_tests {
     }
 
     #[test]
-    fn optional_json_invalid_content_type_returns_none() {
+    fn optional_json_invalid_content_type_preserves_rejection() {
         use serde::Deserialize;
 
         #[derive(Deserialize)]
@@ -8346,7 +8759,10 @@ mod optional_tests {
         req.set_body(Body::Bytes(b"{\"value\": 42}".to_vec()));
 
         let result = futures_executor::block_on(Option::<Json<Data>>::from_request(&ctx, &mut req));
-        assert!(result.unwrap().is_none());
+        assert!(matches!(
+            result,
+            Err(JsonExtractError::UnsupportedMediaType { .. })
+        ));
     }
 
     #[test]
@@ -8363,15 +8779,14 @@ mod optional_tests {
         let mut req = Request::new(Method::Post, "/test");
         req.headers_mut()
             .insert("content-type", b"application/json".to_vec());
-        // No body set, but content-type is present - will fail parsing
+        // The source is absent even when a content type was supplied.
 
         let result = futures_executor::block_on(Option::<Json<Data>>::from_request(&ctx, &mut req));
-        // Either None (if content-type check fails) or None from parse error
         assert!(result.unwrap().is_none());
     }
 
     #[test]
-    fn optional_json_malformed_returns_none() {
+    fn optional_json_malformed_preserves_rejection() {
         use serde::Deserialize;
 
         #[derive(Deserialize)]
@@ -8387,7 +8802,10 @@ mod optional_tests {
         req.set_body(Body::Bytes(b"{ not valid json }".to_vec()));
 
         let result = futures_executor::block_on(Option::<Json<Data>>::from_request(&ctx, &mut req));
-        assert!(result.unwrap().is_none());
+        assert!(matches!(
+            result,
+            Err(JsonExtractError::DeserializeError { .. })
+        ));
     }
 
     // --- Option<Path<T>> Tests ---
@@ -8409,17 +8827,17 @@ mod optional_tests {
     }
 
     #[test]
-    fn optional_path_missing_params_returns_none() {
+    fn optional_path_missing_routing_metadata_preserves_server_error() {
         let ctx = test_context();
         let mut req = Request::new(Method::Get, "/users/42");
         // No PathParams set
 
         let result = futures_executor::block_on(Option::<Path<i64>>::from_request(&ctx, &mut req));
-        assert!(result.unwrap().is_none());
+        assert!(matches!(result, Err(PathExtractError::MissingPathParams)));
     }
 
     #[test]
-    fn optional_path_invalid_type_returns_none() {
+    fn optional_path_invalid_type_preserves_rejection() {
         let ctx = test_context();
         let mut req = Request::new(Method::Get, "/users/abc");
         req.insert_extension(PathParams::from_pairs(vec![(
@@ -8428,7 +8846,7 @@ mod optional_tests {
         )]));
 
         let result = futures_executor::block_on(Option::<Path<i64>>::from_request(&ctx, &mut req));
-        assert!(result.unwrap().is_none());
+        assert!(matches!(result, Err(PathExtractError::InvalidValue { .. })));
     }
 
     // --- Option<Query<T>> Tests ---
@@ -8474,7 +8892,7 @@ mod optional_tests {
     }
 
     #[test]
-    fn optional_query_invalid_type_returns_none() {
+    fn optional_query_invalid_type_preserves_rejection() {
         use serde::Deserialize;
 
         #[derive(Deserialize)]
@@ -8489,7 +8907,386 @@ mod optional_tests {
 
         let result =
             futures_executor::block_on(Option::<Query<Params>>::from_request(&ctx, &mut req));
-        assert!(result.unwrap().is_none());
+        assert!(matches!(
+            result,
+            Err(QueryExtractError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn optional_json_accepts_absence_and_null_but_preserves_transport_errors() {
+        let ctx = RequestContext::with_body_limit(asupersync::Cx::for_testing(), 1, 8);
+        for body in [
+            Body::Empty,
+            Body::Bytes(Vec::new()),
+            Body::Bytes(b"null".to_vec()),
+            Body::streaming(asupersync::stream::iter([Ok(Vec::new())])),
+        ] {
+            let mut req = Request::new(Method::Post, "/test");
+            req.headers_mut()
+                .insert("content-type", b"application/json".to_vec());
+            req.set_body(body);
+            assert!(
+                futures_executor::block_on(Option::<Json<u32>>::from_request(&ctx, &mut req))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let mut absent = Request::new(Method::Post, "/test");
+        assert!(
+            futures_executor::block_on(Option::<Json<u32>>::from_request(&ctx, &mut absent))
+                .unwrap()
+                .is_none()
+        );
+
+        let mut oversized = Request::new(Method::Post, "/test");
+        oversized
+            .headers_mut()
+            .insert("content-type", b"application/json".to_vec());
+        oversized.set_body(Body::Bytes(b"123456789".to_vec()));
+        assert!(matches!(
+            futures_executor::block_on(Option::<Json<u64>>::from_request(&ctx, &mut oversized)),
+            Err(JsonExtractError::PayloadTooLarge { limit: 8, .. })
+        ));
+
+        let mut failed = Request::new(Method::Post, "/test");
+        failed
+            .headers_mut()
+            .insert("content-type", b"application/json".to_vec());
+        failed.set_body(Body::streaming(asupersync::stream::iter([
+            Ok(Vec::new()),
+            Err(RequestBodyStreamError::Io("read failed".into())),
+        ])));
+        assert!(matches!(
+            futures_executor::block_on(Option::<Json<u32>>::from_request(&ctx, &mut failed)),
+            Err(JsonExtractError::ReadError { message }) if message.contains("read failed")
+        ));
+        let mut truncated = Request::new(Method::Post, "/test");
+        truncated.set_body(Body::streaming_with_size(
+            asupersync::stream::iter([Ok(Vec::new())]),
+            1,
+        ));
+        assert!(matches!(
+            futures_executor::block_on(Option::<Json<u32>>::from_request(&ctx, &mut truncated)),
+            Err(JsonExtractError::ReadError { .. })
+        ));
+        let mut truncated_named = Request::new(Method::Post, "/test");
+        truncated_named.set_body(Body::streaming_with_size(
+            asupersync::stream::iter([Ok(Vec::new())]),
+            1,
+        ));
+        assert!(matches!(
+            futures_executor::block_on(JsonBodyFields::from_request(
+                &ctx,
+                &mut truncated_named,
+                false
+            )),
+            Err(JsonExtractError::ReadError { .. })
+        ));
+    }
+
+    #[test]
+    fn optional_models_reject_missing_fields_in_supplied_input() {
+        #[derive(serde::Deserialize)]
+        struct Input {
+            #[serde(rename = "first")]
+            _first: u32,
+            #[serde(rename = "second")]
+            _second: u32,
+        }
+        let ctx = test_context();
+        let mut query = Request::new(Method::Get, "/test");
+        query.set_query(Some("first=1".into()));
+        assert!(matches!(
+            futures_executor::block_on(Option::<Query<Input>>::from_request(&ctx, &mut query)),
+            Err(QueryExtractError::MissingParam { name }) if name == "second"
+        ));
+        let mut json = Request::new(Method::Post, "/test");
+        json.headers_mut()
+            .insert("content-type", b"application/json".to_vec());
+        json.set_body(Body::Bytes(br#"{"first":1}"#.to_vec()));
+        assert!(matches!(
+            futures_executor::block_on(Option::<Json<Input>>::from_request(&ctx, &mut json)),
+            Err(JsonExtractError::DeserializeError { .. })
+        ));
+        let mut form = Request::new(Method::Post, "/test");
+        form.headers_mut().insert(
+            "content-type",
+            b"application/x-www-form-urlencoded".to_vec(),
+        );
+        form.set_body(Body::Bytes(b"first=1".to_vec()));
+        assert!(matches!(
+            futures_executor::block_on(Option::<Form<Input>>::from_request(&ctx, &mut form)),
+            Err(FormExtractError {
+                kind: FormExtractErrorKind::Validation(_)
+            })
+        ));
+    }
+
+    #[test]
+    fn optional_forms_preserve_streamed_input_limits_and_read_failures() {
+        #[derive(serde::Deserialize)]
+        struct Input {
+            value: u32,
+        }
+        let ctx = RequestContext::with_body_limit(asupersync::Cx::for_testing(), 1, 16);
+        for body in [
+            Body::Empty,
+            Body::streaming(asupersync::stream::iter([Ok(Vec::new())])),
+        ] {
+            let mut req = Request::new(Method::Post, "/test");
+            req.set_body(body);
+            assert!(
+                futures_executor::block_on(Option::<Form<Input>>::from_request(&ctx, &mut req))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let mut present = Request::new(Method::Post, "/test");
+        present.headers_mut().insert(
+            "content-type",
+            b"application/x-www-form-urlencoded".to_vec(),
+        );
+        // Even a zero length hint must not hide a supplied streamed value.
+        present.set_body(Body::streaming_with_size(
+            asupersync::stream::iter([Ok(Vec::new()), Ok(b"val".to_vec()), Ok(b"ue=42".to_vec())]),
+            0,
+        ));
+        let input =
+            futures_executor::block_on(Option::<Form<Input>>::from_request(&ctx, &mut present))
+                .unwrap()
+                .unwrap();
+        assert_eq!(input.value, 42);
+
+        for (body, too_large) in [
+            (
+                Body::streaming(asupersync::stream::iter([Ok(vec![b'x'; 17])])),
+                true,
+            ),
+            (
+                Body::streaming(asupersync::stream::iter([
+                    Ok(b"value=".to_vec()),
+                    Err(RequestBodyStreamError::Io("late read failure".into())),
+                ])),
+                false,
+            ),
+            (
+                Body::streaming_with_size(asupersync::stream::iter([Ok(Vec::new())]), 4),
+                false,
+            ),
+        ] {
+            let mut req = Request::new(Method::Post, "/test");
+            req.headers_mut().insert(
+                "content-type",
+                b"application/x-www-form-urlencoded".to_vec(),
+            );
+            req.set_body(body);
+            let result =
+                futures_executor::block_on(Option::<Form<Input>>::from_request(&ctx, &mut req));
+            if too_large {
+                assert!(matches!(
+                    result,
+                    Err(FormExtractError {
+                        kind: FormExtractErrorKind::PayloadTooLarge { limit: 16, .. }
+                    })
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(FormExtractError {
+                        kind: FormExtractErrorKind::ReadError(_)
+                    })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn optional_multipart_preserves_incremental_input_and_rejections() {
+        let ctx = test_context();
+        let body =
+            b"--b\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\nhello\r\n--b--\r\n";
+        let mut req = Request::new(Method::Post, "/test");
+        req.headers_mut()
+            .insert("content-type", b"multipart/form-data; boundary=b".to_vec());
+        let chunks = std::iter::once(Ok(Vec::new()))
+            .chain(body.chunks(3).map(|chunk| Ok(chunk.to_vec())))
+            .collect::<Vec<_>>();
+        req.set_body(Body::streaming(asupersync::stream::iter(chunks)));
+        let form = futures_executor::block_on(Option::<multipart::MultipartForm>::from_request(
+            &ctx, &mut req,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(form.get_field("value"), Some("hello"));
+
+        let mut absent = Request::new(Method::Post, "/test");
+        absent.set_body(Body::streaming(asupersync::stream::iter([Ok(Vec::new())])));
+        assert!(
+            futures_executor::block_on(Option::<multipart::MultipartForm>::from_request(
+                &ctx,
+                &mut absent
+            ))
+            .unwrap()
+            .is_none()
+        );
+        let mut malformed = Request::new(Method::Post, "/test");
+        malformed
+            .headers_mut()
+            .insert("content-type", b"multipart/form-data".to_vec());
+        malformed.set_body(Body::Bytes(body.to_vec()));
+        assert!(matches!(
+            futures_executor::block_on(Option::<multipart::MultipartForm>::from_request(
+                &ctx,
+                &mut malformed
+            )),
+            Err(MultipartExtractError::BadRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn optional_headers_and_cookies_reject_malformed_supplied_values() {
+        struct Count;
+        impl HeaderName for Count {
+            const NAME: &'static str = "x-count";
+        }
+        impl CookieName for Count {
+            const NAME: &'static str = "count";
+        }
+        let ctx = test_context();
+        let mut absent = Request::new(Method::Get, "/test");
+        assert!(
+            futures_executor::block_on(Option::<NamedHeader<u32, Count>>::from_request(
+                &ctx,
+                &mut absent
+            ))
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            futures_executor::block_on(Option::<Cookie<u32, Count>>::from_request(
+                &ctx,
+                &mut absent
+            ))
+            .unwrap()
+            .is_none()
+        );
+        for value in [b"invalid".as_slice(), &[0xff]] {
+            let mut req = Request::new(Method::Get, "/test");
+            req.headers_mut().insert("x-count", value.to_vec());
+            assert!(
+                futures_executor::block_on(Option::<NamedHeader<u32, Count>>::from_request(
+                    &ctx, &mut req
+                ))
+                .is_err()
+            );
+        }
+        for value in [b"count=invalid".as_slice(), b"count=".as_slice(), &[0xff]] {
+            let mut req = Request::new(Method::Get, "/test");
+            req.headers_mut().insert("cookie", value.to_vec());
+            assert!(
+                futures_executor::block_on(Option::<Cookie<u32, Count>>::from_request(
+                    &ctx, &mut req
+                ))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn optional_api_keys_reject_invalid_encoding_and_empty_values() {
+        let ctx = test_context();
+        for config in [ApiKeyConfig::header("x-key"), ApiKeyConfig::cookie("key")] {
+            let header = if config.location == ApiKeyLocation::Header {
+                "x-key"
+            } else {
+                "cookie"
+            };
+            let mut req = Request::new(Method::Get, "/test");
+            req.insert_extension(config);
+            assert!(
+                futures_executor::block_on(Option::<ApiKey>::from_request(&ctx, &mut req))
+                    .unwrap()
+                    .is_none()
+            );
+            req.headers_mut().insert(header, vec![0xff]);
+            assert!(matches!(
+                futures_executor::block_on(Option::<ApiKey>::from_request(&ctx, &mut req)),
+                Err(ApiKeyError {
+                    kind: ApiKeyErrorKind::InvalidUtf8,
+                    ..
+                })
+            ));
+            req.headers_mut().insert(
+                header,
+                if header == "cookie" {
+                    b"key=".to_vec()
+                } else {
+                    Vec::new()
+                },
+            );
+            assert!(matches!(
+                futures_executor::block_on(Option::<ApiKey>::from_request(&ctx, &mut req)),
+                Err(ApiKeyError {
+                    kind: ApiKeyErrorKind::Empty,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn optional_auth_preserves_alternatives_but_rejects_selected_malformed_credentials() {
+        fn check<T: FromRequest>(malformed: &[u8], other_scheme: &[u8]) {
+            let ctx = test_context();
+            for header in [None, Some(other_scheme)] {
+                let mut req = Request::new(Method::Get, "/test");
+                if let Some(header) = header {
+                    req.headers_mut().insert("authorization", header.to_vec());
+                }
+                assert!(matches!(
+                    futures_executor::block_on(Option::<T>::from_request(&ctx, &mut req)),
+                    Ok(None)
+                ));
+            }
+            for header in [malformed, b"".as_slice(), &[0xff]] {
+                let mut req = Request::new(Method::Get, "/test");
+                req.headers_mut().insert("authorization", header.to_vec());
+                let result = futures_executor::block_on(Option::<T>::from_request(&ctx, &mut req));
+                let Err(error) = result else {
+                    panic!("malformed selected credentials must reject");
+                };
+                assert_eq!(
+                    error.into_response().status(),
+                    crate::response::StatusCode::UNAUTHORIZED
+                );
+            }
+        }
+        check::<BearerToken>(b"Bearer", b"Basic dXNlcjpwYXNz");
+        check::<OAuth2PasswordBearer>(b"Bearer", b"Basic dXNlcjpwYXNz");
+        check::<BasicAuth>(b"Basic !!!!", b"Bearer token");
+        check::<crate::digest::DigestAuth>(b"Digest missing-fields", b"Bearer token");
+    }
+
+    #[test]
+    fn optional_custom_extractors_do_not_guess_absence_from_status_codes() {
+        struct Rejected;
+        impl FromRequest for Rejected {
+            type Error = HttpError;
+            async fn from_request(
+                _ctx: &RequestContext,
+                _req: &mut Request,
+            ) -> Result<Self, Self::Error> {
+                Err(HttpError::not_found().with_detail("custom rejection"))
+            }
+        }
+        let mut req = Request::new(Method::Get, "/test");
+        let result =
+            futures_executor::block_on(Option::<Rejected>::from_request(&test_context(), &mut req));
+        let Err(error) = result else {
+            panic!("custom errors must propagate by default");
+        };
+        assert_eq!(error.status, crate::response::StatusCode::NOT_FOUND);
     }
 
     // --- Option<State<T>> Tests ---

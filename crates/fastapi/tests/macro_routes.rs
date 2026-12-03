@@ -1685,23 +1685,25 @@ fn builtin_authentication_schemes_match_required_runtime_extraction() {
 #[test]
 fn optional_authentication_documents_anonymous_access_without_weakening_required_auth() {
     let client = TestClient::new(auth_app());
-    for (path, scheme, valid_header, expected, malformed) in [
+    for (path, scheme, valid_header, expected, other_scheme, malformed) in [
         (
             "/optional/auth",
             "BearerToken",
             "Bearer optional-token",
             "optional-token",
-            "Basic invalid",
+            "Basic dXNlcjpwYXNz",
+            "Bearer",
         ),
         (
             "/optional/basic",
             "BasicAuth",
             "Basic dXNlcjpwYXNz",
             "user",
+            "Bearer token",
             "Basic !!!!",
         ),
     ] {
-        for header in [None, Some(malformed)] {
+        for header in [None, Some(other_scheme)] {
             let response = match header {
                 Some(header) => client.get(path).header("authorization", header).send(),
                 None => client.get(path).send(),
@@ -1714,6 +1716,9 @@ fn optional_authentication_documents_anonymous_access_without_weakening_required
                 None
             );
         }
+        let invalid = client.get(path).header("authorization", malformed).send();
+        assert_eq!(invalid.status_code(), 401);
+        assert!(invalid.header_str("www-authenticate").is_some());
         let valid = client
             .get(path)
             .header("authorization", valid_header)
@@ -1962,15 +1967,14 @@ fn openapi_validation_response_matches_runtime_and_extractor_optionality() {
     let client = TestClient::new(schema_app());
     let spec: Value = client.get("/openapi.json").send().json().unwrap();
     let paths = &spec["paths"];
-    for (path, method) in [("/optional", "post"), ("/optional-filters", "get")] {
-        assert!(paths[path][method]["responses"].get("422").is_none());
-    }
     let schema =
         &paths["/batch"]["post"]["responses"]["422"]["content"]["application/json"]["schema"];
     for (path, method) in [
         ("/nullable-item", "post"),
         ("/aliases/{id}", "get"),
         ("/filters", "get"),
+        ("/optional", "post"),
+        ("/optional-filters", "get"),
     ] {
         assert_eq!(
             paths[path][method]["responses"]["422"]["content"]["application/json"]["schema"],
@@ -1995,6 +1999,50 @@ fn openapi_validation_response_matches_runtime_and_extractor_optionality() {
     assert!(first["msg"].is_string());
     assert!(first["type"].is_string());
     assert_eq!(first["loc"][0], "query");
+}
+
+#[test]
+fn optional_json_preserves_typed_exception_handlers_and_absence() {
+    use fastapi_rust::extract::JsonExtractError;
+    let client = TestClient::new(
+        App::builder()
+            .exception_handler::<JsonExtractError, _>(|_, error| {
+                let detail = match error {
+                    JsonExtractError::DeserializeError { .. } => "invalid optional JSON",
+                    JsonExtractError::UnsupportedMediaType { .. } => "wrong optional media type",
+                    _ => "other JSON rejection",
+                };
+                Response::with_status(StatusCode::CONFLICT).body_text(detail)
+            })
+            .route_entry(optional_count_route())
+            .build(),
+    );
+    for body in [None, Some("null")] {
+        let response = match body {
+            None => client.post("/optional").send(),
+            Some(body) => client
+                .post("/optional")
+                .header("content-type", "application/json")
+                .body(body)
+                .send(),
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<u32>().unwrap(), 0);
+    }
+    let malformed = client
+        .post("/optional")
+        .header("content-type", "application/json")
+        .body("{ malformed")
+        .send();
+    assert_eq!(malformed.status(), StatusCode::CONFLICT);
+    assert_eq!(malformed.text(), "invalid optional JSON");
+    let wrong_type = client
+        .post("/optional")
+        .header("content-type", "text/plain")
+        .body("1")
+        .send();
+    assert_eq!(wrong_type.status(), StatusCode::CONFLICT);
+    assert_eq!(wrong_type.text(), "wrong optional media type");
 }
 
 #[test]
@@ -3082,7 +3130,8 @@ fn exception_handler_intercepts_extractor_per_app_and_preserves_optional() {
         .send();
     assert_eq!(res_default.status().as_u16(), 422);
 
-    // Optional extractor swallows inner failure and never invokes PathExtractError handler.
+    // Option preserves an invalid supplied path's original rejection, so its
+    // registered handler is invoked just as it is for a required extractor.
     let calls_opt = Arc::new(AtomicUsize::new(0));
     let calls_opt_ref = Arc::clone(&calls_opt);
     let app_opt = App::builder()
@@ -3093,9 +3142,8 @@ fn exception_handler_intercepts_extractor_per_app_and_preserves_optional() {
         .route_entry(eh_optional_path_route_fn_route())
         .build();
     let res_opt = TestClient::new(app_opt).get("/eh/optional/bad").send();
-    assert_eq!(res_opt.status().as_u16(), 200);
-    assert_eq!(res_opt.json::<Option<i64>>().expect("optional json"), None);
-    assert_eq!(calls_opt.load(Ordering::SeqCst), 0);
+    assert_eq!(res_opt.status().as_u16(), 409);
+    assert_eq!(calls_opt.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -3334,6 +3382,56 @@ mod validated_extractors {
                 .unwrap(),
             25
         );
+    }
+
+    #[test]
+    fn optional_validated_inputs_preserve_present_validation_failures() {
+        let client = TestClient::new(app());
+        for path in [
+            "/optional-validated-query?pageSize=bad",
+            "/optional-validated-query?pageSize=0",
+        ] {
+            let response = client.get(path).send();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                response.json::<serde_json::Value>().unwrap()["detail"][0]["loc"],
+                serde_json::json!(["query", "pageSize"])
+            );
+        }
+        for body in [
+            serde_json::json!({"settings": {"pageSize": 0}}),
+            serde_json::json!({"settings": {"pageSize": "bad"}}),
+            serde_json::json!({"settings": {}}),
+        ] {
+            let response = client.post("/optional-validated-json").json(&body).send();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                response.json::<serde_json::Value>().unwrap()["detail"][0]["loc"][0],
+                "body"
+            );
+        }
+        for response in [
+            client.get("/optional-validated-query").send(),
+            client.post("/optional-validated-json").send(),
+            client
+                .post("/optional-validated-json")
+                .json(&serde_json::Value::Null)
+                .send(),
+        ] {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<Option<u32>>().unwrap(), None);
+        }
+        let limited = TestClient::new(
+            App::builder()
+                .config(fastapi_rust::AppConfig::new().max_body_size(8))
+                .route_entry(optional_validated_json_route())
+                .build(),
+        );
+        let response = limited
+            .post("/optional-validated-json")
+            .json(&serde_json::json!({"settings": {"pageSize": 20}}))
+            .send();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[test]
