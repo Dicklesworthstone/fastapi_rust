@@ -675,6 +675,222 @@ mod response_builder {
 mod response_model_validation {
     use super::*;
 
+    #[derive(
+        Default,
+        Serialize,
+        Deserialize,
+        fastapi_macros::Validate,
+        fastapi_macros::ResponseModelAliases,
+    )]
+    #[serde(
+        default = "DirectionalSecrets::default",
+        rename_all(deserialize = "snake_case", serialize = "camelCase")
+    )]
+    struct DirectionalSecrets {
+        user_name: String,
+        #[serde(
+            default = "String::new",
+            rename(deserialize = "incoming_secret", serialize = "privateValue")
+        )]
+        secret: String,
+        #[serde(skip_serializing_if = "String::is_empty", rename = "sessionToken")]
+        session_token: String,
+        #[serde(rename = "kind")]
+        r#type: String,
+    }
+
+    fn directional_secrets() -> DirectionalSecrets {
+        DirectionalSecrets {
+            user_name: "Alice".into(),
+            secret: "private-password".into(),
+            session_token: "private-session-token".into(),
+            r#type: "private-role".into(),
+        }
+    }
+
+    fn secret_filter(by_alias: bool) -> ResponseModelConfig {
+        ResponseModelConfig::new()
+            .with_aliases_from::<DirectionalSecrets>()
+            .by_alias(by_alias)
+            .exclude(
+                ["secret", "session_token", "type"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            )
+    }
+
+    #[test]
+    fn derived_aliases_exclude_actual_serde_output_after_directional_and_valued_attributes() {
+        let serialized = serde_json::to_value(directional_secrets()).unwrap();
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "userName": "Alice", "privateValue": "private-password",
+                "sessionToken": "private-session-token", "kind": "private-role"
+            })
+        );
+        for (by_alias, expected) in [
+            (true, serde_json::json!({"userName": "Alice"})),
+            (false, serde_json::json!({"user_name": "Alice"})),
+        ] {
+            assert_eq!(
+                secret_filter(by_alias)
+                    .filter_json(serialized.clone())
+                    .unwrap(),
+                expected
+            );
+        }
+
+        let input: DirectionalSecrets = serde_json::from_value(serde_json::json!({
+            "user_name": "Bob", "incoming_secret": "private-input"
+        }))
+        .unwrap();
+        assert_eq!(input.secret, "private-input");
+        assert_eq!(
+            serde_json::to_value(&input).unwrap()["privateValue"],
+            "private-input"
+        );
+        assert_eq!(
+            secret_filter(true)
+                .filter_json(serde_json::to_value(input).unwrap())
+                .unwrap(),
+            serde_json::json!({"userName": "Bob"})
+        );
+    }
+
+    #[test]
+    fn derived_aliases_protect_collection_responses_through_the_public_test_client() {
+        let client = TestClient::new(
+            fastapi_core::App::builder()
+                .get("/aliased-secrets", |_, _| async {
+                    ValidatedResponse::new(vec![directional_secrets(), directional_secrets()])
+                        .with_config(secret_filter(true))
+                })
+                .build(),
+        );
+        let response = client.get("/aliased-secrets").send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<serde_json::Value>().unwrap(),
+            serde_json::json!([
+                {"userName": "Alice"}, {"userName": "Alice"}
+            ])
+        );
+        assert!(!response.text().contains("private-"));
+    }
+
+    #[test]
+    fn derived_aliases_follow_serde_case_and_ignore_fields_that_never_serialize() {
+        // Internal capitals are legal Rust identifiers and Serde preserves them.
+        #[allow(non_snake_case)]
+        #[derive(Serialize, fastapi_macros::ResponseModelAliases)]
+        #[serde(rename_all = "camelCase")]
+        struct Model<T> {
+            #[serde(skip_serializing, rename = "publicValue")]
+            hidden: T,
+            public_value: T,
+            secret_KEY: String,
+        }
+        let model = Model {
+            hidden: 7,
+            public_value: 42,
+            secret_KEY: "private-key".into(),
+        };
+        assert_eq!(model.hidden, 7);
+        let serialized = serde_json::to_value(model).unwrap();
+        assert_eq!(
+            serialized,
+            serde_json::json!({"publicValue": 42, "secretKEY": "private-key"})
+        );
+        let filtered = ResponseModelConfig::new()
+            .with_aliases_from::<Model<i32>>()
+            .by_alias(true)
+            .exclude(
+                ["hidden", "secret_KEY"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            )
+            .filter_json(serialized)
+            .unwrap();
+        assert_eq!(filtered, serde_json::json!({"publicValue": 42}));
+    }
+
+    #[test]
+    fn derived_cross_aliases_protect_secrets_with_skipped_optional_fields() {
+        #[derive(Serialize, fastapi_macros::ResponseModelAliases)]
+        struct Forward {
+            #[serde(rename = "wire_secret")]
+            secret: String,
+            #[serde(rename = "secret", skip_serializing_if = "Option::is_none")]
+            public_note: Option<String>,
+        }
+
+        #[derive(Serialize, fastapi_macros::ResponseModelAliases)]
+        struct Reverse {
+            #[serde(rename = "secret", skip_serializing_if = "Option::is_none")]
+            public_note: Option<String>,
+            #[serde(rename = "wire_secret")]
+            secret: String,
+        }
+
+        for public_note in [None, Some("public-note".to_owned())] {
+            let forward = Forward {
+                secret: "private-password".into(),
+                public_note: public_note.clone(),
+            };
+            let reverse = Reverse {
+                public_note: public_note.clone(),
+                secret: "private-password".into(),
+            };
+            for (serialized, config) in [
+                (
+                    serde_json::to_value(forward).unwrap(),
+                    ResponseModelConfig::new().with_aliases_from::<Forward>(),
+                ),
+                (
+                    serde_json::to_value(reverse).unwrap(),
+                    ResponseModelConfig::new().with_aliases_from::<Reverse>(),
+                ),
+            ] {
+                let expected_serialized = if public_note.is_some() {
+                    serde_json::json!({
+                        "wire_secret": "private-password", "secret": "public-note"
+                    })
+                } else {
+                    serde_json::json!({"wire_secret": "private-password"})
+                };
+                assert_eq!(serialized, expected_serialized);
+                assert_eq!(
+                    config
+                        .clone()
+                        .by_alias(true)
+                        .filter_json(serialized.clone())
+                        .unwrap(),
+                    serialized
+                );
+                for by_alias in [false, true] {
+                    let filtered = config
+                        .clone()
+                        .by_alias(by_alias)
+                        .exclude(["secret".to_owned()].into_iter().collect())
+                        .filter_json(serialized.clone())
+                        .unwrap();
+                    let expected = if public_note.is_none() {
+                        serde_json::json!({})
+                    } else if by_alias {
+                        serde_json::json!({"secret": "public-note"})
+                    } else {
+                        serde_json::json!({"public_note": "public-note"})
+                    };
+                    assert_eq!(filtered, expected);
+                    assert!(!filtered.to_string().contains("private-password"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn config_include_whitelist_filters_fields() {
         let config = ResponseModelConfig::new()

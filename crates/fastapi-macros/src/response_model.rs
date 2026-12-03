@@ -1,38 +1,65 @@
 use proc_macro::TokenStream;
-use quote::{format_ident, quote};
-use syn::{Data, DeriveInput, Fields, LitStr, Token, parse_macro_input};
+use proc_macro2::TokenStream as TokenStream2;
+use quote::quote;
+use syn::ext::IdentExt;
+use syn::{Attribute, Data, DeriveInput, Expr, Fields, Lit, Meta, parse_macro_input};
 
 pub fn derive_response_model_aliases_impl(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    let ident = input.ident;
+    expand_aliases(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
 
-    let Data::Struct(data_struct) = input.data else {
-        return syn::Error::new_spanned(
+fn expand_aliases(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    let ident = &input.ident;
+    let Data::Struct(data_struct) = &input.data else {
+        return Err(syn::Error::new_spanned(
             ident,
             "ResponseModelAliases can only be derived for structs",
-        )
-        .to_compile_error()
-        .into();
+        ));
     };
 
-    let rename_all = parse_serde_rename_all(&input.attrs);
+    let container = serde_items(&input.attrs)?;
+    if let Some(attribute) = container.iter().find(|attribute| {
+        attribute.path().is_ident("transparent") || attribute.path().is_ident("into")
+    }) {
+        return Err(syn::Error::new_spanned(
+            attribute,
+            "ResponseModelAliases cannot infer this output representation; supply an explicit alias mapping",
+        ));
+    }
+    let rename_all = serialization_name(&container, "rename_all")?;
 
-    let Fields::Named(fields_named) = data_struct.fields else {
-        return syn::Error::new_spanned(
+    let Fields::Named(fields_named) = &data_struct.fields else {
+        return Err(syn::Error::new_spanned(
             ident,
             "ResponseModelAliases requires a struct with named fields",
-        )
-        .to_compile_error()
-        .into();
+        ));
     };
 
     let mut pairs: Vec<(String, String)> = Vec::new();
-    for f in fields_named.named {
-        let Some(field_ident) = f.ident else {
+    let mut names = std::collections::HashSet::new();
+    for field in &fields_named.named {
+        let attrs = serde_items(&field.attrs)?;
+        if attrs.iter().any(|attr| {
+            matches!(attr, Meta::Path(path) if path.is_ident("skip") || path.is_ident("skip_serializing"))
+        }) {
             continue;
-        };
-        let canonical = field_ident.to_string();
-        let alias = parse_field_serde_rename(&f.attrs)
+        }
+        if let Some(attribute) = attrs.iter().find(|attr| attr.path().is_ident("flatten")) {
+            return Err(syn::Error::new_spanned(
+                attribute,
+                "ResponseModelAliases cannot infer flattened output fields; supply an explicit alias mapping",
+            ));
+        }
+        let canonical = field
+            .ident
+            .as_ref()
+            .expect("named field")
+            .unraw()
+            .to_string();
+        let alias = serialization_name(&attrs, "rename")?
             .or_else(|| {
                 rename_all
                     .as_deref()
@@ -40,114 +67,125 @@ pub fn derive_response_model_aliases_impl(input: TokenStream) -> TokenStream {
             })
             .unwrap_or_else(|| canonical.clone());
 
+        if !names.insert(alias.clone()) {
+            return Err(syn::Error::new_spanned(
+                field,
+                "ResponseModelAliases requires unique serialized field names",
+            ));
+        }
         if alias != canonical {
             pairs.push((canonical, alias));
         }
     }
 
-    let const_ident = format_ident!("__FASTAPI_RESPONSE_ALIASES_FOR_{}", ident);
     let pairs_tokens = pairs.iter().map(|(canonical, alias)| {
         quote! { (#canonical, #alias) }
     });
+    let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
 
-    let expanded = quote! {
-        const #const_ident: &[(&'static str, &'static str)] = &[
-            #(#pairs_tokens),*
-        ];
-
-        impl fastapi_core::ResponseModelAliases for #ident {
+    Ok(quote! {
+        impl #impl_generics fastapi_core::ResponseModelAliases for #ident #type_generics #where_clause {
             fn response_model_aliases() -> &'static [(&'static str, &'static str)] {
-                #const_ident
+                &[#(#pairs_tokens),*]
             }
         }
-    };
-
-    expanded.into()
+    })
 }
 
-fn parse_serde_rename_all(attrs: &[syn::Attribute]) -> Option<String> {
-    let mut out: Option<String> = None;
-    for attr in attrs {
-        if !attr.path().is_ident("serde") {
-            continue;
-        }
-        let _ = attr.parse_nested_meta(|meta| {
-            if !meta.path.is_ident("rename_all") {
-                return Ok(());
-            }
-
-            // rename_all = "camelCase"
-            if meta.input.peek(Token![=]) {
-                let v: LitStr = meta.value()?.parse()?;
-                out = Some(v.value());
-                return Ok(());
-            }
-
-            // rename_all(serialize = "camelCase", ...)
-            let mut serialize: Option<String> = None;
-            meta.parse_nested_meta(|inner| {
-                if inner.path.is_ident("serialize") && inner.input.peek(Token![=]) {
-                    let v: LitStr = inner.value()?.parse()?;
-                    serialize = Some(v.value());
-                }
-                Ok(())
-            })?;
-            if serialize.is_some() {
-                out = serialize;
-            }
-            Ok(())
-        });
-        if out.is_some() {
-            break;
-        }
+/// Parse complete Serde entries before selecting names. Leaving an unrelated
+/// value unconsumed makes parse_nested_meta stop before later rename attributes.
+fn serde_items(attrs: &[Attribute]) -> syn::Result<Vec<Meta>> {
+    let mut items = Vec::new();
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
+        items.extend(attr.parse_args_with(
+            syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+        )?);
     }
-    out
+    Ok(items)
 }
 
-fn parse_field_serde_rename(attrs: &[syn::Attribute]) -> Option<String> {
-    let mut out: Option<String> = None;
-    for attr in attrs {
-        if !attr.path().is_ident("serde") {
-            continue;
-        }
-        let _ = attr.parse_nested_meta(|meta| {
-            if !meta.path.is_ident("rename") {
-                return Ok(());
-            }
-
-            // rename = "userId"
-            if meta.input.peek(Token![=]) {
-                let v: LitStr = meta.value()?.parse()?;
-                out = Some(v.value());
-                return Ok(());
-            }
-
-            // rename(serialize = "userId", ...)
-            let mut serialize: Option<String> = None;
-            meta.parse_nested_meta(|inner| {
-                if inner.path.is_ident("serialize") && inner.input.peek(Token![=]) {
-                    let v: LitStr = inner.value()?.parse()?;
-                    serialize = Some(v.value());
-                }
-                Ok(())
-            })?;
-            if serialize.is_some() {
-                out = serialize;
-            }
-            Ok(())
-        });
-        if out.is_some() {
-            break;
+fn serialization_name(items: &[Meta], key: &str) -> syn::Result<Option<String>> {
+    fn name_value(value: &Expr) -> syn::Result<String> {
+        if let Expr::Lit(literal) = value
+            && let Lit::Str(name) = &literal.lit
+        {
+            Ok(name.value())
+        } else {
+            Err(syn::Error::new_spanned(
+                value,
+                "expected a Serde name string",
+            ))
         }
     }
-    out
+
+    let mut name = None;
+    for item in items.iter().filter(|item| item.path().is_ident(key)) {
+        let candidate = match item {
+            Meta::NameValue(value) => Some(name_value(&value.value)?),
+            Meta::List(list) => {
+                let mut serialized = None;
+                for direction in list.parse_args_with(
+                    syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+                )? {
+                    let Meta::NameValue(value) = direction else {
+                        return Err(syn::Error::new_spanned(
+                            direction,
+                            "expected serialize or deserialize name",
+                        ));
+                    };
+                    if !value.path.is_ident("serialize") && !value.path.is_ident("deserialize") {
+                        return Err(syn::Error::new_spanned(
+                            value,
+                            "expected serialize or deserialize name",
+                        ));
+                    }
+                    let value_name = name_value(&value.value)?;
+                    if value.path.is_ident("serialize") && serialized.replace(value_name).is_some()
+                    {
+                        return Err(syn::Error::new_spanned(
+                            value,
+                            "duplicate Serde serialization name",
+                        ));
+                    }
+                }
+                serialized
+            }
+            Meta::Path(_) => return Err(syn::Error::new_spanned(item, "expected a Serde name")),
+        };
+        if let Some(candidate) = candidate {
+            if key == "rename_all"
+                && !matches!(
+                    candidate.as_str(),
+                    "lowercase"
+                        | "UPPERCASE"
+                        | "PascalCase"
+                        | "camelCase"
+                        | "snake_case"
+                        | "SCREAMING_SNAKE_CASE"
+                        | "kebab-case"
+                        | "SCREAMING-KEBAB-CASE"
+                )
+            {
+                return Err(syn::Error::new_spanned(
+                    item,
+                    "unsupported Serde rename rule",
+                ));
+            }
+            if name.replace(candidate).is_some() {
+                return Err(syn::Error::new_spanned(
+                    item,
+                    "duplicate Serde serialization name",
+                ));
+            }
+        }
+    }
+    Ok(name)
 }
 
 pub(super) fn apply_rename_all(rule: &str, s: &str) -> String {
-    // This mirrors serde's common rename_all rules for struct field names.
-    // It's intentionally conservative: it only operates on ASCII identifiers.
+    // Serde's field rules preserve internal capitals. In particular, lowercase
+    // and snake_case retain the field name rather than folding its characters.
     match rule {
-        "lowercase" => s.to_ascii_lowercase(),
         "UPPERCASE" | "SCREAMING_SNAKE_CASE" => s.to_ascii_uppercase(),
         "kebab-case" => s.replace('_', "-"),
         "SCREAMING-KEBAB-CASE" => s.replace('_', "-").to_ascii_uppercase(),
@@ -159,18 +197,138 @@ pub(super) fn apply_rename_all(rule: &str, s: &str) -> String {
 
 fn snake_to_camel(s: &str, pascal: bool) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut first = true;
-    for part in s.split('_').filter(|p| !p.is_empty()) {
-        if first && !pascal {
-            out.push_str(&part.to_ascii_lowercase());
+    let mut capitalize = true;
+    for ch in s.chars() {
+        if ch == '_' {
+            capitalize = true;
+        } else if capitalize {
+            out.push(ch.to_ascii_uppercase());
+            capitalize = false;
         } else {
-            let mut chars = part.chars();
-            if let Some(c0) = chars.next() {
-                out.push(c0.to_ascii_uppercase());
-                out.push_str(&chars.as_str().to_ascii_lowercase());
-            }
+            out.push(ch);
         }
-        first = false;
+    }
+    if !pascal && let Some(first) = out.get_mut(..1) {
+        first.make_ascii_lowercase();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_alias_parsing_retains_serialization_names_in_both_orders() {
+        for input in [
+            syn::parse_quote! {
+                struct Model {
+                    #[serde(rename(deserialize = "incoming", serialize = "privateValue"))]
+                    secret: String,
+                }
+            },
+            syn::parse_quote! {
+                struct Model {
+                    #[serde(rename(serialize = "privateValue", deserialize = "incoming"))]
+                    secret: String,
+                }
+            },
+            syn::parse_quote! {
+                struct Model {
+                    #[serde(default = "String::new", rename = "privateValue")]
+                    secret: String,
+                }
+            },
+        ] {
+            let input: DeriveInput = input;
+            let Data::Struct(data) = input.data else {
+                unreachable!()
+            };
+            let field = data.fields.iter().next().unwrap();
+            assert_eq!(
+                serialization_name(&serde_items(&field.attrs).unwrap(), "rename").unwrap(),
+                Some("privateValue".into())
+            );
+        }
+    }
+
+    #[test]
+    fn container_alias_parsing_retains_direction_after_other_metadata() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[serde(default = "defaults", rename_all(deserialize = "snake_case", serialize = "camelCase"))]
+            struct Model { secret_key: String }
+        };
+        assert_eq!(
+            serialization_name(&serde_items(&input.attrs).unwrap(), "rename_all").unwrap(),
+            Some("camelCase".into())
+        );
+    }
+
+    #[test]
+    fn field_case_rules_preserve_serde_internal_capitals() {
+        assert_eq!(apply_rename_all("camelCase", "secret_KEY"), "secretKEY");
+        assert_eq!(apply_rename_all("PascalCase", "secret_KEY"), "SecretKEY");
+        assert_eq!(apply_rename_all("lowercase", "secret_KEY"), "secret_KEY");
+    }
+
+    #[test]
+    fn malformed_or_ambiguous_aliases_fail_at_derivation() {
+        for (input, expected) in [
+            (
+                syn::parse_quote! {
+                    struct Model { #[serde(rename(serialize = 7))] secret: String }
+                },
+                "expected a Serde name string",
+            ),
+            (
+                syn::parse_quote! {
+                    #[serde(rename_all = "unsupported")]
+                    struct Model { secret: String }
+                },
+                "unsupported Serde rename rule",
+            ),
+            (
+                syn::parse_quote! {
+                    struct Model {
+                        #[serde(rename = "first", rename(serialize = "second"))]
+                        secret: String,
+                    }
+                },
+                "duplicate Serde serialization name",
+            ),
+            (
+                syn::parse_quote! {
+                    struct Model {
+                        #[serde(rename = "value")]
+                        secret: String,
+                        value: String,
+                    }
+                },
+                "unique serialized field names",
+            ),
+            (
+                syn::parse_quote! {
+                    struct Model { #[serde(flatten)] nested: Other }
+                },
+                "flattened output fields",
+            ),
+            (
+                syn::parse_quote! {
+                    #[serde(transparent)]
+                    struct Model { nested: Other }
+                },
+                "output representation",
+            ),
+            (
+                syn::parse_quote! {
+                    #[serde(into = "Other")]
+                    struct Model { secret: String }
+                },
+                "output representation",
+            ),
+        ] {
+            let error = expand_aliases(&input).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
 }

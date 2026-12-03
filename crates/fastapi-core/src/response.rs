@@ -2846,27 +2846,10 @@ fn normalize_to_canonical(
     map: &mut serde_json::Map<String, serde_json::Value>,
     aliases: &[(&'static str, &'static str)],
 ) -> Result<(), crate::error::ResponseValidationError> {
-    for (canonical, alias) in aliases {
-        if canonical == alias {
-            continue;
-        }
-        let canonical = *canonical;
-        let alias = *alias;
-
-        if map.contains_key(canonical) && map.contains_key(alias) {
-            // Ambiguous: both names exist.
-            return Err(crate::error::ResponseValidationError::serialization_failed(
-                format!(
-                    "response model contains both canonical field '{canonical}' and alias '{alias}'"
-                ),
-            ));
-        }
-
-        if let Some(v) = map.remove(alias) {
-            map.insert(canonical.to_string(), v);
-        }
-    }
-    Ok(())
+    rename_response_fields(
+        map,
+        aliases.iter().map(|&(canonical, alias)| (alias, canonical)),
+    )
 }
 
 #[allow(clippy::result_large_err)]
@@ -2874,25 +2857,40 @@ fn apply_aliases(
     map: &mut serde_json::Map<String, serde_json::Value>,
     aliases: &[(&'static str, &'static str)],
 ) -> Result<(), crate::error::ResponseValidationError> {
-    for (canonical, alias) in aliases {
-        if canonical == alias {
-            continue;
-        }
-        let canonical = *canonical;
-        let alias = *alias;
+    rename_response_fields(map, aliases.iter().copied())
+}
 
-        if map.contains_key(canonical) && map.contains_key(alias) {
+/// Rename each original key exactly once. An alias may be another field's
+/// canonical name; rewriting in place would move that value again and could
+/// let it escape exclusions on its actual canonical field.
+#[allow(clippy::result_large_err)]
+fn rename_response_fields(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    renames: impl IntoIterator<Item = (&'static str, &'static str)>,
+) -> Result<(), crate::error::ResponseValidationError> {
+    let mut names = std::collections::BTreeMap::new();
+    for (source, target) in renames {
+        if let Some(previous) = names.insert(source, target)
+            && previous != target
+        {
             return Err(crate::error::ResponseValidationError::serialization_failed(
-                format!(
-                    "response model contains both canonical field '{canonical}' and alias '{alias}'"
-                ),
+                format!("response model alias metadata maps field '{source}' to multiple names"),
             ));
         }
-
-        if let Some(v) = map.remove(canonical) {
-            map.insert(alias.to_string(), v);
-        }
     }
+
+    let mut renamed = serde_json::Map::new();
+    for (name, value) in std::mem::take(map) {
+        let target = names.get(name.as_str()).copied();
+        let name = target.map_or(name, str::to_owned);
+        if renamed.contains_key(&name) {
+            return Err(crate::error::ResponseValidationError::serialization_failed(
+                format!("response model alias mapping produces duplicate field '{name}'"),
+            ));
+        }
+        renamed.insert(name, value);
+    }
+    *map = renamed;
     Ok(())
 }
 
@@ -4809,6 +4807,120 @@ mod tests {
         let filtered = config.filter_json(value).unwrap();
         assert_eq!(filtered.get("userId"), Some(&serde_json::json!(1)));
         assert!(filtered.get("user_id").is_none());
+    }
+
+    #[test]
+    fn response_model_config_cross_aliases_do_not_rewrite_fields_twice() {
+        for aliases in [
+            &[("a", "wire_a"), ("c", "a")][..],
+            &[("c", "a"), ("a", "wire_a")][..],
+        ] {
+            for by_alias in [false, true] {
+                let config = ResponseModelConfig::new()
+                    .with_aliases(aliases)
+                    .by_alias(by_alias);
+                let input = serde_json::json!({"wire_a": "secret", "a": "public"});
+                let expected = if by_alias {
+                    input.clone()
+                } else {
+                    serde_json::json!({"a": "secret", "c": "public"})
+                };
+                assert_eq!(config.filter_json(input.clone()).unwrap(), expected);
+
+                let config = config.exclude(["a".to_owned()].into_iter().collect());
+                let expected = if by_alias {
+                    serde_json::json!({"a": "public"})
+                } else {
+                    serde_json::json!({"c": "public"})
+                };
+                assert_eq!(config.filter_json(input).unwrap(), expected);
+                assert_eq!(
+                    config
+                        .filter_json(serde_json::json!({"wire_a": "secret"}))
+                        .unwrap(),
+                    serde_json::json!({})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn response_model_config_alias_cycles_roundtrip_and_filter_correct_fields() {
+        for aliases in [&[("a", "b"), ("b", "a")][..], &[("b", "a"), ("a", "b")][..]] {
+            let config = ResponseModelConfig::new().with_aliases(aliases);
+            let input = serde_json::json!({"a": "public", "b": "secret"});
+            assert_eq!(
+                config.filter_json(input.clone()).unwrap(),
+                serde_json::json!({"a": "secret", "b": "public"})
+            );
+            assert_eq!(
+                config
+                    .clone()
+                    .by_alias(true)
+                    .filter_json(input.clone())
+                    .unwrap(),
+                input
+            );
+            for by_alias in [false, true] {
+                let expected = if by_alias {
+                    serde_json::json!({"a": "public"})
+                } else {
+                    serde_json::json!({"b": "public"})
+                };
+                assert_eq!(
+                    config
+                        .clone()
+                        .by_alias(by_alias)
+                        .exclude(["a".to_owned()].into_iter().collect())
+                        .filter_json(input.clone())
+                        .unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn response_model_config_ambiguous_aliases_fail_closed() {
+        for (aliases, input) in [
+            (
+                &[("a", "wire")][..],
+                serde_json::json!({"a": "canonical", "wire": "alias"}),
+            ),
+            (
+                &[("a", "wire"), ("b", "wire")][..],
+                serde_json::json!({"wire": "ambiguous"}),
+            ),
+            (
+                &[("a", "wire_a"), ("a", "wire_b")][..],
+                serde_json::json!({"wire_a": "first", "wire_b": "second"}),
+            ),
+        ] {
+            for by_alias in [false, true] {
+                assert!(
+                    ResponseModelConfig::new()
+                        .with_aliases(aliases)
+                        .by_alias(by_alias)
+                        .filter_json(input.clone())
+                        .is_err()
+                );
+            }
+        }
+        assert!(
+            ResponseModelConfig::new()
+                .with_aliases(&[("a", "wire_a"), ("a", "wire_b")])
+                .by_alias(true)
+                .filter_json(serde_json::json!({"wire_a": "ambiguous output"}))
+                .is_err()
+        );
+        assert_eq!(
+            ResponseModelConfig::new()
+                .with_aliases(&[("a", "wire_a"), ("a", "wire_a"), ("b", "b")])
+                .by_alias(true)
+                .filter_json(serde_json::json!({"wire_a": 1, "b": 2}))
+                .unwrap(),
+            serde_json::json!({"wire_a": 1, "b": 2})
+        );
     }
 
     #[test]

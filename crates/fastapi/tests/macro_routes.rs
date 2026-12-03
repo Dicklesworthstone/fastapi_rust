@@ -3822,6 +3822,50 @@ mod response_projection {
     use fastapi_rust::ResponseFieldSelection as Selection;
     use fastapi_rust::core::exclude_fields;
 
+    #[derive(
+        Default, Serialize, Validate, JsonSchema, fastapi_rust::macros::ResponseModelAliases,
+    )]
+    #[serde(
+        default = "AliasedUser::default",
+        rename_all(deserialize = "snake_case", serialize = "camelCase")
+    )]
+    struct AliasedUser {
+        user_name: String,
+        #[serde(
+            default = "String::new",
+            rename(deserialize = "incoming_password", serialize = "privatePassword")
+        )]
+        password: String,
+    }
+
+    #[get("/project-aliased-users")]
+    async fn aliased_users() -> ValidatedResponse<Vec<AliasedUser>> {
+        ValidatedResponse::new(vec![AliasedUser {
+            user_name: "Alice".into(),
+            password: "private-password".into(),
+        }])
+        .with_config(
+            ResponseModelConfig::new()
+                .with_aliases_from::<AliasedUser>()
+                .by_alias(true)
+                .exclude(["password".to_string()].into_iter().collect()),
+        )
+    }
+
+    #[test]
+    fn macro_routes_exclude_directionally_renamed_secrets_using_derived_metadata() {
+        let client = TestClient::new(App::builder().route_entry(aliased_users_route()).build());
+        let response = client.get("/project-aliased-users").send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<serde_json::Value>().unwrap(),
+            serde_json::json!([
+                {"userName": "Alice"}
+            ])
+        );
+        assert!(!response.text().contains("private-"));
+    }
+
     #[derive(Serialize, Validate, JsonSchema)]
     #[serde(rename_all = "camelCase")]
     struct User {

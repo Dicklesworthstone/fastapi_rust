@@ -156,6 +156,9 @@ pub fn derive_json_schema(input: TokenStream) -> TokenStream {
 ///
 /// This emits an implementation of `fastapi_core::ResponseModelAliases` using
 /// `#[serde(rename = ...)]` and `#[serde(rename_all = ...)]` attributes.
+/// Directional names use the serialization side, and fields skipped during
+/// serialization contribute no aliases. Flattened fields and converted or
+/// transparent output need an explicit mapping instead of this derive.
 #[proc_macro_derive(ResponseModelAliases, attributes(serde))]
 pub fn derive_response_model_aliases(input: TokenStream) -> TokenStream {
     response_model::derive_response_model_aliases_impl(input)
