@@ -131,6 +131,7 @@ async fn finish_test_request(
     request: &mut Request,
     response: Response,
 ) -> Result<Response, StreamError> {
+    ctx.run_function_cleanups().await;
     let response = collect_response(ctx.cx(), request.method(), response).await;
     if let Some(tasks) = crate::app::App::take_background_tasks(request) {
         if response.is_ok() {
@@ -139,7 +140,7 @@ async fn finish_test_request(
             tasks.discard_all();
         }
     }
-    ctx.cleanup_stack().run_cleanups().await;
+    ctx.run_request_cleanups().await;
     response
 }
 
@@ -2362,7 +2363,7 @@ impl<H: Handler + 'static> CancellationTest<H> {
         }
 
         let Ok(mut request) = Request::from_target(Method::Get, path) else {
-            block_on(ctx.cleanup_stack().run_cleanups());
+            block_on(ctx.run_request_cleanups());
             return CancellationTestResult::from_response(Ok(Response::with_status(
                 StatusCode::BAD_REQUEST,
             )));
@@ -4678,6 +4679,7 @@ impl TestServer {
         // Consume finite streams while their dependency resources are still live.
         let response = block_on(async {
             let response = app.handle(&ctx, &mut request).await;
+            ctx.run_function_cleanups().await;
             collect_response(ctx.cx(), method, response).await
         });
 
@@ -4687,7 +4689,7 @@ impl TestServer {
             if let Some(tasks) = crate::app::App::take_background_tasks(&mut request) {
                 tasks.discard_all();
             }
-            block_on(ctx.cleanup_stack().run_cleanups());
+            block_on(ctx.run_request_cleanups());
             graceful_close(&stream);
             return;
         };
@@ -4720,7 +4722,7 @@ impl TestServer {
                     tasks.discard_all();
                 }
             }
-            ctx.cleanup_stack().run_cleanups().await;
+            ctx.run_request_cleanups().await;
         });
         graceful_close(&stream);
     }

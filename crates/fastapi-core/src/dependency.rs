@@ -47,12 +47,12 @@ use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::Arc;
 
-/// Dependency resolution scope.
+/// Lifetime of a dependency's resources, independent of result caching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DependencyScope {
-    /// No request-level caching; resolve on each call.
+    /// Release resources after the handler, before response consumption.
     Function,
-    /// Cache for the lifetime of the request.
+    /// Keep resources through response consumption and background work.
     Request,
 }
 
@@ -63,7 +63,7 @@ pub enum DependencyScope {
 /// Type alias for cleanup functions.
 ///
 /// A cleanup function is an async closure that performs teardown work after
-/// response consumption and background work complete. Cleanup functions run in LIFO (last-in,
+/// its selected lifetime completes. Cleanup functions run in LIFO (last-in,
 /// first-out) order, similar to Python's `contextlib.ExitStack`.
 pub type CleanupFn = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
@@ -71,10 +71,10 @@ pub type CleanupFn = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>
 ///
 /// `CleanupStack` provides generator-style dependency lifecycle management
 /// similar to FastAPI's `yield` dependencies. Cleanup functions are registered
-/// during dependency resolution. Request owners run them in LIFO order after
-/// response consumption and background tasks, including completed error responses
-/// and HTTP response-write errors. Handler panics or dropping the whole request
-/// future can bypass teardown; dropping this stack does not run async callbacks.
+/// during dependency resolution. Function-scoped resources are released before
+/// response consumption; request-scoped resources survive through background work.
+/// A cancelled drain retains its unfinished work for the next request owner to
+/// resume. Dropping the stack itself does not execute asynchronous callbacks.
 ///
 /// # Example
 ///
@@ -115,6 +115,28 @@ pub type CleanupFn = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>
 pub struct CleanupStack {
     /// Cleanup functions in registration order (will be reversed when running).
     cleanups: Mutex<Vec<CleanupFn>>,
+}
+
+/// Return unfinished work to the owning stack if a timeout drops the drain.
+/// The pending future is retained, so resuming teardown never invokes its
+/// callback twice or restarts asynchronous work that already made progress.
+struct CleanupDrain<'a> {
+    stack: &'a CleanupStack,
+    callbacks: Vec<CleanupFn>,
+    pending: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl Drop for CleanupDrain<'_> {
+    fn drop(&mut self) {
+        if self.callbacks.is_empty() && self.pending.is_none() {
+            return;
+        }
+        let mut queued = self.stack.cleanups.lock();
+        queued.append(&mut self.callbacks);
+        if let Some(future) = self.pending.take() {
+            queued.push(Box::new(move || future));
+        }
+    }
 }
 
 impl CleanupStack {
@@ -158,27 +180,67 @@ impl CleanupStack {
         self.len() == 0
     }
 
+    /// Abandon queued teardown after the final owner's cleanup budget expires.
+    ///
+    /// No callback is invoked or polled. Each callback is dropped separately so
+    /// an unwinding destructor cannot prevent later resources from being released.
+    /// Taking the queue first also breaks retained futures that own a clone of
+    /// their request context. The result counts callbacks whose drop was attempted.
+    pub fn discard_all(&self) -> usize {
+        let callbacks = std::mem::take(&mut *self.cleanups.lock());
+        Self::discard_callbacks(callbacks)
+    }
+
+    fn discard_callbacks(callbacks: Vec<CleanupFn>) -> usize {
+        let discarded = callbacks.len();
+        for callback in callbacks.into_iter().rev() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(callback)));
+        }
+        discarded
+    }
+
     /// Run all cleanup functions in LIFO order.
     ///
     /// This consumes all registered cleanup functions. Each cleanup is
     /// awaited in sequence. If a cleanup function panics during creation,
     /// polling, or destruction of its future, the remaining cleanups are still
-    /// attempted. Aborting panics and cancellation of this executor are not caught.
+    /// attempted. If this future is cancelled, its unfinished cleanup future and
+    /// callbacks return to this stack in the same order. A later call resumes
+    /// them; callbacks that already completed are never repeated. The caller may
+    /// still impose a finite cleanup budget and drop the stack when it expires.
     ///
     /// # Returns
     ///
     /// The number of cleanup functions that completed successfully.
     pub async fn run_cleanups(&self) -> usize {
-        let cleanups = self.take_cleanups();
+        let mut drain = CleanupDrain {
+            stack: self,
+            callbacks: std::mem::take(&mut *self.cleanups.lock()),
+            pending: None,
+        };
         let mut completed = 0;
 
-        for cleanup in cleanups {
+        while let Some(cleanup) = drain.callbacks.pop() {
             // Call the cleanup function to get the future, catching panics during creation
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (cleanup)()));
             match result {
                 Ok(future) => {
-                    // Run the future, catching any panics during execution
-                    if Self::run_cleanup_future(future).await {
+                    drain.pending = Some(future);
+                    let finished = Self::run_cleanup_future(
+                        drain
+                            .pending
+                            .as_mut()
+                            .expect("cleanup future was installed"),
+                    )
+                    .await;
+                    // Future destructors can run user code too. Take ownership
+                    // before dropping, so a panic cannot restore a finished job.
+                    let future = drain.pending.take();
+                    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(future);
+                    }))
+                    .is_ok();
+                    if finished && dropped {
                         completed += 1;
                     }
                     // If cleanup panicked during execution, continue with remaining
@@ -195,30 +257,31 @@ impl CleanupStack {
     /// Run a single cleanup future, catching any panics during execution.
     ///
     /// Returns `true` if the cleanup completed successfully, `false` if it panicked.
-    async fn run_cleanup_future(mut future: Pin<Box<dyn Future<Output = ()> + Send>>) -> bool {
+    async fn run_cleanup_future(future: &mut Pin<Box<dyn Future<Output = ()> + Send>>) -> bool {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         use std::task::Poll;
 
-        let completed = std::future::poll_fn(|cx| {
+        std::future::poll_fn(|cx| {
             match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
                 Ok(Poll::Ready(())) => Poll::Ready(true),
                 Ok(Poll::Pending) => Poll::Pending,
                 Err(_) => Poll::Ready(false), // Cleanup panicked, treat as failed
             }
         })
-        .await;
-
-        // A completed or failed cleanup future can run user code in Drop. Keep
-        // ownership outside poll_fn so that a destructor panic cannot unwind
-        // through the remaining LIFO callbacks and silently discard them.
-        let dropped = catch_unwind(AssertUnwindSafe(|| drop(future))).is_ok();
-        completed && dropped
+        .await
     }
 }
 
 impl Default for CleanupStack {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for CleanupStack {
+    fn drop(&mut self) {
+        let callbacks = std::mem::take(self.cleanups.get_mut());
+        Self::discard_callbacks(callbacks);
     }
 }
 
@@ -273,9 +336,10 @@ pub trait FromDependencyWithCleanup: Clone + Send + Sync + 'static {
 
     /// Set up the dependency and optionally return a cleanup function.
     ///
-    /// Request owners run the cleanup function (if provided) after consuming the
-    /// response and executing background tasks. Completed error responses also run
-    /// cleanup. Handler panics and dropping the request future are not covered.
+    /// Request owners run cleanup after response consumption and background work
+    /// by default. [`FunctionScope`] instead releases the resource when the handler
+    /// ends, before response consumption. Error and cancelled handlers also leave
+    /// their registered callbacks available for their owner to finalize.
     fn setup(
         ctx: &RequestContext,
         req: &mut Request,
@@ -339,7 +403,11 @@ struct CleanupProvider<T>(T);
 impl<T> CleanupProvider<T> {
     fn acquired(ctx: &RequestContext, (value, cleanup): (T, Option<CleanupFn>)) -> Self {
         if let Some(cleanup) = cleanup {
-            ctx.cleanup_stack().push(cleanup);
+            let scope = ctx
+                .resolution_stack()
+                .current_scope()
+                .unwrap_or(DependencyScope::Request);
+            ctx.cleanup_stack_for_scope(scope).push(cleanup);
         }
         Self(value)
     }
@@ -347,6 +415,7 @@ impl<T> CleanupProvider<T> {
 
 impl<T: FromDependencyWithCleanup<Value = T>> FromDependency for CleanupProvider<T> {
     type Error = T::Error;
+    const DEFAULT_SCOPE: Option<DependencyScope> = Some(DependencyScope::Request);
 
     async fn from_dependency(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         T::setup(ctx, req)
@@ -381,6 +450,20 @@ pub struct NoCache;
 
 impl DependsConfig for NoCache {
     const USE_CACHE: bool = false;
+    const SCOPE: Option<DependencyScope> = None;
+}
+
+/// Release dependency resources after the handler and before its response body.
+///
+/// Results are cached within this lifetime by default. Use
+/// `FunctionScope<NoCache>` to acquire a fresh resource on every extraction.
+/// A request-scoped resource cannot depend on a function-scoped resource because
+/// its teardown may still need that resource after the handler has ended.
+#[derive(Debug, Clone, Copy)]
+pub struct FunctionScope<C = DefaultDependencyConfig>(PhantomData<C>);
+
+impl<C: DependsConfig> DependsConfig for FunctionScope<C> {
+    const USE_CACHE: bool = C::USE_CACHE;
     const SCOPE: Option<DependencyScope> = Some(DependencyScope::Function);
 }
 
@@ -493,7 +576,7 @@ impl std::fmt::Display for DependencyScopeError {
             f,
             "Dependency scope violation: request-scoped '{}' depends on function-scoped '{}'. \
              Request-scoped dependencies cannot depend on function-scoped dependencies \
-             because the cached value becomes stale.",
+             because the inner resource is released before the outer resource.",
             self.request_scoped_type, self.function_scoped_type
         )
     }
@@ -561,9 +644,9 @@ fn handle_scope_violation(scope_err: DependencyScopeError) -> ! {
         ╠══════════════════════════════════════════════════════════════════════╣\n\
         ║ {}\n\
         ╠══════════════════════════════════════════════════════════════════════╣\n\
-        ║ Request-scoped dependencies are cached per-request and must not      ║\n\
-        ║ depend on function-scoped dependencies (which are created fresh      ║\n\
-        ║ each time).                                                          ║\n\
+        ║ Request-scoped resources must not depend on function-scoped          ║\n\
+        ║ resources, which are released before the response is consumed.      ║\n\
+        ║ Caching does not change either resource's teardown lifetime.         ║\n\
         ║                                                                      ║\n\
         ║ To fix:                                                              ║\n\
         ║ 1. Change the inner dependency to request scope                      ║\n\
@@ -581,8 +664,14 @@ fn handle_scope_violation(scope_err: DependencyScopeError) -> ! {
 /// before finishing, we have a cycle. Additionally, if a request-scoped dependency
 /// tries to resolve a function-scoped dependency, we detect a scope violation.
 pub struct ResolutionStack {
-    /// Stack of (TypeId, type_name, scope) tuples currently being resolved.
-    stack: RwLock<Vec<(TypeId, String, DependencyScope)>>,
+    stack: RwLock<Vec<DependencyResolution>>,
+}
+
+struct DependencyResolution {
+    type_id: TypeId,
+    type_name: String,
+    scope: Option<DependencyScope>,
+    uses_function_scope: bool,
 }
 
 impl ResolutionStack {
@@ -603,11 +692,11 @@ impl ResolutionStack {
         let guard = self.stack.read();
 
         // Check if this type is already being resolved
-        if let Some(pos) = guard.iter().position(|(id, _, _)| *id == type_id) {
+        if let Some(pos) = guard.iter().position(|entry| entry.type_id == type_id) {
             // Build the cycle path from the position where we first saw this type
             let mut cycle: Vec<String> = guard[pos..]
                 .iter()
-                .map(|(_, name, _)| name.clone())
+                .map(|entry| entry.type_name.clone())
                 .collect();
             // Add the current type to complete the cycle
             cycle.push(type_name.to_owned());
@@ -624,10 +713,10 @@ impl ResolutionStack {
     ///
     /// # Scope Rules
     ///
-    /// - Request-scoped can depend on request-scoped (both cached, OK)
-    /// - Function-scoped can depend on function-scoped (both fresh, OK)
-    /// - Function-scoped can depend on request-scoped (inner cached, outer fresh, OK)
-    /// - Request-scoped CANNOT depend on function-scoped (outer cached with stale inner, BAD)
+    /// - Request-scoped can depend on request-scoped.
+    /// - Function-scoped can depend on either lifetime.
+    /// - Plain providers without a resource lifetime may use either lifetime.
+    /// - Request-scoped resources cannot depend on resources released earlier.
     pub fn check_scope_violation(
         &self,
         type_name: &str,
@@ -642,10 +731,10 @@ impl ResolutionStack {
 
         // Find any request-scoped dependency on the stack
         // (i.e., an outer request-scoped dependency trying to use this function-scoped one)
-        for (_, name, dep_scope) in guard.iter().rev() {
-            if *dep_scope == DependencyScope::Request {
+        for entry in guard.iter().rev() {
+            if entry.scope == Some(DependencyScope::Request) {
                 return Some(DependencyScopeError::new(
-                    name.clone(),
+                    entry.type_name.clone(),
                     type_name.to_owned(),
                 ));
             }
@@ -658,8 +747,40 @@ impl ResolutionStack {
     ///
     /// Call this when starting to resolve a dependency.
     pub fn push<T: 'static>(&self, type_name: &str, scope: DependencyScope) {
+        self.push_with_scope::<T>(type_name, Some(scope));
+    }
+
+    fn push_with_scope<T: 'static>(&self, type_name: &str, scope: Option<DependencyScope>) {
         let mut guard = self.stack.write();
-        guard.push((TypeId::of::<T>(), type_name.to_owned(), scope));
+        let uses_function_scope = scope == Some(DependencyScope::Function);
+        if uses_function_scope {
+            for entry in guard.iter_mut() {
+                entry.uses_function_scope = true;
+            }
+        }
+        guard.push(DependencyResolution {
+            type_id: TypeId::of::<T>(),
+            type_name: type_name.to_owned(),
+            scope,
+            uses_function_scope,
+        });
+    }
+
+    fn current_scope(&self) -> Option<DependencyScope> {
+        self.stack.read().last().and_then(|entry| entry.scope)
+    }
+
+    fn uses_function_scope(&self) -> bool {
+        self.stack
+            .read()
+            .last()
+            .is_some_and(|entry| entry.uses_function_scope)
+    }
+
+    fn inherit_function_scope(&self) {
+        for entry in self.stack.write().iter_mut() {
+            entry.uses_function_scope = true;
+        }
     }
 
     /// Pop a type from the resolution stack.
@@ -699,7 +820,7 @@ impl std::fmt::Debug for ResolutionStack {
                 "types",
                 &guard
                     .iter()
-                    .map(|(_, name, scope)| format!("{}({:?})", name, scope))
+                    .map(|entry| format!("{}({:?})", entry.type_name, entry.scope))
                     .collect::<Vec<_>>(),
             )
             .finish()
@@ -764,6 +885,11 @@ pub trait FromDependency: Clone + Send + Sync + 'static {
     /// Error type when dependency resolution fails.
     type Error: IntoResponse + Send + Sync + 'static;
 
+    /// Resource lifetime when the extractor does not select one explicitly.
+    /// Plain providers have no teardown lifetime; managed providers default to
+    /// request scope. Caching remains enabled independently of this value.
+    const DEFAULT_SCOPE: Option<DependencyScope> = None;
+
     /// Resolve the dependency.
     fn from_dependency(
         ctx: &RequestContext,
@@ -782,44 +908,67 @@ where
         // Check cancellation before resolving dependency (overrides or normal)
         let _ = ctx.checkpoint();
 
-        let scope = C::SCOPE.unwrap_or(DependencyScope::Request);
-        let use_cache = C::USE_CACHE && scope == DependencyScope::Request;
+        let scope = C::SCOPE.or(T::DEFAULT_SCOPE);
+        let cache = ctx.dependency_cache_for_scope(scope.unwrap_or(DependencyScope::Request));
+        let use_cache = C::USE_CACHE;
         let mut override_resolver = ctx.dependency_overrides().resolver::<T>();
+
+        // Lifetime validity applies to cached resources too. An already-cached
+        // function resource must not bypass a request parent's scope check.
+        let type_name = std::any::type_name::<T>();
+        if let Some(scope_err) = scope.and_then(|scope| {
+            ctx.resolution_stack()
+                .check_scope_violation(type_name, scope)
+        }) {
+            handle_scope_violation(scope_err);
+        }
 
         // Cache the selected provider, not just its result type. Overrides keep
         // priority over normal cached values, and replacing a registered
         // resolver must not reuse the previous override's cached value.
         if use_cache {
             let cached = match override_resolver.as_ref() {
-                Some(resolver) => ctx
-                    .dependency_cache()
-                    .get::<CachedOverride<T>>()
-                    .filter(|cached| Arc::ptr_eq(&cached.resolver, resolver))
-                    .map(|cached| cached.value),
-                None => ctx.dependency_cache().get::<T>(),
+                Some(resolver) => cache
+                    .get_with_lifetime::<CachedOverride<T>>()
+                    .filter(|(cached, _)| Arc::ptr_eq(&cached.resolver, resolver))
+                    .map(|(cached, function)| (cached.value, function)),
+                None => cache.get_with_lifetime::<T>(),
             };
-            if let Some(cached) = cached {
+            if let Some((cached, uses_function_scope)) = cached {
+                // A cached plain provider can hide a transitive function-scoped
+                // resource. Its resolved graph still constrains later parents.
+                if uses_function_scope {
+                    // Plain and explicitly request-scoped providers share the
+                    // request cache. This node has not been pushed yet, so the
+                    // ancestor check alone cannot reject promoting a cached
+                    // plain provider to a lifetime its descendants cannot serve.
+                    if scope == Some(DependencyScope::Request) {
+                        handle_scope_violation(DependencyScopeError::new(
+                            type_name.to_owned(),
+                            format!("cached function-scoped descendants of {type_name}"),
+                        ));
+                    }
+                    if let Some(error) = ctx
+                        .resolution_stack()
+                        .check_scope_violation(type_name, DependencyScope::Function)
+                    {
+                        handle_scope_violation(error);
+                    }
+                    ctx.resolution_stack().inherit_function_scope();
+                }
                 return Ok(Depends::new(cached));
             }
         }
 
         // Check for circular dependency before attempting resolution
         // (bd-276p: intentional panic for config errors - see module docs)
-        let type_name = std::any::type_name::<T>();
         if let Some(cycle) = ctx.resolution_stack().check_cycle::<T>(type_name) {
             handle_circular_dependency(cycle);
         }
 
-        // Check for scope violation: request-scoped cannot depend on function-scoped
-        if let Some(scope_err) = ctx
-            .resolution_stack()
-            .check_scope_violation(type_name, scope)
-        {
-            handle_scope_violation(scope_err);
-        }
-
         // Push onto resolution stack and create guard for automatic cleanup
-        ctx.resolution_stack().push::<T>(type_name, scope);
+        ctx.resolution_stack()
+            .push_with_scope::<T>(type_name, scope);
         let _guard = ResolutionGuard::new(ctx.resolution_stack());
 
         // Resolve the dependency
@@ -840,13 +989,17 @@ where
 
         // Cache if needed (guard will pop stack when dropped)
         if use_cache {
+            let uses_function_scope = ctx.resolution_stack().uses_function_scope();
             if let Some(resolver) = override_resolver {
-                ctx.dependency_cache().insert(CachedOverride {
-                    resolver,
-                    value: value.clone(),
-                });
+                cache.insert_with_lifetime(
+                    CachedOverride {
+                        resolver,
+                        value: value.clone(),
+                    },
+                    uses_function_scope,
+                );
             } else {
-                ctx.dependency_cache().insert::<T>(value.clone());
+                cache.insert_with_lifetime::<T>(value.clone(), uses_function_scope);
             }
         }
 
@@ -856,7 +1009,12 @@ where
 
 /// Request-scoped dependency cache.
 pub struct DependencyCache {
-    inner: RwLock<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
+    inner: RwLock<HashMap<TypeId, CachedDependency>>,
+}
+
+struct CachedDependency {
+    value: Box<dyn Any + Send + Sync>,
+    uses_function_scope: bool,
 }
 
 impl DependencyCache {
@@ -871,23 +1029,65 @@ impl DependencyCache {
     /// Get a cached dependency by type.
     #[must_use]
     pub fn get<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
+        self.get_with_lifetime::<T>().map(|(value, _)| value)
+    }
+
+    fn get_with_lifetime<T: Clone + Send + Sync + 'static>(&self) -> Option<(T, bool)> {
         let guard = self.inner.read();
-        guard
-            .get(&TypeId::of::<T>())
-            .and_then(|boxed| boxed.downcast_ref::<T>())
-            .cloned()
+        guard.get(&TypeId::of::<T>()).and_then(|cached| {
+            cached
+                .value
+                .downcast_ref::<T>()
+                .map(|value| (value.clone(), cached.uses_function_scope))
+        })
     }
 
     /// Insert a dependency into the cache.
     pub fn insert<T: Clone + Send + Sync + 'static>(&self, value: T) {
-        let mut guard = self.inner.write();
-        guard.insert(TypeId::of::<T>(), Box::new(value));
+        self.insert_with_lifetime(value, false);
+    }
+
+    fn insert_with_lifetime<T: Clone + Send + Sync + 'static>(
+        &self,
+        value: T,
+        uses_function_scope: bool,
+    ) {
+        let previous = self.inner.write().insert(
+            TypeId::of::<T>(),
+            CachedDependency {
+                value: Box::new(value),
+                uses_function_scope,
+            },
+        );
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(previous)));
+    }
+
+    /// Remove plain providers that transitively used a function-scoped resource.
+    pub(crate) fn clear_function_scoped(&self) {
+        let removed: Vec<_> = {
+            let mut guard = self.inner.write();
+            let keys: Vec<_> = guard
+                .iter()
+                .filter(|(_, cached)| cached.uses_function_scope)
+                .map(|(key, _)| *key)
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| guard.remove(&key))
+                .collect()
+        };
+        for value in removed {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)));
+        }
     }
 
     /// Clear all cached dependencies.
     pub fn clear(&self) {
-        let mut guard = self.inner.write();
-        guard.clear();
+        // Provider destructors may execute user code. Release the cache lock
+        // before dropping values, and do not let one panic strand later values.
+        let values = std::mem::take(&mut *self.inner.write());
+        for (_, value) in values {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)));
+        }
     }
 
     /// Return the number of cached dependencies.
@@ -1743,9 +1943,9 @@ mod tests {
         assert!(!Arc::ptr_eq(&counter1, &counter2));
     }
 
-    // Test: Function scope (NoCache) creates fresh instance each time
+    // Disabling caching creates a fresh instance on each extraction.
     #[test]
-    fn function_scope_no_caching() {
+    fn no_cache_creates_fresh_instances() {
         let ctx = test_context(None);
         let mut req = empty_request();
 
@@ -2177,12 +2377,14 @@ mod tests {
 
         impl FromDependency for RequestParent {
             type Error = HttpError;
+            const DEFAULT_SCOPE: Option<DependencyScope> = Some(DependencyScope::Request);
 
             async fn from_dependency(
                 ctx: &RequestContext,
                 req: &mut Request,
             ) -> Result<Self, Self::Error> {
-                let _ = Depends::<OverrideDep, NoCache>::from_request(ctx, req).await?;
+                let _ =
+                    Depends::<OverrideDep, FunctionScope<NoCache>>::from_request(ctx, req).await?;
                 Ok(Self)
             }
         }
@@ -2558,6 +2760,235 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_cleanup_resumes_its_future_without_repeating_completed_callbacks() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let constructed = Arc::new(AtomicUsize::new(0));
+        let stack = CleanupStack::new();
+        let oldest_events = Arc::clone(&events);
+        stack.push(Box::new(move || {
+            Box::pin(async move { oldest_events.lock().push("oldest") })
+        }));
+        let pending_events = Arc::clone(&events);
+        let creations = Arc::clone(&constructed);
+        stack.push(Box::new(move || {
+            creations.fetch_add(1, Ordering::SeqCst);
+            Box::pin(FallibleCleanupFuture {
+                events: pending_events,
+                yielded: false,
+                panic_on_poll: false,
+                panic_on_drop: false,
+            })
+        }));
+        let newest_events = Arc::clone(&events);
+        stack.push(Box::new(move || {
+            Box::pin(async move { newest_events.lock().push("newest") })
+        }));
+
+        let mut drain = Box::pin(stack.run_cleanups());
+        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(drain.as_mut().poll(&mut task).is_pending());
+        assert_eq!(*events.lock(), ["newest", "pending"]);
+        drop(drain);
+        assert_eq!(
+            stack.len(),
+            2,
+            "only unfinished callbacks return to the stack"
+        );
+        assert_eq!(
+            *events.lock(),
+            ["newest", "pending"],
+            "pending future stays alive"
+        );
+        assert_eq!(futures_executor::block_on(stack.run_cleanups()), 2);
+        assert_eq!(constructed.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *events.lock(),
+            ["newest", "pending", "poll", "drop", "oldest"]
+        );
+        assert_eq!(futures_executor::block_on(stack.run_cleanups()), 0);
+    }
+
+    #[test]
+    fn abandoning_cleanup_after_a_budget_does_not_drive_pending_work() {
+        struct PendingCleanup(Arc<AtomicUsize>, Arc<AtomicUsize>);
+
+        impl Future for PendingCleanup {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                std::task::Poll::Pending
+            }
+        }
+
+        impl Drop for PendingCleanup {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let request_cleanup = Arc::new(AtomicUsize::new(0));
+        let ctx = test_context(None);
+        let pending = PendingCleanup(Arc::clone(&polls), Arc::clone(&drops));
+        ctx.function_cleanup_stack()
+            .push(Box::new(move || Box::pin(pending)));
+        let request_count = Arc::clone(&request_cleanup);
+        ctx.cleanup_stack().push(Box::new(move || {
+            Box::pin(async move {
+                request_count.fetch_add(1, Ordering::SeqCst);
+            })
+        }));
+        let mut drain = Box::pin(ctx.run_request_cleanups());
+        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(drain.as_mut().poll(&mut task).is_pending());
+        drop(drain); // An owner's expired timeout drops its future at this point.
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(ctx.function_cleanup_stack().len(), 1);
+        assert_eq!(ctx.cleanup_stack().len(), 1);
+        drop(ctx); // Exhausting the final budget must not synchronously wait for cleanup.
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(request_cleanup.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn abandoned_cleanup_future_destructors_are_isolated_individually() {
+        struct PendingDrop {
+            id: u8,
+            polls: Arc<Mutex<Vec<u8>>>,
+            drops: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl Future for PendingDrop {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+                self.polls.lock().push(self.id);
+                std::task::Poll::Pending
+            }
+        }
+
+        impl Drop for PendingDrop {
+            fn drop(&mut self) {
+                self.drops.lock().push(self.id);
+                assert_eq!(self.id, 0, "cleanup future destructor panicked");
+            }
+        }
+
+        for panicking in [1, 2] {
+            for explicit in [false, true] {
+                let polls = Arc::new(Mutex::new(Vec::new()));
+                let drops = Arc::new(Mutex::new(Vec::new()));
+                let constructions = Arc::new(AtomicUsize::new(0));
+                let stack = CleanupStack::new();
+                // Even an unstarted callback can own a resource with a destructor.
+                let oldest = PendingDrop {
+                    id: 0,
+                    polls: Arc::clone(&polls),
+                    drops: Arc::clone(&drops),
+                };
+                stack.push(Box::new(move || Box::pin(oldest)));
+                for id in 1..=panicking {
+                    let future = PendingDrop {
+                        id,
+                        polls: Arc::clone(&polls),
+                        drops: Arc::clone(&drops),
+                    };
+                    let created = Arc::clone(&constructions);
+                    stack.push(Box::new(move || {
+                        created.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(future)
+                    }));
+                    let mut drain = Box::pin(stack.run_cleanups());
+                    let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+                    assert!(drain.as_mut().poll(&mut task).is_pending());
+                    drop(drain);
+                }
+                assert_eq!(*polls.lock(), (1..=panicking).collect::<Vec<_>>());
+                assert!(
+                    drops.lock().is_empty(),
+                    "cancelled drains retain their futures"
+                );
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if explicit {
+                        assert_eq!(stack.discard_all(), usize::from(panicking) + 1);
+                        assert!(stack.is_empty());
+                    }
+                    drop(stack);
+                }));
+                assert!(
+                    result.is_ok(),
+                    "one or two panicking destructors must not unwind"
+                );
+                assert_eq!(*drops.lock(), (0..=panicking).rev().collect::<Vec<_>>());
+                assert_eq!(*polls.lock(), (1..=panicking).collect::<Vec<_>>());
+                assert_eq!(constructions.load(Ordering::SeqCst), usize::from(panicking));
+            }
+        }
+    }
+
+    #[test]
+    fn final_budget_discard_breaks_a_retained_cleanup_context_cycle() {
+        struct HoldsContext {
+            context: RequestContext,
+            witness: Arc<()>,
+            polls: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Future for HoldsContext {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+                assert_eq!(self.context.request_id(), 1);
+                assert_eq!(Arc::strong_count(&self.witness), 1);
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                std::task::Poll::Pending
+            }
+        }
+
+        impl Drop for HoldsContext {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let ctx = test_context(None);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let witness = Arc::new(());
+        let weak = Arc::downgrade(&witness);
+        let future = HoldsContext {
+            context: ctx.clone(),
+            witness,
+            polls: Arc::clone(&polls),
+            drops: Arc::clone(&drops),
+        };
+        ctx.function_cleanup_stack()
+            .push(Box::new(move || Box::pin(future)));
+        let mut drain = Box::pin(ctx.run_request_cleanups());
+        assert!(
+            drain
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        drop(drain);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(ctx.discard_cleanups(), 1);
+        assert!(
+            weak.upgrade().is_none(),
+            "explicit abandonment breaks the context cycle"
+        );
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(ctx.discard_cleanups(), 0);
+    }
+
+    #[test]
     fn cleanup_runs_after_handler_error() {
         // Unit coverage of a manual drain alongside an error (bd-35r4).
         // Actual request-owner error teardown is covered by public consumer tests.
@@ -2927,7 +3358,7 @@ mod tests {
         assert!(msg.contains("Dependency scope violation"));
         assert!(msg.contains("request-scoped 'CachedUser'"));
         assert!(msg.contains("function-scoped 'DbConnection'"));
-        assert!(msg.contains("cached value becomes stale"));
+        assert!(msg.contains("inner resource is released before the outer resource"));
     }
 
     // Test: DependencyScopeError into_response
@@ -3071,13 +3502,13 @@ mod tests {
     // directly in the tests above. The actual panic behavior is tested via the
     // Depends::from_request implementation.
 
-    // Test: Function-scoped dependency works correctly (NoCache config)
+    // Caching can be disabled without selecting a resource lifetime.
     #[test]
-    fn function_scoped_resolves_fresh_each_time() {
+    fn uncached_dependency_resolves_fresh_each_time() {
         let ctx = test_context(None);
         let mut req = empty_request();
 
-        // Use NoCache (function scope)
+        // Use NoCache without changing the provider's resource lifetime.
         let _ = futures_executor::block_on(Depends::<CountingDep, NoCache>::from_request(
             &ctx, &mut req,
         ))
@@ -3092,7 +3523,7 @@ mod tests {
         assert_eq!(
             counter.load(Ordering::SeqCst),
             2,
-            "Function-scoped should resolve 2 times (not cached)"
+            "An uncached dependency should resolve 2 times"
         );
     }
 
@@ -3115,6 +3546,290 @@ mod tests {
             1,
             "Request-scoped should resolve only once (cached)"
         );
+    }
+
+    #[test]
+    fn function_scope_caches_independently_and_releases_before_request_scope() {
+        futures_executor::block_on(async {
+            let ctx = test_context(None);
+            let mut req = empty_request();
+            let _ = DependsCleanup::<TrackedResource>::from_request(&ctx, &mut req)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let _ =
+                    DependsCleanup::<TrackedResource, FunctionScope>::from_request(&ctx, &mut req)
+                        .await
+                        .unwrap();
+            }
+            let events = ctx
+                .dependency_cache()
+                .get::<Arc<Mutex<Vec<String>>>>()
+                .unwrap();
+            assert_eq!(*events.lock(), ["setup:resource", "setup:resource"]);
+            assert_eq!(ctx.function_cleanup_stack().len(), 1);
+            assert_eq!(ctx.cleanup_stack().len(), 1);
+            assert_eq!(ctx.run_function_cleanups().await, 1);
+            assert_eq!(ctx.cleanup_stack().len(), 1);
+            assert_eq!(
+                *events.lock(),
+                ["setup:resource", "setup:resource", "cleanup:resource"]
+            );
+
+            // A completed lifetime cannot return the previously released cached value.
+            let _ = DependsCleanup::<TrackedResource, FunctionScope>::from_request(&ctx, &mut req)
+                .await
+                .unwrap();
+            let _ = DependsCleanup::<TrackedResource>::from_request(&ctx, &mut req)
+                .await
+                .unwrap();
+            assert_eq!(
+                events
+                    .lock()
+                    .iter()
+                    .filter(|event| *event == "setup:resource")
+                    .count(),
+                3
+            );
+            assert_eq!(ctx.run_request_cleanups().await, 2);
+            assert_eq!(
+                events
+                    .lock()
+                    .iter()
+                    .filter(|event| *event == "cleanup:resource")
+                    .count(),
+                3
+            );
+            assert_eq!(ctx.run_request_cleanups().await, 0);
+        });
+    }
+
+    #[test]
+    fn function_scope_overrides_and_uncached_acquisitions_use_the_selected_lifetime() {
+        futures_executor::block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let cleaned = Arc::new(Mutex::new(Vec::new()));
+            let overrides = Arc::new(DependencyOverrides::new());
+            let acquisitions = Arc::clone(&calls);
+            let releases = Arc::clone(&cleaned);
+            overrides.insert_with_cleanup::<TrackedResource, _, _>(move |_, _| {
+                let id = acquisitions.fetch_add(1, Ordering::SeqCst) as u32;
+                let releases = Arc::clone(&releases);
+                async move {
+                    let cleanup: CleanupFn =
+                        Box::new(move || Box::pin(async move { releases.lock().push(id) }));
+                    Ok((TrackedResource { id }, Some(cleanup)))
+                }
+            });
+            let ctx = test_context(Some(overrides));
+            let mut req = empty_request();
+            let request = DependsCleanup::<TrackedResource>::from_request(&ctx, &mut req)
+                .await
+                .unwrap();
+            let first =
+                DependsCleanup::<TrackedResource, FunctionScope>::from_request(&ctx, &mut req)
+                    .await
+                    .unwrap();
+            let cached =
+                DependsCleanup::<TrackedResource, FunctionScope>::from_request(&ctx, &mut req)
+                    .await
+                    .unwrap();
+            assert_eq!((request.id, first.id, cached.id), (0, 1, 1));
+            for expected in [2, 3] {
+                let fresh =
+                    DependsCleanup::<TrackedResource, FunctionScope<NoCache>>::from_request(
+                        &ctx, &mut req,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(fresh.id, expected);
+            }
+            assert_eq!(ctx.run_function_cleanups().await, 3);
+            assert_eq!(*cleaned.lock(), [3, 2, 1]);
+            assert_eq!(ctx.run_request_cleanups().await, 1);
+            assert_eq!(*cleaned.lock(), [3, 2, 1, 0]);
+        });
+    }
+
+    #[derive(Clone)]
+    struct PlainFromFunction;
+
+    impl FromDependency for PlainFromFunction {
+        type Error = HttpError;
+
+        async fn from_dependency(
+            ctx: &RequestContext,
+            req: &mut Request,
+        ) -> Result<Self, Self::Error> {
+            let _ =
+                DependsCleanup::<TrackedResource, FunctionScope>::from_request(ctx, req).await?;
+            Ok(Self)
+        }
+    }
+
+    #[derive(Clone)]
+    struct RequestFromUncached;
+
+    impl FromDependencyWithCleanup for RequestFromUncached {
+        type Value = Self;
+        type Error = HttpError;
+
+        async fn setup(
+            ctx: &RequestContext,
+            req: &mut Request,
+        ) -> Result<(Self, Option<CleanupFn>), Self::Error> {
+            let _ = DependsCleanup::<TrackedResource, NoCache>::from_request(ctx, req).await?;
+            Ok((Self, None))
+        }
+    }
+
+    #[test]
+    fn plain_providers_allow_function_resources_and_uncached_request_children_are_valid() {
+        futures_executor::block_on(async {
+            let ctx = test_context(None);
+            let mut req = empty_request();
+            let _ = Depends::<PlainFromFunction>::from_request(&ctx, &mut req)
+                .await
+                .unwrap();
+            let _ = DependsCleanup::<RequestFromUncached>::from_request(&ctx, &mut req)
+                .await
+                .unwrap();
+            assert_eq!(ctx.function_cleanup_stack().len(), 1);
+            assert_eq!(ctx.cleanup_stack().len(), 1);
+            assert_eq!(ctx.run_function_cleanups().await, 1);
+            assert_eq!(ctx.cleanup_stack().len(), 1);
+            assert_eq!(ctx.run_request_cleanups().await, 1);
+        });
+    }
+
+    #[test]
+    fn cached_function_resource_cannot_bypass_request_parent_lifetime_check() {
+        #[derive(Clone)]
+        struct RequestFromFunction;
+
+        impl FromDependency for RequestFromFunction {
+            type Error = HttpError;
+            const DEFAULT_SCOPE: Option<DependencyScope> = Some(DependencyScope::Request);
+
+            async fn from_dependency(
+                ctx: &RequestContext,
+                req: &mut Request,
+            ) -> Result<Self, Self::Error> {
+                let _ = DependsCleanup::<TrackedResource, FunctionScope>::from_request(ctx, req)
+                    .await?;
+                Ok(Self)
+            }
+        }
+
+        let ctx = test_context(None);
+        let mut req = empty_request();
+        futures_executor::block_on(
+            DependsCleanup::<TrackedResource, FunctionScope>::from_request(&ctx, &mut req),
+        )
+        .unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            futures_executor::block_on(Depends::<RequestFromFunction>::from_request(&ctx, &mut req))
+        }));
+        assert!(
+            result.is_err(),
+            "cached resource still has the shorter lifetime"
+        );
+        assert!(ctx.resolution_stack().is_empty());
+        assert_eq!(ctx.function_cleanup_stack().len(), 1);
+        assert_eq!(futures_executor::block_on(ctx.run_request_cleanups()), 1);
+    }
+
+    #[test]
+    fn cached_plain_providers_preserve_transitive_function_lifetime_constraints() {
+        #[derive(Clone)]
+        struct RequestFromPlain;
+
+        impl FromDependency for RequestFromPlain {
+            type Error = HttpError;
+            const DEFAULT_SCOPE: Option<DependencyScope> = Some(DependencyScope::Request);
+
+            async fn from_dependency(
+                ctx: &RequestContext,
+                req: &mut Request,
+            ) -> Result<Self, Self::Error> {
+                let _ = Depends::<PlainFromFunction>::from_request(ctx, req).await?;
+                Ok(Self)
+            }
+        }
+
+        let ctx = test_context(None);
+        let mut req = empty_request();
+        futures_executor::block_on(Depends::<PlainFromFunction>::from_request(&ctx, &mut req))
+            .unwrap();
+        assert!(ctx.dependency_cache().get::<PlainFromFunction>().is_some());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            futures_executor::block_on(Depends::<RequestFromPlain>::from_request(&ctx, &mut req))
+        }));
+        assert!(
+            result.is_err(),
+            "a cache hit cannot hide a shorter-lived descendant"
+        );
+        assert!(ctx.resolution_stack().is_empty());
+        assert_eq!(futures_executor::block_on(ctx.run_function_cleanups()), 1);
+        assert!(
+            ctx.dependency_cache().get::<PlainFromFunction>().is_none(),
+            "a plain cached parent must not retain its released resource"
+        );
+        futures_executor::block_on(Depends::<PlainFromFunction>::from_request(&ctx, &mut req))
+            .unwrap();
+        assert_eq!(futures_executor::block_on(ctx.run_request_cleanups()), 1);
+        let events = ctx
+            .dependency_cache()
+            .get::<Arc<Mutex<Vec<String>>>>()
+            .unwrap();
+        assert_eq!(
+            *events.lock(),
+            [
+                "setup:resource",
+                "cleanup:resource",
+                "setup:resource",
+                "cleanup:resource"
+            ]
+        );
+    }
+
+    #[test]
+    fn cached_plain_provider_cannot_be_promoted_to_request_scope() {
+        struct RequestScope;
+
+        impl DependsConfig for RequestScope {
+            const USE_CACHE: bool = true;
+            const SCOPE: Option<DependencyScope> = Some(DependencyScope::Request);
+        }
+
+        let ctx = test_context(None);
+        let mut req = empty_request();
+        futures_executor::block_on(Depends::<PlainFromFunction>::from_request(&ctx, &mut req))
+            .unwrap();
+        assert!(ctx.dependency_cache().get::<PlainFromFunction>().is_some());
+        assert!(ctx.resolution_stack().is_empty());
+
+        let cached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            futures_executor::block_on(Depends::<PlainFromFunction, RequestScope>::from_request(
+                &ctx, &mut req,
+            ))
+        }));
+        assert!(
+            cached.is_err(),
+            "the requested node's own lifetime must constrain its cached descendants"
+        );
+        assert!(ctx.resolution_stack().is_empty());
+        assert_eq!(ctx.function_cleanup_stack().len(), 1);
+        assert_eq!(futures_executor::block_on(ctx.run_function_cleanups()), 1);
+
+        let fresh = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            futures_executor::block_on(Depends::<PlainFromFunction, RequestScope>::from_request(
+                &ctx, &mut req,
+            ))
+        }));
+        assert!(fresh.is_err(), "cached and fresh resolution must agree");
+        assert!(ctx.resolution_stack().is_empty());
+        assert_eq!(futures_executor::block_on(ctx.run_request_cleanups()), 0);
     }
 
     // ========================================================================
@@ -3167,10 +3882,9 @@ mod tests {
         );
     }
 
-    /// Test that function-scoped cleanup dependencies register cleanup for each resolution
+    /// Uncached request-scoped resources register cleanup for each acquisition.
     #[test]
-    fn function_scope_cleanup_each_time() {
-        // Create a function-scoped cleanup dependency
+    fn uncached_cleanup_keeps_the_request_lifetime() {
         #[derive(Clone)]
         #[allow(dead_code)]
         struct FunctionScopedWithCleanup {
@@ -3229,8 +3943,11 @@ mod tests {
         assert_eq!(
             ctx.cleanup_stack().len(),
             3,
-            "Function-scoped should register cleanup each time"
+            "Each uncached acquisition should register request cleanup"
         );
+
+        assert!(ctx.function_cleanup_stack().is_empty());
+        assert_eq!(futures_executor::block_on(ctx.run_function_cleanups()), 0);
 
         // Run all cleanups
         futures_executor::block_on(ctx.cleanup_stack().run_cleanups());

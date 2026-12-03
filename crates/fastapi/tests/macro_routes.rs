@@ -901,6 +901,288 @@ fn test_client_cleanup_waits_for_response_middleware() {
     );
 }
 
+mod function_dependency_lifetimes {
+    use super::*;
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    fn ready<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("this probe uses immediately ready callbacks and body chunks"),
+        }
+    }
+
+    #[derive(Clone)]
+    struct FunctionInner(CleanupEvents);
+
+    impl FromDependencyWithCleanup for FunctionInner {
+        type Value = Self;
+        type Error = HttpError;
+
+        async fn setup(
+            ctx: &RequestContext,
+            req: &mut Request,
+        ) -> Result<(Self, Option<CleanupFn>), HttpError> {
+            let events = State::<CleanupEvents>::from_request(ctx, req)
+                .await
+                .unwrap()
+                .0;
+            events.record("setup function inner");
+            let cleanup_events = events.clone();
+            let cleanup: CleanupFn = Box::new(move || {
+                Box::pin(async move { cleanup_events.record("cleanup function inner") })
+            });
+            Ok((Self(events), Some(cleanup)))
+        }
+    }
+
+    #[derive(Clone)]
+    struct FunctionOuter(CleanupEvents);
+
+    impl FromDependencyWithCleanup for FunctionOuter {
+        type Value = Self;
+        type Error = HttpError;
+
+        async fn setup(
+            ctx: &RequestContext,
+            req: &mut Request,
+        ) -> Result<(Self, Option<CleanupFn>), HttpError> {
+            let inner =
+                DependsCleanup::<FunctionInner, FunctionScope>::from_request(ctx, req).await?;
+            let events = inner.0.0;
+            events.record("setup function outer");
+            let cleanup_events = events.clone();
+            let cleanup: CleanupFn = Box::new(move || {
+                Box::pin(async move { cleanup_events.record("cleanup function outer") })
+            });
+            Ok((Self(events), Some(cleanup)))
+        }
+    }
+
+    #[get("/scoped-stream")]
+    async fn scoped_stream(
+        outer: DependsCleanup<FunctionOuter, FunctionScope>,
+        inner: DependsCleanup<FunctionInner, FunctionScope>,
+        request: DependsCleanup<InnerResource, NoCache>,
+        req: &mut Request,
+    ) -> Response {
+        assert!(Arc::ptr_eq(&outer.0.0.0, &inner.0.0.0));
+        outer.0.0.record("handler");
+        req.background_tasks().add(move || {
+            assert!(request.0.0.snapshot().contains(&"cleanup function inner"));
+            assert!(!request.0.0.snapshot().contains(&"cleanup inner"));
+            request.0.0.record("background");
+        });
+        Response::ok().body(ResponseBody::stream(
+            fastapi_rust::http::streaming::ChunkedBytes::new(b"streamed".to_vec(), 3),
+        ))
+    }
+
+    #[test]
+    fn direct_app_releases_function_resources_before_returning_the_stream() {
+        let events = CleanupEvents(Arc::new(Mutex::new(Vec::new())));
+        let app = App::builder()
+            .state(events.clone())
+            .route_entry(scoped_stream_route())
+            .build();
+        let ctx = RequestContext::new(Cx::for_testing(), 1);
+        let mut req = Request::new(Method::Get, "/scoped-stream");
+        let response = ready(app.handle(&ctx, &mut req));
+        assert_eq!(
+            events.snapshot(),
+            [
+                "setup function inner",
+                "setup function outer",
+                "setup inner",
+                "handler",
+                "cleanup function outer",
+                "cleanup function inner",
+            ]
+        );
+        assert_eq!(ctx.function_cleanup_stack().len(), 0);
+        assert_eq!(ctx.cleanup_stack().len(), 1);
+        let (_, _, body) = response.into_parts();
+        let ResponseBody::Stream(mut stream) = body else {
+            panic!("body must remain unconsumed")
+        };
+        let mut bytes = Vec::new();
+        while let Some(chunk) = ready(std::future::poll_fn(|task| {
+            fastapi_rust::core::response::poll_body_chunk(&mut stream, task)
+        })) {
+            assert!(!events.snapshot().contains(&"cleanup inner"));
+            bytes.extend(chunk.unwrap());
+        }
+        drop(stream);
+        assert_eq!(bytes, b"streamed");
+        ready(App::take_background_tasks(&mut req).unwrap().execute_all());
+        assert_eq!(ready(ctx.run_request_cleanups()), 1);
+        assert_eq!(&events.snapshot()[6..], ["background", "cleanup inner"]);
+    }
+
+    #[test]
+    fn test_client_keeps_uncached_request_resources_through_background_work() {
+        let events = CleanupEvents(Arc::new(Mutex::new(Vec::new())));
+        let client = TestClient::new(
+            App::builder()
+                .state(events.clone())
+                .route_entry(scoped_stream_route())
+                .build(),
+        );
+        let response = client.get("/scoped-stream").send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text(), "streamed");
+        assert_eq!(
+            events.snapshot(),
+            [
+                "setup function inner",
+                "setup function outer",
+                "setup inner",
+                "handler",
+                "cleanup function outer",
+                "cleanup function inner",
+                "background",
+                "cleanup inner",
+            ]
+        );
+    }
+
+    #[get("/scoped-error")]
+    async fn scoped_error(
+        resource: DependsCleanup<FunctionInner, FunctionScope>,
+    ) -> Result<&'static str, HttpError> {
+        resource.0.0.record("handler error");
+        Err(HttpError::bad_request())
+    }
+
+    #[get("/scoped-invalid-query")]
+    async fn scoped_invalid_query(
+        resource: DependsCleanup<FunctionInner, FunctionScope>,
+        _query: Query<SearchParams>,
+    ) -> &'static str {
+        resource.0.0.record("handler must not run");
+        "invalid"
+    }
+
+    #[test]
+    fn handler_errors_and_later_extractor_failures_finalize_function_resources() {
+        for (path, status, expected) in [
+            (
+                "/scoped-error",
+                StatusCode::BAD_REQUEST,
+                vec![
+                    "setup function inner",
+                    "handler error",
+                    "cleanup function inner",
+                ],
+            ),
+            (
+                "/scoped-invalid-query?q=ok&limit=invalid",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                vec!["setup function inner", "cleanup function inner"],
+            ),
+        ] {
+            let events = CleanupEvents(Arc::new(Mutex::new(Vec::new())));
+            let app = App::builder()
+                .state(events.clone())
+                .route_entry(scoped_error_route())
+                .route_entry(scoped_invalid_query_route())
+                .build();
+            let ctx = RequestContext::new(Cx::for_testing(), 1);
+            let mut req = Request::from_target(Method::Get, path).unwrap();
+            let response = ready(app.handle(&ctx, &mut req));
+            assert_eq!(response.status(), status);
+            assert_eq!(events.snapshot(), expected);
+            assert_eq!(ready(ctx.run_request_cleanups()), 0);
+        }
+    }
+
+    #[derive(Clone)]
+    struct PausingResource;
+
+    impl FromDependencyWithCleanup for PausingResource {
+        type Value = Self;
+        type Error = HttpError;
+
+        async fn setup(
+            ctx: &RequestContext,
+            req: &mut Request,
+        ) -> Result<(Self, Option<CleanupFn>), HttpError> {
+            let events = State::<CleanupEvents>::from_request(ctx, req)
+                .await
+                .unwrap()
+                .0;
+            events.record("setup pausing");
+            let cleanup: CleanupFn = Box::new(move || {
+                Box::pin(async move {
+                    events.record("cleanup start");
+                    let mut yielded = false;
+                    std::future::poll_fn(|_| {
+                        if yielded {
+                            Poll::Ready(())
+                        } else {
+                            yielded = true;
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    events.record("cleanup finish");
+                })
+            });
+            Ok((Self, Some(cleanup)))
+        }
+    }
+
+    #[get("/scoped-pause")]
+    async fn scoped_pause(
+        _early: DependsCleanup<PausingResource, FunctionScope>,
+        _late: DependsCleanup<InnerResource>,
+    ) -> &'static str {
+        "prepared response"
+    }
+
+    #[test]
+    fn dropping_app_during_function_teardown_keeps_work_for_its_request_owner() {
+        let events = CleanupEvents(Arc::new(Mutex::new(Vec::new())));
+        let app = App::builder()
+            .state(events.clone())
+            .route_entry(scoped_pause_route())
+            .build();
+        let ctx = RequestContext::new(Cx::for_testing(), 1);
+        let mut req = Request::new(Method::Get, "/scoped-pause");
+        let mut handler = Box::pin(app.handle(&ctx, &mut req));
+        assert!(
+            handler
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(
+            events.snapshot(),
+            ["setup pausing", "setup inner", "cleanup start"]
+        );
+        drop(handler);
+        assert_eq!(ctx.function_cleanup_stack().len(), 1);
+        assert_eq!(ctx.cleanup_stack().len(), 1);
+        assert_eq!(ready(ctx.run_request_cleanups()), 2);
+        assert_eq!(
+            events.snapshot(),
+            [
+                "setup pausing",
+                "setup inner",
+                "cleanup start",
+                "cleanup finish",
+                "cleanup inner"
+            ]
+        );
+        assert_eq!(ready(ctx.run_request_cleanups()), 0);
+    }
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct SearchParams {
     q: String,

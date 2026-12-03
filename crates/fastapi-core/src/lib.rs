@@ -80,7 +80,7 @@ pub use context::{CancelledError, DEFAULT_MAX_BODY_SIZE, IntoOutcome, RequestCon
 pub use dependency::{
     CleanupFn, DefaultConfig, DefaultDependencyConfig, DependencyCache, DependencyOverrides,
     DependencyScope, Depends, DependsCleanup, DependsConfig, FromDependency,
-    FromDependencyWithCleanup, NoCache,
+    FromDependencyWithCleanup, FunctionScope, NoCache,
 };
 pub use digest::{DigestAlgorithm, DigestAuth, DigestAuthError, DigestAuthErrorKind, DigestQop};
 pub use error::{HttpError, LocItem, ResponseValidationError, ValidationError, ValidationErrors};

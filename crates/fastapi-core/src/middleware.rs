@@ -224,8 +224,9 @@ pub trait Handler: Send + Sync {
     /// Handler-specific timeout in milliseconds, or `None` for the server limit.
     ///
     /// HTTP servers use the shorter of this limit and their configured request
-    /// timeout. The deadline covers the handler and middleware, not response
-    /// streaming, background tasks, or dependency cleanup.
+    /// timeout. The deadline covers the handler, middleware, and function-scoped
+    /// dependency cleanup. Response streaming, background tasks, and request-scoped
+    /// cleanup run afterward.
     fn request_timeout_ms(&self) -> Option<u64> {
         None
     }

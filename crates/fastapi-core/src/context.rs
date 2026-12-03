@@ -7,7 +7,9 @@ use asupersync::types::CancelReason;
 use asupersync::{Budget, Cx, Outcome, RegionId, TaskId, Time};
 use std::sync::Arc;
 
-use crate::dependency::{CleanupStack, DependencyCache, DependencyOverrides, ResolutionStack};
+use crate::dependency::{
+    CleanupStack, DependencyCache, DependencyOverrides, DependencyScope, ResolutionStack,
+};
 
 /// Default maximum body size: 1MB.
 pub const DEFAULT_MAX_BODY_SIZE: usize = 1024 * 1024;
@@ -79,12 +81,16 @@ pub struct RequestContext {
     request_id: u64,
     /// Request-scoped dependency cache.
     dependency_cache: Arc<DependencyCache>,
+    /// Values that may only be reused before function-scope teardown.
+    function_dependency_cache: Arc<DependencyCache>,
     /// Dependency overrides (primarily for testing).
     dependency_overrides: Arc<DependencyOverrides>,
     /// Stack tracking dependencies currently being resolved (for cycle detection).
     resolution_stack: Arc<ResolutionStack>,
-    /// Cleanup functions to run after handler completion (LIFO order).
+    /// Cleanup functions to run after response and background work (LIFO order).
     cleanup_stack: Arc<CleanupStack>,
+    /// Cleanup functions to run before response consumption (LIFO order).
+    function_cleanup_stack: Arc<CleanupStack>,
     /// Body size limit configuration for this request.
     body_limit: BodyLimitConfig,
     /// Absolute server deadline for this request, on the runtime clock.
@@ -110,9 +116,11 @@ impl RequestContext {
             cx,
             request_id,
             dependency_cache: Arc::new(DependencyCache::new()),
+            function_dependency_cache: Arc::new(DependencyCache::new()),
             dependency_overrides: Arc::new(DependencyOverrides::new()),
             resolution_stack: Arc::new(ResolutionStack::new()),
             cleanup_stack: Arc::new(CleanupStack::new()),
+            function_cleanup_stack: Arc::new(CleanupStack::new()),
             body_limit: BodyLimitConfig::default(),
             deadline: None,
         }
@@ -128,9 +136,11 @@ impl RequestContext {
             cx,
             request_id,
             dependency_cache: Arc::new(DependencyCache::new()),
+            function_dependency_cache: Arc::new(DependencyCache::new()),
             dependency_overrides: Arc::new(DependencyOverrides::new()),
             resolution_stack: Arc::new(ResolutionStack::new()),
             cleanup_stack: Arc::new(CleanupStack::new()),
+            function_cleanup_stack: Arc::new(CleanupStack::new()),
             body_limit: BodyLimitConfig::new(max_body_size),
             deadline: None,
         }
@@ -143,9 +153,11 @@ impl RequestContext {
             cx,
             request_id,
             dependency_cache: Arc::new(DependencyCache::new()),
+            function_dependency_cache: Arc::new(DependencyCache::new()),
             dependency_overrides: overrides,
             resolution_stack: Arc::new(ResolutionStack::new()),
             cleanup_stack: Arc::new(CleanupStack::new()),
+            function_cleanup_stack: Arc::new(CleanupStack::new()),
             body_limit: BodyLimitConfig::default(),
             deadline: None,
         }
@@ -163,9 +175,11 @@ impl RequestContext {
             cx,
             request_id,
             dependency_cache: Arc::new(DependencyCache::new()),
+            function_dependency_cache: Arc::new(DependencyCache::new()),
             dependency_overrides: overrides,
             resolution_stack: Arc::new(ResolutionStack::new()),
             cleanup_stack: Arc::new(CleanupStack::new()),
+            function_cleanup_stack: Arc::new(CleanupStack::new()),
             body_limit: BodyLimitConfig::new(max_body_size),
             deadline: None,
         }
@@ -229,6 +243,13 @@ impl RequestContext {
         &self.dependency_cache
     }
 
+    pub(crate) fn dependency_cache_for_scope(&self, scope: DependencyScope) -> &DependencyCache {
+        match scope {
+            DependencyScope::Function => &self.function_dependency_cache,
+            DependencyScope::Request => &self.dependency_cache,
+        }
+    }
+
     /// Returns the dependency overrides registry.
     #[must_use]
     pub fn dependency_overrides(&self) -> &DependencyOverrides {
@@ -244,11 +265,64 @@ impl RequestContext {
     /// Returns the cleanup stack for registering cleanup functions.
     ///
     /// Request owners run these functions in LIFO order after consuming the response
-    /// and executing background tasks. Direct `App::handle` callers must do this
-    /// themselves. Dropping the context does not execute asynchronous cleanup.
+    /// and executing background tasks. Direct `App::handle` callers should await
+    /// [`Self::run_request_cleanups`] at that point. Dropping the context does not
+    /// execute asynchronous cleanup.
     #[must_use]
     pub fn cleanup_stack(&self) -> &CleanupStack {
         &self.cleanup_stack
+    }
+
+    /// Functions to run when the handler ends, before response consumption.
+    #[must_use]
+    pub fn function_cleanup_stack(&self) -> &CleanupStack {
+        &self.function_cleanup_stack
+    }
+
+    pub(crate) fn cleanup_stack_for_scope(&self, scope: DependencyScope) -> &CleanupStack {
+        match scope {
+            DependencyScope::Function => &self.function_cleanup_stack,
+            DependencyScope::Request => &self.cleanup_stack,
+        }
+    }
+
+    /// Release function-scoped resources after a completed or cancelled handler.
+    ///
+    /// Request owners call this before consuming a response. Repeated calls are
+    /// safe: completed callbacks are removed, while an interrupted asynchronous
+    /// callback resumes from its retained future. Function-scope cached values
+    /// are discarded before teardown so later resolution cannot reuse them.
+    /// The result counts callbacks completed successfully by this invocation.
+    pub async fn run_function_cleanups(&self) -> usize {
+        self.dependency_cache.clear_function_scoped();
+        self.function_dependency_cache.clear();
+        self.function_cleanup_stack.run_cleanups().await
+    }
+
+    /// Finalize a request after its response and background work have ended.
+    ///
+    /// Any unfinished function teardown runs first, then request-scoped teardown
+    /// runs in LIFO order. The owner may wrap this future in its cleanup timeout;
+    /// cancellation retains unfinished work without repeating completed callbacks.
+    /// The result counts callbacks completed successfully by this invocation.
+    pub async fn run_request_cleanups(&self) -> usize {
+        let function = self.run_function_cleanups().await;
+        function + self.cleanup_stack.run_cleanups().await
+    }
+
+    /// Abandon unfinished cleanup only after the final cleanup budget expires.
+    ///
+    /// First drop the finalization future so it returns unfinished work to the
+    /// stacks, then call this method. It discards cached values and callbacks
+    /// without polling them, isolating unwinding destructors. Explicit draining
+    /// breaks callbacks that retain a clone of this context; dropping only the
+    /// outer context cannot break such a reference cycle. The result counts
+    /// callbacks whose destruction was attempted.
+    pub fn discard_cleanups(&self) -> usize {
+        self.function_dependency_cache.clear();
+        self.dependency_cache.clear();
+        let function = self.function_cleanup_stack.discard_all();
+        function + self.cleanup_stack.discard_all()
     }
 
     /// Returns the body limit configuration for this request.

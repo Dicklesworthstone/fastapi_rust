@@ -44,7 +44,9 @@ async fn profile(_cx: &Cx, db: Depends<Database>) -> StatusCode {
 
 ### Scopes and Caching
 
-By default, dependencies are request-scoped and cached (resolved once per request). You can opt out of caching:
+Dependency caching and resource lifetime are independent. By default, a provider
+resolves once per request. `NoCache` acquires a fresh value on each resolution
+without changing when its resources are released:
 
 ```rust
 use fastapi::prelude::*;
@@ -87,10 +89,45 @@ Plain and cleanup providers for the same Rust type have separate cache entries
 and overrides. Replacing or clearing an override affects subsequent resolution.
 Resources already acquired keep their registered teardown callbacks.
 
-Request-scoped cached dependencies register their callback once. Callbacks run in
-reverse registration order, after middleware, response body consumption, and
-background tasks. The HTTP/1.1 and HTTP/2 servers, `TestClient`, and `TestServer`
-perform this finalization. Completed WebSocket handlers finalize their own context.
+`DependsCleanup<T>` keeps its resources until the response and background work
+finish. Use `FunctionScope` for resources needed only to prepare the response:
+
+```rust
+async fn prepare_report(
+    database: DependsCleanup<Database, FunctionScope>,
+) -> Result<Json<Report>, HttpError> {
+    // Database teardown finishes before the returned response body is consumed.
+    let report = database.load_report().await?;
+    Ok(Json(report))
+}
+```
+
+| Extractor configuration | Reuses an acquisition | Runs teardown |
+|---|---|---|
+| `DependsCleanup<T>` | Within the request | After response and background work |
+| `DependsCleanup<T, NoCache>` | No | After response and background work |
+| `DependsCleanup<T, FunctionScope>` | Within the handler lifetime | Before response consumption |
+| `DependsCleanup<T, FunctionScope<NoCache>>` | No | Before response consumption |
+
+Each lifetime has its own cache and LIFO cleanup stack. Repeated cached extraction
+registers one callback; uncached extraction registers one per acquisition. A
+function-scoped resource may use request-scoped resources. A request-scoped
+resource cannot use a function-scoped resource, because its later teardown could
+otherwise access a resource already released. This rule applies even when the
+inner value is cached. Ordinary `FromDependency` providers have no implicit
+teardown lifetime, so a cached value such as a user record can be prepared using a
+function-scoped database connection. Cached providers retain their resolved
+descendants' lifetime constraints, so a cache hit cannot hide a shorter-lived
+resource from a later request-scoped parent. Values that used function-scoped
+resources are also evicted when function teardown begins. Explicit `DependsConfig::SCOPE` and a
+provider's `FromDependency::DEFAULT_SCOPE` can declare a lifetime when needed.
+
+The HTTP/1.1 and HTTP/2 servers, `TestClient`, and `TestServer` perform finalization.
+Function cleanup runs after middleware and the handler, before consuming the
+response. It also runs after handler errors and later extractor failures. Request
+cleanup follows response consumption and background tasks. WebSocket function
+cleanup runs when the session handler completes; the session owner then finalizes
+the request resources.
 HTTP response-write errors still attempt cleanup and preserve the write error;
 background tasks run only after a successful write. HTTP/1.1 handler timeouts retain
 and finalize callbacks that were registered before the handler was abandoned.
@@ -99,13 +136,27 @@ and finalize callbacks that were registered before the handler was abandoned.
 Their synchronous calls wait for stream completion; use a live async client for
 infinite streams. If you call `App::handle` directly, consume the response, take and
 execute background tasks with `App::take_background_tasks`, then await
-`ctx.cleanup_stack().run_cleanups()` yourself.
+`ctx.run_request_cleanups()` yourself. `App::handle` already runs function teardown.
+If you cancel a direct dispatch future, call `ctx.run_request_cleanups()` after
+dropping its response and pending work to finish both lifetimes.
 
-Cleanup callback creation and polling panics are caught so remaining callbacks are
-attempted. Handler, body-stream, background-task, or destructor panics and dropping
-the entire request or cleanup future can bypass teardown. Setup interrupted before
-callback registration is not covered. Cleanup callbacks have no automatic timeout,
-and request/function scopes share the same completion stack.
+Cleanup callback creation, polling, and future-destructor panics are caught so
+remaining callbacks are attempted. Cancelling a cleanup drain retains its current
+future and unstarted callbacks in LIFO order. A later drain resumes that future
+without invoking its callback again or repeating completed callbacks.
+
+The transport's handler deadline includes function teardown. A stalled teardown
+replaces the prepared success response with 504 at that deadline; retained cleanup
+is resumed by request finalization. Peer cancellation similarly discards success
+work before finalization. Forced shutdown keeps its separate bounded cleanup
+budget. The low-level `run_function_cleanups` and `run_request_cleanups` helpers do
+not impose a timeout themselves, so custom owners choose their cleanup budget.
+After a custom owner's final budget expires, first drop its finalization future,
+then call `ctx.discard_cleanups()`. This drops each remaining callback with panic
+isolation and breaks callbacks that retain a clone of the context. Dropping the
+outer context alone cannot break such reference cycles. Discarding releases owned
+values without completing asynchronous callbacks. Setup interrupted before
+registering a callback is also not covered.
 
 ## Next Steps
 

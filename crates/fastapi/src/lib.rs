@@ -295,13 +295,13 @@ pub use fastapi_core::{
     APIRouter, App, AppBuilder, AppConfig, CleanupFn, Cors, CorsConfig, Cx, DefaultConfig,
     DefaultDependencyConfig, DependencyOverrides, DependencyScope, Depends, DependsCleanup,
     DependsConfig, FileResponse, FileStream, FromDependency, FromDependencyWithCleanup,
-    FromRequest, HttpError, IncludeConfig, IntoResponse, Method, NoCache, OpenApiConfig, Request,
-    RequestAuthority, RequestId, RequestIdConfig, RequestIdMiddleware, Response, ResponseBody,
-    ResponseDef, ResponseFieldSelection, ResponseModel, ResponseModelConfig,
-    ResponseValidationError, RouterDependency, RouterRoute, StateContainer, StaticFiles,
-    StaticFilesConfig, StatusCode, StreamConfig, StreamError, ValidatedResponse, ValidationError,
-    ValidationErrors, WebSocket, WebSocketError, WebSocketFrame, WebSocketHandshakeError,
-    WebSocketMessage, WebSocketOpCode,
+    FromRequest, FunctionScope, HttpError, IncludeConfig, IntoResponse, Method, NoCache,
+    OpenApiConfig, Request, RequestAuthority, RequestId, RequestIdConfig, RequestIdMiddleware,
+    Response, ResponseBody, ResponseDef, ResponseFieldSelection, ResponseModel,
+    ResponseModelConfig, ResponseValidationError, RouterDependency, RouterRoute, StateContainer,
+    StaticFiles, StaticFilesConfig, StatusCode, StreamConfig, StreamError, ValidatedResponse,
+    ValidationError, ValidationErrors, WebSocket, WebSocketError, WebSocketFrame,
+    WebSocketHandshakeError, WebSocketMessage, WebSocketOpCode,
 };
 
 // Re-export extractors
@@ -436,6 +436,7 @@ pub mod prelude {
         FromDependency,
         FromDependencyWithCleanup,
         FromRequest,
+        FunctionScope,
         Header,
         HttpError,
         IncludeConfig,

@@ -1265,10 +1265,10 @@ pub struct AppConfig {
     /// also rejects oversized buffered bodies and known stream lengths before
     /// calling a route. Unknown-length streams are bounded when extracted.
     pub max_body_size: usize,
-    /// Maximum time for the handler and middleware, in milliseconds.
+    /// Maximum time for the handler, middleware, and function teardown, in milliseconds.
     ///
     /// The HTTP server enforces the shorter of this value and its own request
-    /// timeout. Response streaming, background tasks, and dependency cleanup
+    /// timeout. Response streaming, background tasks, and request-scoped cleanup
     /// run outside this deadline.
     pub request_timeout_ms: u64,
 }
@@ -1356,10 +1356,10 @@ impl AppConfig {
         self
     }
 
-    /// Sets the maximum handler and middleware time in milliseconds.
+    /// Sets the maximum handler, middleware, and function teardown time in milliseconds.
     ///
     /// The HTTP server enforces the shorter of this value and its own request
-    /// timeout. Response streaming, background tasks, and dependency cleanup
+    /// timeout. Response streaming, background tasks, and request-scoped cleanup
     /// run outside this deadline.
     #[must_use]
     pub fn request_timeout_ms(mut self, timeout: u64) -> Self {
@@ -2511,11 +2511,12 @@ impl App {
     /// including 404, 405, and automatic OPTIONS. Matched path parameters
     /// are available to middleware before hooks.
     ///
-    /// The caller owns response consumption and request finalization. After consuming
-    /// the response, execute any background tasks, then await
-    /// `ctx.cleanup_stack().run_cleanups()`. The HTTP server and TestClient do this
-    /// automatically. Finalizing here would release dependencies before streamed
-    /// bodies and background tasks finish using them.
+    /// Function-scoped dependency resources are finalized before returning the
+    /// response. The caller owns response consumption and request finalization:
+    /// execute background tasks after the response, then await
+    /// `ctx.run_request_cleanups()`. The HTTP server and TestClient do this
+    /// automatically. Request-scoped resources remain available to streamed
+    /// bodies and background tasks.
     pub async fn handle(&self, ctx: &RequestContext, req: &mut Request) -> Response {
         self.prepare_request(req);
         // Use the trie-based router for efficient matching with path parameter extraction
@@ -2588,7 +2589,9 @@ impl App {
             },
             _ => handler,
         };
-        self.middleware.execute(&handler, ctx, req).await
+        let response = self.middleware.execute(&handler, ctx, req).await;
+        ctx.run_function_cleanups().await;
+        response
     }
 
     /// Runs application middleware before accepting a WebSocket handshake.
@@ -2667,12 +2670,14 @@ impl App {
         req: &mut Request,
         ws: crate::websocket::WebSocket,
     ) -> Result<(), crate::websocket::WebSocketError> {
-        match req.take_extension::<AdmittedWebSocketRoute>() {
+        let result = match req.take_extension::<AdmittedWebSocketRoute>() {
             Some(AdmittedWebSocketRoute(entry)) => entry.call(ctx, req, ws).await,
             None => Err(crate::websocket::WebSocketError::Protocol(
                 "websocket handshake was not admitted",
             )),
-        }
+        };
+        ctx.run_function_cleanups().await;
+        result
     }
 
     // =========================================================================

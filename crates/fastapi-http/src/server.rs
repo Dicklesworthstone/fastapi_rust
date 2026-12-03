@@ -1783,7 +1783,13 @@ where
         if let Some(state) = state {
             state.retain_request(&ctx);
         }
-        let mut response = match timeout_at(deadline, handler(ctx.clone(), &mut request)).await {
+        let mut response = match timeout_at(deadline, async {
+            let response = handler(ctx.clone(), &mut request).await;
+            ctx.run_function_cleanups().await;
+            response
+        })
+        .await
+        {
             Ok(response) => response,
             Err(_elapsed) => {
                 // The abandoned handler may not have consumed the request
@@ -1848,8 +1854,8 @@ async fn finish_owned_request(
     if let Some(state) = state {
         state.finalizing.store(true, Ordering::Release);
     }
-    let pending = ctx.cleanup_stack().len();
-    let completed = ctx.cleanup_stack().run_cleanups().await;
+    let pending = ctx.function_cleanup_stack().len() + ctx.cleanup_stack().len();
+    let completed = ctx.run_request_cleanups().await;
     if completed < pending {
         ctx.trace("Dependency cleanup callback panicked; remaining callbacks were attempted");
     }
@@ -2191,7 +2197,7 @@ where
                     stream_id,
                     &mut peer_max_frame_size,
                     request_method,
-                    deadline,
+                    &ctx,
                     handler(ctx.clone(), &mut request),
                 )
                 .await;
@@ -2296,15 +2302,22 @@ async fn dispatch_h2_response(
     stream_id: u32,
     peer_max_frame_size: &mut u32,
     method: Method,
-    deadline: Time,
+    ctx: &RequestContext,
     handler: impl Future<Output = Response>,
 ) -> Result<ResponseDelivery, ServerError> {
+    let deadline = ctx
+        .deadline()
+        .expect("HTTP/2 request context must have a handler deadline");
     let Some(result) = h2_wait_for_work(
         framed,
         peer,
         stream_id,
         peer_max_frame_size,
-        timeout_at(deadline, handler),
+        timeout_at(deadline, async {
+            let response = handler.await;
+            ctx.run_function_cleanups().await;
+            response
+        }),
     )
     .await?
     else {
@@ -2927,10 +2940,11 @@ where
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
     if let Some(ctx) = request
-        && timeout_at(cleanup_deadline, ctx.cleanup_stack().run_cleanups())
+        && timeout_at(cleanup_deadline, ctx.run_request_cleanups())
             .await
             .is_err()
     {
+        ctx.discard_cleanups();
         cx.trace("Connection cleanup exceeded its shutdown cleanup budget");
     }
 
@@ -4280,10 +4294,13 @@ impl TcpServer {
                 // Authentication, rate limits, and other application middleware
                 // must decide whether to admit the HTTP handshake before 101 is
                 // written. Keep their resources on this request for the session.
-                let response = match timeout_at(
-                    deadline,
-                    app.handle_websocket_upgrade(&ctx, &mut request, &accept),
-                )
+                let response = match timeout_at(deadline, async {
+                    let response = app
+                        .handle_websocket_upgrade(&ctx, &mut request, &accept)
+                        .await;
+                    ctx.run_function_cleanups().await;
+                    response
+                })
                 .await
                 {
                     Ok(response) => response,
@@ -4372,7 +4389,13 @@ impl TcpServer {
             // cancel-marked here because it shares cancel state with this
             // connection's Cx, and the 504 still has to be written on this
             // connection.
-            let mut response = match timeout_at(deadline, app.handle(&ctx, &mut request)).await {
+            let mut response = match timeout_at(deadline, async {
+                let response = app.handle(&ctx, &mut request).await;
+                ctx.run_function_cleanups().await;
+                response
+            })
+            .await
+            {
                 Ok(response) => response,
                 Err(_elapsed) => {
                     // The abandoned handler may not have consumed the
@@ -4757,7 +4780,7 @@ impl TcpServer {
                         stream_id,
                         &mut peer_max_frame_size,
                         request_method,
-                        deadline,
+                        &ctx,
                         app.handle(&ctx, &mut request),
                     )
                     .await;
@@ -5141,7 +5164,7 @@ impl TcpServer {
                         stream_id,
                         &mut peer_max_frame_size,
                         request_method,
-                        deadline,
+                        &ctx,
                         handler.call(&ctx, &mut request),
                     )
                     .await;
@@ -5362,7 +5385,13 @@ impl TcpServer {
                 && (max_requests == 0 || requests_on_connection < max_requests);
 
             self.retain_request(&ctx);
-            let response = match timeout_at(deadline, handler.call(&ctx, &mut request)).await {
+            let response = match timeout_at(deadline, async {
+                let response = handler.call(&ctx, &mut request).await;
+                ctx.run_function_cleanups().await;
+                response
+            })
+            .await
+            {
                 Ok(response) => response,
                 Err(_elapsed) => {
                     server_will_keep_alive = false;
