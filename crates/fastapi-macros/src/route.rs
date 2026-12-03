@@ -386,12 +386,14 @@ fn extract_body_info(ty: &Type) -> Option<BodyExtractorInfo> {
     let mut info = extract_json_info(extractor)
         .or_else(|| extract_model_info(extractor, "Form", FORM_CONTENT_TYPE))
         .or_else(|| extract_oauth2_form_info(extractor))
-        .or_else(|| plain_type(extractor, "MultipartForm").then(|| BodyExtractorInfo {
-            type_name: "MultipartForm".into(),
-            ty: extractor.clone(),
-            content_type: MULTIPART_CONTENT_TYPE,
-            required: true,
-        }))?;
+        .or_else(|| {
+            plain_type(extractor, "MultipartForm").then(|| BodyExtractorInfo {
+                type_name: "MultipartForm".into(),
+                ty: extractor.clone(),
+                content_type: MULTIPART_CONTENT_TYPE,
+                required: true,
+            })
+        })?;
     info.required = required;
     Some(info)
 }
@@ -461,6 +463,75 @@ fn find_body_extractor(
         }
     }
     None
+}
+
+/// One field in the JSON object shared by multiple body parameters.
+struct JsonBodyParameter {
+    index: usize,
+    name: String,
+    info: BodyExtractorInfo,
+}
+
+/// Preserve the usual `Json(value)`/`Valid(Json(value))` handler patterns while
+/// requiring an unambiguous wire field name for a shared body.
+fn json_body_binding(pattern: &syn::Pat) -> Option<String> {
+    match pattern {
+        syn::Pat::Ident(binding) => Some(binding.ident.unraw().to_string()),
+        syn::Pat::Paren(paren) => json_body_binding(&paren.pat),
+        syn::Pat::TupleStruct(wrapper)
+            if wrapper.elems.len() == 1
+                && wrapper.path.segments.last().is_some_and(|segment| {
+                    matches!(segment.ident.to_string().as_str(), "Json" | "Valid")
+                }) =>
+        {
+            json_body_binding(wrapper.elems.first()?)
+        }
+        _ => None,
+    }
+}
+
+/// Multiple known body extractors must share one supported encoding. A single
+/// extractor retains its existing whole-body behavior and may use any pattern.
+fn json_body_parameters(
+    inputs: &Punctuated<FnArg, Token![,]>,
+) -> syn::Result<Vec<JsonBodyParameter>> {
+    let bodies: Vec<_> = inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, arg)| {
+            let FnArg::Typed(parameter) = arg else {
+                return None;
+            };
+            extract_body_info(&parameter.ty).map(|info| (index, parameter, info))
+        })
+        .collect();
+    if bodies.len() < 2 {
+        return Ok(Vec::new());
+    }
+
+    let mut fields = Vec::<JsonBodyParameter>::with_capacity(bodies.len());
+    for (index, parameter, info) in bodies {
+        if info.content_type != "application/json" {
+            return Err(syn::Error::new_spanned(
+                &parameter.ty,
+                "multiple body parameters must all use Json<T>; a request has one body encoding, so use one Form model for form fields",
+            ));
+        }
+        let name = json_body_binding(&parameter.pat).ok_or_else(|| {
+            syn::Error::new_spanned(
+                &parameter.pat,
+                "give each JSON body parameter a field name, such as item: Json<Item> or Json(item): Json<Item>",
+            )
+        })?;
+        if fields.iter().any(|field| field.name == name) {
+            return Err(syn::Error::new_spanned(
+                &parameter.pat,
+                format!("JSON body field '{name}' is declared more than once"),
+            ));
+        }
+        fields.push(JsonBodyParameter { index, name, info });
+    }
+    Ok(fields)
 }
 
 /// Opaque types can occur inside a Result or another return type. Such types
@@ -618,12 +689,27 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     // COMPILE-TIME TRAIT BOUND ASSERTIONS
     // =========================================================================
 
+    let json_fields = match json_body_parameters(fn_inputs) {
+        Ok(fields) => fields,
+        Err(error) => return error.to_compile_error().into(),
+    };
+
     // Collect types that need FromRequest validation
     let extractable_types = get_extractable_types(fn_inputs);
 
     let extractor_metadata_calls: Vec<_> = extractable_types
         .iter()
-        .map(|ty| quote! { .security_schema::<#ty>().validation_error_schema::<#ty>() })
+        .map(|ty| {
+            if !json_fields.is_empty()
+                && extract_body_info(ty).is_some_and(|info| info.content_type == "application/json")
+            {
+                // Shared JSON extraction emits JsonExtractError and ValidationErrors,
+                // registered by json_body_field_schema, not the wrapper's usual error.
+                quote! { .security_schema::<#ty>() }
+            } else {
+                quote! { .security_schema::<#ty>().validation_error_schema::<#ty>() }
+            }
+        })
         .collect();
 
     // Generate compile-time assertions for FromRequest
@@ -705,6 +791,8 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
 
     // Generate request body builder call if a body extractor is present
     let body_info = find_body_extractor(fn_inputs);
+    let first_json_field = json_fields.first().map(|field| field.index);
+    let json_body_required = json_fields.iter().any(|field| field.info.required);
     let upload_fields = match upload_parameters(fn_inputs) {
         Ok(fields) => fields,
         Err(error) => return error.to_compile_error().into(),
@@ -713,28 +801,43 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     let mut multipart_text = None;
     if !upload_fields.is_empty() {
         for (index, arg) in fn_inputs.iter().enumerate() {
-            let Some(ty) = extract_param_type(arg) else { continue };
-            if extract_body_info(ty).is_none() { continue; }
+            let Some(ty) = extract_param_type(arg) else {
+                continue;
+            };
+            if extract_body_info(ty).is_none() {
+                continue;
+            }
             let extractor = generic_types(ty, "Valid")
-                .and_then(|types| types.first().copied()).unwrap_or(ty);
+                .and_then(|types| types.first().copied())
+                .unwrap_or(ty);
             let model = generic_types(extractor, "Form").and_then(|types| types.first().copied());
             let Some(model) = model else {
-                return syn::Error::new_spanned(ty,
+                return syn::Error::new_spanned(
+                    ty,
                     "named uploads can share a multipart body with Form<T> or Valid<Form<T>>",
-                ).to_compile_error().into();
+                )
+                .to_compile_error()
+                .into();
             };
             if multipart_text.replace((index, model)).is_some() {
-                return syn::Error::new_spanned(ty,
+                return syn::Error::new_spanned(
+                    ty,
                     "use one Form model containing all the multipart text fields",
-                ).to_compile_error().into();
+                )
+                .to_compile_error()
+                .into();
             }
         }
     }
     let allow_absent_form = multipart_text.is_none();
-    let first_multipart = upload_fields.first().map(|file|
-        multipart_text.map_or(file.index, |(index, _)| index.min(file.index)));
-    let upload_body_required = multipart_text.is_some() || upload_fields.iter().any(|file| file.required);
-    let request_body_call = if upload_fields.is_empty() {
+    let first_multipart = upload_fields
+        .first()
+        .map(|file| multipart_text.map_or(file.index, |(index, _)| index.min(file.index)));
+    let upload_body_required =
+        multipart_text.is_some() || upload_fields.iter().any(|file| file.required);
+    let request_body_call = if !json_fields.is_empty() {
+        Some(quote! { .request_body("Body", "application/json", #json_body_required) })
+    } else if upload_fields.is_empty() {
         body_info.as_ref().map(|info| {
             let schema = &info.type_name;
             let content_type = info.content_type;
@@ -746,7 +849,15 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             quote! { .request_body("MultipartForm", #MULTIPART_CONTENT_TYPE, #upload_body_required) },
         )
     };
-    let request_schema_call = if upload_fields.is_empty() {
+    let request_schema_call = if !json_fields.is_empty() {
+        let fields = json_fields.iter().map(|field| {
+            let name = &field.name;
+            let ty = &field.info.ty;
+            let required = field.info.required;
+            quote! { .json_body_field_schema::<#ty>(#name, #required) }
+        });
+        Some(quote! { let __entry = __entry #(#fields)*; })
+    } else if upload_fields.is_empty() {
         body_info.as_ref().map(|info| {
             let ty = &info.ty;
             let required = info.required;
@@ -962,8 +1073,35 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         }
 
         let ident = syn::Ident::new(&format!("__fastapi_arg_{i}"), Span::call_site());
+        if first_json_field == Some(i) {
+            arg_extracts.push(quote! {
+                let mut __json_fields = match __extract_or_response(
+                    fastapi_core::extract::JsonBodyFields::from_request(ctx, req, #json_body_required).await,
+                    ctx,
+                    req,
+                ) {
+                    Ok(fields) => fields,
+                    Err(response) => return response,
+                };
+            });
+        }
+        if let Some(field) = json_fields.iter().find(|field| field.index == i) {
+            let name = &field.name;
+            arg_extracts.push(quote! {
+                let #ident: #ty = match __extract_or_response(
+                    __json_fields.take::<#ty>(#name),
+                    ctx,
+                    req,
+                ) {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+            });
+            call_args.push(quote! { #ident });
+            continue;
+        }
         if first_multipart == Some(i) {
-                arg_extracts.push(quote! {
+            arg_extracts.push(quote! {
                     let mut __multipart = if #allow_absent_form && req.body().is_empty() && req.headers().get("content-type").is_none() {
                         fastapi_core::MultipartForm::new()
                     } else {
@@ -997,7 +1135,11 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         if let Some(field) = upload_fields.iter().find(|field| field.index == i) {
             let name = &field.name;
             let present_ty = field.present_ty;
-            let select = if field.required { quote! { required } } else { quote! { optional } };
+            let select = if field.required {
+                quote! { required }
+            } else {
+                quote! { optional }
+            };
             arg_extracts.push(quote! {
                 let #ident: #ty = match __extract_or_response(
                     <#present_ty as fastapi_core::multipart::MultipartFileField>::#select(&mut __multipart, #name),
@@ -1126,6 +1268,84 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn multiple_json_parameters_keep_names_models_and_requiredness() {
+        let inputs = syn::parse_quote! {
+            ctx: &Cx,
+            Valid(Json(item)): Valid<Json<Item>>,
+            actor: fastapi_rust::Json<Actor>,
+            note: Option<Valid<Json<String>>>,
+            r#type: Json<u64>
+        };
+        let fields = json_body_parameters(&inputs).unwrap();
+        assert_eq!(fields.len(), 4);
+        assert_eq!(
+            fields
+                .iter()
+                .map(|field| (field.index, field.name.as_str(), field.info.required))
+                .collect::<Vec<_>>(),
+            [
+                (1, "item", true),
+                (2, "actor", true),
+                (3, "note", false),
+                (4, "type", true)
+            ]
+        );
+        assert_eq!(fields[0].info.type_name, "Item");
+        assert_eq!(fields[1].info.type_name, "Actor");
+        assert_eq!(fields[2].info.type_name, "String");
+        assert_eq!(fields[3].info.type_name, "u64");
+    }
+
+    #[test]
+    fn multiple_body_parameters_reject_incompatible_encodings() {
+        for inputs in [
+            syn::parse_quote! { item: Json<Item>, form: Form<Fields> },
+            syn::parse_quote! { first: Form<Fields>, second: Valid<Form<Fields>> },
+            syn::parse_quote! { item: Json<Item>, form: OAuth2PasswordRequestForm },
+            syn::parse_quote! { form: MultipartForm, item: Option<Json<Item>> },
+        ] {
+            let error = json_body_parameters(&inputs).err().expect("body conflict");
+            assert!(
+                error
+                    .to_string()
+                    .contains("multiple body parameters must all use Json<T>")
+            );
+        }
+    }
+
+    #[test]
+    fn shared_json_body_requires_unique_unambiguous_field_bindings() {
+        for inputs in [
+            syn::parse_quote! { _: Json<Item>, actor: Json<Actor> },
+            syn::parse_quote! { Json((first, second)): Json<(u64, u64)>, actor: Json<Actor> },
+        ] {
+            let error = json_body_parameters(&inputs)
+                .err()
+                .expect("ambiguous field");
+            assert!(
+                error
+                    .to_string()
+                    .contains("give each JSON body parameter a field name")
+            );
+        }
+        let duplicate = syn::parse_quote! { item: Json<Item>, Json(item): Json<Actor> };
+        let error = json_body_parameters(&duplicate)
+            .err()
+            .expect("duplicate field");
+        assert!(
+            error
+                .to_string()
+                .contains("field 'item' is declared more than once")
+        );
+
+        // A sole body still consumes the whole JSON document and can freely destructure it.
+        let single = syn::parse_quote! { Json((first, second)): Json<(u64, u64)> };
+        assert!(json_body_parameters(&single).unwrap().is_empty());
+        let multipart = syn::parse_quote! { fields: Form<Fields>, file: UploadFile };
+        assert!(json_body_parameters(&multipart).unwrap().is_empty());
+    }
 
     #[test]
     fn oauth2_token_forms_describe_their_wire_body() {

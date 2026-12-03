@@ -804,59 +804,7 @@ impl<T: DeserializeOwned> FromRequest for Json<T> {
     const HAS_VALIDATION_RESPONSE: bool = true;
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
-        // Check cancellation at start
-        let _ = ctx.checkpoint();
-
-        // Validate Content-Type
-        let content_type = req
-            .headers()
-            .get("content-type")
-            .and_then(|v| std::str::from_utf8(v).ok());
-
-        let default_config = JsonConfig::default();
-        let config = extractor_config::<JsonConfig>(req).unwrap_or(&default_config);
-        let is_json = content_type.is_some_and(|ct| {
-            let media_type = ct.split(';').next().unwrap_or_default().trim();
-            if let Some(expected) = &config.content_type {
-                let expected = expected.split(';').next().unwrap_or_default().trim();
-                return !expected.is_empty() && media_type.eq_ignore_ascii_case(expected);
-            }
-            media_type.split_once('/').is_some_and(|(kind, subtype)| {
-                kind.eq_ignore_ascii_case("application")
-                    && (subtype.eq_ignore_ascii_case("json")
-                        || subtype.rsplit_once('+').is_some_and(|(name, suffix)| {
-                            !name.is_empty() && suffix.eq_ignore_ascii_case("json")
-                        }))
-            })
-        });
-
-        if !is_json {
-            return Err(JsonExtractError::UnsupportedMediaType {
-                actual: content_type.map(String::from),
-            });
-        }
-
-        // Get body bytes
-        let limit = config.limit.min(ctx.max_body_size());
-        let body = req.take_body();
-        let bytes = collect_body_limited(ctx, body, limit)
-            .await
-            .map_err(|e| match e {
-                RequestBodyStreamError::TooLarge { received, .. } => {
-                    JsonExtractError::PayloadTooLarge {
-                        size: received,
-                        limit,
-                    }
-                }
-                other => JsonExtractError::ReadError {
-                    message: other.to_string(),
-                },
-            })?;
-
-        // Check cancellation before deserialization
-        let _ = ctx.checkpoint();
-
-        // Deserialize JSON
+        let bytes = read_json_body(ctx, req, false).await?;
         serde_json::from_slice(&bytes)
             .map(Json)
             .map_err(|e| JsonExtractError::DeserializeError {
@@ -864,6 +812,169 @@ impl<T: DeserializeOwned> FromRequest for Json<T> {
                 line: Some(e.line()),
                 column: Some(e.column()),
             })
+    }
+}
+
+/// Share the content-type and body-limit policy between whole-model and named
+/// JSON extraction. Only an optional, empty body may omit its content type.
+async fn read_json_body(
+    ctx: &RequestContext,
+    req: &mut Request,
+    allow_empty: bool,
+) -> Result<Vec<u8>, JsonExtractError> {
+    let _ = ctx.checkpoint();
+    let content_type = req
+        .headers()
+        .get("content-type")
+        .and_then(|value| std::str::from_utf8(value).ok());
+    let default_config = JsonConfig::default();
+    let config = extractor_config::<JsonConfig>(req).unwrap_or(&default_config);
+    let is_json = content_type.is_some_and(|ct| {
+        let media_type = ct.split(';').next().unwrap_or_default().trim();
+        if let Some(expected) = &config.content_type {
+            let expected = expected.split(';').next().unwrap_or_default().trim();
+            return !expected.is_empty() && media_type.eq_ignore_ascii_case(expected);
+        }
+        media_type.split_once('/').is_some_and(|(kind, subtype)| {
+            kind.eq_ignore_ascii_case("application")
+                && (subtype.eq_ignore_ascii_case("json")
+                    || subtype.rsplit_once('+').is_some_and(|(name, suffix)| {
+                        !name.is_empty() && suffix.eq_ignore_ascii_case("json")
+                    }))
+        })
+    });
+    let mut content_type_error = (!is_json).then(|| JsonExtractError::UnsupportedMediaType {
+        actual: content_type.map(String::from),
+    });
+    if !allow_empty && let Some(error) = content_type_error.take() {
+        return Err(error);
+    }
+
+    let limit = config.limit.min(ctx.max_body_size());
+    let bytes = collect_body_limited(ctx, req.take_body(), limit)
+        .await
+        .map_err(|error| match error {
+            RequestBodyStreamError::TooLarge { received, .. } => {
+                JsonExtractError::PayloadTooLarge {
+                    size: received,
+                    limit,
+                }
+            }
+            other => JsonExtractError::ReadError {
+                message: other.to_string(),
+            },
+        })?;
+    let _ = ctx.checkpoint();
+    if !bytes.is_empty()
+        && let Some(error) = content_type_error
+    {
+        return Err(error);
+    }
+    Ok(bytes)
+}
+
+/// One JSON object shared by the named body parameters of a macro route.
+///
+/// Keep raw field values until their turn in the extraction order. An intermediate
+/// `serde_json::Value` would narrow wide integers and change custom deserialization
+/// behavior. Each field is deserialized directly from its original JSON text.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct JsonBodyFields(std::collections::HashMap<String, Box<serde_json::value::RawValue>>);
+
+impl JsonBodyFields {
+    /// Read a combined body once, allowing absence only when every field is optional.
+    pub async fn from_request(
+        ctx: &RequestContext,
+        req: &mut Request,
+        required: bool,
+    ) -> Result<Self, JsonExtractError> {
+        let bytes = read_json_body(ctx, req, !required).await?;
+        if !required && bytes.is_empty() {
+            return Ok(Self(std::collections::HashMap::new()));
+        }
+        serde_json::from_slice(&bytes).map(Self).map_err(|error| {
+            JsonExtractError::DeserializeError {
+                message: error.to_string(),
+                line: Some(error.line()),
+                column: Some(error.column()),
+            }
+        })
+    }
+
+    /// Consume a named field and preserve its location on failure.
+    pub fn take<T: JsonBodyField>(&mut self, name: &str) -> Result<T, ValidationErrors> {
+        T::from_json_field(self.0.remove(name), name)
+    }
+}
+
+/// Typed conversion for one parameter in a combined JSON body.
+#[doc(hidden)]
+pub trait JsonBodyField: Sized {
+    /// Convert the original JSON field, or report a missing required parameter.
+    fn from_json_field(
+        value: Option<Box<serde_json::value::RawValue>>,
+        name: &str,
+    ) -> Result<Self, ValidationErrors>;
+}
+
+impl<T: DeserializeOwned> JsonBodyField for Json<T> {
+    fn from_json_field(
+        value: Option<Box<serde_json::value::RawValue>>,
+        name: &str,
+    ) -> Result<Self, ValidationErrors> {
+        let location = crate::error::loc::body_field(name);
+        let value = value
+            .ok_or_else(|| ValidationErrors::single(ValidationError::missing(location.clone())))?;
+        serde_json::from_str(value.get())
+            .map(Json)
+            .map_err(|error| {
+                ValidationErrors::single(
+                    ValidationError::new(crate::error::error_types::JSON_TYPE, location)
+                        .with_msg(error.to_string()),
+                )
+            })
+    }
+}
+
+impl<T: JsonBodyField> JsonBodyField for Option<T> {
+    fn from_json_field(
+        value: Option<Box<serde_json::value::RawValue>>,
+        name: &str,
+    ) -> Result<Self, ValidationErrors> {
+        match value {
+            None => Ok(None),
+            Some(value) if value.get() == "null" => Ok(None),
+            Some(value) => T::from_json_field(Some(value), name).map(Some),
+        }
+    }
+}
+
+impl<T> JsonBodyField for Valid<T>
+where
+    T: JsonBodyField + Deref,
+    T::Target: Validate,
+{
+    fn from_json_field(
+        value: Option<Box<serde_json::value::RawValue>>,
+        name: &str,
+    ) -> Result<Self, ValidationErrors> {
+        let inner = T::from_json_field(value, name)?;
+        inner.validate().map_err(|mut errors| {
+            for error in &mut errors.errors {
+                let mut location = crate::error::loc::body_field(name);
+                let relative =
+                    if error.loc.first().and_then(crate::error::LocItem::as_str) == Some("body") {
+                        &error.loc[1..]
+                    } else {
+                        &error.loc[..]
+                    };
+                location.extend_from_slice(relative);
+                error.loc = location;
+            }
+            *errors
+        })?;
+        Ok(Valid(inner))
     }
 }
 
@@ -885,6 +996,155 @@ mod tests {
             .insert("content-type", b"application/json".to_vec());
         req.set_body(Body::Bytes(body.as_bytes().to_vec()));
         req
+    }
+
+    #[test]
+    fn named_json_body_reads_stream_once_for_all_fields() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let chunks_read = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&chunks_read);
+        let chunks = [
+            Ok(br#"{"title":"#.to_vec()),
+            Ok(br#""shared","numbers":[1,"#.to_vec()),
+            Ok(br#"2,3]}"#.to_vec()),
+        ]
+        .into_iter()
+        .inspect(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut req = json_request("");
+        req.set_body(Body::streaming(asupersync::stream::iter(chunks)));
+        let mut fields = futures_executor::block_on(JsonBodyFields::from_request(
+            &test_context(),
+            &mut req,
+            true,
+        ))
+        .unwrap();
+        assert_eq!(fields.take::<Json<String>>("title").unwrap().0, "shared");
+        assert_eq!(
+            fields.take::<Json<Vec<u32>>>("numbers").unwrap().0,
+            [1, 2, 3]
+        );
+        assert_eq!(chunks_read.load(Ordering::SeqCst), 3);
+        assert!(matches!(req.body(), Body::Empty));
+    }
+
+    #[test]
+    fn named_json_body_preserves_wide_integer_and_nested_wire_values() {
+        #[derive(serde::Deserialize)]
+        struct Wide {
+            value: u128,
+            minimum: i128,
+        }
+
+        let mut req = json_request(
+            r#"{"unsigned":340282366920938463463374607431768211455,
+                "signed":-170141183460469231731687303715884105728,
+                "nested":{"value":18446744073709551616,
+                          "minimum":-170141183460469231731687303715884105728}}"#,
+        );
+        let mut fields = futures_executor::block_on(JsonBodyFields::from_request(
+            &test_context(),
+            &mut req,
+            true,
+        ))
+        .unwrap();
+        assert_eq!(fields.take::<Json<u128>>("unsigned").unwrap().0, u128::MAX);
+        assert_eq!(fields.take::<Json<i128>>("signed").unwrap().0, i128::MIN);
+        let nested = fields.take::<Json<Wide>>("nested").unwrap().0;
+        assert_eq!(nested.value, u128::from(u64::MAX) + 1);
+        assert_eq!(nested.minimum, i128::MIN);
+    }
+
+    #[test]
+    fn named_json_body_optional_fields_do_not_hide_invalid_input() {
+        let mut req = json_request(r#"{"empty": null ,"invalid":"not a number","nullable":null}"#);
+        let mut fields = futures_executor::block_on(JsonBodyFields::from_request(
+            &test_context(),
+            &mut req,
+            true,
+        ))
+        .unwrap();
+        assert!(
+            fields
+                .take::<Option<Json<u32>>>("absent")
+                .unwrap()
+                .is_none()
+        );
+        assert!(fields.take::<Option<Json<u32>>>("empty").unwrap().is_none());
+        let invalid = fields.take::<Option<Json<u32>>>("invalid").unwrap_err();
+        assert_eq!(
+            invalid.errors[0].loc,
+            crate::error::loc::body_field("invalid")
+        );
+        assert_eq!(invalid.errors[0].error_type, "json_type");
+        assert!(
+            fields
+                .take::<Json<Option<u32>>>("nullable")
+                .unwrap()
+                .0
+                .is_none()
+        );
+        let missing = fields.take::<Json<Option<u32>>>("required").unwrap_err();
+        assert_eq!(missing.errors[0].error_type, "missing");
+        assert_eq!(
+            missing.errors[0].loc,
+            crate::error::loc::body_field("required")
+        );
+    }
+
+    #[test]
+    fn named_json_body_optional_stream_keeps_limits_and_read_failures() {
+        let ctx = test_context();
+        let mut empty = Request::new(Method::Post, "/test");
+        empty.set_body(Body::streaming(asupersync::stream::iter([Ok(Vec::new())])));
+        let mut fields =
+            futures_executor::block_on(JsonBodyFields::from_request(&ctx, &mut empty, false))
+                .unwrap();
+        assert!(
+            fields
+                .take::<Option<Json<u32>>>("absent")
+                .unwrap()
+                .is_none()
+        );
+
+        let mut oversized = json_request("");
+        oversized.insert_extension(JsonConfig::new().limit(4));
+        oversized.set_body(Body::streaming(asupersync::stream::iter([
+            Ok(b"{\"a\"".to_vec()),
+            Ok(b":1}".to_vec()),
+        ])));
+        assert!(matches!(
+            futures_executor::block_on(JsonBodyFields::from_request(&ctx, &mut oversized, false)),
+            Err(JsonExtractError::PayloadTooLarge { size: 7, limit: 4 })
+        ));
+
+        let mut failed = json_request("");
+        failed.set_body(Body::streaming(asupersync::stream::iter([
+            Ok(b"{}".to_vec()),
+            Err(RequestBodyStreamError::ConnectionClosed),
+        ])));
+        assert!(matches!(
+            futures_executor::block_on(JsonBodyFields::from_request(&ctx, &mut failed, false)),
+            Err(JsonExtractError::ReadError { .. })
+        ));
+    }
+
+    #[test]
+    fn named_json_body_uses_request_json_configuration() {
+        let ctx = test_context();
+        let mut req = json_request(r#"{"name":"configured"}"#);
+        req.headers_mut()
+            .insert("content-type", b"text/custom-json; charset=utf-8".to_vec());
+        req.insert_extension(
+            AppState::new().with(JsonConfig::new().content_type("application/custom")),
+        );
+        req.insert_extension(JsonConfig::new().content_type("text/custom-json"));
+        let mut fields =
+            futures_executor::block_on(JsonBodyFields::from_request(&ctx, &mut req, true)).unwrap();
+        assert_eq!(fields.take::<Json<String>>("name").unwrap().0, "configured");
     }
 
     #[test]
@@ -6518,7 +6778,12 @@ impl IntoResponse for FormExtractError {
 /// submitted value, while sequence fields see every occurrence in submission order.
 fn deserialize_form<T: DeserializeOwned>(body: &str) -> Result<T, FormExtractError> {
     let pairs = QueryParams::parse(body);
-    deserialize_form_fields(pairs.pairs().iter().map(|(k, v)| Ok((k.as_str(), v.as_str()))))
+    deserialize_form_fields(
+        pairs
+            .pairs()
+            .iter()
+            .map(|(k, v)| Ok((k.as_str(), v.as_str()))),
+    )
 }
 
 fn deserialize_form_fields<'a, T: DeserializeOwned>(
@@ -6559,21 +6824,31 @@ impl<T: DeserializeOwned + Send + Sync + 'static> MultipartTextFields for Form<T
         form: &multipart::MultipartForm,
         file_names: &[&str],
     ) -> Result<Self, Self::Error> {
-        let text = form.parts().iter().filter(|part| {
-            part.is_field() && !file_names.contains(&part.name.as_str())
-        });
+        let text = form
+            .parts()
+            .iter()
+            .filter(|part| part.is_field() && !file_names.contains(&part.name.as_str()));
         let mut text_bytes = 0usize;
         deserialize_form_fields(text.map(|part| {
-            text_bytes = text_bytes.saturating_add(part.name.len()).saturating_add(part.size());
+            text_bytes = text_bytes
+                .saturating_add(part.name.len())
+                .saturating_add(part.size());
             if text_bytes > DEFAULT_JSON_LIMIT {
-                return Err(FormExtractError::payload_too_large(text_bytes, DEFAULT_JSON_LIMIT));
+                return Err(FormExtractError::payload_too_large(
+                    text_bytes,
+                    DEFAULT_JSON_LIMIT,
+                ));
             }
             std::str::from_utf8(&part.data)
                 .map(|value| (part.name.as_str(), value))
-                .map_err(|_| FormExtractError::read_error(format!(
-                    "Invalid UTF-8 in multipart field '{}'", part.name
-                )))
-        })).map(Form)
+                .map_err(|_| {
+                    FormExtractError::read_error(format!(
+                        "Invalid UTF-8 in multipart field '{}'",
+                        part.name
+                    ))
+                })
+        }))
+        .map(Form)
     }
 }
 

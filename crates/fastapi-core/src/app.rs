@@ -601,11 +601,77 @@ impl RouteEntry {
         self.with_body_schema(schema, "application/json", required)
     }
 
+    /// Add a named parameter to a combined JSON request body.
+    ///
+    /// Each model retains its input schema and shared component definitions.
+    /// Optional parameters may be absent or null. The body itself is required
+    /// when any parameter is required. Do not combine with a whole-body schema.
+    #[must_use]
+    pub fn json_body_field_schema<T: fastapi_openapi::JsonSchema>(
+        mut self,
+        name: &str,
+        required: bool,
+    ) -> Self {
+        use fastapi_openapi::{MediaType, RequestBody, Schema};
+
+        let schema = self.openapi.schema::<T>();
+        let body = self
+            .openapi
+            .request_body
+            .get_or_insert_with(|| RequestBody {
+                required: false,
+                content: HashMap::from([(
+                    "application/json".to_owned(),
+                    MediaType {
+                        schema: Some(Schema::Object(fastapi_openapi::ObjectSchema::default())),
+                        example: None,
+                    },
+                )]),
+                description: None,
+            });
+        let Some(MediaType {
+            schema: Some(Schema::Object(fields)),
+            ..
+        }) = body.content.get_mut("application/json")
+        else {
+            panic!("named JSON body fields require an object request schema");
+        };
+        assert!(
+            !fields.properties.contains_key(name),
+            "duplicate JSON body parameter '{name}'"
+        );
+        fields.properties.insert(
+            name.to_owned(),
+            if required { schema } else { schema.nullable() },
+        );
+        if required {
+            fields.required.push(name.to_owned());
+            body.required = true;
+        }
+
+        // Supplied optional fields can still fail. Register the exact errors
+        // emitted by the shared parser and field conversions, so app exception
+        // handlers can replace their default 422 response metadata.
+        for error in [
+            TypeId::of::<crate::extract::JsonExtractError>(),
+            TypeId::of::<crate::ValidationErrors>(),
+        ] {
+            if !self.openapi.validation_error_types.contains(&error) {
+                self.openapi.validation_error_types.push(error);
+            }
+        }
+        self
+    }
+
     /// Describe multipart file fields by name, cardinality and requiredness.
     /// An empty field list describes a raw multipart form.
     #[must_use]
     pub fn multipart_schema(self, fields: &[(&str, bool, bool)], body_required: bool) -> Self {
-        self.multipart_object_schema(fastapi_openapi::ObjectSchema::default(), fields, body_required)
+        self.multipart_object_schema(
+            fastapi_openapi::ObjectSchema::default(),
+            fields,
+            body_required,
+        )
     }
 
     /// Describe the named file fields and the flattened input properties of one text form model.
@@ -621,26 +687,32 @@ impl RouteEntry {
     }
 
     fn multipart_object_schema(
-        mut self, mut model: fastapi_openapi::ObjectSchema, fields: &[(&str, bool, bool)], body_required: bool,
+        mut self,
+        mut model: fastapi_openapi::ObjectSchema,
+        fields: &[(&str, bool, bool)],
+        body_required: bool,
     ) -> Self {
         use fastapi_openapi::Schema;
         for &(name, multiple, mandatory) in fields {
-            assert!(!model.properties.contains_key(name),
-                "multipart field '{name}' is declared as both a file and a text property");
+            assert!(
+                !model.properties.contains_key(name),
+                "multipart field '{name}' is declared as both a file and a text property"
+            );
             let file = Schema::string().with_format("binary");
-            model.properties.insert(name.to_owned(), if multiple { Schema::array(file) } else { file });
-            if mandatory { model.required.push(name.to_owned()); }
+            model.properties.insert(
+                name.to_owned(),
+                if multiple { Schema::array(file) } else { file },
+            );
+            if mandatory {
+                model.required.push(name.to_owned());
+            }
         }
         if !fields.is_empty() {
             self.openapi
                 .validation_error_types
                 .push(TypeId::of::<crate::multipart::FileFieldError>());
         }
-        self.with_body_schema(
-            Schema::Object(model),
-            "multipart/form-data",
-            body_required,
-        )
+        self.with_body_schema(Schema::Object(model), "multipart/form-data", body_required)
     }
 
     fn with_body_schema(

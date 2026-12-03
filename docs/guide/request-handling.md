@@ -66,6 +66,62 @@ async fn get_user(_cx: &Cx, id: Path<i64>, q: Query<Pagination>) -> StatusCode {
 }
 ```
 
+## Multiple JSON body parameters
+
+A single `Json<T>` parameter reads the entire JSON body. With two or more JSON
+body parameters, the route reads one object whose property names match the Rust
+parameter bindings:
+
+```rust
+use fastapi_rust::prelude::*;
+
+#[derive(Deserialize, JsonSchema, Validate)]
+struct Item {
+    #[validate(range(min = 1))]
+    quantity: u32,
+}
+
+#[post("/orders")]
+async fn create_order(
+    Valid(Json(item)): Valid<Json<Item>>,
+    customer: Json<String>,
+    note: Option<Json<String>>,
+) -> Json<u32> {
+    let _customer = customer.0;
+    let _note = note.map(|value| value.0);
+    Json(item.quantity)
+}
+```
+
+The request is `{"item":{"quantity":2},"customer":"Ada","note":"Gift"}`.
+Identifier bindings (`item: Json<Item>`) and the usual `Json(item)` or
+`Valid(Json(item))` destructuring select the same field name. Raw Rust identifiers
+such as `r#type` select `"type"`. Other destructuring must be moved into the
+handler so that every body property has an unambiguous name.
+
+Grouping recognizes explicit `Json<T>` extractor types, including qualified
+paths and `Option`/`Valid` wrappers. Type aliases for the inner model work
+normally. Keep the extractor itself explicit: aliases that hide `Json<T>`, and
+custom extractors that consume the body, are not included in grouping or
+mixed-encoding diagnostics.
+
+The body is read once, with the same JSON content-type configuration and total
+body limits as a single JSON extractor. Each field retains its original JSON
+until typed deserialization, preserving full-width integers in scalars and
+nested models. Fields are extracted in signature order. `Valid` applies model
+validation with error locations such as `["body", "item", "quantity"]`.
+Missing required fields and malformed supplied values return 422. In a shared
+body, `Option<Json<T>>` and `Option<Valid<Json<T>>>` accept missing or null fields;
+supplied invalid values still return an error. If all fields are optional, the
+entire body may be absent. These shared-body rules do not change existing
+single-extractor behavior.
+
+OpenAPI describes the combined object, each input model, nullable optional
+properties, and required fields. The request body is required when at least one
+field is required. A route cannot mix JSON and form encodings or declare several
+form models; put form text fields in one `Form<T>` model instead. The existing
+one-form-plus-upload pattern below continues to share one multipart parser.
+
 ## Uploaded files
 
 A route can accept a multipart file by its parameter name. Use a vector for repeated

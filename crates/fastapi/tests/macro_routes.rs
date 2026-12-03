@@ -20,6 +20,464 @@ use fastapi_rust::testing::TestClient;
 use fastapi_rust::{PathParams, ResponseBody};
 use std::sync::{Arc, Mutex};
 
+mod multiple_json_body_parameters {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Deserialize, JsonSchema, Validate)]
+    struct CompoundItem {
+        #[serde(rename = "unitCount")]
+        #[validate(range(min = 1))]
+        units: u32,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    struct CompoundActor {
+        name: String,
+    }
+
+    #[derive(Deserialize, JsonSchema, Validate)]
+    struct CompoundNote {
+        #[validate(length(min = 1))]
+        text: String,
+    }
+
+    #[post("/compound-body")]
+    async fn compound(
+        Valid(Json(item)): Valid<Json<CompoundItem>>,
+        actor: fastapi_rust::Json<CompoundActor>,
+        note: Option<Valid<Json<CompoundNote>>>,
+    ) -> Json<Value> {
+        Json(json!({
+            "units": item.units,
+            "actor": actor.0.name,
+            "note": note.map(|value| value.0.0.text),
+        }))
+    }
+
+    #[post("/optional-compound-body")]
+    async fn optional_compound(
+        first: Option<Json<i64>>,
+        second: Option<Json<String>>,
+    ) -> Json<Value> {
+        Json(json!({
+            "first": first.map(|value| value.0),
+            "second": second.map(|value| value.0),
+        }))
+    }
+
+    #[post("/nullable-compound-body")]
+    async fn nullable_compound(required: Json<Option<String>>, r#type: Json<u32>) -> Json<Value> {
+        Json(json!({"required": required.0, "type": r#type.0}))
+    }
+
+    #[post("/single-body")]
+    async fn single_body(Json(item): Json<CompoundItem>) -> Json<u32> {
+        Json(item.units)
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    struct WideNested {
+        unsigned: u128,
+        signed: i128,
+        values: Vec<u128>,
+    }
+
+    #[post("/wide-compound-body")]
+    async fn wide_compound(
+        unsigned: Json<u128>,
+        signed: Json<i128>,
+        nested: Json<WideNested>,
+    ) -> Json<Vec<String>> {
+        let mut numbers = vec![
+            unsigned.0.to_string(),
+            signed.0.to_string(),
+            nested.0.unsigned.to_string(),
+            nested.0.signed.to_string(),
+        ];
+        numbers.extend(nested.0.values.iter().map(ToString::to_string));
+        Json(numbers)
+    }
+
+    fn app() -> App {
+        App::builder()
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .route_entry(compound_route())
+            .route_entry(optional_compound_route())
+            .route_entry(nullable_compound_route())
+            .route_entry(single_body_route())
+            .route_entry(wide_compound_route())
+            .build()
+    }
+
+    #[test]
+    fn grouped_json_extracts_named_models_and_validates_each_supplied_field() {
+        let client = TestClient::new(app());
+        let response = client
+            .post("/compound-body")
+            .json(&json!({
+                "item": {"unitCount": 3},
+                "actor": {"name": "Ada"},
+                "note": {"text": "Gift"},
+            }))
+            .send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!({
+                "units": 3, "actor": "Ada", "note": "Gift"
+            })
+        );
+
+        for (payload, location) in [
+            (json!({"actor":{"name":"Ada"}}), json!(["body", "item"])),
+            (json!({"item":{"unitCount":3}}), json!(["body", "actor"])),
+            (
+                json!({"item":{"unitCount":0},"actor":{"name":"Ada"}}),
+                json!(["body", "item", "unitCount"]),
+            ),
+            (
+                json!({"item":{"unitCount":3},"actor":{"name":"Ada"},"note":{"text":""}}),
+                json!(["body", "note", "text"]),
+            ),
+            (
+                json!({"item":{"unitCount":3},"actor":{"name":"Ada"},"note":false}),
+                json!(["body", "note"]),
+            ),
+        ] {
+            let response = client.post("/compound-body").json(&payload).send();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{payload}"
+            );
+            assert_eq!(
+                response.json::<Value>().unwrap()["detail"][0]["loc"],
+                location
+            );
+        }
+        for payload in [
+            json!({"item":{"unitCount":3},"actor":{"name":"Ada"}}),
+            json!({"item":{"unitCount":3},"actor":{"name":"Ada"},"note":null}),
+        ] {
+            let response = client.post("/compound-body").json(&payload).send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<Value>().unwrap()["note"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn grouped_optional_fields_accept_absence_without_hiding_invalid_values() {
+        let client = TestClient::new(app());
+        let response = client.post("/optional-compound-body").send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!({"first":null,"second":null})
+        );
+        for payload in [json!({}), json!({"first":null,"second":null})] {
+            let response = client.post("/optional-compound-body").json(&payload).send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.json::<Value>().unwrap(),
+                json!({"first":null,"second":null})
+            );
+        }
+        let supplied = client
+            .post("/optional-compound-body")
+            .json(&json!({"first":5,"second":"hello"}))
+            .send();
+        assert_eq!(supplied.status(), StatusCode::OK);
+        assert_eq!(
+            supplied.json::<Value>().unwrap(),
+            json!({"first":5,"second":"hello"})
+        );
+        let invalid = client
+            .post("/optional-compound-body")
+            .json(&json!({"first":"invalid"}))
+            .send();
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            invalid.json::<Value>().unwrap()["detail"][0]["loc"],
+            json!(["body", "first"])
+        );
+
+        let nullable = client
+            .post("/nullable-compound-body")
+            .json(&json!({"required":null,"type":7}))
+            .send();
+        assert_eq!(nullable.status(), StatusCode::OK);
+        assert_eq!(
+            nullable.json::<Value>().unwrap(),
+            json!({"required":null,"type":7})
+        );
+        let missing = client
+            .post("/nullable-compound-body")
+            .json(&json!({"type":7}))
+            .send();
+        assert_eq!(missing.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            missing.json::<Value>().unwrap()["detail"][0]["loc"],
+            json!(["body", "required"])
+        );
+    }
+
+    #[test]
+    fn grouped_json_preserves_full_width_integers_in_scalars_and_nested_models() {
+        let client = TestClient::new(app());
+        // Send literal JSON: json! would itself convert through Value and could
+        // lose the range or precision this public route is required to preserve.
+        let payload = r#"{
+            "unsigned":340282366920938463463374607431768211455,
+            "signed":-170141183460469231731687303715884105728,
+            "nested":{
+                "unsigned":340282366920938463463374607431768211455,
+                "signed":170141183460469231731687303715884105727,
+                "values":[18446744073709551617,9007199254740993]
+            }
+        }"#;
+        let response = client
+            .post("/wide-compound-body")
+            .header_str("content-type", "application/json")
+            .body_str(payload)
+            .send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Vec<String>>().unwrap(),
+            vec![
+                u128::MAX.to_string(),
+                i128::MIN.to_string(),
+                u128::MAX.to_string(),
+                i128::MAX.to_string(),
+                "18446744073709551617".to_owned(),
+                "9007199254740993".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn grouped_json_rejects_out_of_range_integers_at_the_correct_body_parameter() {
+        let client = TestClient::new(app());
+        for (payload, field) in [
+            (
+                r#"{"unsigned":340282366920938463463374607431768211456,"signed":0,"nested":{"unsigned":0,"signed":0,"values":[]}}"#,
+                "unsigned",
+            ),
+            (
+                r#"{"unsigned":0,"signed":-170141183460469231731687303715884105729,"nested":{"unsigned":0,"signed":0,"values":[]}}"#,
+                "signed",
+            ),
+            (
+                r#"{"unsigned":0,"signed":0,"nested":{"unsigned":340282366920938463463374607431768211456,"signed":0,"values":[]}}"#,
+                "nested",
+            ),
+        ] {
+            let response = client
+                .post("/wide-compound-body")
+                .header_str("content-type", "application/json")
+                .body_str(payload)
+                .send();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{field}"
+            );
+            assert_eq!(
+                response.json::<Value>().unwrap()["detail"][0]["loc"],
+                json!(["body", field])
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_body_openapi_preserves_each_model_and_optional_properties() {
+        let client = TestClient::new(app());
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        let operation = &spec["paths"]["/compound-body"]["post"];
+        let body = &operation["requestBody"];
+        assert_eq!(body["required"], true);
+        let schema = &body["content"]["application/json"]["schema"];
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["required"], json!(["item", "actor"]));
+        assert_eq!(
+            schema["properties"]["item"]["$ref"],
+            "#/components/schemas/CompoundItem"
+        );
+        assert_eq!(
+            schema["properties"]["actor"]["$ref"],
+            "#/components/schemas/CompoundActor"
+        );
+        assert_eq!(
+            schema["properties"]["note"]["anyOf"],
+            json!([
+                {"$ref":"#/components/schemas/CompoundNote"}, {"type":"null"}
+            ])
+        );
+        assert_eq!(
+            spec["components"]["schemas"]["CompoundItem"]["properties"]["unitCount"]["type"],
+            "integer"
+        );
+        assert!(operation["responses"].get("422").is_some());
+
+        let optional = &spec["paths"]["/optional-compound-body"]["post"];
+        assert!(
+            !optional["requestBody"]["required"]
+                .as_bool()
+                .unwrap_or(false)
+        );
+        assert!(optional["responses"].get("422").is_some());
+        let single = &spec["paths"]["/single-body"]["post"]["requestBody"];
+        assert_eq!(
+            single["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/CompoundItem"
+        );
+        let response = client
+            .post("/single-body")
+            .json(&json!({"unitCount":6}))
+            .send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<u32>().unwrap(), 6);
+    }
+
+    #[test]
+    fn grouped_body_keeps_parser_media_type_and_total_size_limits() {
+        let client = TestClient::new(app());
+        for payload in ["[]", "1", "false", "{malformed"] {
+            let response = client
+                .post("/optional-compound-body")
+                .header_str("content-type", "application/json")
+                .body_str(payload)
+                .send();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{payload}"
+            );
+        }
+        let wrong_media = client
+            .post("/optional-compound-body")
+            .header_str("content-type", "text/plain")
+            .body_str("{}")
+            .send();
+        assert_eq!(wrong_media.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let limited = TestClient::new(
+            App::builder()
+                .state(fastapi_rust::JsonConfig::new().limit(16))
+                .route_entry(optional_compound_route())
+                .build(),
+        );
+        let oversized = limited
+            .post("/optional-compound-body")
+            .json(&json!({"first":1,"second":"too large"}))
+            .send();
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    struct BetweenBodies;
+
+    impl FromRequest for BetweenBodies {
+        type Error = HttpError;
+
+        async fn from_request(
+            ctx: &RequestContext,
+            req: &mut Request,
+        ) -> Result<Self, Self::Error> {
+            let count = State::<Arc<AtomicUsize>>::from_request(ctx, req)
+                .await
+                .map_err(|_| HttpError::internal())?
+                .0;
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(Self)
+        }
+    }
+
+    #[post("/ordered-compound-body")]
+    async fn ordered_compound(
+        first: Json<u32>,
+        _between: BetweenBodies,
+        last: Json<u32>,
+    ) -> Json<u32> {
+        Json(first.0 + last.0)
+    }
+
+    #[test]
+    fn grouped_json_preserves_extractor_order_and_custom_field_error_handling() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let client = TestClient::new(
+            App::builder()
+                .state(Arc::clone(&count))
+                .exception_handler::<fastapi_rust::ValidationErrors, _>(|_, errors| {
+                    Response::with_status(StatusCode::BAD_REQUEST).body(ResponseBody::Bytes(
+                        serde_json::to_vec(&errors.errors[0].loc).unwrap(),
+                    ))
+                })
+                .route_entry(ordered_compound_route())
+                .build(),
+        );
+        let first_invalid = client
+            .post("/ordered-compound-body")
+            .json(&json!({"first":"bad","last":2}))
+            .send();
+        assert_eq!(first_invalid.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            first_invalid.json::<Value>().unwrap(),
+            json!(["body", "first"])
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        let last_invalid = client
+            .post("/ordered-compound-body")
+            .json(&json!({"first":1,"last":"bad"}))
+            .send();
+        assert_eq!(last_invalid.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            last_invalid.json::<Value>().unwrap(),
+            json!(["body", "last"])
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        let success = client
+            .post("/ordered-compound-body")
+            .json(&json!({"first":1,"last":2}))
+            .send();
+        assert_eq!(success.status(), StatusCode::OK);
+        assert_eq!(success.json::<u32>().unwrap(), 3);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn grouped_json_exception_metadata_tracks_the_errors_actually_emitted() {
+        let client = TestClient::new(
+            App::builder()
+                .openapi(fastapi_rust::OpenApiConfig::new())
+                .exception_handler::<fastapi_rust::ValidationErrors, _>(|_, _| {
+                    Response::with_status(StatusCode::BAD_REQUEST)
+                })
+                .exception_handler::<fastapi_rust::extract::JsonExtractError, _>(|_, _| {
+                    Response::with_status(StatusCode::BAD_REQUEST)
+                })
+                .route_entry(compound_route())
+                .build(),
+        );
+        let invalid = client
+            .post("/compound-body")
+            .json(&json!({"item":{"unitCount":0},"actor":{"name":"Ada"}}))
+            .send();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let malformed = client
+            .post("/compound-body")
+            .header_str("content-type", "application/json")
+            .body_str("{broken")
+            .send();
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        assert!(
+            spec["paths"]["/compound-body"]["post"]["responses"]
+                .get("422")
+                .is_none()
+        );
+    }
+}
+
 #[get("/download-manifest")]
 async fn download_manifest() -> Result<FileResponse, HttpError> {
     let file = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
