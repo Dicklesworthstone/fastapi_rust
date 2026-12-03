@@ -265,8 +265,9 @@ defaults to `/token` with an empty scope map. Applications provide the token end
 Multiple required extractors appear together in one requirement object (AND).
 Optional-only extractors add an empty-object alternative for anonymous access.
 An optional extractor cannot weaken a required extractor or an explicitly
-declared route requirement. Existing optional extraction still turns every
-extraction error into `None`, including malformed credentials.
+declared route requirement. Optional extraction accepts genuine absence while
+preserving typed rejections for malformed credentials and authorization failures.
+Custom dependencies opt into missing-input handling with `FromDependency::is_missing`.
 
 Manual router requirements are alternatives (OR), with their scopes preserved.
 Register their definitions on the runtime route entry using
@@ -279,8 +280,118 @@ definitions and unregistered requirement names fail during document construction
 Security declarations describe authentication; handlers still validate opaque
 tokens, passwords and authorization scopes. Register `OAuth2PasswordBearerConfig`
 in application state to document the token URL, refresh URL, scheme name,
-description and available scopes. Each operation retains its own required scopes. Other
-OAuth flows, middleware policies and dependency security are not inferred.
+description and available scopes. Each operation retains its own required scopes.
+Dependency providers can explicitly forward credential metadata; arbitrary provider
+bodies, middleware policies and other OAuth flows are not inferred.
+
+### Scoped Authentication Dependencies
+
+Use `Security<User, RequiredScopes>` when an authentication dependency must know
+which OAuth2 permissions the current operation requires. `User` implements
+`FromDependency`; the scope marker implements `SecurityScopeConfig`:
+
+```rust
+use fastapi_rust::prelude::*;
+
+struct ReadOrders;
+impl SecurityScopeConfig for ReadOrders {
+    const SCOPES: &'static [&'static str] = &["orders:read"];
+}
+
+#[get("/orders")]
+async fn orders(user: Security<CurrentUser, ReadOrders>) -> Json<String> {
+    Json(user.into_inner().subject)
+}
+```
+
+Inside `CurrentUser::from_dependency`, extract `SecurityScopes` with
+`SecurityScopes::from_request(ctx, req).await`, or borrow
+`ctx.security_scopes()`. Its `scopes` field contains the combined required
+scope names and `scope_str` joins them with spaces for an OAuth2 challenge.
+These values are requirements from your application. They are never permissions
+claimed by a client or permissions granted by a token.
+
+The provider must validate credentials and enforce those requirements. The
+following application excerpt assumes your `CurrentUser` model, `AuthError`
+and `validate_access_token` function already exist. The validator returns
+trusted granted scopes after checking the token; `AuthError` converts credential
+extraction errors and authorization failures into your chosen responses.
+
+```rust
+impl FromDependency for CurrentUser {
+    type Error = AuthError;
+
+    fn security_metadata_with_state(
+        state: &fastapi_rust::StateContainer,
+    ) -> Option<fastapi_rust::openapi::SecurityMetadata> {
+        OAuth2PasswordBearer::security_metadata_with_state(state)
+    }
+
+    async fn from_dependency(
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<Self, Self::Error> {
+        let token = OAuth2PasswordBearer::from_request(ctx, req).await?;
+        let user = validate_access_token(token.token()).await?;
+        let required = ctx.security_scopes();
+
+        if required.scopes.iter().any(|scope| !user.granted_scopes.contains(scope)) {
+            return Err(AuthError::InsufficientScopes(required.scope_str.clone()));
+        }
+        Ok(user)
+    }
+}
+```
+
+Forwarding `security_metadata_with_state` preserves the configured token URL,
+refresh URL, scheme name and available scope descriptions. If the scheme is named
+`Accounts`, the served operation above includes:
+
+```json
+{ "security": [{ "Accounts": ["orders:read"] }] }
+```
+
+`OAuth2PasswordBearerConfig::with_scope` describes an available permission.
+`SecurityScopeConfig::SCOPES` declares a required permission. The provider checks
+the token's actual grants. None of these declarations creates a token endpoint or
+supplies token validation.
+
+When a provider calls `Security<OtherUser, AdditionalScopes>`, its nested
+dependencies receive the outer requirements followed by the additional
+requirements, with duplicates removed. Plain `Depends` and `DependsCleanup`
+calls inherit the requirements too. The parent and sibling branches keep their
+own scope sets even if a nested extraction fails, panics or is cancelled.
+To document a nested security dependency, explicitly forward that wrapper's
+`security_metadata_with_state` implementation from the parent provider.
+For example, forwarding
+`Security::<OtherUser, AdditionalScopes>::security_metadata_with_state(state)`
+retains those nested requirements in the served operation. Provider bodies are
+not inspected automatically.
+
+Dependency caches distinguish the provider type, selected resource lifetime and
+canonical set of required scopes. Reordering or repeating the same scope names
+reuses a cached result. A successful check for `orders:read` cannot satisfy a later
+`orders:admin` check through the cache. Overrides and nested cleanup providers use
+the same scope partitions, and resource teardown retains its existing lifetime
+and LIFO order. Select the normal dependency configuration as the third parameter,
+for example `Security<CurrentUser, ReadOrders, NoCache>` or
+`Security<CurrentUser, ReadOrders, FunctionScope<NoCache>>`.
+
+`Option<Security<CurrentUser, ReadOrders>>` preserves the provider's typed errors.
+Its `FromDependency::is_missing` hook defaults to `false`; override it only for a
+missing credential rejection. Never classify invalid tokens or insufficient
+permissions as missing. A provider can use the credential extractor's optional
+path when supporting alternative authentication schemes, then map its absent
+value to that missing-credential rejection. Optional routes retain an anonymous
+OpenAPI alternative without weakening required authentication on other extractors.
+
+Scope tokens follow [RFC 6749 section 3.3](https://www.rfc-editor.org/rfc/rfc6749#section-3.3):
+nonempty printable ASCII excluding
+space, double quote and backslash. An empty scope list is valid. Invalid token
+declarations are configuration errors and panic during extraction or OpenAPI
+generation. Required scope strings are added to OAuth2 metadata. Basic and API-key
+metadata keep their existing requirements, while runtime scope propagation remains
+available to providers implementing application-specific authorization.
 
 ## Missing / In Progress
 

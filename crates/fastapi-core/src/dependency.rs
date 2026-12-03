@@ -890,6 +890,32 @@ pub trait FromDependency: Clone + Send + Sync + 'static {
     /// request scope. Caching remains enabled independently of this value.
     const DEFAULT_SCOPE: Option<DependencyScope> = None;
 
+    /// Whether this rejection means credentials or another dependency input
+    /// are absent. Optional dependency extraction suppresses only these errors.
+    /// Malformed credentials and authorization failures must return false.
+    fn is_missing(_error: &Self::Error) -> bool {
+        false
+    }
+
+    /// Authentication metadata for this provider.
+    ///
+    /// Forward the credential extractor's metadata, or a nested [`crate::Security`]
+    /// dependency's metadata, to describe the authentication this provider
+    /// actually performs. Provider bodies are not inspected or inferred.
+    fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
+        None
+    }
+
+    /// Authentication metadata using the final application state.
+    ///
+    /// Providers using configured extractors should forward their
+    /// [`FromRequest::security_metadata_with_state`] implementation here.
+    fn security_metadata_with_state(
+        _state: &crate::app::StateContainer,
+    ) -> Option<fastapi_openapi::SecurityMetadata> {
+        Self::security_metadata()
+    }
+
     /// Resolve the dependency.
     fn from_dependency(
         ctx: &RequestContext,
@@ -904,12 +930,27 @@ where
 {
     type Error = T::Error;
 
+    fn is_missing(error: &Self::Error) -> bool {
+        T::is_missing(error)
+    }
+
+    fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
+        T::security_metadata()
+    }
+
+    fn security_metadata_with_state(
+        state: &crate::app::StateContainer,
+    ) -> Option<fastapi_openapi::SecurityMetadata> {
+        T::security_metadata_with_state(state)
+    }
+
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         // Check cancellation before resolving dependency (overrides or normal)
         let _ = ctx.checkpoint();
 
         let scope = C::SCOPE.or(T::DEFAULT_SCOPE);
         let cache = ctx.dependency_cache_for_scope(scope.unwrap_or(DependencyScope::Request));
+        let security_scopes = ctx.security_scope_key();
         let use_cache = C::USE_CACHE;
         let mut override_resolver = ctx.dependency_overrides().resolver::<T>();
 
@@ -929,10 +970,10 @@ where
         if use_cache {
             let cached = match override_resolver.as_ref() {
                 Some(resolver) => cache
-                    .get_with_lifetime::<CachedOverride<T>>()
+                    .get_with_lifetime::<CachedOverride<T>>(security_scopes)
                     .filter(|(cached, _)| Arc::ptr_eq(&cached.resolver, resolver))
                     .map(|(cached, function)| (cached.value, function)),
-                None => cache.get_with_lifetime::<T>(),
+                None => cache.get_with_lifetime::<T>(security_scopes),
             };
             if let Some((cached, uses_function_scope)) = cached {
                 // A cached plain provider can hide a transitive function-scoped
@@ -997,9 +1038,14 @@ where
                         value: value.clone(),
                     },
                     uses_function_scope,
+                    Arc::clone(security_scopes),
                 );
             } else {
-                cache.insert_with_lifetime::<T>(value.clone(), uses_function_scope);
+                cache.insert_with_lifetime::<T>(
+                    value.clone(),
+                    uses_function_scope,
+                    Arc::clone(security_scopes),
+                );
             }
         }
 
@@ -1008,8 +1054,19 @@ where
 }
 
 /// Request-scoped dependency cache.
+///
+/// Framework resolution partitions values by provider type and the canonical
+/// set of required OAuth2 scopes. An authorization decision for one scope set
+/// cannot satisfy a request for another. Resource lifetimes still use separate
+/// request and function caches.
 pub struct DependencyCache {
-    inner: RwLock<HashMap<TypeId, CachedDependency>>,
+    inner: RwLock<HashMap<DependencyCacheKey, CachedDependency>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DependencyCacheKey {
+    type_id: TypeId,
+    security_scopes: Arc<[String]>,
 }
 
 struct CachedDependency {
@@ -1026,15 +1083,26 @@ impl DependencyCache {
         }
     }
 
-    /// Get a cached dependency by type.
+    /// Get a manually cached value in the empty security-scope partition.
+    ///
+    /// This preserves the explicit cache API. Security-aware provider lookup is
+    /// performed by [`Depends`] using its current request context.
     #[must_use]
     pub fn get<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        self.get_with_lifetime::<T>().map(|(value, _)| value)
+        self.get_with_lifetime::<T>(&Arc::default())
+            .map(|(value, _)| value)
     }
 
-    fn get_with_lifetime<T: Clone + Send + Sync + 'static>(&self) -> Option<(T, bool)> {
+    fn get_with_lifetime<T: Clone + Send + Sync + 'static>(
+        &self,
+        security_scopes: &Arc<[String]>,
+    ) -> Option<(T, bool)> {
+        let key = DependencyCacheKey {
+            type_id: TypeId::of::<T>(),
+            security_scopes: Arc::clone(security_scopes),
+        };
         let guard = self.inner.read();
-        guard.get(&TypeId::of::<T>()).and_then(|cached| {
+        guard.get(&key).and_then(|cached| {
             cached
                 .value
                 .downcast_ref::<T>()
@@ -1042,18 +1110,22 @@ impl DependencyCache {
         })
     }
 
-    /// Insert a dependency into the cache.
+    /// Insert a manually cached value in the empty security-scope partition.
     pub fn insert<T: Clone + Send + Sync + 'static>(&self, value: T) {
-        self.insert_with_lifetime(value, false);
+        self.insert_with_lifetime(value, false, Arc::default());
     }
 
     fn insert_with_lifetime<T: Clone + Send + Sync + 'static>(
         &self,
         value: T,
         uses_function_scope: bool,
+        security_scopes: Arc<[String]>,
     ) {
         let previous = self.inner.write().insert(
-            TypeId::of::<T>(),
+            DependencyCacheKey {
+                type_id: TypeId::of::<T>(),
+                security_scopes,
+            },
             CachedDependency {
                 value: Box::new(value),
                 uses_function_scope,
@@ -1069,7 +1141,7 @@ impl DependencyCache {
             let keys: Vec<_> = guard
                 .iter()
                 .filter(|(_, cached)| cached.uses_function_scope)
-                .map(|(key, _)| *key)
+                .map(|(key, _)| key.clone())
                 .collect();
             keys.into_iter()
                 .filter_map(|key| guard.remove(&key))

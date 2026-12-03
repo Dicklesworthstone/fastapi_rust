@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::dependency::{
     CleanupStack, DependencyCache, DependencyOverrides, DependencyScope, ResolutionStack,
 };
+use crate::security::SecurityScopes;
 
 /// Default maximum body size: 1MB.
 pub const DEFAULT_MAX_BODY_SIZE: usize = 1024 * 1024;
@@ -87,6 +88,10 @@ pub struct RequestContext {
     dependency_overrides: Arc<DependencyOverrides>,
     /// Stack tracking dependencies currently being resolved (for cycle detection).
     resolution_stack: Arc<ResolutionStack>,
+    /// Required OAuth2 scopes for this dependency branch, never token grants.
+    security_scopes: Arc<SecurityScopes>,
+    /// Canonical scope-set identity shared by dependency cache lookups.
+    security_scope_key: Arc<[String]>,
     /// Cleanup functions to run after response and background work (LIFO order).
     cleanup_stack: Arc<CleanupStack>,
     /// Cleanup functions to run before response consumption (LIFO order).
@@ -119,6 +124,8 @@ impl RequestContext {
             function_dependency_cache: Arc::new(DependencyCache::new()),
             dependency_overrides: Arc::new(DependencyOverrides::new()),
             resolution_stack: Arc::new(ResolutionStack::new()),
+            security_scopes: Arc::new(SecurityScopes::default()),
+            security_scope_key: Arc::default(),
             cleanup_stack: Arc::new(CleanupStack::new()),
             function_cleanup_stack: Arc::new(CleanupStack::new()),
             body_limit: BodyLimitConfig::default(),
@@ -139,6 +146,8 @@ impl RequestContext {
             function_dependency_cache: Arc::new(DependencyCache::new()),
             dependency_overrides: Arc::new(DependencyOverrides::new()),
             resolution_stack: Arc::new(ResolutionStack::new()),
+            security_scopes: Arc::new(SecurityScopes::default()),
+            security_scope_key: Arc::default(),
             cleanup_stack: Arc::new(CleanupStack::new()),
             function_cleanup_stack: Arc::new(CleanupStack::new()),
             body_limit: BodyLimitConfig::new(max_body_size),
@@ -156,6 +165,8 @@ impl RequestContext {
             function_dependency_cache: Arc::new(DependencyCache::new()),
             dependency_overrides: overrides,
             resolution_stack: Arc::new(ResolutionStack::new()),
+            security_scopes: Arc::new(SecurityScopes::default()),
+            security_scope_key: Arc::default(),
             cleanup_stack: Arc::new(CleanupStack::new()),
             function_cleanup_stack: Arc::new(CleanupStack::new()),
             body_limit: BodyLimitConfig::default(),
@@ -178,6 +189,8 @@ impl RequestContext {
             function_dependency_cache: Arc::new(DependencyCache::new()),
             dependency_overrides: overrides,
             resolution_stack: Arc::new(ResolutionStack::new()),
+            security_scopes: Arc::new(SecurityScopes::default()),
+            security_scope_key: Arc::default(),
             cleanup_stack: Arc::new(CleanupStack::new()),
             function_cleanup_stack: Arc::new(CleanupStack::new()),
             body_limit: BodyLimitConfig::new(max_body_size),
@@ -247,6 +260,34 @@ impl RequestContext {
         match scope {
             DependencyScope::Function => &self.function_dependency_cache,
             DependencyScope::Request => &self.dependency_cache,
+        }
+    }
+
+    /// Required OAuth2 scopes accumulated along the current dependency branch.
+    ///
+    /// These are the application's requirements, not permissions granted by a
+    /// token. Authentication providers must validate credentials and enforce
+    /// these requirements. A sibling dependency sees its own scope set.
+    #[must_use]
+    pub fn security_scopes(&self) -> &SecurityScopes {
+        &self.security_scopes
+    }
+
+    pub(crate) fn security_scope_key(&self) -> &Arc<[String]> {
+        &self.security_scope_key
+    }
+
+    pub(crate) fn with_security_scopes(&self, scopes: &[&str]) -> Self {
+        let security_scopes = self.security_scopes.with_additional(scopes);
+        if security_scopes == *self.security_scopes {
+            return self.clone();
+        }
+        let mut canonical = security_scopes.scopes.clone();
+        canonical.sort_unstable();
+        Self {
+            security_scopes: Arc::new(security_scopes),
+            security_scope_key: canonical.into(),
+            ..self.clone()
         }
     }
 
