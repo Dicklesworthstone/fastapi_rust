@@ -81,6 +81,32 @@ for the selected scheme still reject the request. Custom extractors propagate
 errors by default; implement `FromRequest::is_missing` for typed absence errors
 or `from_request_optional` when presence must be checked before parsing.
 
+## Numeric validation
+
+`#[validate(range(ge = ..., gt = ..., le = ..., lt = ...))]` supports inclusive
+and exclusive limits without rounding integer values or bounds to floating point.
+`min` and `max` are aliases for `ge` and `le`. Bounds can use the full signed or
+unsigned 128-bit range, including `i128::MIN` written as a negative literal:
+
+```rust
+#[derive(Deserialize, JsonSchema, Validate)]
+struct LedgerEntry {
+    #[validate(range(ge = 9007199254740993, le = 18446744073709551615u64))]
+    sequence: u64,
+}
+```
+
+Adjacent integers remain distinct above `2^53`, and rejection messages retain the
+exact bound. Integer literals keep their declared signedness and width; malformed
+suffixes, overflowing bounds, non-finite float bounds, and contradictory intervals
+are compile-time errors. Generic numeric fields and numeric type aliases use their
+actual Rust types.
+
+Float comparisons use each value's shortest JSON decimal at its source precision.
+For example, `0.1f32` and `0.1f64` describe the same decimal limit, without widening
+the `f32` value before comparison. NaN and infinities are rejected when a range is
+present. Optional numeric fields skip range checks when absent.
+
 ## Multiple JSON body parameters
 
 A single `Json<T>` parameter reads the entire JSON body. With two or more JSON

@@ -55,6 +55,20 @@ tuples are supported; tuple aliases and arbitrary extractor metadata remain limi
 Manually created `RouteEntry` values can use `.path_schema::<T>(&["id"])` while
 retaining parameter descriptions and examples from their router metadata.
 
+## Exact Numeric Constraints
+
+Derived `minimum`, `maximum`, `exclusiveMinimum`, and `exclusiveMaximum` values
+preserve integer literals exactly, including `i128` and `u128` limits. The same
+parsed bounds drive validation and schema generation, so clients do not receive
+rounded limits for identifiers or counters above `2^53`. Float bounds retain
+their declared source precision.
+
+For manually constructed schemas, these `SchemaConstraints` fields are
+`Option<serde_json::Number>`. Use `Some(42.into())` for ordinary integers,
+`serde_json::Number::from_f64(value)` for finite floats, or parse an exact decimal
+string for a full-width integer. Schema serialization and deserialization retain
+those numeric values.
+
 ## Input and Output Schemas
 
 Generated request bodies, forms, query fields, headers, and path parameters use

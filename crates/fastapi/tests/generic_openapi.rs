@@ -5,6 +5,62 @@ use fastapi_rust::prelude::*;
 use fastapi_rust::testing::TestClient;
 use serde_json::{Value, json};
 
+#[derive(JsonSchema, Serialize, Deserialize, Validate)]
+struct ExactRangePayload {
+    #[validate(range(ge = 9007199254740993, le = 9007199254740995))]
+    sequence: u64,
+    #[validate(range(ge = 0, le = 340282366920938463463374607431768211455u128))]
+    total: u128,
+}
+
+#[post("/exact-ranges")]
+async fn exact_ranges(input: Valid<Json<ExactRangePayload>>) -> Json<ExactRangePayload> {
+    input.0
+}
+
+#[test]
+fn exact_numeric_ranges_match_served_schema_validation_and_response_values() {
+    let client = TestClient::new(
+        App::builder()
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .route_entry(exact_ranges_route())
+            .build(),
+    );
+    let spec: Value = client.get("/openapi.json").send().json().unwrap();
+    let fields = &spec["components"]["schemas"]["ExactRangePayload"]["properties"];
+    assert_eq!(fields["sequence"]["minimum"], 9_007_199_254_740_993u64);
+    assert_eq!(fields["sequence"]["maximum"], 9_007_199_254_740_995u64);
+    assert_eq!(
+        fields["total"]["maximum"].to_string(),
+        u128::MAX.to_string()
+    );
+
+    for sequence in [
+        9_007_199_254_740_993u64,
+        9_007_199_254_740_994,
+        9_007_199_254_740_995,
+    ] {
+        let payload = json!({"sequence": sequence, "total": u128::MAX});
+        let response = client.post("/exact-ranges").json(&payload).send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().unwrap(), payload);
+    }
+    for (sequence, bound) in [
+        (9_007_199_254_740_992u64, "9007199254740993"),
+        (9_007_199_254_740_996u64, "9007199254740995"),
+    ] {
+        let response = client
+            .post("/exact-ranges")
+            .json(&json!({"sequence": sequence, "total": u128::MAX}))
+            .send();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let error: Value = response.json().unwrap();
+        assert_eq!(error["detail"][0]["loc"], json!(["body", "sequence"]));
+        assert_eq!(error["detail"][0]["input"], sequence);
+        assert!(error["detail"][0]["msg"].as_str().unwrap().contains(bound));
+    }
+}
+
 #[derive(JsonSchema, Serialize, Deserialize)]
 struct Page<T>
 where

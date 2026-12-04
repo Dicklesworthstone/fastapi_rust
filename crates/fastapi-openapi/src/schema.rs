@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 /// JSON Schema representation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum Schema {
     /// Boolean schema (true = any, false = none).
@@ -34,6 +34,90 @@ pub enum Schema {
     /// Object schema. Keep the all-optional object variant last when decoding.
     #[serde(serialize_with = "serialize_object_schema")]
     Object(ObjectSchema),
+}
+
+impl<'de> Deserialize<'de> for Schema {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+
+        // Serde's untagged content buffer does not represent i128/u128. Keep
+        // exact JSON numbers in a Value once at this boundary, then consume the
+        // schema graph directly rather than buffering or parsing each node again.
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Self::from_json_value(value).map_err(D::Error::custom)
+    }
+}
+
+fn required_schema_field<T: serde::de::DeserializeOwned>(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    name: &'static str,
+) -> Result<T, serde_json::Error> {
+    use serde::de::Error as _;
+    let value = object
+        .remove(name)
+        .ok_or_else(|| serde_json::Error::missing_field(name))?;
+    serde_json::from_value(value)
+}
+
+fn optional_schema_field<T: serde::de::DeserializeOwned>(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    name: &'static str,
+) -> Result<Option<T>, serde_json::Error> {
+    object.remove(name).map_or(Ok(None), serde_json::from_value)
+}
+
+fn default_schema_field<T: serde::de::DeserializeOwned + Default>(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    name: &'static str,
+) -> Result<T, serde_json::Error> {
+    object
+        .remove(name)
+        .map_or_else(|| Ok(T::default()), serde_json::from_value)
+}
+
+fn schema_map_from_json(
+    value: serde_json::Value,
+) -> Result<HashMap<String, Schema>, serde_json::Error> {
+    use serde::de::Error as _;
+    let serde_json::Value::Object(object) = value else {
+        return Err(serde_json::Error::custom("expected a map of schemas"));
+    };
+    object
+        .into_iter()
+        .map(|(name, value)| Schema::from_json_value(value).map(|schema| (name, schema)))
+        .collect()
+}
+
+fn schema_list_from_json(value: serde_json::Value) -> Result<Vec<Schema>, serde_json::Error> {
+    use serde::de::Error as _;
+    let serde_json::Value::Array(values) = value else {
+        return Err(serde_json::Error::custom("expected a list of schemas"));
+    };
+    values.into_iter().map(Schema::from_json_value).collect()
+}
+
+fn primitive_schema_from_object(
+    mut object: serde_json::Map<String, serde_json::Value>,
+) -> Result<PrimitiveSchema, serde_json::Error> {
+    Ok(PrimitiveSchema {
+        schema_type: required_schema_field(&mut object, "type")?,
+        format: optional_schema_field(&mut object, "format")?,
+        nullable: default_schema_field(&mut object, "nullable")?,
+        constraints: serde_json::from_value(serde_json::Value::Object(object))?,
+    })
+}
+
+fn all_of_schema_from_object(
+    mut object: serde_json::Map<String, serde_json::Value>,
+) -> Result<AllOfSchema, serde_json::Error> {
+    use serde::de::Error as _;
+    let branches = object
+        .remove("allOf")
+        .ok_or_else(|| serde_json::Error::missing_field("allOf"))?;
+    Ok(AllOfSchema {
+        all_of: schema_list_from_json(branches)?,
+        constraints: serde_json::from_value(serde_json::Value::Object(object))?,
+    })
 }
 
 /// Definitions attached to the root of a standalone JSON Schema.
@@ -90,9 +174,9 @@ impl<'de> Deserialize<'de> for DefinitionsSchema {
         let definitions = root
             .remove("$defs")
             .ok_or_else(|| D::Error::missing_field("$defs"))?;
-        let definitions = serde_json::from_value(definitions).map_err(D::Error::custom)?;
+        let definitions = schema_map_from_json(definitions).map_err(D::Error::custom)?;
         let schema =
-            serde_json::from_value(serde_json::Value::Object(root)).map_err(D::Error::custom)?;
+            Schema::from_json_value(serde_json::Value::Object(root)).map_err(D::Error::custom)?;
         Ok(Self {
             definitions,
             schema: Box::new(schema),
@@ -155,6 +239,83 @@ fn serialize_tuple_schema<S: serde::Serializer>(
 }
 
 impl Schema {
+    fn from_json_value(value: serde_json::Value) -> Result<Self, serde_json::Error> {
+        use serde::de::Error as _;
+        use serde_json::Value;
+
+        let mut object = match value {
+            Value::Bool(value) => return Ok(Self::Boolean(value)),
+            Value::Object(object) => object,
+            _ => {
+                return Err(serde_json::Error::custom(
+                    "schema must be an object or boolean",
+                ));
+            }
+        };
+
+        // Keep the established untagged variant priority. Each nested schema is
+        // decoded from its owned Value directly, preserving full-width numbers
+        // without a recursive text round trip or repeated subtree cloning.
+        if let Some(definitions) = object.remove("$defs") {
+            return Ok(Self::WithDefinitions(DefinitionsSchema {
+                definitions: schema_map_from_json(definitions)?,
+                schema: Box::new(Self::from_json_value(Value::Object(object))?),
+            }));
+        }
+        if object.contains_key("$ref") {
+            return serde_json::from_value(Value::Object(object)).map(Self::Ref);
+        }
+        if object.contains_key("enum") && object.contains_key("type") {
+            return serde_json::from_value(Value::Object(object)).map(Self::Enum);
+        }
+        if let Some(branches) = object.remove("oneOf") {
+            return schema_list_from_json(branches)
+                .map(|one_of| Self::OneOf(OneOfSchema { one_of }));
+        }
+        if let Some(branches) = object.remove("anyOf") {
+            return schema_list_from_json(branches)
+                .map(|any_of| Self::AnyOf(AnyOfSchema { any_of }));
+        }
+        if object.contains_key("allOf") {
+            return all_of_schema_from_object(object).map(Self::AllOf);
+        }
+        if let Some(items) = object.remove("prefixItems") {
+            return Ok(Self::Tuple(TupleSchema {
+                prefix_items: schema_list_from_json(items)?,
+                min_items: required_schema_field(&mut object, "minItems")?,
+                max_items: required_schema_field(&mut object, "maxItems")?,
+            }));
+        }
+        if let Some(items) = object.remove("items") {
+            return Ok(Self::Array(ArraySchema {
+                items: Box::new(Self::from_json_value(items)?),
+                min_items: optional_schema_field(&mut object, "minItems")?,
+                max_items: optional_schema_field(&mut object, "maxItems")?,
+            }));
+        }
+        if matches!(
+            object.get("type").and_then(Value::as_str),
+            Some("string" | "integer" | "number" | "boolean" | "null")
+        ) {
+            return primitive_schema_from_object(object).map(Self::Primitive);
+        }
+
+        let properties = object
+            .remove("properties")
+            .map_or_else(|| Ok(HashMap::new()), schema_map_from_json)?;
+        let additional_properties = match object.remove("additionalProperties") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(Box::new(Self::from_json_value(value)?)),
+        };
+        Ok(Self::Object(ObjectSchema {
+            title: optional_schema_field(&mut object, "title")?,
+            description: optional_schema_field(&mut object, "description")?,
+            properties,
+            required: default_schema_field(&mut object, "required")?,
+            additional_properties,
+        }))
+    }
+
     /// Create a string schema.
     pub fn string() -> Self {
         Schema::Primitive(PrimitiveSchema::string())
@@ -686,7 +847,7 @@ pub struct AnyOfSchema {
 }
 
 /// Intersection of schema constraints.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AllOfSchema {
     /// Constraints that must all be satisfied.
     #[serde(rename = "allOf")]
@@ -694,6 +855,14 @@ pub struct AllOfSchema {
     /// Additional validation keywords applied to the complete intersection.
     #[serde(flatten)]
     pub constraints: SchemaConstraints,
+}
+
+impl<'de> Deserialize<'de> for AllOfSchema {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let object = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        all_of_schema_from_object(object).map_err(D::Error::custom)
+    }
 }
 
 /// JSON Schema validation keywords shared by primitives and constrained references.
@@ -711,24 +880,24 @@ pub struct SchemaConstraints {
     pub multiple_of: Option<serde_json::Number>,
     /// Inclusive numeric lower bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub minimum: Option<f64>,
+    pub minimum: Option<serde_json::Number>,
     /// Inclusive numeric upper bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub maximum: Option<f64>,
+    pub maximum: Option<serde_json::Number>,
     /// Exclusive numeric lower bound.
     #[serde(
         rename = "exclusiveMinimum",
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    pub exclusive_minimum: Option<f64>,
+    pub exclusive_minimum: Option<serde_json::Number>,
     /// Exclusive numeric upper bound.
     #[serde(
         rename = "exclusiveMaximum",
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    pub exclusive_maximum: Option<f64>,
+    pub exclusive_maximum: Option<serde_json::Number>,
     /// Minimum Unicode scalar values in a string.
     #[serde(rename = "minLength", default, skip_serializing_if = "Option::is_none")]
     pub min_length: Option<usize>,
@@ -819,7 +988,7 @@ impl SchemaConstraints {
 }
 
 /// Primitive type schema.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PrimitiveSchema {
     /// JSON Schema type.
     #[serde(rename = "type")]
@@ -833,6 +1002,14 @@ pub struct PrimitiveSchema {
     /// Validation bounds and patterns for this value.
     #[serde(flatten)]
     pub constraints: SchemaConstraints,
+}
+
+impl<'de> Deserialize<'de> for PrimitiveSchema {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let object = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        primitive_schema_from_object(object).map_err(D::Error::custom)
+    }
 }
 
 impl PrimitiveSchema {
@@ -2157,10 +2334,10 @@ mod tests {
             Schema::number(Some("double"))
                 .nullable()
                 .with_constraints(SchemaConstraints {
-                    minimum: Some(-2.0),
-                    exclusive_minimum: Some(-1.0),
-                    maximum: Some(2.0),
-                    exclusive_maximum: Some(1.0),
+                    minimum: serde_json::Number::from_f64(-2.0),
+                    exclusive_minimum: serde_json::Number::from_f64(-1.0),
+                    maximum: serde_json::Number::from_f64(2.0),
+                    exclusive_maximum: serde_json::Number::from_f64(1.0),
                     ..SchemaConstraints::default()
                 });
         let json = serde_json::to_value(schema).unwrap();
@@ -2180,7 +2357,7 @@ mod tests {
             Schema::reference("Score")
                 .nullable()
                 .with_constraints(SchemaConstraints {
-                    exclusive_minimum: Some(0.0),
+                    exclusive_minimum: serde_json::Number::from_f64(0.0),
                     ..SchemaConstraints::default()
                 });
         let json = serde_json::to_value(referenced).unwrap();
@@ -2195,11 +2372,11 @@ mod tests {
 
         let bounded = Schema::integer(None)
             .with_constraints(SchemaConstraints {
-                minimum: Some(1.0),
+                minimum: serde_json::Number::from_f64(1.0),
                 ..SchemaConstraints::default()
             })
             .with_constraints(SchemaConstraints {
-                minimum: Some(2.0),
+                minimum: serde_json::Number::from_f64(2.0),
                 ..SchemaConstraints::default()
             });
         let json = serde_json::to_value(bounded).unwrap();

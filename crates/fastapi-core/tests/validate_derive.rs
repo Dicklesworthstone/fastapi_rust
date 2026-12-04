@@ -239,6 +239,221 @@ fn test_range_float_invalid() {
     assert!(invalid.validate().is_err());
 }
 
+#[test]
+fn integer_ranges_distinguish_adjacent_values_above_binary64_precision() {
+    #[derive(Validate)]
+    struct Inclusive {
+        #[validate(range(ge = 9007199254740993, le = 9007199254740995))]
+        value: u64,
+    }
+
+    for value in [
+        9_007_199_254_740_993,
+        9_007_199_254_740_994,
+        9_007_199_254_740_995,
+    ] {
+        assert!(Inclusive { value }.validate().is_ok(), "{value}");
+    }
+    for value in [9_007_199_254_740_992, 9_007_199_254_740_996] {
+        assert!(Inclusive { value }.validate().is_err(), "{value}");
+    }
+
+    #[derive(Validate)]
+    struct Exclusive {
+        #[validate(range(gt = 9007199254740992, lt = 9007199254740994))]
+        value: u64,
+    }
+
+    assert!(
+        Exclusive {
+            value: 9_007_199_254_740_993
+        }
+        .validate()
+        .is_ok()
+    );
+    for value in [9_007_199_254_740_992, 9_007_199_254_740_994] {
+        assert!(Exclusive { value }.validate().is_err(), "{value}");
+    }
+}
+
+#[test]
+fn negative_ranges_distinguish_adjacent_values_and_retain_exact_error_bounds() {
+    #[derive(Validate)]
+    struct Signed {
+        #[validate(range(ge = -9007199254740995, le = -9007199254740993))]
+        value: i64,
+    }
+
+    for value in [
+        -9_007_199_254_740_995,
+        -9_007_199_254_740_994,
+        -9_007_199_254_740_993,
+    ] {
+        assert!(Signed { value }.validate().is_ok(), "{value}");
+    }
+    let errors = Signed {
+        value: -9_007_199_254_740_996,
+    }
+    .validate()
+    .unwrap_err();
+    assert_eq!(errors.errors.len(), 1);
+    assert!(errors.errors[0].msg.contains("-9007199254740995"));
+    assert!(
+        Signed {
+            value: -9_007_199_254_740_992
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
+fn full_width_range_literals_and_error_inputs_remain_exact() {
+    #[derive(Validate)]
+    struct Unsigned {
+        #[validate(range(
+            gt = 340282366920938463463374607431768211452u128,
+            le = 340282366920938463463374607431768211454u128
+        ))]
+        value: u128,
+    }
+
+    assert!(
+        Unsigned {
+            value: u128::MAX - 2
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        Unsigned {
+            value: u128::MAX - 1
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        Unsigned {
+            value: u128::MAX - 3
+        }
+        .validate()
+        .is_err()
+    );
+    let error = Unsigned { value: u128::MAX }.validate().unwrap_err();
+    assert!(
+        error.errors[0]
+            .msg
+            .contains("340282366920938463463374607431768211454")
+    );
+    assert_eq!(
+        error.errors[0].input.as_ref().unwrap().to_string(),
+        u128::MAX.to_string()
+    );
+
+    #[derive(Validate)]
+    struct Signed {
+        #[validate(range(
+            ge = -170141183460469231731687303715884105728i128,
+            lt = -170141183460469231731687303715884105726i128
+        ))]
+        value: i128,
+    }
+
+    assert!(Signed { value: i128::MIN }.validate().is_ok());
+    assert!(
+        Signed {
+            value: i128::MIN + 1
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        Signed {
+            value: i128::MIN + 2
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(Signed { value: i128::MAX }.validate().is_err());
+}
+
+#[test]
+fn fractional_ranges_use_source_float_precision_and_reject_non_finite_values() {
+    #[derive(Validate)]
+    struct Single {
+        #[validate(range(ge = 0.1f32, le = 0.1))]
+        value: f32,
+    }
+
+    assert!(Single { value: 0.1 }.validate().is_ok());
+    assert!(
+        Single {
+            value: f32::from_bits(0.1f32.to_bits() - 1)
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Single {
+            value: f32::from_bits(0.1f32.to_bits() + 1)
+        }
+        .validate()
+        .is_err()
+    );
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let errors = Single { value }.validate().unwrap_err();
+        assert_eq!(errors.errors.len(), 1);
+        assert!(errors.errors[0].msg.contains("finite number"));
+    }
+
+    #[derive(Validate)]
+    struct FractionalInteger {
+        #[validate(range(gt = -1.5, lt = 1.5))]
+        value: i128,
+    }
+    for value in [-1, 0, 1] {
+        assert!(FractionalInteger { value }.validate().is_ok());
+    }
+    for value in [-2, 2] {
+        assert!(FractionalInteger { value }.validate().is_err());
+    }
+}
+
+#[test]
+fn generic_and_optional_numeric_fields_use_concrete_numeric_types() {
+    #[derive(Validate)]
+    struct Generic<T> {
+        #[validate(range(ge = 0, le = 10))]
+        value: T,
+    }
+    type Count = u128;
+    assert!(Generic::<Count> { value: 10 }.validate().is_ok());
+    assert!(Generic::<Count> { value: 11 }.validate().is_err());
+    assert!(Generic { value: 0.1f32 }.validate().is_ok());
+    assert!(Generic { value: f64::NAN }.validate().is_err());
+
+    #[derive(Validate)]
+    struct Optional {
+        #[validate(range(ge = 9007199254740993))]
+        value: Option<u64>,
+    }
+    assert!(Optional { value: None }.validate().is_ok());
+    assert!(
+        Optional {
+            value: Some(9_007_199_254_740_993)
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        Optional {
+            value: Some(9_007_199_254_740_992)
+        }
+        .validate()
+        .is_err()
+    );
+}
+
 // ============================================================================
 // EMAIL VALIDATION TESTS
 // ============================================================================

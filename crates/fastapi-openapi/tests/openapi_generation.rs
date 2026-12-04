@@ -11,6 +11,194 @@ use fastapi_openapi::{OpenApiBuilder, ParameterLocation, Schema, SchemaRegistry}
 use fastapi_router::Route;
 use fastapi_types::Method;
 
+#[test]
+fn integer_range_schema_preserves_values_above_binary64_precision() {
+    use fastapi_openapi::JsonSchema as _;
+
+    #[allow(dead_code)]
+    #[derive(fastapi_macros::JsonSchema)]
+    struct LedgerRange {
+        #[validate(range(ge = 9007199254740993, le = 9007199254740995))]
+        amount: u64,
+    }
+
+    let input = serde_json::to_value(LedgerRange::input_schema()).unwrap();
+    assert_eq!(
+        input["properties"]["amount"]["minimum"],
+        9_007_199_254_740_993u64
+    );
+    assert_eq!(
+        input["properties"]["amount"]["maximum"],
+        9_007_199_254_740_995u64
+    );
+}
+
+#[test]
+fn signed_exclusive_range_schema_preserves_adjacent_integer_bounds() {
+    use fastapi_openapi::JsonSchema as _;
+
+    #[allow(dead_code)]
+    #[derive(fastapi_macros::JsonSchema)]
+    struct SignedRange {
+        #[validate(range(gt = -9007199254740995, lt = -9007199254740993))]
+        amount: i64,
+    }
+
+    let input = serde_json::to_value(SignedRange::input_schema()).unwrap();
+    assert_eq!(
+        input["properties"]["amount"]["exclusiveMinimum"],
+        -9_007_199_254_740_995i64
+    );
+    assert_eq!(
+        input["properties"]["amount"]["exclusiveMaximum"],
+        -9_007_199_254_740_993i64
+    );
+}
+
+#[test]
+fn full_width_range_schema_round_trips_with_real_serde_values() {
+    use fastapi_openapi::JsonSchema as _;
+
+    #[derive(serde::Serialize, serde::Deserialize, fastapi_macros::JsonSchema)]
+    struct WideNumbers {
+        #[validate(range(
+            ge = 18446744073709551615u64,
+            le = 340282366920938463463374607431768211455u128
+        ))]
+        unsigned: u128,
+        #[validate(range(ge = -170141183460469231731687303715884105728i128, le = 170141183460469231731687303715884105727i128))]
+        signed: i128,
+    }
+
+    let model = WideNumbers {
+        unsigned: u128::MAX,
+        signed: i128::MIN,
+    };
+    let wire = serde_json::to_string(&model).unwrap();
+    assert!(wire.contains(&u128::MAX.to_string()));
+    assert!(wire.contains(&i128::MIN.to_string()));
+    let decoded: WideNumbers = serde_json::from_str(&wire).unwrap();
+    assert_eq!(decoded.unsigned, u128::MAX);
+    assert_eq!(decoded.signed, i128::MIN);
+
+    for schema in [WideNumbers::input_schema(), WideNumbers::output_schema()] {
+        let json = serde_json::to_value(schema).unwrap();
+        assert_eq!(json["properties"]["unsigned"]["minimum"], u64::MAX);
+        assert_eq!(
+            json["properties"]["unsigned"]["maximum"].to_string(),
+            u128::MAX.to_string()
+        );
+        assert_eq!(
+            json["properties"]["signed"]["minimum"].to_string(),
+            i128::MIN.to_string()
+        );
+        assert_eq!(
+            json["properties"]["signed"]["maximum"].to_string(),
+            i128::MAX.to_string()
+        );
+        let decoded: Schema = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), json);
+    }
+}
+
+#[test]
+fn float_range_schema_uses_the_declared_source_precision() {
+    use fastapi_openapi::JsonSchema as _;
+
+    #[derive(serde::Serialize, serde::Deserialize, fastapi_macros::JsonSchema)]
+    struct Measurement {
+        #[validate(range(ge = 0.1f32, le = 0.1f64))]
+        value: f32,
+    }
+
+    let wire = serde_json::to_string(&Measurement { value: 0.1 }).unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&wire).unwrap();
+    let schema = serde_json::to_value(Measurement::input_schema()).unwrap();
+    assert_eq!(schema["properties"]["value"]["minimum"], payload["value"]);
+    assert_eq!(schema["properties"]["value"]["maximum"], payload["value"]);
+}
+
+fn assert_exact_json_round_trip<T>(value: &T)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let json = serde_json::to_value(value).unwrap();
+    let decoded: T = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), json);
+    let wire = serde_json::to_string(value).unwrap();
+    let decoded: T = serde_json::from_str(&wire).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), json);
+}
+
+fn full_width_constraints() -> fastapi_openapi::SchemaConstraints {
+    fastapi_openapi::SchemaConstraints {
+        minimum: Some(i128::MIN.to_string().parse().unwrap()),
+        maximum: Some(u128::MAX.to_string().parse().unwrap()),
+        exclusive_minimum: Some((i128::MIN + 1).to_string().parse().unwrap()),
+        exclusive_maximum: Some((u128::MAX - 1).to_string().parse().unwrap()),
+        multiple_of: Some(u128::MAX.to_string().parse().unwrap()),
+        ..fastapi_openapi::SchemaConstraints::default()
+    }
+}
+
+#[test]
+fn wide_schema_numbers_survive_nested_graphs_from_values_and_strings() {
+    use fastapi_openapi::{DefinitionsSchema, ObjectSchema, RefSchema};
+    use std::collections::HashMap;
+
+    let bounded = Schema::integer(None).with_constraints(full_width_constraints());
+    let schemas = [
+        bounded.clone(),
+        Schema::array(bounded.clone()),
+        Schema::tuple(vec![bounded.clone(), Schema::Boolean(false)]),
+        Schema::one_of(vec![bounded.clone(), Schema::string()]),
+        Schema::any_of(vec![bounded.clone(), Schema::Boolean(true)]),
+        Schema::all_of(vec![bounded.clone()]).with_constraints(full_width_constraints()),
+        Schema::Object(ObjectSchema {
+            additional_properties: Some(Box::new(bounded.clone())),
+            ..ObjectSchema::default()
+        }),
+        Schema::WithDefinitions(DefinitionsSchema {
+            definitions: HashMap::from([("Wide".into(), bounded)]),
+            schema: Box::new(Schema::Ref(RefSchema {
+                reference: "#/$defs/Wide".into(),
+            })),
+        }),
+    ];
+    for schema in schemas {
+        assert_exact_json_round_trip(&schema);
+    }
+}
+
+#[test]
+fn public_flattened_schema_structs_preserve_wide_numbers() {
+    use fastapi_openapi::{AllOfSchema, PrimitiveSchema, SchemaType};
+
+    let primitive = PrimitiveSchema {
+        schema_type: SchemaType::Integer,
+        format: None,
+        nullable: false,
+        constraints: full_width_constraints(),
+    };
+    assert_exact_json_round_trip(&primitive);
+    let intersection = AllOfSchema {
+        all_of: vec![Schema::Primitive(primitive)],
+        constraints: full_width_constraints(),
+    };
+    assert_exact_json_round_trip(&intersection);
+}
+
+#[test]
+fn openapi_documents_preserve_full_width_component_constraints() {
+    let mut builder = OpenApiBuilder::new("Wide numbers", "1.0.0");
+    builder.registry().register(
+        "Wide",
+        Schema::integer(None).with_constraints(full_width_constraints()),
+    );
+    let document = builder.build();
+    assert_exact_json_round_trip(&document);
+}
+
 // ============================================================================
 // PATH GENERATION TESTS
 // ============================================================================

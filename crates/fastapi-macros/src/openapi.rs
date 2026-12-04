@@ -536,10 +536,16 @@ fn generate_field_schema(
         return schema;
     }
     let schema = quote! { __fastapi_schema_generator.subschema::<#ty>() };
-    let minimum = option_tokens(validation.range_ge);
-    let maximum = option_tokens(validation.range_le);
-    let exclusive_minimum = option_tokens(validation.range_gt);
-    let exclusive_maximum = option_tokens(validation.range_lt);
+    let range_tokens = |bound: &Option<crate::validate::RangeBound>| {
+        bound.as_ref().map_or_else(
+            || quote! { None },
+            crate::validate::RangeBound::schema_tokens,
+        )
+    };
+    let minimum = range_tokens(&validation.range_ge);
+    let maximum = range_tokens(&validation.range_le);
+    let exclusive_minimum = range_tokens(&validation.range_gt);
+    let exclusive_maximum = range_tokens(&validation.range_lt);
     let multiple_of = validation.multiple_of.as_ref().map_or_else(
         || quote! { None },
         crate::validate::MultipleOf::schema_tokens,

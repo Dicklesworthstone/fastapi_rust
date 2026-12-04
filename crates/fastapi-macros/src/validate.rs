@@ -34,13 +34,13 @@ pub(crate) struct FieldValidation {
     /// Maximum string length.
     pub(crate) length_max: Option<usize>,
     /// Numeric range: >= bound.
-    pub(crate) range_ge: Option<f64>,
+    pub(crate) range_ge: Option<RangeBound>,
     /// Numeric range: > bound.
-    pub(crate) range_gt: Option<f64>,
+    pub(crate) range_gt: Option<RangeBound>,
     /// Numeric range: <= bound.
-    pub(crate) range_le: Option<f64>,
+    pub(crate) range_le: Option<RangeBound>,
     /// Numeric range: < bound.
-    pub(crate) range_lt: Option<f64>,
+    pub(crate) range_lt: Option<RangeBound>,
     /// Email format validation.
     pub(crate) email: bool,
     /// URL format validation.
@@ -61,6 +61,210 @@ pub(crate) struct FieldValidation {
     nested: bool,
     /// Custom validation function.
     custom: Option<syn::Path>,
+}
+
+/// A range literal retains its exact JSON number and a bounded decimal form.
+pub(crate) struct RangeBound {
+    negative: bool,
+    coefficient: u128,
+    exponent: i32,
+    json: String,
+    checked_literal: Option<Expr>,
+}
+
+impl RangeBound {
+    fn parse(expr: &Expr) -> syn::Result<Self> {
+        Self::parse_signed(expr, expr, false)
+    }
+
+    fn parse_signed(expr: &Expr, original: &Expr, negative: bool) -> syn::Result<Self> {
+        match expr {
+            Expr::Paren(paren) => Self::parse_signed(&paren.expr, original, negative),
+            Expr::Group(group) => Self::parse_signed(&group.expr, original, negative),
+            Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => {
+                Self::parse_signed(&unary.expr, original, !negative)
+            }
+            Expr::Lit(literal) => match &literal.lit {
+                Lit::Int(integer) => Self::from_integer(integer, original, negative),
+                Lit::Float(float) => Self::from_float(float, original, negative),
+                _ => Err(syn::Error::new_spanned(
+                    expr,
+                    "expected numeric range literal",
+                )),
+            },
+            _ => Err(syn::Error::new_spanned(
+                expr,
+                "expected numeric range literal",
+            )),
+        }
+    }
+
+    fn from_integer(integer: &syn::LitInt, original: &Expr, negative: bool) -> syn::Result<Self> {
+        let coefficient = integer.base10_parse::<u128>()?;
+        let suffix = integer.suffix();
+        let maximum = if suffix.is_empty() {
+            if negative { 1u128 << 127 } else { u128::MAX }
+        } else {
+            let (signed, bits) = match suffix {
+                "u8" => (false, 8),
+                "u16" => (false, 16),
+                "u32" => (false, 32),
+                "u64" | "usize" => (false, 64),
+                "u128" => (false, 128),
+                "i8" => (true, 8),
+                "i16" => (true, 16),
+                "i32" => (true, 32),
+                "i64" | "isize" => (true, 64),
+                "i128" => (true, 128),
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        integer,
+                        "invalid range integer suffix",
+                    ));
+                }
+            };
+            if negative && !signed {
+                return Err(syn::Error::new_spanned(
+                    original,
+                    "negative range bounds cannot have an unsigned suffix",
+                ));
+            }
+            if signed && negative {
+                1u128 << (bits - 1)
+            } else {
+                u128::MAX >> (128 - bits + u32::from(signed))
+            }
+        };
+        if coefficient > maximum {
+            return Err(syn::Error::new_spanned(
+                original,
+                "range integer exceeds its supported width",
+            ));
+        }
+        let negative = negative && coefficient != 0;
+        let json = if negative {
+            format!("-{coefficient}")
+        } else {
+            coefficient.to_string()
+        };
+        Ok(Self {
+            negative,
+            coefficient,
+            exponent: 0,
+            json,
+            // Preserve pointer-sized suffix checking for the actual target.
+            checked_literal: (!suffix.is_empty()).then(|| original.clone()),
+        })
+    }
+
+    fn from_float(float: &syn::LitFloat, original: &Expr, negative: bool) -> syn::Result<Self> {
+        let mut value = match float.suffix() {
+            "" | "f64" => float.base10_parse::<f64>()?,
+            "f32" => float
+                .base10_parse::<f32>()?
+                .to_string()
+                .parse::<f64>()
+                .map_err(|_| syn::Error::new_spanned(float, "invalid range float literal"))?,
+            _ => return Err(syn::Error::new_spanned(float, "invalid range float suffix")),
+        };
+        if negative {
+            value = -value;
+        }
+        let number = serde_json::Number::from_f64(value).ok_or_else(|| {
+            syn::Error::new_spanned(original, "range bounds must be finite numbers")
+        })?;
+        let json = number.to_string();
+        let absolute = json.trim_start_matches('-');
+        let (digits, exponent) =
+            absolute
+                .split_once(['e', 'E'])
+                .map_or((absolute, 0), |(digits, exponent)| {
+                    (
+                        digits,
+                        exponent
+                            .parse::<i32>()
+                            .expect("finite JSON number exponent"),
+                    )
+                });
+        let fraction = digits
+            .split_once('.')
+            .map_or(0, |(_, fraction)| fraction.len());
+        let coefficient = digits
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .fold(0u128, |n, digit| n * 10 + u128::from(digit - b'0'));
+        Ok(Self {
+            negative: value < 0.0,
+            coefficient,
+            exponent: exponent - i32::try_from(fraction).expect("finite JSON fraction length"),
+            json,
+            checked_literal: None,
+        })
+    }
+
+    fn parts_tokens(&self) -> TokenStream2 {
+        let Self {
+            negative,
+            coefficient,
+            exponent,
+            checked_literal,
+            ..
+        } = self;
+        let check = checked_literal
+            .as_ref()
+            .map(|literal| quote! { let _ = #literal; });
+        quote! {{
+            #check
+            fastapi_core::validation::ValidationNumberParts::from_decimal_parts(
+                #negative, #coefficient, #exponent
+            )
+        }}
+    }
+
+    pub(crate) fn schema_tokens(&self) -> TokenStream2 {
+        let number = &self.json;
+        let check = self
+            .checked_literal
+            .as_ref()
+            .map(|literal| quote! { let _ = #literal; });
+        quote! {{
+            #check
+            Some(#number.parse::<serde_json::Number>().expect("validated numeric range literal"))
+        }}
+    }
+
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        if self.negative != other.negative {
+            return if self.negative {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        let magnitude = if self.coefficient == 0 || other.coefficient == 0 {
+            self.coefficient.cmp(&other.coefficient)
+        } else {
+            let order = (i64::from(self.exponent) + i64::from(self.coefficient.ilog10()))
+                .cmp(&(i64::from(other.exponent) + i64::from(other.coefficient.ilog10())));
+            if order == Ordering::Equal {
+                let left = self.coefficient.to_string();
+                let right = other.coefficient.to_string();
+                let width = left.len().max(right.len());
+                left.bytes()
+                    .chain(std::iter::repeat(b'0'))
+                    .take(width)
+                    .cmp(right.bytes().chain(std::iter::repeat(b'0')).take(width))
+            } else {
+                order
+            }
+        };
+        if self.negative {
+            magnitude.reverse()
+        } else {
+            magnitude
+        }
+    }
 }
 
 pub(crate) enum MultipleOf {
@@ -196,7 +400,12 @@ pub fn derive_validate_impl(input: TokenStream) -> TokenStream {
                         #ty: fastapi_core::validation::ValidationLength + serde::Serialize
                     ));
             }
-            if validation.multiple_of.is_some() {
+            if validation.multiple_of.is_some()
+                || validation.range_ge.is_some()
+                || validation.range_gt.is_some()
+                || validation.range_le.is_some()
+                || validation.range_lt.is_some()
+            {
                 generics.make_where_clause().predicates.push(syn::parse_quote!(
                     #ty: fastapi_core::validation::ValidationNumber + ::core::fmt::Display + serde::Serialize
                 ));
@@ -397,13 +606,7 @@ pub(crate) fn parse_validation_attrs(attrs: &[Attribute]) -> Result<FieldValidat
                 // Parse range(ge/gt/le/lt = N). For backwards-compat, also accept min/max.
                 meta.parse_nested_meta(|nested| {
                     let expr: Expr = nested.value()?.parse()?;
-                    let val = parse_number_expr_to_f64(&expr)?;
-                    if !val.is_finite() {
-                        return Err(syn::Error::new_spanned(
-                            expr,
-                            "range bounds must be finite numbers",
-                        ));
-                    }
+                    let val = RangeBound::parse(&expr)?;
 
                     if nested.path.is_ident("ge") || nested.path.is_ident("min") {
                         validation.range_ge = Some(val);
@@ -447,7 +650,31 @@ pub(crate) fn parse_validation_attrs(attrs: &[Attribute]) -> Result<FieldValidat
         })?;
     }
 
+    validate_range_interval(&validation, attrs)?;
     Ok(validation)
+}
+
+fn validate_range_interval(validation: &FieldValidation, attrs: &[Attribute]) -> syn::Result<()> {
+    for (lower, inclusive_lower) in [
+        (validation.range_ge.as_ref(), true),
+        (validation.range_gt.as_ref(), false),
+    ] {
+        for (upper, inclusive_upper) in [
+            (validation.range_le.as_ref(), true),
+            (validation.range_lt.as_ref(), false),
+        ] {
+            if let (Some(lower), Some(upper)) = (lower, upper) {
+                let ordering = lower.compare(upper);
+                if ordering.is_gt() || (ordering.is_eq() && !(inclusive_lower && inclusive_upper)) {
+                    return Err(syn::Error::new_spanned(
+                        quote! { #(#attrs)* },
+                        "numeric range has no possible values",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -504,46 +731,53 @@ fn generate_field_validation(
     // Check each numeric field once. Non-finite floats are not JSON numbers;
     // ordinary comparisons alone would let NaN pass every bound.
     let mut range_checks = Vec::new();
-    if let Some(ge) = validation.range_ge {
+    if let Some(ge) = &validation.range_ge {
+        let bound = ge.parts_tokens();
+        let display = &ge.json;
         range_checks.push(quote! {
-            if numeric < #ge {
-                errors.push(ValidationError::greater_than_equal(#loc, #ge)
+            if numeric.compare(#bound).is_lt() {
+                errors.push(ValidationError::greater_than_equal(#loc, #display)
                     .with_input(serde_json::json!(val)));
             }
         });
     }
-    if let Some(gt) = validation.range_gt {
+    if let Some(gt) = &validation.range_gt {
+        let bound = gt.parts_tokens();
+        let display = &gt.json;
         range_checks.push(quote! {
-            if numeric <= #gt {
-                errors.push(ValidationError::value_error(#loc, format!("Input should be greater than {}", #gt))
+            if !numeric.compare(#bound).is_gt() {
+                errors.push(ValidationError::value_error(#loc, format!("Input should be greater than {}", #display))
                     .with_input(serde_json::json!(val)));
             }
         });
     }
-    if let Some(le) = validation.range_le {
+    if let Some(le) = &validation.range_le {
+        let bound = le.parts_tokens();
+        let display = &le.json;
         range_checks.push(quote! {
-            if numeric > #le {
-                errors.push(ValidationError::less_than_equal(#loc, #le)
+            if numeric.compare(#bound).is_gt() {
+                errors.push(ValidationError::less_than_equal(#loc, #display)
                     .with_input(serde_json::json!(val)));
             }
         });
     }
-    if let Some(lt) = validation.range_lt {
+    if let Some(lt) = &validation.range_lt {
+        let bound = lt.parts_tokens();
+        let display = &lt.json;
         range_checks.push(quote! {
-            if numeric >= #lt {
-                errors.push(ValidationError::value_error(#loc, format!("Input should be less than {}", #lt))
+            if !numeric.compare(#bound).is_lt() {
+                errors.push(ValidationError::value_error(#loc, format!("Input should be less than {}", #display))
                     .with_input(serde_json::json!(val)));
             }
         });
     }
     if !range_checks.is_empty() {
         let range_validation = quote! {
-            let numeric = *val as f64;
-            if !numeric.is_finite() {
+            if let Some(numeric) = fastapi_core::validation::ValidationNumberParts::from_number(*val) {
+                #(#range_checks)*
+            } else {
                 errors.push(ValidationError::value_error(#loc, "Input should be a finite number")
                     .with_input(serde_json::json!(val)));
-            } else {
-                #(#range_checks)*
             }
         };
         checks.push(if is_optional {
@@ -822,21 +1056,102 @@ fn extract_option_inner(ty: &Type) -> (bool, Option<&Type>) {
     (false, None)
 }
 
-fn parse_number_expr_to_f64(expr: &Expr) -> Result<f64, syn::Error> {
-    match expr {
-        Expr::Lit(expr_lit) => match &expr_lit.lit {
-            Lit::Int(i) => {
-                let v: i64 = i.base10_parse()?;
-                #[allow(clippy::cast_precision_loss)]
-                Ok(v as f64)
-            }
-            Lit::Float(f) => Ok(f.base10_parse()?),
-            _ => Err(syn::Error::new_spanned(expr, "expected numeric literal")),
-        },
-        Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => {
-            let v = parse_number_expr_to_f64(&unary.expr)?;
-            Ok(-v)
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    fn bound(source: &str) -> RangeBound {
+        RangeBound::parse(&syn::parse_str(source).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn range_literals_keep_exact_sign_magnitude_and_source_precision() {
+        for (source, expected) in [
+            ("9007199254740993", "9007199254740993"),
+            ("18446744073709551615u64", "18446744073709551615"),
+            (
+                "340282366920938463463374607431768211455u128",
+                "340282366920938463463374607431768211455",
+            ),
+            (
+                "-170141183460469231731687303715884105728i128",
+                "-170141183460469231731687303715884105728",
+            ),
+            ("(-128i8)", "-128"),
+            ("0xffu16", "255"),
+            ("0.1f32", "0.1"),
+            ("0.1f64", "0.1"),
+        ] {
+            assert_eq!(bound(source).json, expected, "{source}");
         }
-        _ => Err(syn::Error::new_spanned(expr, "expected numeric literal")),
+        assert_eq!(
+            bound("0.1f32").compare(&bound("0.1f64")),
+            std::cmp::Ordering::Equal
+        );
+        assert!(
+            bound("9007199254740993")
+                .compare(&bound("9007199254740992.0"))
+                .is_gt()
+        );
+        assert!(
+            bound("-9007199254740993")
+                .compare(&bound("-9007199254740992"))
+                .is_lt()
+        );
+        assert!(bound("5e-324").compare(&bound("0")).is_gt());
+    }
+
+    #[test]
+    fn range_literals_reject_bad_suffixes_widths_and_non_finite_values() {
+        for source in [
+            "1garbage",
+            "0.2garbage",
+            "256u8",
+            "128i8",
+            "-129i8",
+            "-1u8",
+            "18446744073709551616u64",
+            "170141183460469231731687303715884105728i128",
+            "-170141183460469231731687303715884105729i128",
+            "340282366920938463463374607431768211456",
+            "1e999",
+            "-1e999",
+            "3.5e38f32",
+        ] {
+            let expression = syn::parse_str(source).unwrap();
+            assert!(RangeBound::parse(&expression).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn contradictory_intervals_are_checked_without_integer_rounding() {
+        for constraints in [
+            "ge = 2, le = 1",
+            "gt = 1, le = 1",
+            "ge = 1, lt = 1",
+            "ge = 9007199254740993, le = 9007199254740992",
+            "gt = -9007199254740992, lt = -9007199254740993",
+        ] {
+            let source =
+                format!("struct Invalid {{ #[validate(range({constraints}))] value: u64 }}");
+            let input: DeriveInput = syn::parse_str(&source).unwrap();
+            let Data::Struct(data) = input.data else {
+                unreachable!()
+            };
+            let error = parse_validation_attrs(&data.fields.iter().next().unwrap().attrs)
+                .err()
+                .expect("empty range must be rejected");
+            assert!(
+                error.to_string().contains("no possible values"),
+                "{source}: {error}"
+            );
+        }
+        let source: DeriveInput = syn::parse_quote! {
+            struct Singleton { #[validate(range(ge = 9007199254740993, le = 9007199254740993))] value: u64 }
+        };
+        let Data::Struct(data) = source.data else {
+            unreachable!()
+        };
+        assert!(parse_validation_attrs(&data.fields.iter().next().unwrap().attrs).is_ok());
     }
 }

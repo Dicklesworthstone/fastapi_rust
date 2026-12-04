@@ -46,7 +46,7 @@ pub trait Validate {
     fn validate(&self) -> Result<(), Box<ValidationErrors>>;
 }
 
-/// Primitive numeric values accepted by the `multiple_of` validator.
+/// Primitive numeric values accepted by numeric validators.
 #[doc(hidden)]
 pub trait ValidationNumber: Copy + Default + PartialOrd {
     /// Absolute decimal coefficient and power of ten, or None for non-finite values.
@@ -96,6 +96,86 @@ macro_rules! float_parts {
 }
 float_parts!(f32);
 float_parts!(f64);
+
+/// An exact signed JSON decimal value used by generated range checks.
+///
+/// Keeping the coefficient and exponent separate avoids rounding wide integers
+/// to binary64 and avoids expanding very large or small float exponents.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct ValidationNumberParts {
+    negative: bool,
+    coefficient: u128,
+    exponent: i32,
+}
+
+impl ValidationNumberParts {
+    /// Construct the value `(-1)^negative * coefficient * 10^exponent`.
+    #[must_use]
+    pub const fn from_decimal_parts(negative: bool, coefficient: u128, exponent: i32) -> Self {
+        Self {
+            negative: negative && coefficient != 0,
+            coefficient,
+            exponent,
+        }
+    }
+
+    /// Read a primitive at its original precision; non-finite floats are rejected.
+    pub fn from_number<T: ValidationNumber>(value: T) -> Option<Self> {
+        let (coefficient, exponent) = value.decimal_parts()?;
+        Some(Self::from_decimal_parts(
+            value < T::default(),
+            coefficient,
+            exponent,
+        ))
+    }
+
+    /// Compare mathematical decimal values without multiplication or overflow.
+    #[must_use]
+    pub fn compare(self, other: Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+
+        if self.negative != other.negative {
+            return if self.negative {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        let magnitude = self.compare_magnitude(other);
+        if self.negative {
+            magnitude.reverse()
+        } else {
+            magnitude
+        }
+    }
+
+    fn compare_magnitude(self, other: Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+
+        if self.exponent == other.exponent || self.coefficient == 0 || other.coefficient == 0 {
+            return self.coefficient.cmp(&other.coefficient);
+        }
+        let left_digits = self.coefficient.ilog10() + 1;
+        let right_digits = other.coefficient.ilog10() + 1;
+        let left_order = i64::from(self.exponent) + i64::from(left_digits);
+        let right_order = i64::from(other.exponent) + i64::from(right_digits);
+        match left_order.cmp(&right_order) {
+            Ordering::Equal => {}
+            ordering => return ordering,
+        }
+        if left_digits > right_digits {
+            return other.compare_magnitude(self).reverse();
+        }
+        // Dividing the longer coefficient is safe even when padding the shorter
+        // coefficient with zeros would exceed u128::MAX. At most 38 digits differ.
+        let divisor = 10u128.pow(right_digits - left_digits);
+        match self.coefficient.cmp(&(other.coefficient / divisor)) {
+            Ordering::Equal if !other.coefficient.is_multiple_of(divisor) => Ordering::Less,
+            ordering => ordering,
+        }
+    }
+}
 
 /// Test exact divisibility of the two JSON decimal values, without forming a
 /// floating quotient or expanding a large decimal exponent into an integer.
@@ -552,6 +632,85 @@ pub fn is_valid_phone(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_order_preserves_wide_integer_boundaries_and_signs() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+
+        fn number<T: ValidationNumber>(value: T) -> ValidationNumberParts {
+            ValidationNumberParts::from_number(value).unwrap()
+        }
+
+        assert_eq!(
+            number(9_007_199_254_740_993u64).compare(number(9_007_199_254_740_992u64)),
+            Greater
+        );
+        assert_eq!(number(u128::MAX - 1).compare(number(u128::MAX)), Less);
+        assert_eq!(number(i128::MIN).compare(number(i128::MIN + 1)), Less);
+        assert_eq!(number(i128::MAX).compare(number(u128::MAX)), Less);
+        assert_eq!(number(-1i128).compare(number(u128::MAX)), Less);
+        assert_eq!(number(0u128).compare(number(-0.0f64)), Equal);
+        assert_eq!(
+            number(u64::MAX).compare(number(u128::from(u64::MAX))),
+            Equal
+        );
+    }
+
+    #[test]
+    fn numeric_order_handles_exponents_without_overflow_or_truncation() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+
+        let decimal = ValidationNumberParts::from_decimal_parts;
+        let largest = ValidationNumberParts::from_number(u128::MAX).unwrap();
+        assert_eq!(decimal(false, 9, 38).compare(largest), Greater);
+        assert_eq!(largest.compare(decimal(false, 3, 38)), Greater);
+        assert_eq!(decimal(false, 3, 38).compare(largest), Less);
+        assert_eq!(
+            decimal(false, 31, 37).compare(decimal(false, 3100, 35)),
+            Equal
+        );
+        assert_eq!(
+            decimal(false, 1, i32::MAX).compare(decimal(false, u128::MAX, 0)),
+            Greater
+        );
+        assert_eq!(
+            decimal(false, 1, i32::MIN).compare(decimal(false, 1, -324)),
+            Less
+        );
+        assert_eq!(
+            decimal(true, 1, -324).compare(decimal(true, 1, -323)),
+            Greater
+        );
+    }
+
+    #[test]
+    fn numeric_order_uses_each_floats_json_decimal_precision() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+
+        let single = ValidationNumberParts::from_number(0.1f32).unwrap();
+        let double = ValidationNumberParts::from_number(0.1f64).unwrap();
+        assert_eq!(single.compare(double), Equal);
+        let smallest = ValidationNumberParts::from_number(f64::from_bits(1)).unwrap();
+        let zero = ValidationNumberParts::from_number(0.0f64).unwrap();
+        assert_eq!(smallest.compare(zero), Greater);
+        assert_eq!(
+            smallest.compare(ValidationNumberParts::from_number(f64::MIN_POSITIVE).unwrap()),
+            Less
+        );
+        let wide_integer = ValidationNumberParts::from_number(9_007_199_254_740_993u64).unwrap();
+        let rounded_float = ValidationNumberParts::from_number(9_007_199_254_740_992.0f64).unwrap();
+        assert_eq!(wide_integer.compare(rounded_float), Greater);
+    }
+
+    #[test]
+    fn non_finite_range_inputs_have_no_numeric_parts() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(ValidationNumberParts::from_number(value).is_none());
+        }
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(ValidationNumberParts::from_number(value).is_none());
+        }
+    }
 
     #[test]
     fn collection_validation_preserves_relative_errors_and_array_positions() {

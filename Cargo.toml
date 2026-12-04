@@ -27,8 +27,8 @@ asupersync = { version = "0.7.0", default-features = false }
 
 # Serialization (only these)
 serde = { version = "1", features = ["derive"] }
-# Preserve raw field values when one request supplies several typed JSON bodies.
-serde_json = { version = "1", features = ["raw_value"] }
+# Preserve raw shared-body fields and exact full-width numeric validation contracts.
+serde_json = { version = "1", features = ["raw_value", "arbitrary_precision"] }
 
 # Internal crates
 fastapi-rust = { path = "crates/fastapi", version = "0.6.0" }
