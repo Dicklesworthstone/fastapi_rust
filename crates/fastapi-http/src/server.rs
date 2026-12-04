@@ -11039,6 +11039,13 @@ impl AppServeExt for App {
         config: ServerConfig,
     ) -> impl Future<Output = Result<(), ServeError>> + Send {
         async move {
+            // Reject an invalid owner before startup hooks acquire resources.
+            let cx = Cx::current().ok_or_else(|| {
+                ServeError::Server(ServerError::Io(io::Error::other(
+                    "fastapi App::serve must run inside an asupersync runtime",
+                )))
+            })?;
+
             // Run startup hooks
             match self.run_startup_hooks().await {
                 fastapi_core::StartupOutcome::Success => {}
@@ -11047,6 +11054,9 @@ impl AppServeExt for App {
                     eprintln!("Warning: {warnings} startup hook(s) had non-fatal errors");
                 }
                 fastapi_core::StartupOutcome::Aborted(e) => {
+                    // Earlier hooks may already have acquired application resources.
+                    // Their registered shutdown callbacks still own that cleanup.
+                    self.run_shutdown_hooks().await;
                     return Err(ServeError::Startup(e));
                 }
             }
@@ -11056,12 +11066,6 @@ impl AppServeExt for App {
 
             // Wrap app in Arc for sharing.
             let app = Arc::new(self);
-
-            let cx = Cx::current().ok_or_else(|| {
-                ServeError::Server(ServerError::Io(io::Error::other(
-                    "fastapi App::serve must run inside an asupersync runtime",
-                )))
-            })?;
 
             // Print startup banner
             let bind_addr = &server.config().bind_addr;
@@ -11119,6 +11123,126 @@ pub async fn serve(app: App, addr: impl Into<String>) -> Result<(), ServeError> 
 /// ```
 pub async fn serve_with_config(app: App, config: ServerConfig) -> Result<(), ServeError> {
     app.serve_with_config(config).await
+}
+
+#[cfg(test)]
+mod app_lifecycle_tests {
+    use super::*;
+    use fastapi_core::StartupHookError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn serving_without_a_runtime_does_not_run_resource_hooks() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let startup_calls = Arc::clone(&calls);
+        let shutdown_calls = Arc::clone(&calls);
+        let app = App::builder()
+            .on_startup(move || {
+                startup_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .on_shutdown(move || {
+                shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            })
+            .build();
+
+        let mut serving = std::pin::pin!(app.serve("127.0.0.1:0"));
+        let mut task = Context::from_waker(Waker::noop());
+        let Poll::Ready(Err(ServeError::Server(ServerError::Io(error)))) =
+            serving.as_mut().poll(&mut task)
+        else {
+            panic!("serving without a runtime must fail before startup");
+        };
+        assert!(error.to_string().contains("asupersync runtime"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn aborted_or_panicking_startup_runs_all_shutdown_hooks_before_returning() {
+        for panic in [false, true] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let startup_events = Arc::clone(&events);
+            let unreachable_startup = Arc::clone(&events);
+            let first_cleanup = Arc::clone(&events);
+            let last_cleanup = Arc::clone(&events);
+            let app = App::builder()
+                .on_startup(move || {
+                    startup_events.lock().expect("events").push("acquired");
+                    Ok(())
+                })
+                .on_startup_async(move || async move {
+                    if panic {
+                        panic!("later startup panics");
+                    }
+                    Err(StartupHookError::new("later startup fails"))
+                })
+                .on_startup(move || {
+                    unreachable_startup
+                        .lock()
+                        .expect("events")
+                        .push("unexpected startup");
+                    panic!("startup must stop at the failed hook");
+                })
+                .on_shutdown_async(move || async move {
+                    first_cleanup.lock().expect("events").push("released");
+                })
+                .on_shutdown(|| panic!("failed cleanup must not suppress earlier cleanup"))
+                .on_shutdown(move || {
+                    last_cleanup
+                        .lock()
+                        .expect("events")
+                        .push("last acquired released");
+                })
+                .build();
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .expect("runtime");
+            let result = runtime.block_on(app.serve("invalid-bind-address"));
+            let Err(ServeError::Startup(error)) = result else {
+                panic!("startup failure must return its error without binding a listener");
+            };
+            if panic {
+                assert!(error.message.contains("panicked"));
+            } else {
+                assert_eq!(error.message, "later startup fails");
+            }
+            assert_eq!(
+                *events.lock().expect("events"),
+                ["acquired", "last acquired released", "released"]
+            );
+        }
+    }
+
+    #[test]
+    fn listener_bind_failure_releases_successfully_started_resources() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve address");
+        let address = occupied.local_addr().expect("address");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let startup_calls = Arc::clone(&calls);
+        let shutdown_calls = Arc::clone(&calls);
+        let app = App::builder()
+            .on_startup(move || {
+                startup_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .on_shutdown_async(move || async move {
+                shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            })
+            .build();
+        let reactor = asupersync::runtime::reactor::create_reactor().expect("reactor");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .build()
+            .expect("runtime");
+        let result = runtime.block_on(app.serve(address.to_string()));
+        assert!(matches!(
+            result,
+            Err(ServeError::Server(ServerError::Io(error)))
+                if error.kind() == io::ErrorKind::AddrInUse
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 }
 
 #[cfg(test)]
