@@ -297,7 +297,7 @@ pub use fastapi_core::{
     DependsConfig, FileResponse, FileStream, FromDependency, FromDependencyWithCleanup,
     FromRequest, FunctionScope, HttpError, IncludeConfig, IntoResponse, Method, NoCache,
     OpenApiConfig, Request, RequestAuthority, RequestId, RequestIdConfig, RequestIdMiddleware,
-    Response, ResponseBody, ResponseDef, ResponseFieldSelection, ResponseModel,
+    Response, ResponseBody, ResponseContext, ResponseDef, ResponseFieldSelection, ResponseModel,
     ResponseModelConfig, ResponseValidationError, RouterDependency, RouterRoute, Security,
     SecurityScopeConfig, SecurityScopes, StateContainer, StaticFiles, StaticFilesConfig,
     StatusCode, StreamConfig, StreamError, ValidatedResponse, ValidationError, ValidationErrors,
@@ -474,6 +474,7 @@ pub mod prelude {
         RequestId,
         RequestIdMiddleware,
         Response,
+        ResponseContext,
         ResponseDef,
         ResponseFieldSelection,
         ResponseModel,
@@ -536,8 +537,8 @@ pub mod extractors {
         HeaderValues, HeaderValuesExtractError, Host, Json, JsonConfig, MultipartForm, NamedHeader,
         OAuth2AuthorizationCodeBearer, OAuth2PasswordBearer, OAuth2PasswordRequestForm,
         OAuth2PasswordRequestFormStrict, OpenIdConnect, Page, Pagination, PaginationConfig, Path,
-        PathParams, Query, QueryParams, Security, SecurityScopeConfig, SecurityScopes, State,
-        UploadFile, UserAgent, Valid, ValidExtractError, XRequestId,
+        PathParams, Query, QueryParams, ResponseContext, Security, SecurityScopeConfig,
+        SecurityScopes, State, UploadFile, UserAgent, Valid, ValidExtractError, XRequestId,
     };
 }
 
@@ -551,9 +552,9 @@ pub mod extract {
         OAuth2AuthorizationCodeBearerConfig, OAuth2BearerError, OAuth2BearerErrorKind,
         OAuth2PasswordBearer, OAuth2PasswordBearerConfig, OAuth2PasswordRequestForm,
         OAuth2PasswordRequestFormStrict, OpenIdConnect, OpenIdConnectConfig, OpenIdConnectError,
-        Path, PathExtractError, PathParams, Query, QueryExtractError, QueryParams, Security,
-        SecurityScopeConfig, SecurityScopes, State, StateExtractError, UploadFile, UserAgent,
-        Valid, ValidExtractError, XRequestId,
+        Path, PathExtractError, PathParams, Query, QueryExtractError, QueryParams, ResponseContext,
+        Security, SecurityScopeConfig, SecurityScopes, State, StateExtractError, UploadFile,
+        UserAgent, Valid, ValidExtractError, XRequestId,
     };
 }
 

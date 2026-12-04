@@ -94,6 +94,47 @@ Common status codes:
 | 405 | `StatusCode::METHOD_NOT_ALLOWED` | Wrong HTTP method |
 | 500 | `StatusCode::INTERNAL_SERVER_ERROR` | Server error |
 
+## Response metadata from dependencies and typed handlers
+
+Inject `ResponseContext` to set status, headers, or cookies while returning a
+typed value. Dependencies use `RequestContext::response()` to access the same
+request-scoped handle; cloned and security-scoped contexts share its edits.
+
+```rust
+use fastapi_rust::prelude::*;
+use fastapi_rust::core::SetCookie;
+
+#[post("/preferences", status_code = 201)]
+async fn save_preferences(response: ResponseContext) -> Json<String> {
+    response.set_header("x-preferences", b"saved".to_vec());
+    response.set_cookie(SetCookie::new("theme", "dark").http_only(true));
+    Json("saved".to_string())
+}
+```
+
+`set_status` overrides the route's declared status and the value responder's
+default. The final status is selected before body suppression, so a dependency
+can replace a declared 204 with 201 and retain the successful JSON body. Response
+middleware observes the resulting status and headers. Dynamic statuses do not
+change the generated OpenAPI document; declare additional response statuses
+explicitly when they are part of the endpoint contract.
+
+Header edits run in order. `set_header` replaces all matching fields,
+`append_header` adds another value, and `remove_header` removes matching fields,
+including a value responder's defaults. Names are case-insensitive and use the
+same validation and value sanitization as `Response::header`. `set_cookie`
+appends a separate `Set-Cookie` field, while `delete_cookie` emits `Max-Age=0`.
+Use a configured `SetCookie` with zero `max_age` when deletion needs a particular
+path or domain.
+
+Metadata applies once to a successful built-in value response, including
+`Result::Ok` and `ValidatedResponse`. Explicit `Response`, redirect, file and
+custom responder values keep their own metadata. Extraction errors, handler
+errors, and output validation or serialization failures do not inherit staged
+success metadata. Separate requests have independent handles. Make edits before
+response conversion; later edits from retained handles, background work or
+cleanup have no effect on the converted response.
+
 ## Convenience Methods
 
 ```rust

@@ -1,11 +1,13 @@
 //! HTTP response types.
 
+use parking_lot::Mutex;
 use serde::Serialize;
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use asupersync::stream::{Stream, StreamExt};
@@ -1010,6 +1012,161 @@ impl SetCookie {
     }
 }
 
+/// Request-scoped response metadata shared by dependencies and a typed handler.
+///
+/// Extract this handle as a handler argument, or use [`crate::RequestContext::response`]
+/// inside a dependency. Every clone for the same request shares its staged status,
+/// headers, and cookies. Separate requests have independent metadata.
+///
+/// Successful value responses (`Json`, [`ValidatedResponse`], strings, [`Text`],
+/// [`Html`], [`Binary`], [`NoContent`], and `()`) apply the metadata once, before
+/// response middleware runs. An injected status overrides the route's declared
+/// default and the value's default. Header operations run in their original order;
+/// later `set_header` calls replace earlier values, while `append_header` and
+/// `set_cookie` preserve multiple values.
+///
+/// Explicit [`Response`], [`Redirect`], and [`FileResponse`] values retain their
+/// own metadata. Extraction failures, handler `Err` values, and failed response
+/// validation or serialization do not inherit the staged metadata. Custom
+/// responders opt in by delegating their context-aware conversion to a value
+/// responder. Runtime status changes do not change the route's OpenAPI schema;
+/// document additional response statuses explicitly.
+///
+/// Mutations must happen before successful value conversion. Once converted,
+/// later mutations have no effect, including from background tasks or cleanup.
+/// No response body is stored here, and streaming responses remain explicit.
+///
+/// # Example
+///
+/// ```
+/// use fastapi_core::{Json, ResponseContext, SetCookie, StatusCode};
+///
+/// async fn create_session(response: ResponseContext) -> Json<&'static str> {
+///     response.set_status(StatusCode::CREATED);
+///     response.set_header("x-session", b"refreshed".to_vec());
+///     response.set_cookie(SetCookie::new("session", "token").http_only(true));
+///     Json("created")
+/// }
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct ResponseContext {
+    inner: Arc<ResponseContextInner>,
+}
+
+#[derive(Debug, Default)]
+struct ResponseContextInner {
+    committed: AtomicBool,
+    metadata: OnceLock<Mutex<ResponseMetadata>>,
+}
+
+#[derive(Debug, Default)]
+struct ResponseMetadata {
+    status: Option<StatusCode>,
+    headers: Vec<ResponseHeaderMutation>,
+}
+
+#[derive(Debug)]
+enum ResponseHeaderMutation {
+    Set(String, Vec<u8>),
+    Append(String, Vec<u8>),
+    Remove(String),
+}
+
+impl ResponseContext {
+    /// Set the status for a successful typed response. The last call wins.
+    pub fn set_status(&self, status: StatusCode) {
+        self.update(|metadata| metadata.status = Some(status));
+    }
+
+    /// Return the staged status, or `None` before it is set or after conversion.
+    #[must_use]
+    pub fn status(&self) -> Option<StatusCode> {
+        self.inner
+            .metadata
+            .get()
+            .and_then(|metadata| metadata.lock().status)
+    }
+
+    /// Replace all matching headers, including the value responder's defaults.
+    ///
+    /// Names are matched case-insensitively. Invalid names are ignored and CR/LF
+    /// bytes are removed from values, just as with [`Response::header`].
+    pub fn set_header(&self, name: impl Into<String>, value: impl Into<Vec<u8>>) {
+        let name = name.into();
+        if !is_valid_header_name(&name) {
+            return;
+        }
+        let value = sanitize_header_value(value.into());
+        self.update(|metadata| {
+            metadata
+                .headers
+                .push(ResponseHeaderMutation::Set(name, value));
+        });
+    }
+
+    /// Append another value without replacing matching headers.
+    ///
+    /// Header validation and sanitization match [`Response::header`].
+    pub fn append_header(&self, name: impl Into<String>, value: impl Into<Vec<u8>>) {
+        let name = name.into();
+        if !is_valid_header_name(&name) {
+            return;
+        }
+        let value = sanitize_header_value(value.into());
+        self.update(|metadata| {
+            metadata
+                .headers
+                .push(ResponseHeaderMutation::Append(name, value));
+        });
+    }
+
+    /// Remove matching headers, including headers supplied by the value responder.
+    pub fn remove_header(&self, name: impl Into<String>) {
+        let name = name.into();
+        if is_valid_header_name(&name) {
+            self.update(|metadata| metadata.headers.push(ResponseHeaderMutation::Remove(name)));
+        }
+    }
+
+    /// Append a `Set-Cookie` header without replacing other cookies.
+    pub fn set_cookie(&self, cookie: SetCookie) {
+        let value = cookie.to_header_value();
+        if !value.is_empty() {
+            self.append_header("set-cookie", value.into_bytes());
+        }
+    }
+
+    /// Expire a cookie using an empty value and `Max-Age=0`.
+    ///
+    /// To specify a path or domain, use [`Self::set_cookie`] with a configured
+    /// [`SetCookie`] whose `max_age` is zero.
+    pub fn delete_cookie(&self, name: &str) {
+        self.set_cookie(SetCookie::new(name, "").max_age(0));
+    }
+
+    fn update(&self, update: impl FnOnce(&mut ResponseMetadata)) {
+        if self.inner.committed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut metadata = self.inner.metadata.get_or_init(Mutex::default).lock();
+        // A conversion can commit between the first check and initialization.
+        // Recheck under the lock; conversion takes this same lock before draining.
+        if !self.inner.committed.load(Ordering::Acquire) {
+            update(&mut metadata);
+        }
+    }
+
+    fn take_metadata(&self) -> Option<ResponseMetadata> {
+        if self.inner.committed.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        self.inner
+            .metadata
+            .get()
+            .map(|metadata| std::mem::take(&mut *metadata.lock()))
+    }
+}
+
 /// HTTP response.
 #[derive(Debug)]
 pub struct Response {
@@ -1398,6 +1555,8 @@ pub trait IntoResponse {
     /// [`crate::ExceptionHandlers`] registry).
     ///
     /// Most response types delegate directly to [`Self::into_response`].
+    /// Built-in value responders apply the request's [`ResponseContext`] after
+    /// successful conversion; explicit responses preserve their own metadata.
     /// `Result<T, E>` overrides this method to consult exact-type registered
     /// exception handlers for `Err(E)` before falling back to `E::into_response`,
     /// without reinterpreting already-converted [`Response`] values.
@@ -1415,7 +1574,8 @@ pub trait IntoResponse {
     /// Convert a handler value using the route's declared default status.
     ///
     /// Value responses such as `Json`, `Text`, and `()` use this status after
-    /// successful conversion. Explicit responses, redirects, files, and custom
+    /// successful conversion, unless [`ResponseContext::set_status`] overrides
+    /// it for the request. Explicit responses, redirects, files, and custom
     /// response types preserve their own status by default. Custom value
     /// responders can override this hook to opt into route defaults.
     /// `Result` applies the default only to its successful branch, preserving
@@ -1433,9 +1593,35 @@ pub trait IntoResponse {
     }
 }
 
-fn apply_default_status(mut response: Response, status: StatusCode) -> Response {
-    response.status = status;
-    if !status.allows_body() {
+fn apply_value_response(
+    mut response: Response,
+    ctx: &crate::context::RequestContext,
+    default_status: Option<StatusCode>,
+) -> Response {
+    let metadata = ctx.response().take_metadata();
+    response.status = metadata
+        .as_ref()
+        .and_then(|metadata| metadata.status)
+        .or(default_status)
+        .unwrap_or(response.status);
+    if let Some(metadata) = metadata {
+        for header in metadata.headers {
+            match header {
+                ResponseHeaderMutation::Set(name, value) => {
+                    response = response.remove_header(&name).header(name, value);
+                }
+                ResponseHeaderMutation::Append(name, value) => {
+                    response = response.header(name, value);
+                }
+                ResponseHeaderMutation::Remove(name) => {
+                    response = response.remove_header(&name);
+                }
+            }
+        }
+    }
+    // Select the injected status before suppressing a body: a route's 204
+    // default can be overridden with 201, which must retain the serialized value.
+    if !response.status.allows_body() {
         response.body = ResponseBody::Empty;
     }
     response
@@ -1456,13 +1642,21 @@ impl IntoResponse for () {
         Response::no_content()
     }
 
+    fn into_response_with_context(
+        self,
+        ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+    ) -> Response {
+        apply_value_response(self.into_response(), ctx, None)
+    }
+
     fn into_response_with_status(
         self,
-        _ctx: &crate::context::RequestContext,
+        ctx: &crate::context::RequestContext,
         _req: &crate::request::Request,
         status: StatusCode,
     ) -> Response {
-        Response::with_status(status)
+        apply_value_response(self.into_response(), ctx, Some(status))
     }
 }
 
@@ -1475,13 +1669,21 @@ impl IntoResponse for &'static str {
         Response::ok().body_text(self)
     }
 
+    fn into_response_with_context(
+        self,
+        ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+    ) -> Response {
+        apply_value_response(self.into_response(), ctx, None)
+    }
+
     fn into_response_with_status(
         self,
-        _ctx: &crate::context::RequestContext,
+        ctx: &crate::context::RequestContext,
         _req: &crate::request::Request,
         status: StatusCode,
     ) -> Response {
-        apply_default_status(self.into_response(), status)
+        apply_value_response(self.into_response(), ctx, Some(status))
     }
 }
 
@@ -1494,13 +1696,21 @@ impl IntoResponse for String {
         Response::ok().body_text(self)
     }
 
+    fn into_response_with_context(
+        self,
+        ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+    ) -> Response {
+        apply_value_response(self.into_response(), ctx, None)
+    }
+
     fn into_response_with_status(
         self,
-        _ctx: &crate::context::RequestContext,
+        ctx: &crate::context::RequestContext,
         _req: &crate::request::Request,
         status: StatusCode,
     ) -> Response {
-        apply_default_status(self.into_response(), status)
+        apply_value_response(self.into_response(), ctx, Some(status))
     }
 }
 
@@ -1558,14 +1768,25 @@ impl<T: Serialize> IntoResponse for crate::extract::Json<T> {
         }
     }
 
+    fn into_response_with_context(
+        self,
+        ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+    ) -> Response {
+        match Response::json(&self.0) {
+            Ok(response) => apply_value_response(response, ctx, None),
+            Err(_) => crate::error::HttpError::internal().into_response(),
+        }
+    }
+
     fn into_response_with_status(
         self,
-        _ctx: &crate::context::RequestContext,
+        ctx: &crate::context::RequestContext,
         _req: &crate::request::Request,
         status: StatusCode,
     ) -> Response {
         match Response::json(&self.0) {
-            Ok(response) => apply_default_status(response, status),
+            Ok(response) => apply_value_response(response, ctx, Some(status)),
             Err(_) => crate::error::HttpError::internal().into_response(),
         }
     }
@@ -1811,13 +2032,21 @@ impl IntoResponse for Html {
             .body(ResponseBody::Bytes(self.0.into_bytes()))
     }
 
+    fn into_response_with_context(
+        self,
+        ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+    ) -> Response {
+        apply_value_response(self.into_response(), ctx, None)
+    }
+
     fn into_response_with_status(
         self,
-        _ctx: &crate::context::RequestContext,
+        ctx: &crate::context::RequestContext,
         _req: &crate::request::Request,
         status: StatusCode,
     ) -> Response {
-        apply_default_status(self.into_response(), status)
+        apply_value_response(self.into_response(), ctx, Some(status))
     }
 }
 
@@ -1870,13 +2099,21 @@ impl IntoResponse for Text {
             .body(ResponseBody::Bytes(self.0.into_bytes()))
     }
 
+    fn into_response_with_context(
+        self,
+        ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+    ) -> Response {
+        apply_value_response(self.into_response(), ctx, None)
+    }
+
     fn into_response_with_status(
         self,
-        _ctx: &crate::context::RequestContext,
+        ctx: &crate::context::RequestContext,
         _req: &crate::request::Request,
         status: StatusCode,
     ) -> Response {
-        apply_default_status(self.into_response(), status)
+        apply_value_response(self.into_response(), ctx, Some(status))
     }
 }
 
@@ -1917,13 +2154,21 @@ impl IntoResponse for NoContent {
         Response::no_content()
     }
 
+    fn into_response_with_context(
+        self,
+        ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+    ) -> Response {
+        apply_value_response(self.into_response(), ctx, None)
+    }
+
     fn into_response_with_status(
         self,
-        _ctx: &crate::context::RequestContext,
+        ctx: &crate::context::RequestContext,
         _req: &crate::request::Request,
         status: StatusCode,
     ) -> Response {
-        Response::with_status(status)
+        apply_value_response(self.into_response(), ctx, Some(status))
     }
 }
 
@@ -1977,13 +2222,21 @@ impl IntoResponse for Binary {
             .body(ResponseBody::Bytes(self.0))
     }
 
+    fn into_response_with_context(
+        self,
+        ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+    ) -> Response {
+        apply_value_response(self.into_response(), ctx, None)
+    }
+
     fn into_response_with_status(
         self,
-        _ctx: &crate::context::RequestContext,
+        ctx: &crate::context::RequestContext,
         _req: &crate::request::Request,
         status: StatusCode,
     ) -> Response {
-        apply_default_status(self.into_response(), status)
+        apply_value_response(self.into_response(), ctx, Some(status))
     }
 }
 
@@ -2034,13 +2287,21 @@ impl IntoResponse for BinaryWithType {
             .body(ResponseBody::Bytes(self.data))
     }
 
+    fn into_response_with_context(
+        self,
+        ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+    ) -> Response {
+        apply_value_response(self.into_response(), ctx, None)
+    }
+
     fn into_response_with_status(
         self,
-        _ctx: &crate::context::RequestContext,
+        ctx: &crate::context::RequestContext,
         _req: &crate::request::Request,
         status: StatusCode,
     ) -> Response {
-        apply_default_status(self.into_response(), status)
+        apply_value_response(self.into_response(), ctx, Some(status))
     }
 }
 
@@ -3173,9 +3434,10 @@ impl<T: ResponseModel> IntoResponse for ValidatedResponse<T> {
         ctx: &crate::context::RequestContext,
         req: &crate::request::Request,
     ) -> Response {
-        self.try_into_response().unwrap_or_else(|error| {
-            crate::app::resolve_exception_or_into_response(ctx, req, *error)
-        })
+        match self.try_into_response() {
+            Ok(response) => apply_value_response(response, ctx, None),
+            Err(error) => crate::app::resolve_exception_or_into_response(ctx, req, *error),
+        }
     }
 
     fn into_response_with_status(
@@ -3185,7 +3447,7 @@ impl<T: ResponseModel> IntoResponse for ValidatedResponse<T> {
         status: StatusCode,
     ) -> Response {
         match self.try_into_response() {
-            Ok(response) => apply_default_status(response, status),
+            Ok(response) => apply_value_response(response, ctx, Some(status)),
             Err(error) => crate::app::resolve_exception_or_into_response(ctx, req, *error),
         }
     }
@@ -3583,6 +3845,136 @@ mod tests {
     use crate::error::HttpError;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn response_context_shares_scoped_edits_and_commits_them_once() {
+        let ctx = crate::RequestContext::new(asupersync::Cx::for_testing(), 1);
+        let cloned = ctx.clone();
+        let scoped = ctx.with_security_scopes(&["items:write"]);
+        ctx.response().set_status(StatusCode::CREATED);
+        cloned
+            .response()
+            .append_header("x-order", b"cloned".to_vec());
+        scoped
+            .response()
+            .append_header("x-order", b"scoped".to_vec());
+        let request = crate::Request::new(crate::Method::Get, "/");
+
+        let response = "created".into_response_with_context(&ctx, &request);
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            response
+                .headers()
+                .iter()
+                .filter(|(name, _)| name == "x-order")
+                .map(|(_, value)| value.as_slice())
+                .collect::<Vec<_>>(),
+            [b"cloned".as_slice(), b"scoped".as_slice()]
+        );
+        assert_eq!(scoped.response().status(), None);
+
+        // Retained handles cannot mutate already converted response metadata or
+        // cause a second wrapper conversion to repeat cookies and other headers.
+        scoped.response().set_status(StatusCode::ACCEPTED);
+        cloned
+            .response()
+            .set_cookie(SetCookie::new("late", "ignored"));
+        let again = "second".into_response_with_context(&ctx, &request);
+        assert_eq!(again.status(), StatusCode::OK);
+        assert_eq!(again.headers().len(), 1);
+        assert_eq!(again.headers()[0].0, "content-type");
+
+        let untouched = crate::RequestContext::new(asupersync::Cx::for_testing(), 2);
+        let _ = "unchanged".into_response_with_context(&untouched, &request);
+        untouched.response().set_status(StatusCode::ACCEPTED);
+        assert_eq!(untouched.response().status(), None);
+    }
+
+    #[test]
+    fn response_context_is_separate_for_every_request_constructor() {
+        let overrides = Arc::new(crate::DependencyOverrides::new());
+        let contexts = [
+            crate::RequestContext::new(asupersync::Cx::for_testing(), 1),
+            crate::RequestContext::with_body_limit(asupersync::Cx::for_testing(), 2, 512),
+            crate::RequestContext::with_overrides(
+                asupersync::Cx::for_testing(),
+                3,
+                overrides.clone(),
+            ),
+            crate::RequestContext::with_overrides_and_body_limit(
+                asupersync::Cx::for_testing(),
+                4,
+                overrides,
+                1024,
+            ),
+        ];
+        for (index, context) in contexts.iter().enumerate() {
+            context
+                .response()
+                .set_header("x-request", index.to_string().into_bytes());
+        }
+        let request = crate::Request::new(crate::Method::Get, "/");
+        for (index, context) in contexts.iter().enumerate() {
+            let response = "independent".into_response_with_context(context, &request);
+            let values: Vec<_> = response
+                .headers()
+                .iter()
+                .filter(|(name, _)| name == "x-request")
+                .map(|(_, value)| value.as_slice())
+                .collect();
+            assert_eq!(values, [index.to_string().as_bytes()]);
+        }
+    }
+
+    #[test]
+    fn response_context_applies_to_each_builtin_value_responder() {
+        fn check<T: IntoResponse>(make: impl Fn() -> T, has_body: bool) {
+            for declared_status in [None, Some(StatusCode::NO_CONTENT)] {
+                let ctx = crate::RequestContext::new(asupersync::Cx::for_testing(), 1);
+                let request = crate::Request::new(crate::Method::Get, "/");
+                ctx.response().set_status(StatusCode::CREATED);
+                ctx.response().set_header("x-injected", b"yes".to_vec());
+                let response = match declared_status {
+                    Some(status) => make().into_response_with_status(&ctx, &request, status),
+                    None => make().into_response_with_context(&ctx, &request),
+                };
+                assert_eq!(response.status(), StatusCode::CREATED);
+                assert!(
+                    response
+                        .headers()
+                        .iter()
+                        .any(|(name, value)| name == "x-injected" && value == b"yes")
+                );
+                assert_eq!(
+                    matches!(response.body_ref(), ResponseBody::Bytes(bytes) if !bytes.is_empty()),
+                    has_body
+                );
+            }
+        }
+
+        #[derive(Serialize, fastapi_macros::Validate)]
+        struct Record {
+            quantity: u32,
+        }
+
+        check(|| (), false);
+        check(|| NoContent, false);
+        check(|| "text", true);
+        check(|| String::from("text"), true);
+        check(|| Text::new("text"), true);
+        check(|| Html::new("<p>text</p>"), true);
+        check(|| Binary::new(vec![1, 2]), true);
+        check(
+            || Binary::new(vec![1, 2]).with_content_type("image/test"),
+            true,
+        );
+        check(|| crate::Json(serde_json::json!({"quantity": 1})), true);
+        check(|| ValidatedResponse::new(Record { quantity: 1 }), true);
+        check(
+            || Ok::<_, HttpError>(crate::Json(Record { quantity: 1 })),
+            true,
+        );
+    }
 
     struct ContentLengthProbe {
         chunks: std::vec::IntoIter<Result<Vec<u8>, StreamError>>,

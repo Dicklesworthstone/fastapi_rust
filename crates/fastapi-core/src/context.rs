@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::dependency::{
     CleanupStack, DependencyCache, DependencyOverrides, DependencyScope, ResolutionStack,
 };
+use crate::response::ResponseContext;
 use crate::security::SecurityScopes;
 
 /// Default maximum body size: 1MB.
@@ -80,6 +81,8 @@ pub struct RequestContext {
     cx: Cx,
     /// Unique request identifier for tracing.
     request_id: u64,
+    /// Mutable response metadata shared by this request's dependencies and handler.
+    response: ResponseContext,
     /// Request-scoped dependency cache.
     dependency_cache: Arc<DependencyCache>,
     /// Values that may only be reused before function-scope teardown.
@@ -120,6 +123,7 @@ impl RequestContext {
         Self {
             cx,
             request_id,
+            response: ResponseContext::default(),
             dependency_cache: Arc::new(DependencyCache::new()),
             function_dependency_cache: Arc::new(DependencyCache::new()),
             dependency_overrides: Arc::new(DependencyOverrides::new()),
@@ -142,6 +146,7 @@ impl RequestContext {
         Self {
             cx,
             request_id,
+            response: ResponseContext::default(),
             dependency_cache: Arc::new(DependencyCache::new()),
             function_dependency_cache: Arc::new(DependencyCache::new()),
             dependency_overrides: Arc::new(DependencyOverrides::new()),
@@ -161,6 +166,7 @@ impl RequestContext {
         Self {
             cx,
             request_id,
+            response: ResponseContext::default(),
             dependency_cache: Arc::new(DependencyCache::new()),
             function_dependency_cache: Arc::new(DependencyCache::new()),
             dependency_overrides: overrides,
@@ -185,6 +191,7 @@ impl RequestContext {
         Self {
             cx,
             request_id,
+            response: ResponseContext::default(),
             dependency_cache: Arc::new(DependencyCache::new()),
             function_dependency_cache: Arc::new(DependencyCache::new()),
             dependency_overrides: overrides,
@@ -248,6 +255,16 @@ impl RequestContext {
     #[must_use]
     pub fn request_id(&self) -> u64 {
         self.request_id
+    }
+
+    /// Response metadata that dependencies can share with a typed handler.
+    ///
+    /// Changes apply to successful value responses before response middleware.
+    /// Explicit responses and errors preserve their own metadata. Context clones
+    /// and scoped dependency branches share this handle; new requests do not.
+    #[must_use]
+    pub fn response(&self) -> &ResponseContext {
+        &self.response
     }
 
     /// Returns the dependency cache for this request.

@@ -8,6 +8,7 @@ use crate::error::{HttpError, ValidationError, ValidationErrors};
 use crate::multipart;
 use crate::request::{Body, Request, RequestBodyStream, RequestBodyStreamError};
 use crate::response::IntoResponse;
+pub use crate::response::ResponseContext;
 use serde::de::{
     self, DeserializeOwned, Deserializer, IntoDeserializer, MapAccess, SeqAccess, Visitor,
 };
@@ -1207,6 +1208,15 @@ impl FromRequest for RequestContext {
 
     async fn from_request(ctx: &RequestContext, _req: &mut Request) -> Result<Self, Self::Error> {
         Ok(ctx.clone())
+    }
+}
+
+/// Share the request's pending response metadata without consuming request data.
+impl FromRequest for ResponseContext {
+    type Error = std::convert::Infallible;
+
+    async fn from_request(ctx: &RequestContext, _req: &mut Request) -> Result<Self, Self::Error> {
+        Ok(ctx.response().clone())
     }
 }
 
