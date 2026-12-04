@@ -182,6 +182,18 @@ serving. JSON extractors collect their bounded input before deserialization;
 multipart extractors can parse and spool incoming chunks without first buffering
 the complete HTTP body.
 
+JSON, form (including OAuth2 password forms), multipart, and shared JSON body
+extraction honor request cancellation and check deadlines between body reads.
+They yield after bounded batches of ready chunks, including empty chunks, so
+server timers and other requests can run while an upload is consumed. A cancelled
+request or exhausted runtime budget returns the typed `Cancelled` variant;
+an elapsed request or runtime deadline returns `DeadlineExceeded`. These variants
+are available on `JsonExtractError`, `MultipartExtractError`, and
+`FormExtractErrorKind`, with default HTTP responses of 499 and 504 respectively.
+Optional extractors propagate these errors instead of treating them as absent
+input, and registered exception handlers receive the original extractor error
+type. The enclosing server continues to own the deadline timer.
+
 Choose the threshold and limits when configuring the server and application:
 
 ```rust

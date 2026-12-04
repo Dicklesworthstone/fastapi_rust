@@ -6492,9 +6492,7 @@ mod multiplexed_streams {
             {
                 let id = 3 + u32::try_from(case).unwrap() * 4;
                 let mut bad = headers(id, "/echo");
-                fastapi_http::http2::hpack_encode_literal_without_indexing(
-                    &mut bad, name, value,
-                );
+                fastapi_http::http2::hpack_encode_literal_without_indexing(&mut bad, name, value);
                 // Even fields after the semantic error must update the shared
                 // decoder. The next request refers to this exact dynamic entry.
                 bad.extend_from_slice(b"\x40\x07x-proof\x06shared");
@@ -6544,7 +6542,9 @@ mod multiplexed_streams {
                 write_frame(&mut client, 0, 0, id, b"abc");
                 let mut trailers = Vec::new();
                 fastapi_http::http2::hpack_encode_literal_without_indexing(
-                    &mut trailers, name, value,
+                    &mut trailers,
+                    name,
+                    value,
                 );
                 trailers.extend_from_slice(b"\x40\x07x-proof\x07trailer");
                 let split = trailers.len() - 3;

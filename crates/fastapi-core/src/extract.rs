@@ -14,26 +14,89 @@ use serde::de::{
 use std::fmt;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
-use std::task::Context;
+use std::task::{Context, Poll};
 
 fn extractor_config<T: Send + Sync + 'static>(req: &Request) -> Option<&T> {
     req.get_extension::<T>()
         .or_else(|| req.get_extension::<AppState>()?.get::<T>())
 }
 
+/// Keep request cancellation distinct from malformed or failed body I/O so
+/// optional extractors and custom exception handlers cannot mistake it for
+/// absent input or a client validation error.
+#[derive(Debug)]
+enum BodyReadError {
+    Stream(RequestBodyStreamError),
+    Cancelled,
+    DeadlineExceeded,
+}
+
+fn body_read_checkpoint(ctx: &RequestContext) -> Result<(), BodyReadError> {
+    if ctx.deadline_exceeded() {
+        return Err(BodyReadError::DeadlineExceeded);
+    }
+    ctx.checkpoint().map_err(|_| {
+        if ctx.budget().is_past_deadline(ctx.cx().now()) {
+            BodyReadError::DeadlineExceeded
+        } else {
+            BodyReadError::Cancelled
+        }
+    })
+}
+
+/// Poll with a cancellation wake source and periodically return control even
+/// when the body produces immediately-ready chunks. Byte limits alone cannot
+/// bound work on empty chunks, and awaiting a ready stream does not yield.
+async fn next_body_chunk(
+    ctx: &RequestContext,
+    stream: &mut RequestBodyStream,
+    chunks_since_yield: &mut u8,
+) -> Result<Option<Vec<u8>>, BodyReadError> {
+    body_read_checkpoint(ctx)?;
+    if *chunks_since_yield == 32 {
+        *chunks_since_yield = 0;
+        asupersync::runtime::yield_now().await;
+        body_read_checkpoint(ctx)?;
+    }
+
+    let mut cancelled = std::pin::pin!(ctx.cx().cancelled());
+    let next = std::future::poll_fn(|task| {
+        if let Err(error) = body_read_checkpoint(ctx) {
+            return Poll::Ready(Err(error));
+        }
+        let next = stream.as_mut().poll_next(task);
+        if next.is_pending() {
+            // Register only while waiting for input. This observer owns its
+            // registration and removes it when this read completes or drops.
+            // Recheck after registration to close the cancellation race.
+            let _ = cancelled.as_mut().poll(task);
+        }
+        if let Err(error) = body_read_checkpoint(ctx) {
+            return Poll::Ready(Err(error));
+        }
+        next.map(|chunk| chunk.transpose().map_err(BodyReadError::Stream))
+    })
+    .await?;
+    if next.is_some() {
+        *chunks_since_yield += 1;
+    }
+    Ok(next)
+}
+
 async fn collect_body_limited(
     ctx: &RequestContext,
     body: Body,
     limit: usize,
-) -> Result<Vec<u8>, RequestBodyStreamError> {
+) -> Result<Vec<u8>, BodyReadError> {
+    body_read_checkpoint(ctx)?;
     match body {
         Body::Empty => Ok(Vec::new()),
         Body::Bytes(b) => {
             if b.len() > limit {
-                Err(RequestBodyStreamError::TooLarge {
+                Err(BodyReadError::Stream(RequestBodyStreamError::TooLarge {
                     received: b.len(),
                     max: limit,
-                })
+                }))
             } else {
                 Ok(b)
             }
@@ -46,32 +109,27 @@ async fn collect_body_limited(
             if let Some(n) = content_length
                 && n > limit
             {
-                return Err(RequestBodyStreamError::TooLarge {
+                return Err(BodyReadError::Stream(RequestBodyStreamError::TooLarge {
                     received: n,
                     max: limit,
-                });
+                }));
             }
 
             // Poll the stream without requiring Unpin.
             let mut out = Vec::with_capacity(content_length.unwrap_or(0).min(limit));
             let mut seen = 0usize;
-            loop {
-                let next =
-                    std::future::poll_fn(|cx: &mut Context<'_>| stream.as_mut().poll_next(cx))
-                        .await;
-                let Some(chunk) = next else {
-                    break;
-                };
-                let chunk = chunk?;
+            let mut chunks_since_yield = 0;
+            while let Some(chunk) =
+                next_body_chunk(ctx, &mut stream, &mut chunks_since_yield).await?
+            {
                 seen = seen.saturating_add(chunk.len());
                 if seen > limit {
-                    return Err(RequestBodyStreamError::TooLarge {
+                    return Err(BodyReadError::Stream(RequestBodyStreamError::TooLarge {
                         received: seen,
                         max: limit,
-                    });
+                    }));
                 }
                 out.extend_from_slice(&chunk);
-                let _ = ctx.checkpoint();
             }
             Ok(out)
         }
@@ -107,15 +165,16 @@ async fn optional_body_present(
     ctx: &RequestContext,
     req: &mut Request,
     limit: usize,
-) -> Result<bool, RequestBodyStreamError> {
+) -> Result<bool, BodyReadError> {
+    body_read_checkpoint(ctx)?;
     match req.take_body() {
         Body::Empty => Ok(false),
         Body::Bytes(bytes) => {
             if bytes.len() > limit {
-                return Err(RequestBodyStreamError::TooLarge {
+                return Err(BodyReadError::Stream(RequestBodyStreamError::TooLarge {
                     received: bytes.len(),
                     max: limit,
-                });
+                }));
             }
             let present = !bytes.is_empty();
             req.set_body(Body::Bytes(bytes));
@@ -128,40 +187,33 @@ async fn optional_body_present(
             if let Some(length) = content_length
                 && length > limit
             {
-                return Err(RequestBodyStreamError::TooLarge {
+                return Err(BodyReadError::Stream(RequestBodyStreamError::TooLarge {
                     received: length,
                     max: limit,
-                });
+                }));
             }
             let mut stream = stream
                 .into_inner()
                 .unwrap_or_else(|error| error.into_inner());
-            let mut empty_chunks = 0usize;
+            let mut chunks_since_yield = 0;
             loop {
-                let next = std::future::poll_fn(|task| stream.as_mut().poll_next(task)).await;
+                let next = next_body_chunk(ctx, &mut stream, &mut chunks_since_yield).await?;
                 let Some(chunk) = next else {
                     return if content_length.is_some_and(|length| length > 0) {
-                        Err(RequestBodyStreamError::ConnectionClosed)
+                        Err(BodyReadError::Stream(
+                            RequestBodyStreamError::ConnectionClosed,
+                        ))
                     } else {
                         Ok(false)
                     };
                 };
-                let chunk = chunk?;
                 if chunk.len() > limit {
-                    return Err(RequestBodyStreamError::TooLarge {
+                    return Err(BodyReadError::Stream(RequestBodyStreamError::TooLarge {
                         received: chunk.len(),
                         max: limit,
-                    });
+                    }));
                 }
                 if chunk.is_empty() {
-                    let _ = ctx.checkpoint();
-                    empty_chunks += 1;
-                    if empty_chunks == 32 {
-                        // An always-ready stream of empty chunks must return
-                        // control so deadlines and other requests can run.
-                        empty_chunks = 0;
-                        asupersync::runtime::yield_now().await;
-                    }
                     continue;
                 }
                 let prefixed = PrefixedBodyStream {
@@ -199,24 +251,7 @@ async fn parse_multipart_limited(
         }
     }
 
-    fn map_stream_error(err: RequestBodyStreamError) -> MultipartExtractError {
-        match err {
-            RequestBodyStreamError::TooLarge { received, max } => {
-                MultipartExtractError::PayloadTooLarge {
-                    size: received,
-                    limit: max,
-                }
-            }
-            RequestBodyStreamError::ConnectionClosed => MultipartExtractError::BadRequest {
-                message: RequestBodyStreamError::ConnectionClosed.to_string(),
-            },
-            RequestBodyStreamError::InvalidFraming(message) => {
-                MultipartExtractError::BadRequest { message }
-            }
-            RequestBodyStreamError::Io(message) => MultipartExtractError::ReadError { message },
-        }
-    }
-
+    body_read_checkpoint(ctx).map_err(MultipartExtractError::from)?;
     match body {
         Body::Empty => parser.parse(&[]).map_err(map_parser_error),
         Body::Bytes(bytes) => {
@@ -244,16 +279,12 @@ async fn parse_multipart_limited(
             let mut buffer = Vec::new();
             let mut parts = Vec::new();
             let mut seen = 0usize;
+            let mut chunks_since_yield = 0;
 
-            loop {
-                let next =
-                    std::future::poll_fn(|cx: &mut Context<'_>| stream.as_mut().poll_next(cx))
-                        .await;
-                let Some(chunk) = next else {
-                    break;
-                };
-                let chunk = chunk.map_err(map_stream_error)?;
-
+            while let Some(chunk) = next_body_chunk(ctx, &mut stream, &mut chunks_since_yield)
+                .await
+                .map_err(MultipartExtractError::from)?
+            {
                 seen = seen.saturating_add(chunk.len());
                 if seen > limit {
                     return Err(MultipartExtractError::PayloadTooLarge { size: seen, limit });
@@ -264,7 +295,6 @@ async fn parse_multipart_limited(
                     .parse_incremental(&mut buffer, &mut state, false)
                     .map_err(map_parser_error)?;
                 parts.append(&mut newly_parsed);
-                let _ = ctx.checkpoint();
             }
 
             let mut tail = parser
@@ -279,6 +309,365 @@ async fn parse_multipart_limited(
             }
 
             Ok(parts)
+        }
+    }
+}
+
+#[cfg(test)]
+mod body_read_tests {
+    use super::*;
+    use crate::{Method, StatusCode};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
+
+    const READY_PREFIX_LEN: usize = 1024;
+    const FORM_TYPE: &str = "application/x-www-form-urlencoded";
+    const MULTIPART_TYPE: &str = "multipart/form-data; boundary=b";
+    const MULTIPART_BODY: &[u8] =
+        b"--b\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\n42\r\n--b--\r\n";
+
+    #[derive(Debug, serde::Deserialize)]
+    struct Input {
+        value: u32,
+    }
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn context() -> RequestContext {
+        RequestContext::new(asupersync::Cx::for_testing(), 1)
+    }
+
+    fn request(content_type: &str, body: Body) -> Request {
+        let mut request = Request::new(Method::Post, "/body-control");
+        request
+            .headers_mut()
+            .insert("content-type", content_type.as_bytes().to_vec());
+        request.set_body(body);
+        request
+    }
+
+    fn ready_request(
+        content_type: &str,
+        prefix: &[u8],
+        body: &[u8],
+    ) -> (Request, Arc<AtomicUsize>) {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reads);
+        let prefix = prefix.to_vec();
+        let chunks = (0..READY_PREFIX_LEN)
+            .map(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(prefix.clone())
+            })
+            .chain([Ok(body.to_vec())]);
+        (
+            request(
+                content_type,
+                Body::streaming(asupersync::stream::iter(chunks)),
+            ),
+            reads,
+        )
+    }
+
+    fn assert_cooperative<F: Future>(future: F, reads: &AtomicUsize) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task = Context::from_waker(&waker);
+        assert!(future.as_mut().poll(&mut task).is_pending());
+        assert!((1..READY_PREFIX_LEN).contains(&reads.load(Ordering::SeqCst)));
+        assert!(wakes.0.load(Ordering::SeqCst) > 0);
+        let result = futures_executor::block_on(future);
+        assert_eq!(reads.load(Ordering::SeqCst), READY_PREFIX_LEN);
+        result
+    }
+
+    #[test]
+    fn body_readers_yield_on_ready_empty_chunks_and_preserve_valid_payloads() {
+        let ctx = context();
+        let (mut json, reads) = ready_request("application/json", b"", br#"{"value":42}"#);
+        let value =
+            assert_cooperative(Json::<Input>::from_request(&ctx, &mut json), &reads).unwrap();
+        assert_eq!(value.value, 42);
+
+        let (mut form, reads) = ready_request(FORM_TYPE, b"", b"value=42");
+        let value =
+            assert_cooperative(Form::<Input>::from_request(&ctx, &mut form), &reads).unwrap();
+        assert_eq!(value.value, 42);
+
+        let (mut named, reads) = ready_request("application/json", b"", br#"{"value":42}"#);
+        let mut fields =
+            assert_cooperative(JsonBodyFields::from_request(&ctx, &mut named, true), &reads)
+                .unwrap();
+        assert_eq!(fields.take::<Json<u32>>("value").unwrap().0, 42);
+
+        let (mut multipart, reads) = ready_request(MULTIPART_TYPE, b"", MULTIPART_BODY);
+        let value = assert_cooperative(
+            multipart::MultipartForm::from_request(&ctx, &mut multipart),
+            &reads,
+        )
+        .unwrap();
+        assert_eq!(value.get_field("value"), Some("42"));
+
+        let (mut optional, reads) = ready_request(MULTIPART_TYPE, b"", MULTIPART_BODY);
+        let value = assert_cooperative(
+            Option::<multipart::MultipartForm>::from_request(&ctx, &mut optional),
+            &reads,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(value.get_field("value"), Some("42"));
+    }
+
+    #[test]
+    fn body_readers_yield_on_nonempty_ready_chunks_without_changing_limits_or_errors() {
+        let ctx = context();
+        let (mut json, reads) = ready_request("application/json", b" ", br#"{"value":42}"#);
+        let value =
+            assert_cooperative(Json::<Input>::from_request(&ctx, &mut json), &reads).unwrap();
+        assert_eq!(value.value, 42);
+
+        // The error arrives after a cooperative yield, still with the same
+        // configured size and typed/default response as a contiguous body.
+        let ctx = RequestContext::with_body_limit(asupersync::Cx::for_testing(), 2, 3);
+        let (mut json, reads) = ready_request("application/json", b"", b"1234");
+        let error =
+            assert_cooperative(Json::<u32>::from_request(&ctx, &mut json), &reads).unwrap_err();
+        assert!(matches!(
+            error,
+            JsonExtractError::PayloadTooLarge { size: 4, limit: 3 }
+        ));
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        let (mut form, reads) = ready_request(FORM_TYPE, b"", b"value=42");
+        let error =
+            assert_cooperative(Form::<Input>::from_request(&ctx, &mut form), &reads).unwrap_err();
+        assert!(matches!(
+            error.kind,
+            FormExtractErrorKind::PayloadTooLarge { size: 8, limit: 3 }
+        ));
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        let ctx = context();
+        let (mut malformed, reads) = ready_request("application/json", b"", b"{");
+        let error = assert_cooperative(Json::<Input>::from_request(&ctx, &mut malformed), &reads)
+            .unwrap_err();
+        assert!(matches!(error, JsonExtractError::DeserializeError { .. }));
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    struct PendingBody {
+        polls: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl asupersync::stream::Stream for PendingBody {
+        type Item = Result<Vec<u8>, RequestBodyStreamError>;
+
+        fn poll_next(self: Pin<&mut Self>, _task: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            Poll::Pending
+        }
+    }
+
+    impl Drop for PendingBody {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn assert_pending_cancellation<T: FromRequest>(
+        content_type: &str,
+        is_cancelled: impl Fn(&T::Error) -> bool,
+    ) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let body = PendingBody {
+            polls: Arc::clone(&polls),
+            dropped: Arc::clone(&dropped),
+        };
+        let mut request = request(content_type, Body::streaming(body));
+        let ctx = context();
+        let mut extraction = Box::pin(T::from_request(&ctx, &mut request));
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task = Context::from_waker(&waker);
+        assert!(extraction.as_mut().poll(&mut task).is_pending());
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+
+        ctx.cx().cancel_fast(asupersync::types::CancelKind::User);
+        assert!(
+            wakes.0.load(Ordering::SeqCst) > 0,
+            "cancellation must wake parked body reads"
+        );
+        let Poll::Ready(Err(error)) = extraction.as_mut().poll(&mut task) else {
+            panic!("cancelled body extraction must stop with a typed error");
+        };
+        assert!(is_cancelled(&error));
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::CLIENT_CLOSED_REQUEST
+        );
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "no body reads after cancellation"
+        );
+        drop(extraction);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(matches!(request.body(), Body::Empty));
+    }
+
+    #[test]
+    fn body_readers_wake_pending_input_on_cancellation_and_release_the_stream() {
+        assert_pending_cancellation::<Json<Input>>("application/json", |error| {
+            matches!(error, JsonExtractError::Cancelled)
+        });
+        assert_pending_cancellation::<Option<Json<Input>>>("application/json", |error| {
+            matches!(error, JsonExtractError::Cancelled)
+        });
+        assert_pending_cancellation::<Form<Input>>(FORM_TYPE, |error| {
+            matches!(error.kind, FormExtractErrorKind::Cancelled)
+        });
+        assert_pending_cancellation::<Option<Form<Input>>>(FORM_TYPE, |error| {
+            matches!(error.kind, FormExtractErrorKind::Cancelled)
+        });
+        assert_pending_cancellation::<multipart::MultipartForm>(MULTIPART_TYPE, |error| {
+            matches!(error, MultipartExtractError::Cancelled)
+        });
+        assert_pending_cancellation::<Option<multipart::MultipartForm>>(MULTIPART_TYPE, |error| {
+            matches!(error, MultipartExtractError::Cancelled)
+        });
+    }
+
+    #[test]
+    fn body_readers_stop_after_yield_and_before_accepting_a_cancelled_ready_chunk() {
+        let ctx = context();
+        let (mut request, reads) = ready_request("application/json", b"", br#"{"value":42}"#);
+        let mut extraction = Box::pin(JsonBodyFields::from_request(&ctx, &mut request, true));
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(extraction.as_mut().poll(&mut task).is_pending());
+        let before = reads.load(Ordering::SeqCst);
+        assert!((1..READY_PREFIX_LEN).contains(&before));
+        ctx.cx().cancel_fast(asupersync::types::CancelKind::User);
+        assert!(matches!(
+            extraction.as_mut().poll(&mut task),
+            Poll::Ready(Err(JsonExtractError::Cancelled))
+        ));
+        assert_eq!(reads.load(Ordering::SeqCst), before);
+
+        let ctx = context();
+        let cancel = ctx.cx().clone();
+        let chunks = [Ok(br#"{"value":42}"#.to_vec())]
+            .into_iter()
+            .inspect(move |_| {
+                cancel.cancel_fast(asupersync::types::CancelKind::User);
+            });
+        let mut request = self::request(
+            "application/json",
+            Body::streaming(asupersync::stream::iter(chunks)),
+        );
+        assert!(matches!(
+            futures_executor::block_on(Json::<Input>::from_request(&ctx, &mut request)),
+            Err(JsonExtractError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn body_reader_drop_unregisters_its_cancellation_observer() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let body = PendingBody {
+            polls,
+            dropped: Arc::clone(&dropped),
+        };
+        let mut request = request("application/json", Body::streaming(body));
+        let ctx = context();
+        let mut extraction = Box::pin(Json::<Input>::from_request(&ctx, &mut request));
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task = Context::from_waker(&waker);
+        assert!(extraction.as_mut().poll(&mut task).is_pending());
+        drop(extraction);
+        assert!(dropped.load(Ordering::SeqCst));
+        ctx.cx().cancel_fast(asupersync::types::CancelKind::User);
+        assert_eq!(
+            wakes.0.load(Ordering::SeqCst),
+            0,
+            "dropped reads must not retain wake registrations"
+        );
+    }
+
+    #[test]
+    fn body_readers_reject_expired_deadlines_and_exhausted_budgets_before_reading() {
+        let contexts = [
+            context().with_deadline(asupersync::Time::ZERO),
+            RequestContext::new(
+                asupersync::Cx::for_testing_with_budget(
+                    asupersync::Budget::INFINITE.with_deadline(asupersync::Time::ZERO),
+                ),
+                2,
+            ),
+        ];
+        for ctx in contexts {
+            let (mut json, reads) = ready_request("application/json", b"", br#"{"value":42}"#);
+            let error =
+                futures_executor::block_on(Option::<Json<Input>>::from_request(&ctx, &mut json))
+                    .unwrap_err();
+            assert!(matches!(error, JsonExtractError::DeadlineExceeded));
+            assert_eq!(error.into_response().status(), StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+            let mut form = request(FORM_TYPE, Body::Bytes(b"value=42".to_vec()));
+            let error =
+                futures_executor::block_on(Option::<Form<Input>>::from_request(&ctx, &mut form))
+                    .unwrap_err();
+            assert!(matches!(error.kind, FormExtractErrorKind::DeadlineExceeded));
+            assert_eq!(error.into_response().status(), StatusCode::GATEWAY_TIMEOUT);
+
+            let mut multipart = request(MULTIPART_TYPE, Body::Bytes(MULTIPART_BODY.to_vec()));
+            let error = futures_executor::block_on(
+                Option::<multipart::MultipartForm>::from_request(&ctx, &mut multipart),
+            )
+            .unwrap_err();
+            assert!(matches!(error, MultipartExtractError::DeadlineExceeded));
+            assert_eq!(error.into_response().status(), StatusCode::GATEWAY_TIMEOUT);
+        }
+
+        for budget in [
+            asupersync::Budget::INFINITE.with_poll_quota(0),
+            asupersync::Budget::INFINITE.with_cost_quota(0),
+        ] {
+            let ctx = RequestContext::new(asupersync::Cx::for_testing_with_budget(budget), 3);
+            let (mut request, reads) = ready_request("application/json", b"", br#"{"value":42}"#);
+            assert!(matches!(
+                futures_executor::block_on(Json::<Input>::from_request(&ctx, &mut request)),
+                Err(JsonExtractError::Cancelled)
+            ));
+            assert_eq!(reads.load(Ordering::SeqCst), 0);
         }
     }
 }
@@ -441,6 +830,10 @@ pub enum MultipartExtractError {
     PayloadTooLarge { size: usize, limit: usize },
     /// Body stream read error.
     ReadError { message: String },
+    /// Request cancellation or an exhausted runtime budget stopped body extraction.
+    Cancelled,
+    /// The request or runtime deadline elapsed before the body was complete.
+    DeadlineExceeded,
 }
 
 impl fmt::Display for MultipartExtractError {
@@ -462,11 +855,37 @@ impl fmt::Display for MultipartExtractError {
                 "Request body too large: {size} bytes exceeds {limit} byte limit"
             ),
             Self::ReadError { message } => write!(f, "Failed to read request body: {message}"),
+            Self::Cancelled => write!(f, "request cancelled"),
+            Self::DeadlineExceeded => write!(f, "request body deadline exceeded"),
         }
     }
 }
 
 impl std::error::Error for MultipartExtractError {}
+
+impl From<BodyReadError> for MultipartExtractError {
+    fn from(error: BodyReadError) -> Self {
+        match error {
+            BodyReadError::Stream(RequestBodyStreamError::TooLarge { received, max }) => {
+                Self::PayloadTooLarge {
+                    size: received,
+                    limit: max,
+                }
+            }
+            BodyReadError::Stream(RequestBodyStreamError::ConnectionClosed) => Self::BadRequest {
+                message: RequestBodyStreamError::ConnectionClosed.to_string(),
+            },
+            BodyReadError::Stream(RequestBodyStreamError::InvalidFraming(message)) => {
+                Self::BadRequest { message }
+            }
+            BodyReadError::Stream(RequestBodyStreamError::Io(message)) => {
+                Self::ReadError { message }
+            }
+            BodyReadError::Cancelled => Self::Cancelled,
+            BodyReadError::DeadlineExceeded => Self::DeadlineExceeded,
+        }
+    }
+}
 
 impl IntoResponse for MultipartExtractError {
     fn into_response(self) -> crate::response::Response {
@@ -479,6 +898,8 @@ impl IntoResponse for MultipartExtractError {
             Self::BadRequest { message } => (StatusCode::BAD_REQUEST, message),
             Self::PayloadTooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, self.to_string()),
             Self::ReadError { .. } => (StatusCode::BAD_REQUEST, self.to_string()),
+            Self::Cancelled => (StatusCode::CLIENT_CLOSED_REQUEST, self.to_string()),
+            Self::DeadlineExceeded => (StatusCode::GATEWAY_TIMEOUT, self.to_string()),
         };
 
         let body = serde_json::json!({ "detail": detail });
@@ -518,26 +939,9 @@ impl FromRequest for multipart::MultipartForm {
                 multipart::MultipartConfig::get_max_total_size,
             )
             .min(ctx.max_body_size());
-        let present =
-            optional_body_present(ctx, req, limit)
-                .await
-                .map_err(|error| match error {
-                    RequestBodyStreamError::TooLarge { received, max } => {
-                        MultipartExtractError::PayloadTooLarge {
-                            size: received,
-                            limit: max,
-                        }
-                    }
-                    RequestBodyStreamError::ConnectionClosed => MultipartExtractError::BadRequest {
-                        message: RequestBodyStreamError::ConnectionClosed.to_string(),
-                    },
-                    RequestBodyStreamError::InvalidFraming(message) => {
-                        MultipartExtractError::BadRequest { message }
-                    }
-                    RequestBodyStreamError::Io(message) => {
-                        MultipartExtractError::ReadError { message }
-                    }
-                })?;
+        let present = optional_body_present(ctx, req, limit)
+            .await
+            .map_err(MultipartExtractError::from)?;
         if !present {
             return Ok(None);
         }
@@ -545,7 +949,7 @@ impl FromRequest for multipart::MultipartForm {
     }
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
-        let _ = ctx.checkpoint();
+        body_read_checkpoint(ctx).map_err(MultipartExtractError::from)?;
 
         let content_type = req
             .headers()
@@ -927,6 +1331,10 @@ pub enum JsonExtractError {
         /// The body read error message.
         message: String,
     },
+    /// Request cancellation or an exhausted runtime budget stopped body extraction.
+    Cancelled,
+    /// The request or runtime deadline elapsed before the body was complete.
+    DeadlineExceeded,
     /// JSON deserialization failed.
     DeserializeError {
         /// The serde_json error message.
@@ -955,6 +1363,8 @@ impl std::fmt::Display for JsonExtractError {
                 )
             }
             Self::ReadError { message } => write!(f, "Failed to read request body: {message}"),
+            Self::Cancelled => write!(f, "request cancelled"),
+            Self::DeadlineExceeded => write!(f, "request body deadline exceeded"),
             Self::DeserializeError {
                 message,
                 line,
@@ -972,6 +1382,24 @@ impl std::fmt::Display for JsonExtractError {
 
 impl std::error::Error for JsonExtractError {}
 
+impl From<BodyReadError> for JsonExtractError {
+    fn from(error: BodyReadError) -> Self {
+        match error {
+            BodyReadError::Stream(RequestBodyStreamError::TooLarge { received, max }) => {
+                Self::PayloadTooLarge {
+                    size: received,
+                    limit: max,
+                }
+            }
+            BodyReadError::Stream(error) => Self::ReadError {
+                message: error.to_string(),
+            },
+            BodyReadError::Cancelled => Self::Cancelled,
+            BodyReadError::DeadlineExceeded => Self::DeadlineExceeded,
+        }
+    }
+}
+
 impl IntoResponse for JsonExtractError {
     fn into_response(self) -> crate::response::Response {
         match self {
@@ -985,6 +1413,10 @@ impl IntoResponse for JsonExtractError {
                 .into_response(),
             Self::ReadError { message } => HttpError::bad_request()
                 .with_detail(format!("Failed to read request body: {message}"))
+                .into_response(),
+            Self::Cancelled => crate::context::CancelledError.into_response(),
+            Self::DeadlineExceeded => HttpError::new(crate::response::StatusCode::GATEWAY_TIMEOUT)
+                .with_detail("request body deadline exceeded")
                 .into_response(),
             Self::DeserializeError {
                 message,
@@ -1047,7 +1479,7 @@ async fn read_json_body(
     req: &mut Request,
     allow_empty: bool,
 ) -> Result<Vec<u8>, JsonExtractError> {
-    let _ = ctx.checkpoint();
+    body_read_checkpoint(ctx).map_err(JsonExtractError::from)?;
     let content_type = req
         .headers()
         .get("content-type")
@@ -1083,17 +1515,15 @@ async fn read_json_body(
     let bytes = collect_body_limited(ctx, req.take_body(), limit)
         .await
         .map_err(|error| match error {
-            RequestBodyStreamError::TooLarge { received, .. } => {
+            BodyReadError::Stream(RequestBodyStreamError::TooLarge { received, .. }) => {
                 JsonExtractError::PayloadTooLarge {
                     size: received,
                     limit,
                 }
             }
-            other => JsonExtractError::ReadError {
-                message: other.to_string(),
-            },
+            other => JsonExtractError::from(other),
         })?;
-    let _ = ctx.checkpoint();
+    body_read_checkpoint(ctx).map_err(JsonExtractError::from)?;
     if allow_empty && bytes.is_empty() && declared_nonempty {
         return Err(JsonExtractError::ReadError {
             message: RequestBodyStreamError::ConnectionClosed.to_string(),
@@ -7370,6 +7800,10 @@ pub enum FormExtractErrorKind {
     },
     /// Failed to read body.
     ReadError(String),
+    /// Request cancellation or an exhausted runtime budget stopped body extraction.
+    Cancelled,
+    /// The request or runtime deadline elapsed before the body was complete.
+    DeadlineExceeded,
     /// Body exceeds configured limit.
     PayloadTooLarge { size: usize, limit: usize },
     /// Failed to deserialize.
@@ -7412,6 +7846,23 @@ impl FormExtractError {
     }
 }
 
+impl From<BodyReadError> for FormExtractError {
+    fn from(error: BodyReadError) -> Self {
+        match error {
+            BodyReadError::Stream(RequestBodyStreamError::TooLarge { received, max }) => {
+                Self::payload_too_large(received, max)
+            }
+            BodyReadError::Stream(error) => Self::read_error(error.to_string()),
+            BodyReadError::Cancelled => Self {
+                kind: FormExtractErrorKind::Cancelled,
+            },
+            BodyReadError::DeadlineExceeded => Self {
+                kind: FormExtractErrorKind::DeadlineExceeded,
+            },
+        }
+    }
+}
+
 impl fmt::Display for FormExtractError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
@@ -7432,6 +7883,8 @@ impl fmt::Display for FormExtractError {
             FormExtractErrorKind::ReadError(msg) => {
                 write!(f, "Failed to read form body: {}", msg)
             }
+            FormExtractErrorKind::Cancelled => write!(f, "request cancelled"),
+            FormExtractErrorKind::DeadlineExceeded => write!(f, "request body deadline exceeded"),
             FormExtractErrorKind::PayloadTooLarge { size, limit } => {
                 write!(
                     f,
@@ -7459,6 +7912,12 @@ impl IntoResponse for FormExtractError {
                 (StatusCode::UNSUPPORTED_MEDIA_TYPE, self.to_string())
             }
             FormExtractErrorKind::ReadError(_) => (StatusCode::BAD_REQUEST, self.to_string()),
+            FormExtractErrorKind::Cancelled => {
+                (StatusCode::CLIENT_CLOSED_REQUEST, self.to_string())
+            }
+            FormExtractErrorKind::DeadlineExceeded => {
+                (StatusCode::GATEWAY_TIMEOUT, self.to_string())
+            }
             FormExtractErrorKind::PayloadTooLarge { .. } => {
                 (StatusCode::PAYLOAD_TOO_LARGE, self.to_string())
             }
@@ -7564,10 +8023,10 @@ async fn optional_form_present(
     optional_body_present(ctx, req, limit)
         .await
         .map_err(|error| match error {
-            RequestBodyStreamError::TooLarge { received, .. } => {
+            BodyReadError::Stream(RequestBodyStreamError::TooLarge { received, .. }) => {
                 FormExtractError::payload_too_large(received, limit)
             }
-            other => FormExtractError::read_error(other.to_string()),
+            other => FormExtractError::from(other),
         })
 }
 
@@ -7589,6 +8048,7 @@ where
     }
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
+        body_read_checkpoint(ctx).map_err(FormExtractError::from)?;
         // Check content type
         let content_type = req
             .headers()
@@ -7614,11 +8074,12 @@ where
         let body = collect_body_limited(ctx, req.take_body(), limit)
             .await
             .map_err(|e| match e {
-                RequestBodyStreamError::TooLarge { received, .. } => {
+                BodyReadError::Stream(RequestBodyStreamError::TooLarge { received, .. }) => {
                     FormExtractError::payload_too_large(received, limit)
                 }
-                other => FormExtractError::read_error(other.to_string()),
+                other => FormExtractError::from(other),
             })?;
+        body_read_checkpoint(ctx).map_err(FormExtractError::from)?;
         let body_str = std::str::from_utf8(&body)
             .map_err(|e| FormExtractError::read_error(format!("Invalid UTF-8: {}", e)))?;
 
