@@ -19,6 +19,242 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+mod response_output_idle {
+    use super::*;
+    use asupersync::signal::ShutdownController;
+    use asupersync::stream::Stream;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll};
+
+    const RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+    type Events = Arc<Mutex<Vec<&'static str>>>;
+
+    struct Producer {
+        ready: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+        sent: bool,
+        quiet: bool,
+        events: Events,
+    }
+
+    impl Stream for Producer {
+        type Item = Vec<u8>;
+
+        fn poll_next(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Option<Vec<u8>>> {
+            if self.sent {
+                return Poll::Ready(None);
+            }
+            if let Some(ready) = &mut self.ready {
+                std::task::ready!(ready.as_mut().poll(task));
+            }
+            self.sent = true;
+            self.events.lock().unwrap().push("body");
+            Poll::Ready(Some(if self.quiet {
+                b"resumed".to_vec()
+            } else {
+                vec![0xa5; RESPONSE_BYTES]
+            }))
+        }
+    }
+
+    impl Drop for Producer {
+        fn drop(&mut self) {
+            self.events.lock().unwrap().push("producer dropped");
+        }
+    }
+
+    struct Fixture {
+        server: Arc<TcpServer>,
+        addr: SocketAddr,
+        thread: Option<std::thread::JoinHandle<()>>,
+        gate: Arc<ShutdownController>,
+        events: Events,
+        cleaned: mpsc::Receiver<()>,
+    }
+
+    impl Fixture {
+        fn spawn(handler_mode: bool, quiet: bool, timeout: Duration) -> Self {
+            let gate = Arc::new(ShutdownController::new());
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let handler_gate = Arc::clone(&gate);
+            let handler_events = Arc::clone(&events);
+            let (cleaned_tx, cleaned) = mpsc::channel();
+            let app = App::builder()
+                .get(
+                    "/output",
+                    move |ctx: &RequestContext, request: &mut Request| {
+                        let cleanup_events = Arc::clone(&handler_events);
+                        let cleaned_tx = cleaned_tx.clone();
+                        ctx.cleanup_stack().push(Box::new(move || {
+                            Box::pin(async move {
+                                let mut events = cleanup_events.lock().unwrap();
+                                assert!(events.contains(&"producer dropped"));
+                                assert!(!events.contains(&"cleanup"));
+                                events.push("cleanup");
+                                cleaned_tx.send(()).unwrap();
+                            })
+                        }));
+                        let background_events = Arc::clone(&handler_events);
+                        let background = fastapi_core::BackgroundTasks::new();
+                        background.add(move || {
+                            background_events.lock().unwrap().push("background");
+                        });
+                        request.insert_extension(background);
+                        let gate = Arc::clone(&handler_gate);
+                        let ready = quiet.then(|| {
+                            Box::pin(async move { gate.subscribe().wait().await })
+                                as Pin<Box<dyn Future<Output = ()> + Send>>
+                        });
+                        std::future::ready(Response::ok().body(ResponseBody::stream(Producer {
+                            ready,
+                            sent: false,
+                            quiet,
+                            events: Arc::clone(&handler_events),
+                        })))
+                    },
+                )
+                .build();
+            let config = ServerConfig::new("127.0.0.1:0")
+                .with_request_timeout_secs(5)
+                .with_response_write_timeout(timeout)
+                .with_drain_timeout(Duration::from_millis(200));
+            let (server, addr, thread) = spawn_configured_cleanup_server(app, handler_mode, config);
+            Self {
+                server,
+                addr,
+                thread: Some(thread),
+                gate,
+                events,
+                cleaned,
+            }
+        }
+
+        fn begin(&self) -> TcpStream {
+            let mut client = TcpStream::connect(self.addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .write_all(b"GET /output HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                client.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            assert!(head.starts_with(b"HTTP/1.1 200"));
+            client
+        }
+
+        fn await_cleanup(&self, success: bool) {
+            self.cleaned
+                .recv_timeout(Duration::from_secs(3))
+                .expect("bounded response cleanup");
+            let events = self.events.lock().unwrap();
+            assert_eq!(
+                events.iter().filter(|event| **event == "cleanup").count(),
+                1
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| **event == "producer dropped")
+                    .count(),
+                1
+            );
+            assert_eq!(events.contains(&"background"), success);
+            let position = |event| events.iter().position(|seen| *seen == event).unwrap();
+            assert!(position("producer dropped") < position("cleanup"));
+            if success {
+                assert!(position("producer dropped") < position("background"));
+                assert!(position("background") < position("cleanup"));
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.server.shutdown();
+            self.gate.shutdown();
+            drop(TcpStream::connect(self.addr));
+            if let Some(thread) = self.thread.take() {
+                let result = thread.join();
+                if !std::thread::panicking() {
+                    result.expect("output timeout server join");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_reader_expires_output_before_producer_cleanup() {
+        for handler_mode in [false, true] {
+            let fixture = Fixture::spawn(handler_mode, false, Duration::from_millis(250));
+            let mut client = fixture.begin();
+            fixture.await_cleanup(false);
+            let mut tail = Vec::new();
+            match client.read_to_end(&mut tail) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                Err(error) => panic!("timed-out connection must close: {error}"),
+            }
+            assert!(
+                tail.len() < RESPONSE_BYTES,
+                "timeout must abandon the unsent body"
+            );
+            assert!(
+                !tail.ends_with(b"0\r\n\r\n"),
+                "no successful chunked terminator"
+            );
+        }
+    }
+
+    #[test]
+    fn quiet_producer_is_not_an_output_stall() {
+        for handler_mode in [false, true] {
+            let fixture = Fixture::spawn(handler_mode, true, Duration::from_millis(100));
+            let mut client = fixture.begin();
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(matches!(
+                fixture.cleaned.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            fixture.gate.shutdown();
+            let mut tail = Vec::new();
+            client.read_to_end(&mut tail).unwrap();
+            assert!(
+                tail.windows(b"resumed".len())
+                    .any(|bytes| bytes == b"resumed")
+            );
+            assert!(tail.ends_with(b"0\r\n\r\n"));
+            fixture.await_cleanup(true);
+        }
+    }
+
+    #[test]
+    fn zero_disables_output_timeout_and_reading_resumes_delivery() {
+        for handler_mode in [false, true] {
+            let fixture = Fixture::spawn(handler_mode, false, Duration::ZERO);
+            let mut client = fixture.begin();
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(matches!(
+                fixture.cleaned.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            let mut tail = Vec::new();
+            client.read_to_end(&mut tail).unwrap();
+            assert!(tail.len() > RESPONSE_BYTES);
+            assert!(tail.ends_with(b"0\r\n\r\n"));
+            fixture.await_cleanup(true);
+        }
+    }
+}
+
 #[test]
 fn middleware_routing_headers_and_preflight_reach_tcp_app_and_handler_consumers() {
     for handler_mode in [false, true] {
@@ -208,10 +444,18 @@ fn spawn_cleanup_server(
     app: App,
     handler_mode: bool,
 ) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
+    spawn_configured_cleanup_server(app, handler_mode, ServerConfig::new("127.0.0.1:0"))
+}
+
+fn spawn_configured_cleanup_server(
+    app: App,
+    handler_mode: bool,
+    config: ServerConfig,
+) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
     if !handler_mode {
-        return spawn_app_server(app, ServerConfig::new("127.0.0.1:0"));
+        return spawn_app_server(app, config);
     }
-    let server = Arc::new(TcpServer::new(ServerConfig::new("127.0.0.1:0")));
+    let server = Arc::new(TcpServer::new(config));
     let (addr_tx, addr_rx) = mpsc::channel();
     let thread_server = Arc::clone(&server);
     let server_thread = std::thread::spawn(move || {

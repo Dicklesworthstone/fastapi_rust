@@ -159,6 +159,22 @@ impl FramedH2 {
         self.tx.len()
     }
 
+    /// Bytes not yet written to the socket. Only actual offset progress
+    /// renews the connection owner's response output deadline.
+    pub(crate) fn pending_write_remaining(&self) -> usize {
+        self.tx.len().saturating_sub(self.tx_offset)
+    }
+
+    /// Discard a frame only before its first byte reaches the transport.
+    /// A partially written frame must finish or close the whole connection.
+    pub(crate) fn discard_unwritten_frame(&mut self) -> bool {
+        if self.tx_offset != 0 || self.tx.is_empty() {
+            return false;
+        }
+        self.tx.clear();
+        true
+    }
+
     /// Wait for the first buffered byte without consuming a frame.
     ///
     /// The server uses this to distinguish idle connection time from the

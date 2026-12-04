@@ -5663,6 +5663,15 @@ mod blocked_response_writes {
 
     impl Fixture {
         fn spawn(mode: u8, stage: BlockAt, read_timeout: Duration) -> Self {
+            Self::spawn_with_write_timeout(mode, stage, read_timeout, Duration::from_secs(30))
+        }
+
+        fn spawn_with_write_timeout(
+            mode: u8,
+            stage: BlockAt,
+            read_timeout: Duration,
+            write_timeout: Duration,
+        ) -> Self {
             let (cleaned_tx, cleaned) = mpsc::channel();
             let probe = Arc::new(Probe {
                 stage,
@@ -5675,6 +5684,7 @@ mod blocked_response_writes {
             let server = Arc::new(TcpServer::new(
                 ServerConfig::new("127.0.0.1:0")
                     .with_request_read_timeout(read_timeout)
+                    .with_response_write_timeout(write_timeout)
                     .with_http2_max_concurrent_streams(1)
                     .with_drain_timeout(Duration::from_millis(200)),
             ));
@@ -5897,6 +5907,48 @@ mod blocked_response_writes {
             fixture.stop(client);
         }
     }
+
+    #[test]
+    fn output_idle_timeout_closes_backpressured_headers_and_data_before_cleanup() {
+        for mode in 0..3 {
+            for stage in [BlockAt::Headers, BlockAt::Data] {
+                let fixture = Fixture::spawn_with_write_timeout(
+                    mode,
+                    stage,
+                    Duration::from_secs(15),
+                    Duration::from_millis(250),
+                );
+                let (mut client, _) = fixture.begin();
+                // The peer grants ample flow credit but stops reading TCP.
+                // Cleanup must complete before reading can relieve backpressure.
+                fixture.await_cleanup();
+                let mut tail = Vec::new();
+                match client.read_to_end(&mut tail) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                    Err(error) => panic!("timed-out transport must close: {error}"),
+                }
+                assert!(
+                    tail.len() < RESPONSE_BYTES,
+                    "unsent output must be abandoned"
+                );
+                let mut remaining = tail.as_slice();
+                while remaining.len() >= 9 {
+                    let length = (usize::from(remaining[0]) << 16)
+                        | (usize::from(remaining[1]) << 8)
+                        | usize::from(remaining[2]);
+                    if matches!(remaining[3], 0 | 1) {
+                        assert_eq!(remaining[4] & 1, 0, "timeout cannot emit END_STREAM");
+                    }
+                    if remaining.len() < 9 + length {
+                        break;
+                    }
+                    remaining = &remaining[9 + length..];
+                }
+                fixture.stop(client);
+            }
+        }
+    }
 }
 
 mod multiplexed_streams {
@@ -5914,6 +5966,35 @@ mod multiplexed_streams {
     impl Drop for WorkGuard {
         fn drop(&mut self) {
             let _ = self.1.send((self.0, "dropped"));
+        }
+    }
+
+    struct QuietProducer {
+        ready: Pin<Box<dyn Future<Output = ()> + Send>>,
+        sent: bool,
+        id: u32,
+        events: mpsc::Sender<Event>,
+    }
+
+    impl asupersync::stream::Stream for QuietProducer {
+        type Item = Vec<u8>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            task: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Vec<u8>>> {
+            if self.sent {
+                return std::task::Poll::Ready(None);
+            }
+            std::task::ready!(self.ready.as_mut().poll(task));
+            self.sent = true;
+            std::task::Poll::Ready(Some(b"resumed".to_vec()))
+        }
+    }
+
+    impl Drop for QuietProducer {
+        fn drop(&mut self) {
+            let _ = self.events.send((self.id, "producer dropped"));
         }
     }
 
@@ -5965,6 +6046,14 @@ mod multiplexed_streams {
         Box::pin(async move {
             let _guard = WorkGuard(id, events.clone());
             events.send((id, "started")).unwrap();
+            if path == "/quiet" {
+                return Response::ok().body(ResponseBody::stream(QuietProducer {
+                    ready: Box::pin(async move { gate.subscribe().wait().await }),
+                    sent: false,
+                    id,
+                    events,
+                }));
+            }
             let body = match path.as_str() {
                 "/slow" => {
                     gate.subscribe().wait().await;
@@ -5972,6 +6061,7 @@ mod multiplexed_streams {
                 }
                 "/never" => std::future::pending::<Vec<u8>>().await,
                 "/large" => vec![0x5a; LARGE_BYTES],
+                "/blocked" => vec![0x5a; 32 * 1024 * 1024],
                 "/echo" => echo,
                 "/function" => b"after function teardown".to_vec(),
                 _ if parent_cancelled => b"sibling context cancelled".to_vec(),
@@ -6046,6 +6136,8 @@ mod multiplexed_streams {
                                 .get("/slow", handler.clone())
                                 .get("/never", handler.clone())
                                 .get("/large", handler.clone())
+                                .get("/blocked", handler.clone())
+                                .get("/quiet", handler.clone())
                                 .get("/fast", handler.clone())
                                 .get("/function", handler.clone())
                                 .post("/echo", handler)
@@ -6192,6 +6284,193 @@ mod multiplexed_streams {
             assert_eq!((kind, id), (3, expected_id));
             assert_eq!(payload, expected_code.to_be_bytes());
             return;
+        }
+    }
+
+    fn output_timeout_config(timeout: Duration) -> ServerConfig {
+        ServerConfig::new("127.0.0.1:0")
+            .with_request_timeout_secs(5)
+            .with_request_read_timeout(Duration::from_secs(15))
+            .with_response_write_timeout(timeout)
+            .with_drain_timeout(Duration::from_millis(200))
+    }
+
+    #[test]
+    fn output_flow_timeout_ignores_unrelated_progress_and_preserves_siblings() {
+        for mode in 0..3 {
+            for stream_credit in [true, false] {
+                let mut fixture =
+                    Fixture::spawn_config(mode, output_timeout_config(Duration::from_millis(250)));
+                let mut client = fixture.connect(if stream_credit { 0 } else { 200_000 });
+                write_frame(&mut client, 1, 5, 1, &headers(1, "/large"));
+                read_header_block(&mut client, 1);
+                if !stream_credit {
+                    let mut received = 0;
+                    while received < 65_535 {
+                        let (kind, flags, id, bytes) = read_frame(&mut client);
+                        assert_eq!((kind, flags, id), (0, 0, 1));
+                        received += bytes.len();
+                    }
+                    assert_eq!(received, 65_535, "connection credit is exhausted");
+                }
+                write_frame(&mut client, 1, 5, 3, &headers(3, "/slow"));
+                fixture.await_event((3, "started"));
+                let mut reset = false;
+                for _ in 0..12 {
+                    // Credit for the wrong window and successful PING replies
+                    // cannot renew stream 1's own stalled output budget.
+                    write_frame(
+                        &mut client,
+                        8,
+                        0,
+                        if stream_credit { 0 } else { 1 },
+                        &window_update_payload(1),
+                    );
+                    write_frame(&mut client, 6, 0, 0, b"activity");
+                    loop {
+                        let (kind, flags, id, bytes) = read_frame(&mut client);
+                        if kind == 6 {
+                            assert_eq!((flags, id, bytes), (1, 0, b"activity".to_vec()));
+                            break;
+                        }
+                        assert_eq!((kind, id, bytes), (3, 1, rst_stream_payload(8).to_vec()));
+                        assert!(!reset, "reset exactly once");
+                        reset = true;
+                    }
+                    if reset {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                assert!(
+                    reset,
+                    "unrelated peer activity must not extend the deadline"
+                );
+                fixture.await_event((1, "cleanup"));
+                assert!(!fixture.seen.contains(&(1, "background")));
+                assert!(!fixture.seen.contains(&(3, "cleanup")));
+                if stream_credit {
+                    write_frame(&mut client, 8, 0, 3, &window_update_payload(1024));
+                } else {
+                    write_frame(&mut client, 8, 0, 0, &window_update_payload(65_535));
+                }
+                fixture.gate.shutdown();
+                let mut replies = BTreeMap::new();
+                receive_until(&mut client, &mut replies, &[3]);
+                assert_eq!(replies[&3].body, b"released");
+                write_frame(&mut client, 1, 5, 5, &headers(5, "/fast"));
+                if stream_credit {
+                    write_frame(&mut client, 8, 0, 5, &window_update_payload(1024));
+                }
+                receive_until(&mut client, &mut replies, &[5]);
+                assert_eq!(replies[&5].body, b"fast");
+            }
+        }
+    }
+
+    #[test]
+    fn output_flow_timeout_renews_on_data_and_zero_disables_it() {
+        for mode in 0..3 {
+            for disabled in [false, true] {
+                let interval = if disabled {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(250)
+                };
+                let mut fixture = Fixture::spawn_config(mode, output_timeout_config(interval));
+                let mut client = fixture.connect(u32::from(!disabled));
+                write_frame(&mut client, 1, 5, 1, &headers(1, "/fast"));
+                read_header_block(&mut client, 1);
+                let began = Instant::now();
+                let mut body = Vec::new();
+                if disabled {
+                    std::thread::sleep(Duration::from_millis(400));
+                    write_frame(&mut client, 8, 0, 1, &window_update_payload(4));
+                    body = read_data_body(&mut client, 1);
+                } else {
+                    for index in 0..4 {
+                        if index != 0 {
+                            std::thread::sleep(Duration::from_millis(120));
+                            write_frame(&mut client, 8, 0, 1, &window_update_payload(1));
+                        }
+                        let (kind, flags, id, bytes) = read_frame(&mut client);
+                        assert_eq!((kind, id, bytes.len()), (0, 1, 1));
+                        assert_eq!(flags & 1, u8::from(index == 3));
+                        body.extend(bytes);
+                    }
+                    assert!(
+                        began.elapsed() > interval,
+                        "idle timeout is not a total deadline"
+                    );
+                }
+                assert_eq!(body, b"fast");
+                fixture.await_event((1, "cleanup"));
+                assert!(fixture.seen.contains(&(1, "background")));
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_response_producer_survives_output_idle_timeout() {
+        for mode in 0..3 {
+            let mut fixture =
+                Fixture::spawn_config(mode, output_timeout_config(Duration::from_millis(100)));
+            let mut client = fixture.connect(65_535);
+            write_frame(&mut client, 1, 5, 1, &headers(1, "/quiet"));
+            read_header_block(&mut client, 1);
+            std::thread::sleep(Duration::from_millis(300));
+            write_frame(&mut client, 6, 0, 0, b"producer");
+            assert_eq!(read_frame(&mut client), (6, 1, 0, b"producer".to_vec()));
+            fixture.gate.shutdown();
+            assert_eq!(read_data_body(&mut client, 1), b"resumed");
+            fixture.await_event((1, "cleanup"));
+            let position = |event| {
+                fixture
+                    .seen
+                    .iter()
+                    .position(|seen| *seen == (1, event))
+                    .unwrap()
+            };
+            assert!(position("producer dropped") < position("background"));
+            assert!(position("background") < position("cleanup"));
+        }
+    }
+
+    #[test]
+    fn socket_timeout_cleans_up_a_flow_expired_sibling_with_full_control_queue() {
+        for mode in 0..3 {
+            let mut fixture =
+                Fixture::spawn_config(mode, output_timeout_config(Duration::from_millis(500)));
+            let mut client = fixture.connect(0);
+            write_frame(&mut client, 1, 5, 1, &headers(1, "/fast"));
+            read_header_block(&mut client, 1);
+            write_frame(&mut client, 1, 5, 3, &headers(3, "/blocked"));
+            write_frame(
+                &mut client,
+                8,
+                0,
+                3,
+                &window_update_payload(128 * 1024 * 1024),
+            );
+            write_frame(
+                &mut client,
+                8,
+                0,
+                0,
+                &window_update_payload(128 * 1024 * 1024),
+            );
+            read_header_block(&mut client, 3);
+            let (kind, flags, id, _) = read_frame(&mut client);
+            assert_eq!((kind, flags, id), (0, 0, 3));
+            // Stop reading a body larger than TCP buffers and fill the bounded
+            // control queue. Stream 1 expires before its reset can be written.
+            for _ in 0..62 {
+                write_frame(&mut client, 6, 0, 0, b"backlog!");
+            }
+            fixture.await_event((1, "cleanup"));
+            fixture.await_event((3, "cleanup"));
+            assert!(!fixture.seen.contains(&(1, "background")));
+            assert!(!fixture.seen.contains(&(3, "background")));
         }
     }
 

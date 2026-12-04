@@ -136,6 +136,9 @@ fn request_timeout_response() -> Response {
 /// Default request timeout in seconds.
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 
+/// Default maximum idle time while response output waits on its peer.
+pub const DEFAULT_RESPONSE_WRITE_TIMEOUT_SECS: u64 = 30;
+
 /// Default read buffer size in bytes.
 pub const DEFAULT_READ_BUFFER_SIZE: usize = 8192;
 
@@ -193,6 +196,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// | Setting | Default |
 /// |---------|---------|
 /// | `request_timeout` | 30s |
+/// | `response_write_timeout` | 30s |
 /// | `max_connections` | 0 (unlimited) |
 /// | `read_buffer_size` | 8192 bytes |
 /// | `body_streaming_threshold` | 65536 bytes |
@@ -220,6 +224,13 @@ pub struct ServerConfig {
     /// Deadline for handlers, middleware, extraction and function-scoped
     /// dependency cleanup. Response streaming and request cleanup follow it.
     pub request_timeout: Time,
+    /// Maximum time ready response output may wait without transport progress.
+    /// Each successful write renews this idle timeout; it is not a total
+    /// response deadline. Waiting for a streaming producer's next chunk does
+    /// not count. HTTP/2 also bounds a ready chunk waiting for flow-control
+    /// credit, resetting only that stream when the socket remains writable.
+    /// A stalled socket closes the connection. Zero disables this timeout.
+    pub response_write_timeout: Duration,
     /// Maximum connections (0 = unlimited).
     pub max_connections: usize,
     /// Read buffer size.
@@ -290,6 +301,7 @@ impl ServerConfig {
         Self {
             bind_addr: bind_addr.into(),
             request_timeout: Time::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
+            response_write_timeout: Duration::from_secs(DEFAULT_RESPONSE_WRITE_TIMEOUT_SECS),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             read_buffer_size: DEFAULT_READ_BUFFER_SIZE,
             body_streaming_threshold: DEFAULT_STREAMING_THRESHOLD,
@@ -319,6 +331,21 @@ impl ServerConfig {
     #[must_use]
     pub fn with_request_timeout_secs(mut self, secs: u64) -> Self {
         self.request_timeout = Time::from_secs(secs);
+        self
+    }
+
+    /// Sets the maximum idle time for response transport or flow-control waits.
+    /// Zero disables this timeout. Pending response producers are not timed.
+    #[must_use]
+    pub fn with_response_write_timeout(mut self, timeout: Duration) -> Self {
+        self.response_write_timeout = timeout;
+        self
+    }
+
+    /// Sets the response output idle timeout in seconds.
+    #[must_use]
+    pub fn with_response_write_timeout_secs(mut self, secs: u64) -> Self {
+        self.response_write_timeout = Duration::from_secs(secs);
         self
     }
 
@@ -649,7 +676,8 @@ async fn admit_request_head(
         match ExpectHandler::check_expect(head) {
             ExpectResult::NoExpectation => None,
             ExpectResult::ExpectsContinue => {
-                write_raw_response(stream, CONTINUE_RESPONSE).await?;
+                write_raw_response(stream, CONTINUE_RESPONSE, config.response_write_timeout)
+                    .await?;
                 None
             }
             ExpectResult::UnknownExpectation(value) => Some(ExpectHandler::expectation_failed(
@@ -661,9 +689,10 @@ async fn admit_request_head(
         return Ok(HeadAdmission::Admitted);
     };
     let response = response.header("connection", b"close".to_vec());
-    write_response(
+    write_response_with_timeout(
         stream,
         response_writer.write_for_method(head.method(), response),
+        config.response_write_timeout,
     )
     .await?;
     linger_after_refusal(stream, read_buffer, config).await;
@@ -710,9 +739,13 @@ async fn refuse_unparseable(
             .body(fastapi_core::ResponseBody::Bytes(
                 status.canonical_reason().as_bytes().to_vec(),
             ));
-        if write_response(stream, response_writer.write(response))
-            .await
-            .is_ok()
+        if write_response_with_timeout(
+            stream,
+            response_writer.write(response),
+            config.response_write_timeout,
+        )
+        .await
+        .is_ok()
         {
             linger_after_refusal(stream, read_buffer, config).await;
         }
@@ -765,9 +798,13 @@ async fn refuse_slow_request(
         .body(fastapi_core::ResponseBody::Bytes(
             b"Request Timeout".to_vec(),
         ));
-    if write_response(stream, response_writer.write(response))
-        .await
-        .is_ok()
+    if write_response_with_timeout(
+        stream,
+        response_writer.write(response),
+        config.response_write_timeout,
+    )
+    .await
+    .is_ok()
     {
         linger_after_refusal(stream, read_buffer, config).await;
     }
@@ -2052,7 +2089,11 @@ impl<'a> Http1RequestIo<'a> {
                 with_http1_body(
                     self.input.as_ref(),
                     self.config,
-                    write_response(&mut guarded, write),
+                    write_response_with_timeout(
+                        &mut guarded,
+                        write,
+                        self.config.response_write_timeout,
+                    ),
                 )
                 .await
             };
@@ -2088,9 +2129,10 @@ impl<'a> Http1RequestIo<'a> {
                         .refusal_response()
                         .expect("matched body failure has a final refusal")
                         .header("connection", b"close".to_vec());
-                    match write_response(
+                    match write_response_with_timeout(
                         &mut self.output,
                         writer.write_for_method(request.method(), refusal),
+                        self.config.response_write_timeout,
                     )
                     .await
                     {
@@ -2320,7 +2362,8 @@ where
             ctx.trace(&format!("Rejecting request: {}", err.detail));
             let response = err.response().header("connection", b"close".to_vec());
             let response_write = response_writer.write_for_method(request_method, response);
-            write_response(&mut stream, response_write).await?;
+            write_response_with_timeout(&mut stream, response_write, config.response_write_timeout)
+                .await?;
             return Ok(());
         }
 
@@ -2328,7 +2371,8 @@ where
         if !streamed && let Err(response) = config.pre_body_validators.validate_all(&request) {
             let response = response.header("connection", b"close".to_vec());
             let response_write = response_writer.write_for_method(request_method, response);
-            write_response(&mut stream, response_write).await?;
+            write_response_with_timeout(&mut stream, response_write, config.response_write_timeout)
+                .await?;
             return Ok(());
         }
 
@@ -2349,7 +2393,12 @@ where
                 // Expect: 100-continue present
                 // Send 100 Continue to tell client to proceed with body
                 ctx.trace("Sending 100 Continue for Expect: 100-continue");
-                write_raw_response(&mut stream, CONTINUE_RESPONSE).await?;
+                write_raw_response(
+                    &mut stream,
+                    CONTINUE_RESPONSE,
+                    config.response_write_timeout,
+                )
+                .await?;
             }
             ExpectResult::UnknownExpectation(value) => {
                 // Unknown expectation - return 417 Expectation Failed
@@ -2357,7 +2406,12 @@ where
                 let response =
                     ExpectHandler::expectation_failed(format!("Unsupported Expect value: {value}"));
                 let response_write = response_writer.write_for_method(request_method, response);
-                write_response(&mut stream, response_write).await?;
+                write_response_with_timeout(
+                    &mut stream,
+                    response_write,
+                    config.response_write_timeout,
+                )
+                .await?;
                 return Ok(());
             }
         }
@@ -2521,6 +2575,9 @@ struct H2ActiveStream<'a, F> {
     remote_closed: bool,
     continue_pending: bool,
     wire_pending: bool,
+    /// Starts only when nonempty response DATA lacks send credit. Receiving
+    /// credit cannot renew it; this stream must actually write bytes.
+    flow_blocked_at: Option<Time>,
     reset: bool,
 }
 
@@ -2651,6 +2708,7 @@ struct H2Multiplexer<'a, D, F> {
     next_input: usize,
     next_output: usize,
     pending_output: Option<(H2WriteOwner, usize)>,
+    write_progress_at: Option<Time>,
     last_activity: Time,
     timer_deadline: Option<Time>,
     timer: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
@@ -2748,6 +2806,7 @@ where
     }
 
     fn finalize(&mut self, index: usize, delivery: ResponseDelivery) {
+        self.streams[index].flow_blocked_at = None;
         self.finish_input(index);
         let work = self.streams[index].work.take();
         let Some(H2StreamWork::Responding {
@@ -2857,8 +2916,10 @@ where
         self.cleanup_deadline = Some(current_time() + self.peer.config.drain_timeout);
         drop(self.framed.take());
         self.pending_output = None;
+        self.write_progress_at = None;
         self.peer.controls.clear();
         for index in (0..self.streams.len()).rev() {
+            self.streams[index].flow_blocked_at = None;
             let preserve = matches!(self.streams[index].work, Some(H2StreamWork::Finalizing(_)))
                 && (!forced
                     || self.streams[index].ctx.as_ref().is_some_and(|ctx| {
@@ -3143,6 +3204,7 @@ where
             remote_closed: end_stream,
             continue_pending: expects_continue && !end_stream,
             wire_pending: false,
+            flow_blocked_at: None,
             reset: false,
         });
         self.admitted += 1;
@@ -3422,6 +3484,21 @@ where
         let mut progressed = false;
         let mut index = 0;
         while index < self.streams.len() {
+            if matches!(
+                self.streams[index].work,
+                Some(H2StreamWork::Responding { .. })
+            ) && self.streams[index]
+                .flow_blocked_at
+                .and_then(|progress| {
+                    response_write_deadline(progress, self.peer.config.response_write_timeout)
+                })
+                .is_some_and(|deadline| current_time() >= deadline)
+            {
+                // Reset controls may await queue capacity. Do not poll an
+                // expired producer or observe its EOF while its reset waits.
+                index += 1;
+                continue;
+            }
             let wire_pending = self.streams[index].wire_pending;
             let ready = match self.streams[index].work.as_mut() {
                 Some(H2StreamWork::Handling { future, .. }) => match future.as_mut().poll(task) {
@@ -3512,6 +3589,7 @@ where
         };
         self.peer.record_bytes_out(bytes);
         self.peer.pending_control_started = None;
+        self.write_progress_at = None;
         match owner {
             H2WriteOwner::Control => {}
             H2WriteOwner::WindowUpdate {
@@ -3533,6 +3611,7 @@ where
             H2WriteOwner::Response { stream: id, ends } => {
                 if let Some(index) = self.streams.iter().position(|stream| stream.id == id) {
                     self.streams[index].wire_pending = false;
+                    self.streams[index].flow_blocked_at = None;
                     if ends && !self.streams[index].reset {
                         if !self.streams[index].remote_closed {
                             // Rejecting a request head may finish before its
@@ -3573,13 +3652,22 @@ where
             };
             self.peer.pending_control_started = reply.started;
             self.pending_output = Some((owner, framed.pending_write_len()));
+            self.write_progress_at = Some(current_time());
             return Ok(true);
         }
         let count = self.streams.len();
         for step in 0..count {
             let index = (self.next_output + step) % count;
             let stream = &mut self.streams[index];
-            if stream.reset || stream.wire_pending {
+            if stream.reset
+                || stream.wire_pending
+                || stream
+                    .flow_blocked_at
+                    .and_then(|progress| {
+                        response_write_deadline(progress, self.peer.config.response_write_timeout)
+                    })
+                    .is_some_and(|deadline| current_time() >= deadline)
+            {
                 continue;
             }
             let owner = if stream.continue_pending {
@@ -3643,6 +3731,10 @@ where
             };
             stream.wire_pending = true;
             self.pending_output = Some((owner, framed.pending_write_len()));
+            // Selection after WINDOW_UPDATE is not transport progress.
+            // Preserve a credit-stall clock until bytes are written; an
+            // entirely unwritten DATA frame can still expire locally.
+            self.write_progress_at = Some(current_time());
             self.next_output = (index + 1) % count;
             return Ok(true);
         }
@@ -3651,6 +3743,7 @@ where
             payload[..4].copy_from_slice(&self.last_admitted.to_be_bytes());
             framed.queue_frame(http2::FrameType::Goaway, 0, 0, &payload)?;
             self.pending_output = Some((H2WriteOwner::Control, framed.pending_write_len()));
+            self.write_progress_at = Some(current_time());
             self.goaway_queued = true;
             return Ok(true);
         }
@@ -3660,6 +3753,109 @@ where
     fn upload_deadline(&self, stream: &H2ActiveStream<'_, F>) -> Option<Time> {
         (!self.peer.config.request_read_timeout.is_zero())
             .then(|| Time::from_nanos(stream.read_started) + self.peer.config.request_read_timeout)
+    }
+
+    fn write_deadline(&self) -> Option<Time> {
+        self.write_progress_at.and_then(|progress| {
+            response_write_deadline(progress, self.peer.config.response_write_timeout)
+        })
+    }
+
+    /// Only ready nonempty DATA waiting on peer credit has a stream timer.
+    /// A pending SSE producer has no output to time out.
+    fn refresh_flow_stalls(&mut self, now: Time) {
+        let disabled = self.peer.config.response_write_timeout.is_zero();
+        let connection_blocked = self.peer.flow_control.send_conn_window() <= 0;
+        for stream in &mut self.streams {
+            if disabled || stream.reset {
+                stream.flow_blocked_at = None;
+                continue;
+            }
+            let Some(H2StreamWork::Responding { output, .. }) = &stream.work else {
+                stream.flow_blocked_at = None;
+                continue;
+            };
+            if stream.wire_pending {
+                continue;
+            }
+            if output.headers.is_none()
+                && output
+                    .chunk
+                    .as_ref()
+                    .is_some_and(|chunk| output.offset < chunk.len())
+                && (connection_blocked || stream.send_window <= 0)
+            {
+                stream.flow_blocked_at.get_or_insert(now);
+            }
+            // Credit and frame selection do not clear an existing clock.
+            // A discarded, expired frame may still be waiting for reset
+            // capacity, with no remaining chunk and even an observed EOF.
+        }
+    }
+
+    fn expire_response_output(&mut self, now: Time) -> Result<bool, ServerError> {
+        if self
+            .write_deadline()
+            .is_some_and(|deadline| now >= deadline)
+        {
+            // A stalled frame cannot be overtaken by resets or new responses.
+            return Err(response_write_timeout_error().into());
+        }
+        let interval = self.peer.config.response_write_timeout;
+        let expired: Vec<_> = self
+            .streams
+            .iter()
+            .enumerate()
+            .filter_map(|(index, stream)| {
+                (!stream.reset
+                    && stream
+                        .flow_blocked_at
+                        .and_then(|progress| response_write_deadline(progress, interval))
+                        .is_some_and(|deadline| now >= deadline))
+                .then_some(index)
+            })
+            .collect();
+        if expired.is_empty() {
+            return Ok(false);
+        }
+        let streams = &self.streams;
+        self.peer.controls.retain(|reply| {
+            reply.frame_type != http2::FrameType::WindowUpdate
+                || !expired
+                    .iter()
+                    .any(|&index| streams[index].id == reply.stream_id)
+        });
+        let mut progressed = false;
+        for index in expired.into_iter().rev() {
+            let id = self.streams[index].id;
+            if let Some((H2WriteOwner::Response { stream, .. }, bytes)) = self.pending_output
+                && stream == id
+            {
+                let framed = self.framed.as_mut().expect("live H2 socket");
+                if !framed.discard_unwritten_frame() {
+                    return Err(response_write_timeout_error().into());
+                }
+                // Only DATA retains a credit-stall clock after selection.
+                // Restore reserved flow credit for its entirely unsent bytes.
+                let payload = bytes - http2::FrameHeader::LEN;
+                apply_send_conn_window_update(&mut self.peer.flow_control, payload as u32)?;
+                self.streams[index].send_window += payload as i64;
+                self.streams[index].wire_pending = false;
+                self.pending_output = None;
+                self.write_progress_at = None;
+                progressed = true;
+            }
+            // Expired cohorts drain through the bounded control queue, with
+            // headroom for peer replies. Deferred streams retain their clocks
+            // and cannot poll producers or select any further response output.
+            if self.peer.controls.len() >= MAX_PENDING_H2_CONTROLS - H2_PEER_REPLY_HEADROOM {
+                continue;
+            }
+            self.reset_wire(id, h2_error_code::CANCEL, None)?;
+            self.reset_stream(index);
+            progressed = true;
+        }
+        Ok(progressed)
     }
 
     fn io_deadline(&self) -> Option<Time> {
@@ -3697,9 +3893,33 @@ where
             && self.peer.response_read_started.is_none()
             && !self.peer.config.keep_alive_timeout.is_zero())
         .then(|| self.last_activity + self.peer.config.keep_alive_timeout);
+        // A full control queue already has socket work to drive it forward.
+        // Preserve deferred expiry timestamps without repeatedly self-waking
+        // at a deadline whose reset cannot yet fit into that queue.
+        let reset_capacity =
+            self.peer.controls.len() < MAX_PENDING_H2_CONTROLS - H2_PEER_REPLY_HEADROOM;
+        let flow = self
+            .streams
+            .iter()
+            .filter_map(|stream| {
+                let selected = matches!(self.pending_output,
+                Some((H2WriteOwner::Response { stream: id, .. }, _)) if id == stream.id);
+                // Unwritten selected DATA can be discarded even before its reset
+                // fits. Do not replace that stream's deadline with the newer
+                // socket deadline merely because a control backlog developed.
+                (!stream.reset && (reset_capacity || selected))
+                    .then_some(stream.flow_blocked_at)
+                    .flatten()
+                    .and_then(|progress| {
+                        response_write_deadline(progress, self.peer.config.response_write_timeout)
+                    })
+            })
+            .min();
         upload
             .into_iter()
             .chain(self.io_deadline())
+            .chain(self.write_deadline())
+            .chain(flow)
             .chain(idle)
             .min()
     }
@@ -3808,14 +4028,21 @@ where
         // child. Reclaim before admitting the next frame so already-released
         // memory cannot cause a spurious aggregate-cap refusal.
         let mut progressed = self.expire_uploads(current_time())?;
+        progressed |= self.expire_response_output(current_time())?;
         progressed |= self.reclaim_input(task)?;
         if self.pending_output.is_some() {
-            match self
-                .framed
-                .as_mut()
-                .expect("live H2 socket")
-                .poll_flush_frame(task)
-            {
+            let framed = self.framed.as_mut().expect("live H2 socket");
+            let before = framed.pending_write_remaining();
+            let result = framed.poll_flush_frame(task);
+            if framed.pending_write_remaining() < before {
+                self.write_progress_at = Some(current_time());
+                if let Some((H2WriteOwner::Response { stream: id, .. }, _)) = self.pending_output
+                    && let Some(stream) = self.streams.iter_mut().find(|stream| stream.id == id)
+                {
+                    stream.flow_blocked_at = None;
+                }
+            }
+            match result {
                 Poll::Ready(result) => {
                     result?;
                     self.finish_write()?;
@@ -3868,9 +4095,11 @@ where
             return Err(h2_receive_timeout(true));
         }
         progressed |= self.expire_uploads(now)?;
+        progressed |= self.expire_response_output(now)?;
         // A complete peer reset wins over simultaneously ready handler/body
         // output, while input and blocked writes cannot starve application work.
         progressed |= self.poll_work(task)?;
+        self.refresh_flow_stalls(current_time());
         progressed |= self.reclaim_input(task)?;
         if self.peer.config.max_requests_per_connection != 0
             && self.admitted >= self.peer.config.max_requests_per_connection
@@ -3957,20 +4186,9 @@ where
     let mut settings = [0; 6];
     settings[..2].copy_from_slice(&SETTINGS_MAX_CONCURRENT_STREAMS.to_be_bytes());
     settings[2..].copy_from_slice(&config.http2_max_concurrent_streams.to_be_bytes());
-    h2_receive_io(
-        config,
-        started,
-        framed.write_frame(http2::FrameType::Settings, 0, 0, &settings),
-    )
-    .await?;
-    peer.record_frame_out(settings.len());
-    h2_receive_io(
-        config,
-        started,
-        framed.write_frame(http2::FrameType::Settings, 1, 0, &[]),
-    )
-    .await?;
-    peer.record_frame_out(0);
+    // Initial SETTINGS use the same progress deadline as subsequent output.
+    peer.queue_control(http2::FrameType::Settings, 0, 0, &settings, started)?;
+    peer.queue_control(http2::FrameType::Settings, 1, 0, &[], started)?;
     let drain = server
         .map(|server| Arc::clone(&server.draining))
         .or_else(|| state.map(|state| Arc::clone(&state.draining)))
@@ -3999,6 +4217,7 @@ where
         next_input: 0,
         next_output: 0,
         pending_output: None,
+        write_progress_at: None,
         last_activity: current_time(),
         timer_deadline: None,
         timer: None,
@@ -5311,9 +5530,16 @@ impl TcpServer {
                     ));
                 let mut writer = crate::response::ResponseWriter::new();
                 let response_bytes = writer.write(response);
-                if until_stopped(stop.as_mut(), write_response(&mut stream, response_bytes))
-                    .await
-                    .is_none()
+                if until_stopped(
+                    stop.as_mut(),
+                    write_response_with_timeout(
+                        &mut stream,
+                        response_bytes,
+                        self.config.response_write_timeout,
+                    ),
+                )
+                .await
+                .is_none()
                 {
                     break;
                 }
@@ -5760,9 +5986,16 @@ impl TcpServer {
                     ));
                 let mut writer = crate::response::ResponseWriter::new();
                 let response_bytes = writer.write(response);
-                if until_stopped(stop.as_mut(), write_response(&mut stream, response_bytes))
-                    .await
-                    .is_none()
+                if until_stopped(
+                    stop.as_mut(),
+                    write_response_with_timeout(
+                        &mut stream,
+                        response_bytes,
+                        self.config.response_write_timeout,
+                    ),
+                )
+                .await
+                .is_none()
                 {
                     break Ok(());
                 }
@@ -6166,7 +6399,12 @@ impl TcpServer {
                 ));
                 let response = err.response().header("connection", b"close".to_vec());
                 let response_write = response_writer.write_for_method(request_method, response);
-                write_response(&mut stream, response_write).await?;
+                write_response_with_timeout(
+                    &mut stream,
+                    response_write,
+                    self.config.response_write_timeout,
+                )
+                .await?;
                 return Ok(());
             }
 
@@ -6176,7 +6414,12 @@ impl TcpServer {
             {
                 let response = response.header("connection", b"close".to_vec());
                 let response_write = response_writer.write_for_method(request_method, response);
-                write_response(&mut stream, response_write).await?;
+                write_response_with_timeout(
+                    &mut stream,
+                    response_write,
+                    self.config.response_write_timeout,
+                )
+                .await?;
                 return Ok(());
             }
 
@@ -6196,7 +6439,12 @@ impl TcpServer {
                             b"Bad Request: websocket handshake must not include a body".to_vec(),
                         ));
                     let response_write = response_writer.write_for_method(request_method, response);
-                    write_response(&mut stream, response_write).await?;
+                    write_response_with_timeout(
+                        &mut stream,
+                        response_write,
+                        self.config.response_write_timeout,
+                    )
+                    .await?;
                     if streamed {
                         linger_after_refusal(&mut stream, &mut read_buffer, &self.config).await;
                     }
@@ -6210,7 +6458,12 @@ impl TcpServer {
                             b"Bad Request: missing Sec-WebSocket-Key".to_vec(),
                         ));
                     let response_write = response_writer.write_for_method(request_method, response);
-                    write_response(&mut stream, response_write).await?;
+                    write_response_with_timeout(
+                        &mut stream,
+                        response_write,
+                        self.config.response_write_timeout,
+                    )
+                    .await?;
                     return Ok(());
                 };
                 let accept = match fastapi_core::websocket_accept_from_key(key) {
@@ -6223,7 +6476,12 @@ impl TcpServer {
                             ));
                         let response_write =
                             response_writer.write_for_method(request_method, response);
-                        write_response(&mut stream, response_write).await?;
+                        write_response_with_timeout(
+                            &mut stream,
+                            response_write,
+                            self.config.response_write_timeout,
+                        )
+                        .await?;
                         return Ok(());
                     }
                 };
@@ -6236,7 +6494,12 @@ impl TcpServer {
                             b"Bad Request: unsupported Sec-WebSocket-Version".to_vec(),
                         ));
                     let response_write = response_writer.write_for_method(request_method, response);
-                    write_response(&mut stream, response_write).await?;
+                    write_response_with_timeout(
+                        &mut stream,
+                        response_write,
+                        self.config.response_write_timeout,
+                    )
+                    .await?;
                     return Ok(());
                 }
 
@@ -6275,9 +6538,13 @@ impl TcpServer {
                 if let ResponseWrite::Full(ref bytes) = response_write {
                     self.record_bytes_out(bytes.len() as u64);
                 }
-                let written = write_response(&mut stream, response_write)
-                    .await
-                    .map_err(ServerError::Io);
+                let written = write_response_with_timeout(
+                    &mut stream,
+                    response_write,
+                    self.config.response_write_timeout,
+                )
+                .await
+                .map_err(ServerError::Io);
                 if !accepted || written.is_err() {
                     return self
                         .finish_retained_request(&ctx, &mut request, written)
@@ -6310,7 +6577,12 @@ impl TcpServer {
                 ExpectResult::NoExpectation => {}
                 ExpectResult::ExpectsContinue => {
                     ctx.trace("Sending 100 Continue for Expect: 100-continue");
-                    write_raw_response(&mut stream, CONTINUE_RESPONSE).await?;
+                    write_raw_response(
+                        &mut stream,
+                        CONTINUE_RESPONSE,
+                        self.config.response_write_timeout,
+                    )
+                    .await?;
                 }
                 ExpectResult::UnknownExpectation(value) => {
                     ctx.trace(&format!("Rejecting unknown Expect value: {}", value));
@@ -6318,7 +6590,12 @@ impl TcpServer {
                         "Unsupported Expect value: {value}"
                     ));
                     let response_write = response_writer.write_for_method(request_method, response);
-                    write_response(&mut stream, response_write).await?;
+                    write_response_with_timeout(
+                        &mut stream,
+                        response_write,
+                        self.config.response_write_timeout,
+                    )
+                    .await?;
                     return Ok(());
                 }
             }
@@ -6595,7 +6872,12 @@ impl TcpServer {
             if let Err(err) = admit_host_header(&mut request, &self.config) {
                 let response = err.response().header("connection", b"close".to_vec());
                 let response_write = response_writer.write_for_method(request_method, response);
-                write_response(&mut stream, response_write).await?;
+                write_response_with_timeout(
+                    &mut stream,
+                    response_write,
+                    self.config.response_write_timeout,
+                )
+                .await?;
                 return Ok(());
             }
 
@@ -6605,7 +6887,12 @@ impl TcpServer {
             {
                 let response = response.header("connection", b"close".to_vec());
                 let response_write = response_writer.write_for_method(request_method, response);
-                write_response(&mut stream, response_write).await?;
+                write_response_with_timeout(
+                    &mut stream,
+                    response_write,
+                    self.config.response_write_timeout,
+                )
+                .await?;
                 return Ok(());
             }
 
@@ -6619,13 +6906,23 @@ impl TcpServer {
             match expectation {
                 ExpectResult::NoExpectation => {}
                 ExpectResult::ExpectsContinue => {
-                    write_raw_response(&mut stream, CONTINUE_RESPONSE).await?;
+                    write_raw_response(
+                        &mut stream,
+                        CONTINUE_RESPONSE,
+                        self.config.response_write_timeout,
+                    )
+                    .await?;
                 }
                 ExpectResult::UnknownExpectation(_) => {
                     let response =
                         ExpectHandler::expectation_failed("Unsupported Expect value".to_string());
                     let response_write = response_writer.write_for_method(request_method, response);
-                    write_response(&mut stream, response_write).await?;
+                    write_response_with_timeout(
+                        &mut stream,
+                        response_write,
+                        self.config.response_write_timeout,
+                    )
+                    .await?;
                     return Ok(());
                 }
             }
@@ -7678,13 +7975,150 @@ fn is_h2_forbidden_header_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("te")
 }
 
-/// Writes raw bytes to a TCP stream (e.g., for 100 Continue response).
-///
-/// This writes the bytes directly without any HTTP formatting.
-async fn write_raw_response(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
-    use std::future::poll_fn;
-    write_all(stream, bytes).await?;
-    poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx)).await?;
+fn response_write_deadline(progress: Time, interval: Duration) -> Option<Time> {
+    (!interval.is_zero()).then(|| {
+        Time::from_nanos(
+            progress
+                .as_nanos()
+                .saturating_add(u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX)),
+        )
+    })
+}
+
+fn response_write_timeout_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "response output idle timeout exceeded",
+    )
+}
+
+/// Only pending transport writes carry an idle timer. Producer polling happens
+/// outside this wrapper, so a quiet event stream cannot consume its write budget.
+struct ResponseTimeoutWriter<'a, W> {
+    inner: &'a mut W,
+    interval: Duration,
+    deadline: Option<Time>,
+    timer: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl<'a, W> ResponseTimeoutWriter<'a, W> {
+    fn new(inner: &'a mut W, interval: Duration) -> Self {
+        Self {
+            inner,
+            interval,
+            deadline: None,
+            timer: None,
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| current_time() >= deadline)
+    }
+
+    fn progress(&mut self) {
+        self.deadline = None;
+        self.timer = None;
+    }
+
+    fn poll_timeout(&mut self, task: &mut std::task::Context<'_>) -> bool {
+        if self.interval.is_zero() {
+            return false;
+        }
+        if self.deadline.is_none() {
+            let deadline = response_write_deadline(current_time(), self.interval)
+                .expect("nonzero write timeout");
+            self.deadline = Some(deadline);
+            self.timer = Some(Box::pin(async move {
+                let _ = timeout_at(deadline, std::future::pending::<()>()).await;
+            }));
+        }
+        self.expired()
+            || self
+                .timer
+                .as_mut()
+                .is_some_and(|timer| timer.as_mut().poll(task).is_ready())
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for ResponseTimeoutWriter<'_, W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        task: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.expired() {
+            return Poll::Ready(Err(response_write_timeout_error()));
+        }
+        match Pin::new(&mut *this.inner).poll_write(task, bytes) {
+            Poll::Pending if this.poll_timeout(task) => {
+                Poll::Ready(Err(response_write_timeout_error()))
+            }
+            Poll::Ready(Ok(count)) if count != 0 => {
+                this.progress();
+                Poll::Ready(Ok(count))
+            }
+            result => result,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, task: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.expired() {
+            return Poll::Ready(Err(response_write_timeout_error()));
+        }
+        match Pin::new(&mut *this.inner).poll_flush(task) {
+            Poll::Pending if this.poll_timeout(task) => {
+                Poll::Ready(Err(response_write_timeout_error()))
+            }
+            Poll::Ready(Ok(())) => {
+                this.progress();
+                Poll::Ready(Ok(()))
+            }
+            result => result,
+        }
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        task: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.expired() {
+            return Poll::Ready(Err(response_write_timeout_error()));
+        }
+        match Pin::new(&mut *this.inner).poll_shutdown(task) {
+            Poll::Pending if this.poll_timeout(task) => {
+                Poll::Ready(Err(response_write_timeout_error()))
+            }
+            Poll::Ready(Ok(())) => {
+                this.progress();
+                Poll::Ready(Ok(()))
+            }
+            result => result,
+        }
+    }
+}
+
+async fn write_response_with_timeout<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    response: ResponseWrite,
+    interval: Duration,
+) -> io::Result<()> {
+    write_response(&mut ResponseTimeoutWriter::new(stream, interval), response).await
+}
+
+/// Writes already-encoded bytes, including 100 Continue, with the same idle
+/// timeout as complete application responses.
+async fn write_raw_response(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    interval: Duration,
+) -> io::Result<()> {
+    let mut writer = ResponseTimeoutWriter::new(stream, interval);
+    write_all(&mut writer, bytes).await?;
+    std::future::poll_fn(|cx| Pin::new(&mut writer).poll_flush(cx)).await?;
     Ok(())
 }
 
@@ -8521,6 +8955,7 @@ mod tests {
                 remote_closed: false,
                 continue_pending: false,
                 wire_pending: false,
+                flow_blocked_at: None,
                 reset: false,
             }],
             dispatch: h2_pending_dispatch as H2TestDispatch,
@@ -8535,6 +8970,7 @@ mod tests {
             next_input: 0,
             next_output: 0,
             pending_output: None,
+            write_progress_at: None,
             last_activity: Time::from_secs(10),
             timer_deadline: None,
             timer: None,
@@ -8594,6 +9030,191 @@ mod tests {
         assert_eq!(reply.stream_id, 3);
         assert_eq!(connection.streams[0].received_since_update, 32_768);
         assert_eq!(connection.streams[1].received_since_update, 0);
+    }
+
+    #[test]
+    fn h2_expired_unwritten_data_with_full_controls_cannot_resume_or_emit_success() {
+        struct PollProbe(Arc<AtomicU64>);
+        impl asupersync::stream::Stream for PollProbe {
+            type Item = Vec<u8>;
+            fn poll_next(
+                self: Pin<&mut Self>,
+                _task: &mut std::task::Context<'_>,
+            ) -> Poll<Option<Vec<u8>>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Poll::Pending
+            }
+        }
+        let reactor = asupersync::runtime::reactor::create_reactor().expect("reactor");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _client = std::net::TcpStream::connect_timeout(
+                &listener.local_addr().unwrap(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let cx = Cx::current().unwrap();
+            let counter = AtomicU64::new(2);
+            let config = ServerConfig::default()
+                .with_keep_alive_timeout(Duration::ZERO)
+                .with_request_read_timeout(Duration::ZERO)
+                .with_response_write_timeout(Duration::from_nanos(1));
+            let (mut connection, _reader) = h2_input_fixture(&cx, &counter, &config);
+            let polls = Arc::new(AtomicU64::new(0));
+            let cleaned = Arc::new(AtomicU64::new(0));
+            let cleanup = Arc::clone(&cleaned);
+            connection.streams[0]
+                .ctx
+                .as_ref()
+                .unwrap()
+                .cleanup_stack()
+                .push(Box::new(move || {
+                    Box::pin(async move {
+                        cleanup.fetch_add(1, Ordering::SeqCst);
+                    })
+                }));
+            // A previously credit-blocked chunk was selected after credit
+            // arrived. No byte was sent, and selection consumed the chunk.
+            connection.streams[0].work = Some(H2StreamWork::Responding {
+                request: Request::new(Method::Get, "/output"),
+                output: H2ResponseOutput {
+                    headers: None,
+                    body: fastapi_core::ResponseBody::stream(PollProbe(Arc::clone(&polls))),
+                    chunk: None,
+                    offset: 0,
+                    eof: false,
+                },
+            });
+            connection.streams[0].wire_pending = true;
+            connection.streams[0].flow_blocked_at = Some(Time::from_nanos(0));
+            connection.streams[0].send_window -= 4;
+            connection.peer.flow_control.consume_send_conn_window(4);
+            let mut framed = http2::FramedH2::new(socket, Vec::new());
+            framed
+                .queue_frame(http2::FrameType::Data, 0, 1, b"last")
+                .unwrap();
+            connection.pending_output = Some((
+                H2WriteOwner::Response {
+                    stream: 1,
+                    ends: false,
+                },
+                framed.pending_write_len(),
+            ));
+            connection.framed = Some(framed);
+            // Keep the shared socket deadline ahead of this observation so
+            // the exact stream-local expiry boundary is exercised.
+            connection.write_progress_at = Some(current_time() + Duration::from_secs(1));
+            for _ in 0..MAX_PENDING_H2_CONTROLS - H2_PEER_REPLY_HEADROOM {
+                connection
+                    .peer
+                    .queue_control(http2::FrameType::Ping, 1, 0, b"backlog!", None)
+                    .unwrap();
+            }
+            assert_eq!(connection.next_deadline(), Some(Time::from_nanos(1)));
+            assert!(connection.expire_response_output(current_time()).unwrap());
+            assert!(connection.pending_output.is_none());
+            assert!(!connection.framed.as_ref().unwrap().has_pending_write());
+            assert_eq!(connection.peer.flow_control.send_conn_window(), 65_535);
+            assert_eq!(connection.streams[0].send_window, 65_535);
+            assert!(
+                !connection.streams[0].reset,
+                "reset awaits control capacity"
+            );
+            connection.refresh_flow_stalls(current_time());
+            assert_eq!(
+                connection.streams[0].flow_blocked_at,
+                Some(Time::from_nanos(0))
+            );
+            assert_eq!(
+                connection.next_deadline(),
+                None,
+                "deferred reset cannot spin its timer"
+            );
+            let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(!connection.poll_work(&mut task).unwrap());
+            assert_eq!(
+                polls.load(Ordering::SeqCst),
+                0,
+                "expired producer cannot resume"
+            );
+            connection.peer.controls.clear();
+            if let Some(H2StreamWork::Responding { output, .. }) = &mut connection.streams[0].work {
+                output.eof = true;
+            }
+            assert!(
+                !connection.queue_output().unwrap(),
+                "discarded DATA cannot become END_STREAM"
+            );
+            assert!(connection.expire_response_output(current_time()).unwrap());
+            assert!(connection.streams[0].reset);
+            assert_eq!(connection.streams[0].flow_blocked_at, None);
+            let reset = connection.peer.controls.front().unwrap();
+            assert_eq!(
+                (reset.frame_type, reset.stream_id),
+                (http2::FrameType::RstStream, 1)
+            );
+            assert_eq!(&reset.payload[..4], &h2_error_code::CANCEL.to_be_bytes());
+            timeout_at(
+                current_time() + Duration::from_secs(1),
+                std::future::poll_fn(|task| {
+                    connection.poll_work(task).unwrap();
+                    if connection.streams.is_empty() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }),
+            )
+            .await
+            .expect("bounded stream cleanup");
+            assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+
+            // A connection abort can overtake another expired flow wait
+            // whose reset was deferred. Its finalizer must still be polled.
+            let (mut interrupted, _reader) = h2_input_fixture(&cx, &counter, &config);
+            let cleanup = Arc::clone(&cleaned);
+            interrupted.streams[0]
+                .ctx
+                .as_ref()
+                .unwrap()
+                .cleanup_stack()
+                .push(Box::new(move || {
+                    Box::pin(async move {
+                        cleanup.fetch_add(1, Ordering::SeqCst);
+                    })
+                }));
+            let mut output = H2ResponseOutput::new(WireResponse::new(
+                Method::Get,
+                Response::ok().body(fastapi_core::ResponseBody::Bytes(vec![1])),
+            ));
+            output.headers = None;
+            interrupted.streams[0].work = Some(H2StreamWork::Responding {
+                request: Request::new(Method::Get, "/interrupted"),
+                output,
+            });
+            interrupted.streams[0].flow_blocked_at = Some(Time::from_nanos(0));
+            interrupted.abort(Some(response_write_timeout_error().into()));
+            assert_eq!(interrupted.streams[0].flow_blocked_at, None);
+            timeout_at(
+                current_time() + Duration::from_secs(1),
+                std::future::poll_fn(|task| {
+                    interrupted.poll_work(task).unwrap();
+                    if interrupted.streams.is_empty() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }),
+            )
+            .await
+            .expect("abort must poll an expired stream's finalizer");
+            assert_eq!(cleaned.load(Ordering::SeqCst), 2);
+        });
     }
 
     #[test]
