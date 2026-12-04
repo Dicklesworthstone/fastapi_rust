@@ -211,6 +211,7 @@ impl RequestContext {
         &self,
         overrides: Arc<DependencyOverrides>,
         max_body_size: usize,
+        request_timeout_ms: u64,
     ) -> Self {
         let mut child = Self::with_overrides_and_body_limit(
             self.cx.clone(),
@@ -218,7 +219,17 @@ impl RequestContext {
             overrides,
             self.max_body_size().min(max_body_size),
         );
-        child.deadline = self.deadline;
+        // The outer transport owns the request deadline. A child can shorten
+        // that budget, never extend it or invent a deadline for a direct call.
+        child.deadline = self.deadline.map(|outer| {
+            let limit = Time::from_nanos(
+                self.cx
+                    .now()
+                    .as_nanos()
+                    .saturating_add(request_timeout_ms.saturating_mul(1_000_000)),
+            );
+            outer.min(limit)
+        });
         child
     }
 

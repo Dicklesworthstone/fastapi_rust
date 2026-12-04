@@ -6516,7 +6516,14 @@ impl TcpServer {
                 .await
                 {
                     Ok(response) => response,
-                    Err(_elapsed) => request_timeout_response(),
+                    Err(_elapsed) => {
+                        // Writing the timeout response successfully must not
+                        // count abandoned admission work as a successful request.
+                        if let Some(tasks) = App::take_background_tasks(&mut request) {
+                            tasks.discard_all();
+                        }
+                        request_timeout_response()
+                    }
                 };
                 let accepted = response.status() == StatusCode::SWITCHING_PROTOCOLS;
                 let response = if accepted {

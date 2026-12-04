@@ -273,7 +273,14 @@ continue to describe the standalone child, so reusing an `Arc<App>` at multiple
 prefixes does not mutate it. Use `include_router` for one combined OpenAPI document.
 
 The outer transport owns request cancellation, deadlines, and protocol settings.
-Mounting does not start a second server or apply the child's server timeout.
+Mounting does not start a second server. When the transport supplies a deadline,
+each child's `AppConfig::request_timeout_ms` can shorten the remaining budget;
+it cannot extend the inherited deadline. A shorter child timeout bounds both HTTP
+dispatch and WebSocket admission, returns 504, and discards background tasks
+queued by the abandoned request. The child future is dropped before its resources
+are finalized, and the parent's request view is restored for outer middleware.
+Direct `App::handle` calls without a server deadline retain their normal behavior.
+Established WebSocket sessions continue without the HTTP handshake deadline.
 The effective request-body limit is the smallest of the context and every
 application traversed; this also bounds direct reads of a streamed child body.
 Function cleanup waits for the surrounding middleware, while request cleanup

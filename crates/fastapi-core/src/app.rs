@@ -1195,7 +1195,11 @@ impl MountedApp {
         let child = ctx.for_application(
             Arc::clone(&self.app.dependency_overrides),
             self.app.config.max_body_size.min(parent_body_limit),
+            self.app.config.request_timeout_ms,
         );
+        let deadline = child
+            .deadline()
+            .filter(|deadline| Some(*deadline) != ctx.deadline());
         let function = child.clone();
         ctx.function_cleanup_stack().push(Box::new(move || {
             Box::pin(async move {
@@ -1211,12 +1215,29 @@ impl MountedApp {
             req,
             ApplicationRequestState::for_mount(path, root_path),
         );
-        if let Some(accept) = websocket_accept {
+        let dispatch = if let Some(accept) = websocket_accept {
             self.app
                 .dispatch_websocket_upgrade(&child, scope.request(), accept)
-                .await
         } else {
-            self.app.dispatch_http(&child, scope.request()).await
+            self.app.dispatch_http(&child, scope.request())
+        };
+        if let Some(deadline) = deadline {
+            match asupersync::time::timeout_at(deadline, dispatch).await {
+                Ok(response) => response,
+                Err(_) => {
+                    // A timed-out child abandoned its response. Match the outer
+                    // transport's policy: suppress success-only background work
+                    // and never retain a partially admitted WebSocket upgrade.
+                    if let Some(tasks) = App::take_background_tasks(scope.request()) {
+                        tasks.discard_all();
+                    }
+                    let _ = scope.request().take_extension::<AdmittedWebSocketRoute>();
+                    Response::with_status(StatusCode::GATEWAY_TIMEOUT)
+                        .body_text("Gateway Timeout: mounted application exceeded its time limit")
+                }
+            }
+        } else {
+            dispatch.await
         }
     }
 }
@@ -2114,7 +2135,9 @@ impl AppBuilder {
     /// Public URLs, docs and slash redirects include all mount prefixes and the
     /// outer application's root path. The child's standalone root path is replaced
     /// by that composed prefix while mounted. The outer transport still owns the
-    /// request deadline; body limits can only become stricter in a child.
+    /// request deadline; a shorter child request timeout bounds dispatch and
+    /// discards abandoned background work. A child cannot relax the inherited
+    /// deadline or body limit.
     ///
     /// Mounting does not run child startup/shutdown hooks automatically. Retain an
     /// `Arc<App>` and integrate those hooks explicitly when required. Use
