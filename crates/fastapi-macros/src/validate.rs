@@ -1,6 +1,7 @@
 //! Validation derive macro implementation.
 //!
-//! Generates a `validate()` method that checks field-level constraints.
+//! Generates a `validate()` method that checks struct fields or the active enum
+//! variant, using canonical Serde input names in error locations.
 //!
 //! # Supported Attributes
 //!
@@ -22,7 +23,8 @@ use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::ext::IdentExt;
 use syn::{
-    Attribute, Data, DeriveInput, Expr, Fields, Index, Lit, Member, Meta, Type, parse_macro_input,
+    Attribute, Data, DataEnum, DeriveInput, Expr, Fields, Index, Lit, Member, Meta, Type,
+    parse_macro_input,
 };
 
 /// Validation constraint parsed from attributes.
@@ -369,69 +371,73 @@ impl MultipleOf {
 
 pub fn derive_validate_impl(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
+    expand_validate(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_validate(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let name = &input.ident;
 
     let mut generics = input.generics.clone();
-    if let Data::Struct(data) = &input.data {
-        for field in &data.fields {
-            let validation = match parse_validation_attrs(&field.attrs) {
-                Ok(validation) => validation,
-                Err(error) => return error.to_compile_error().into(),
-            };
-            let ty = extract_option_inner(&field.ty).1.unwrap_or(&field.ty);
-            if validation.nested
-                && input
-                    .generics
-                    .type_params()
-                    .any(|parameter| type_mentions(ty, &parameter.ident.to_string()))
-                && !type_mentions(ty, &name.to_string())
-                && !type_mentions(ty, "Self")
-            {
-                generics
-                    .make_where_clause()
-                    .predicates
-                    .push(syn::parse_quote!(#ty: fastapi_core::validation::Validate));
-            }
-            if validation.length_min.is_some() || validation.length_max.is_some() {
-                generics
-                    .make_where_clause()
-                    .predicates
-                    .push(syn::parse_quote!(
-                        #ty: fastapi_core::validation::ValidationLength + serde::Serialize
-                    ));
-            }
-            if validation.multiple_of.is_some()
-                || validation.range_ge.is_some()
-                || validation.range_gt.is_some()
-                || validation.range_le.is_some()
-                || validation.range_lt.is_some()
-            {
-                generics.make_where_clause().predicates.push(syn::parse_quote!(
+    let fields: Vec<_> = match &input.data {
+        Data::Struct(data) => data.fields.iter().collect(),
+        Data::Enum(data) => data
+            .variants
+            .iter()
+            .flat_map(|variant| &variant.fields)
+            .collect(),
+        Data::Union(_) => {
+            return Err(syn::Error::new_spanned(
+                input,
+                "Validate cannot be derived for unions",
+            ));
+        }
+    };
+    for field in fields {
+        let validation = parse_validation_attrs(&field.attrs)?;
+        let ty = extract_option_inner(&field.ty).1.unwrap_or(&field.ty);
+        if validation.nested
+            && input
+                .generics
+                .type_params()
+                .any(|parameter| type_mentions(ty, &parameter.ident.to_string()))
+            && !type_mentions(ty, &name.to_string())
+            && !type_mentions(ty, "Self")
+        {
+            generics
+                .make_where_clause()
+                .predicates
+                .push(syn::parse_quote!(#ty: fastapi_core::validation::Validate));
+        }
+        if validation.length_min.is_some() || validation.length_max.is_some() {
+            generics
+                .make_where_clause()
+                .predicates
+                .push(syn::parse_quote!(
+                    #ty: fastapi_core::validation::ValidationLength + serde::Serialize
+                ));
+        }
+        if validation.multiple_of.is_some()
+            || validation.range_ge.is_some()
+            || validation.range_gt.is_some()
+            || validation.range_le.is_some()
+            || validation.range_lt.is_some()
+        {
+            generics.make_where_clause().predicates.push(syn::parse_quote!(
                     #ty: fastapi_core::validation::ValidationNumber + ::core::fmt::Display + serde::Serialize
                 ));
-            }
         }
     }
     let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
 
     let validations = match &input.data {
-        Data::Struct(data) => match generate_struct_validations(
+        Data::Struct(data) => generate_struct_validations(
             &data.fields,
             serde_input_name(&input.attrs, "rename_all").as_deref(),
-        ) {
-            Ok(v) => v,
-            Err(e) => return e.to_compile_error().into(),
-        },
-        Data::Enum(_) => {
-            return syn::Error::new_spanned(&input, "Validate can only be derived for structs")
-                .to_compile_error()
-                .into();
-        }
-        Data::Union(_) => {
-            return syn::Error::new_spanned(&input, "Validate cannot be derived for unions")
-                .to_compile_error()
-                .into();
-        }
+        )?,
+        Data::Enum(data) => generate_enum_validations(data, &input.attrs)?,
+        Data::Union(_) => unreachable!("unions were rejected before collecting fields"),
     };
 
     let expanded = quote! {
@@ -467,7 +473,7 @@ pub fn derive_validate_impl(input: TokenStream) -> TokenStream {
         }
     };
 
-    TokenStream::from(expanded)
+    Ok(expanded)
 }
 
 /// Read the name Serde accepts on input, including directional renames.
@@ -529,11 +535,12 @@ fn generate_struct_validations(
 
                 let validation = parse_validation_attrs(&field.attrs)?;
                 let member = Member::Named(field_name.clone());
+                let value = quote! { self.#member };
                 let loc = quote! { vec![LocItem::field("body"), LocItem::field(#field_name_str)] };
                 let prefix =
                     quote! { vec![LocItem::field("body"), LocItem::field(#field_name_str)] };
                 let field_validations =
-                    generate_field_validation(&member, &loc, &prefix, field_type, &validation);
+                    generate_field_validation(&value, &loc, &prefix, field_type, &validation);
 
                 if !field_validations.is_empty() {
                     validations.push(field_validations);
@@ -549,13 +556,14 @@ fn generate_struct_validations(
                     index: index_u32,
                     span: Span::call_site(),
                 });
+                let value = quote! { self.#member };
                 let field_type = &field.ty;
 
                 let validation = parse_validation_attrs(&field.attrs)?;
                 let loc = quote! { vec![LocItem::field("body"), LocItem::index(#idx)] };
                 let prefix = quote! { vec![LocItem::field("body"), LocItem::index(#idx)] };
                 let field_validations =
-                    generate_field_validation(&member, &loc, &prefix, field_type, &validation);
+                    generate_field_validation(&value, &loc, &prefix, field_type, &validation);
 
                 if !field_validations.is_empty() {
                     validations.push(field_validations);
@@ -568,6 +576,288 @@ fn generate_struct_validations(
     }
 
     Ok(quote! { #(#validations)* })
+}
+
+/// Validation observes a deserialized value, so errors use canonical input
+/// names. Aliases cannot be recovered after Serde has selected a variant.
+#[allow(clippy::too_many_lines)]
+fn generate_enum_validations(
+    data: &DataEnum,
+    attributes: &[Attribute],
+) -> syn::Result<TokenStream2> {
+    reject_non_field_validators(attributes)?;
+    let container = enum_validation_serde_attrs(attributes)?;
+    let tagging = &container.tagging;
+    if tagging.other {
+        return Err(syn::Error::new_spanned(
+            data.enum_token,
+            "Serde other belongs on a unit variant",
+        ));
+    }
+    if tagging.untagged && (tagging.tag.is_some() || tagging.content.is_some()) {
+        return Err(syn::Error::new_spanned(
+            data.enum_token,
+            "untagged cannot be combined with a Serde tag or content field",
+        ));
+    }
+    if tagging.content.is_some() && tagging.tag.is_none() {
+        return Err(syn::Error::new_spanned(
+            data.enum_token,
+            "a Serde content field requires a tag",
+        ));
+    }
+    if tagging.tag.is_some() && tagging.tag == tagging.content {
+        return Err(syn::Error::new_spanned(
+            data.enum_token,
+            "Serde tag and content fields must have different names",
+        ));
+    }
+    let internal_tag = tagging.tag.as_deref().filter(|_| tagging.content.is_none());
+    let mut arms = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
+    let mut has_untagged = tagging.untagged;
+    for (index, variant) in data.variants.iter().enumerate() {
+        reject_non_field_validators(&variant.attrs)?;
+        let attrs = enum_validation_serde_attrs(&variant.attrs)?;
+        if attrs.tagging.tag.is_some() || attrs.tagging.content.is_some() {
+            return Err(syn::Error::new_spanned(
+                variant,
+                "Serde tag and content belong on the enum, not a variant",
+            ));
+        }
+        if attrs.tagging.other
+            && (tagging.tag.is_none()
+                || attrs.tagging.untagged
+                || !matches!(variant.fields, Fields::Unit)
+                || index + 1 != data.variants.len())
+        {
+            return Err(syn::Error::new_spanned(
+                variant,
+                "Validate supports Serde other on the last unit variant of an internally or adjacently tagged enum",
+            ));
+        }
+        if attrs.skip {
+            for field in &variant.fields {
+                reject_skipped_validators(&field.attrs)?;
+            }
+            let name = &variant.ident;
+            arms.push(match &variant.fields {
+                Fields::Named(_) => quote! { Self::#name { .. } => {} },
+                Fields::Unnamed(_) => quote! { Self::#name(..) => {} },
+                Fields::Unit => quote! { Self::#name => {} },
+            });
+            continue;
+        }
+        if has_untagged && !tagging.untagged && !attrs.tagging.untagged {
+            return Err(syn::Error::new_spanned(
+                variant,
+                "untagged variants must be ordered last",
+            ));
+        }
+        has_untagged |= attrs.tagging.untagged;
+        let untagged = tagging.untagged || attrs.tagging.untagged;
+        let name = attrs.rename.clone().unwrap_or_else(|| {
+            crate::openapi::rename_variant(
+                &variant.ident.unraw().to_string(),
+                container.rename_all.as_deref(),
+            )
+        });
+        if !untagged {
+            for wire_name in
+                std::iter::once(&name).chain(attrs.aliases.iter().filter(|alias| *alias != &name))
+            {
+                if !seen_names.insert(wire_name.clone()) {
+                    return Err(syn::Error::new_spanned(
+                        variant,
+                        format!("duplicate enum variant input name or alias: {wire_name}"),
+                    ));
+                }
+            }
+        }
+        let mut prefix = vec![quote! { LocItem::field("body") }];
+        if !untagged {
+            if let Some(content) = &tagging.content {
+                prefix.push(quote! { LocItem::field(#content) });
+            } else if tagging.tag.is_none() {
+                prefix.push(quote! { LocItem::field(#name) });
+            }
+        }
+        arms.push(generate_variant_validation(
+            variant,
+            attrs
+                .rename_all
+                .as_deref()
+                .or(container.rename_all_fields.as_deref()),
+            if untagged { None } else { internal_tag },
+            &prefix,
+        )?);
+    }
+    // An uninhabited enum has no fields; avoid an empty match on a reference.
+    Ok(if arms.is_empty() {
+        TokenStream2::new()
+    } else {
+        quote! { match self { #(#arms),* } }
+    })
+}
+
+fn reject_non_field_validators(attributes: &[Attribute]) -> syn::Result<()> {
+    if let Some(attr) = attributes
+        .iter()
+        .find(|attr| attr.path().is_ident("validate"))
+    {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "enum validators belong on variant fields; implement Validate explicitly for a variant-wide constraint",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_skipped_validators(attributes: &[Attribute]) -> syn::Result<()> {
+    if let Some(attr) = attributes
+        .iter()
+        .find(|attr| attr.path().is_ident("validate"))
+    {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "a validated enum field or variant skipped on input has no input location; implement Validate explicitly",
+        ));
+    }
+    Ok(())
+}
+
+/// Codecs and conversion types can change the payload shape independently of
+/// the Rust fields. An explicit validator must choose their error locations.
+fn enum_validation_serde_attrs(
+    attributes: &[Attribute],
+) -> syn::Result<crate::openapi::SerdeSchemaAttrs> {
+    for attribute in attributes
+        .iter()
+        .filter(|attr| attr.path().is_ident("serde"))
+    {
+        let items = attribute.parse_args_with(
+            syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+        )?;
+        for item in items {
+            if [
+                "field_identifier",
+                "variant_identifier",
+                "from",
+                "try_from",
+                "flatten",
+                "transparent",
+                "with",
+                "deserialize_with",
+            ]
+            .iter()
+            .any(|name| item.path().is_ident(name))
+            {
+                return Err(syn::Error::new_spanned(
+                    &item,
+                    "Validate cannot infer input locations for this Serde representation; implement Validate explicitly",
+                ));
+            }
+        }
+    }
+    crate::openapi::SerdeSchemaAttrs::from_attributes(
+        attributes,
+        crate::openapi::SchemaDirection::Input,
+    )
+}
+
+fn generate_variant_validation(
+    variant: &syn::Variant,
+    rename_all: Option<&str>,
+    internal_tag: Option<&str>,
+    prefix: &[TokenStream2],
+) -> syn::Result<TokenStream2> {
+    let name = &variant.ident;
+    if let Fields::Unnamed(fields) = &variant.fields
+        && fields.unnamed.len() != 1
+        && internal_tag.is_some()
+    {
+        return Err(syn::Error::new_spanned(
+            fields,
+            "internally tagged Serde enums do not support tuple variants",
+        ));
+    }
+    let mut bindings = Vec::new();
+    let mut validations = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
+    let mut wire_index = 0usize;
+    for (index, field) in variant.fields.iter().enumerate() {
+        let attrs = crate::openapi::SerdeSchemaAttrs::from_attributes(
+            &field.attrs,
+            crate::openapi::SchemaDirection::Input,
+        )?;
+        let validation = parse_validation_attrs(&field.attrs)?;
+        if attrs.skip {
+            reject_skipped_validators(&field.attrs)?;
+        }
+        if field
+            .attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("validate"))
+        {
+            enum_validation_serde_attrs(&field.attrs)?;
+        }
+        let mut location = prefix.to_vec();
+        if !attrs.skip && !attrs.flatten {
+            if let Some(ident) = &field.ident {
+                let rust_name = ident.unraw().to_string();
+                let field_name = attrs.rename.clone().unwrap_or_else(|| {
+                    rename_all.map_or_else(
+                        || rust_name.clone(),
+                        |rule| crate::response_model::apply_rename_all(rule, &rust_name),
+                    )
+                });
+                for wire_name in std::iter::once(&field_name)
+                    .chain(attrs.aliases.iter().filter(|alias| *alias != &field_name))
+                {
+                    if internal_tag == Some(wire_name.as_str()) {
+                        return Err(syn::Error::new_spanned(
+                            field,
+                            "enum field conflicts with the internal Serde tag",
+                        ));
+                    }
+                    if !seen_names.insert(wire_name.clone()) {
+                        return Err(syn::Error::new_spanned(
+                            field,
+                            format!("duplicate enum field input name or alias: {wire_name}"),
+                        ));
+                    }
+                }
+                location.push(quote! { LocItem::field(#field_name) });
+            } else if variant.fields.len() != 1 {
+                location.push(quote! { LocItem::index(#wire_index) });
+            }
+            wire_index += 1;
+        }
+        let binding = syn::Ident::new(
+            &format!("__fastapi_variant_field_{index}"),
+            Span::call_site(),
+        );
+        let value = quote! { (*#binding) };
+        let loc = quote! { vec![#(#location),*] };
+        let checks = generate_field_validation(&value, &loc, &loc, &field.ty, &validation);
+        let binding = if checks.is_empty() {
+            quote! { _ }
+        } else {
+            validations.push(checks);
+            quote! { #binding }
+        };
+        bindings.push(if let Some(ident) = &field.ident {
+            quote! { #ident: #binding }
+        } else {
+            binding
+        });
+    }
+    let pattern = match &variant.fields {
+        Fields::Named(_) => quote! { Self::#name { #(#bindings),* } },
+        Fields::Unnamed(_) => quote! { Self::#name(#(#bindings),*) },
+        Fields::Unit => quote! { Self::#name },
+    };
+    Ok(quote! { #pattern => { #(#validations)* } })
 }
 
 pub(crate) fn parse_validation_attrs(attrs: &[Attribute]) -> Result<FieldValidation, syn::Error> {
@@ -679,7 +969,7 @@ fn validate_range_interval(validation: &FieldValidation, attrs: &[Attribute]) ->
 
 #[allow(clippy::too_many_lines)]
 fn generate_field_validation(
-    member: &Member,
+    value: &TokenStream2,
     loc: &TokenStream2,
     prefix: &TokenStream2,
     field_type: &Type,
@@ -716,13 +1006,13 @@ fn generate_field_validation(
         };
         checks.push(if is_optional {
             quote! {
-                if let Some(ref val) = self.#member {
+                if let Some(ref val) = #value {
                     #bounds
                 }
             }
         } else {
             quote! {{
-                let val = &self.#member;
+                let val = &#value;
                 #bounds
             }}
         });
@@ -782,13 +1072,13 @@ fn generate_field_validation(
         };
         checks.push(if is_optional {
             quote! {
-                if let Some(ref val) = self.#member {
+                if let Some(ref val) = #value {
                     #range_validation
                 }
             }
         } else {
             quote! {{
-                let val = &self.#member;
+                let val = &#value;
                 #range_validation
             }}
         });
@@ -798,7 +1088,7 @@ fn generate_field_validation(
     if validation.email {
         let check = if is_optional {
             quote! {
-                if let Some(ref val) = self.#member {
+                if let Some(ref val) = #value {
                     if !fastapi_core::validation::is_valid_email(val) {
                         errors.push(ValidationError::invalid_email(#loc)
                             .with_input(serde_json::json!(val)));
@@ -807,9 +1097,9 @@ fn generate_field_validation(
             }
         } else {
             quote! {
-                if !fastapi_core::validation::is_valid_email(&self.#member) {
+                if !fastapi_core::validation::is_valid_email(&#value) {
                     errors.push(ValidationError::invalid_email(#loc)
-                        .with_input(serde_json::json!(&self.#member)));
+                        .with_input(serde_json::json!(&#value)));
                 }
             }
         };
@@ -820,7 +1110,7 @@ fn generate_field_validation(
     if validation.url {
         let check = if is_optional {
             quote! {
-                if let Some(ref val) = self.#member {
+                if let Some(ref val) = #value {
                     if !fastapi_core::validation::is_valid_url(val) {
                         errors.push(ValidationError::invalid_url(#loc)
                             .with_input(serde_json::json!(val)));
@@ -829,9 +1119,9 @@ fn generate_field_validation(
             }
         } else {
             quote! {
-                if !fastapi_core::validation::is_valid_url(&self.#member) {
+                if !fastapi_core::validation::is_valid_url(&#value) {
                     errors.push(ValidationError::invalid_url(#loc)
-                        .with_input(serde_json::json!(&self.#member)));
+                        .with_input(serde_json::json!(&#value)));
                 }
             }
         };
@@ -842,7 +1132,7 @@ fn generate_field_validation(
     if validation.phone {
         let check = if is_optional {
             quote! {
-                if let Some(ref val) = self.#member {
+                if let Some(ref val) = #value {
                     if !fastapi_core::validation::is_valid_phone(val) {
                         errors.push(ValidationError::value_error(#loc, "Invalid phone number")
                             .with_input(serde_json::json!(val)));
@@ -851,9 +1141,9 @@ fn generate_field_validation(
             }
         } else {
             quote! {
-                if !fastapi_core::validation::is_valid_phone(&self.#member) {
+                if !fastapi_core::validation::is_valid_phone(&#value) {
                     errors.push(ValidationError::value_error(#loc, "Invalid phone number")
-                        .with_input(serde_json::json!(&self.#member)));
+                        .with_input(serde_json::json!(&#value)));
                 }
             }
         };
@@ -874,9 +1164,9 @@ fn generate_field_validation(
             }
         };
         checks.push(if is_optional {
-            quote! { if let Some(val) = &self.#member { #check } }
+            quote! { if let Some(val) = &#value { #check } }
         } else {
-            quote! {{ let val = &self.#member; #check }}
+            quote! {{ let val = &#value; #check }}
         });
     }
 
@@ -884,7 +1174,7 @@ fn generate_field_validation(
     if let Some(ref needle) = validation.contains {
         let check = if is_optional {
             quote! {
-                if let Some(ref val) = self.#member {
+                if let Some(ref val) = #value {
                     if !val.contains(#needle) {
                         errors.push(ValidationError::value_error(#loc, format!("Input should contain '{}'", #needle))
                             .with_input(serde_json::json!(val)));
@@ -893,9 +1183,9 @@ fn generate_field_validation(
             }
         } else {
             quote! {
-                if !self.#member.contains(#needle) {
+                if !#value.contains(#needle) {
                     errors.push(ValidationError::value_error(#loc, format!("Input should contain '{}'", #needle))
-                        .with_input(serde_json::json!(&self.#member)));
+                        .with_input(serde_json::json!(&#value)));
                 }
             }
         };
@@ -905,7 +1195,7 @@ fn generate_field_validation(
     if let Some(ref prefix) = validation.starts_with {
         let check = if is_optional {
             quote! {
-                if let Some(ref val) = self.#member {
+                if let Some(ref val) = #value {
                     if !val.starts_with(#prefix) {
                         errors.push(ValidationError::value_error(#loc, format!("Input should start with '{}'", #prefix))
                             .with_input(serde_json::json!(val)));
@@ -914,9 +1204,9 @@ fn generate_field_validation(
             }
         } else {
             quote! {
-                if !self.#member.starts_with(#prefix) {
+                if !#value.starts_with(#prefix) {
                     errors.push(ValidationError::value_error(#loc, format!("Input should start with '{}'", #prefix))
-                        .with_input(serde_json::json!(&self.#member)));
+                        .with_input(serde_json::json!(&#value)));
                 }
             }
         };
@@ -926,7 +1216,7 @@ fn generate_field_validation(
     if let Some(ref suffix) = validation.ends_with {
         let check = if is_optional {
             quote! {
-                if let Some(ref val) = self.#member {
+                if let Some(ref val) = #value {
                     if !val.ends_with(#suffix) {
                         errors.push(ValidationError::value_error(#loc, format!("Input should end with '{}'", #suffix))
                             .with_input(serde_json::json!(val)));
@@ -935,9 +1225,9 @@ fn generate_field_validation(
             }
         } else {
             quote! {
-                if !self.#member.ends_with(#suffix) {
+                if !#value.ends_with(#suffix) {
                     errors.push(ValidationError::value_error(#loc, format!("Input should end with '{}'", #suffix))
-                        .with_input(serde_json::json!(&self.#member)));
+                        .with_input(serde_json::json!(&#value)));
                 }
             }
         };
@@ -964,9 +1254,9 @@ fn generate_field_validation(
             }
         };
         checks.push(if is_optional {
-            quote! { if let Some(ref val) = self.#member { #check } }
+            quote! { if let Some(ref val) = #value { #check } }
         } else {
-            quote! {{ let val = &self.#member; #check }}
+            quote! {{ let val = &#value; #check }}
         });
     }
 
@@ -974,7 +1264,7 @@ fn generate_field_validation(
     if validation.nested {
         let check = if is_optional {
             quote! {
-                if let Some(ref val) = self.#member {
+                if let Some(ref val) = #value {
                     if let Err(err) = fastapi_core::validation::Validate::validate(val) {
                         let mut err = *err;
                         for e in &mut err.errors {
@@ -989,7 +1279,7 @@ fn generate_field_validation(
             }
         } else {
             quote! {
-                if let Err(err) = fastapi_core::validation::Validate::validate(&self.#member) {
+                if let Err(err) = fastapi_core::validation::Validate::validate(&#value) {
                     let mut err = *err;
                     for e in &mut err.errors {
                         if e.loc.first().and_then(LocItem::as_str) == Some("body") {
@@ -1007,9 +1297,9 @@ fn generate_field_validation(
     // Custom validation function
     if let Some(ref func_path) = validation.custom {
         let check = quote! {
-            if let Err(msg) = #func_path(&self.#member) {
+            if let Err(msg) = #func_path(&#value) {
                 errors.push(ValidationError::value_error(#loc, msg)
-                    .with_input(serde_json::json!(&self.#member)));
+                    .with_input(serde_json::json!(&#value)));
             }
         };
         checks.push(check);
@@ -1153,5 +1443,158 @@ mod range_tests {
             unreachable!()
         };
         assert!(parse_validation_attrs(&data.fields.iter().next().unwrap().attrs).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod enum_tests {
+    use super::*;
+
+    fn error(source: &str) -> String {
+        let input = syn::parse_str(source).expect("valid enum syntax");
+        expand_validate(&input)
+            .expect_err("ambiguous validation must be rejected")
+            .to_string()
+    }
+
+    #[test]
+    fn rejects_ambiguous_serde_input_representations() {
+        for source in [
+            r#"#[serde(from = "String")] enum Model { Value(#[validate(email)] String) }"#,
+            r#"#[serde(try_from = "String")] enum Model { Value(#[validate(email)] String) }"#,
+            r#"#[serde(field_identifier)] enum Model { Value }"#,
+            r#"#[serde(variant_identifier)] enum Model { Value }"#,
+            r#"#[serde(transparent)] enum Model { Value(#[validate(email)] String) }"#,
+            r#"enum Model { #[serde(deserialize_with = "read")] Value(#[validate(email)] String) }"#,
+            r#"enum Model { Value(#[serde(with = "codec")] #[validate(nested)] Inner) }"#,
+            r#"enum Model { Value { #[serde(flatten)] #[validate(nested)] inner: Inner } }"#,
+        ] {
+            assert!(
+                error(source).contains("cannot infer input locations"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_constraints_without_input_fields() {
+        for source in [
+            "#[validate(nested)] enum Model { Value }",
+            "enum Model { #[validate(nested)] Value(String) }",
+        ] {
+            assert!(
+                error(source).contains("belong on variant fields"),
+                "{source}"
+            );
+        }
+        for source in [
+            "enum Model { #[serde(skip)] Value(#[validate(email)] String) }",
+            "enum Model { #[serde(skip_deserializing)] Value { #[validate(email)] email: String } }",
+            "enum Model { Value(#[serde(skip)] #[validate(email)] String) }",
+            "enum Model { Value { #[serde(skip_deserializing)] #[validate(email)] email: String } }",
+        ] {
+            assert!(error(source).contains("has no input location"), "{source}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_tag_shapes_and_ambiguous_names() {
+        for (source, message) in [
+            (
+                r#"#[serde(tag = "kind")] enum Model { Value(String, String) }"#,
+                "tuple variants",
+            ),
+            (
+                r#"#[serde(content = "data")] enum Model { Value }"#,
+                "requires a tag",
+            ),
+            (
+                r#"#[serde(tag = "kind", content = "kind")] enum Model { Value }"#,
+                "different names",
+            ),
+            (
+                r#"#[serde(untagged, tag = "kind")] enum Model { Value }"#,
+                "cannot be combined",
+            ),
+            (
+                r#"#[serde(other)] enum Model { Value }"#,
+                "belongs on a unit variant",
+            ),
+            (
+                r#"enum Model { #[serde(other)] Value }"#,
+                "last unit variant",
+            ),
+            (
+                r#"#[serde(tag = "kind")] enum Model { #[serde(other)] Other, Value }"#,
+                "last unit variant",
+            ),
+            (
+                r#"enum Model { #[serde(tag = "kind")] Value }"#,
+                "belong on the enum",
+            ),
+            (
+                r#"enum Model { #[serde(untagged)] Value(String), Next(String) }"#,
+                "ordered last",
+            ),
+            (
+                r#"enum Model { #[serde(alias = "Next")] Value, Next }"#,
+                "duplicate enum variant",
+            ),
+            (
+                r#"enum Model { #[serde(rename = "same")] Value, #[serde(rename = "same")] Next }"#,
+                "duplicate enum variant",
+            ),
+            (
+                r#"enum Model { Value { #[serde(alias = "next")] first: String, next: String } }"#,
+                "duplicate enum field",
+            ),
+            (
+                r#"#[serde(tag = "kind")] enum Model { Value { #[serde(alias = "kind")] name: String } }"#,
+                "conflicts with the internal",
+            ),
+        ] {
+            assert!(error(source).contains(message), "{source}");
+        }
+    }
+
+    #[test]
+    fn accepts_each_enum_representation_and_output_only_metadata() {
+        for source in [
+            "enum Empty {}",
+            "enum Model { Value { #[validate(email)] email: String }, Pair(#[validate(range(ge = 1))] u64, String), Newtype(#[validate(nested)] Inner), Unit }",
+            r#"#[serde(tag = "kind")] enum Model { Value { #[validate(email)] email: String }, Newtype(#[validate(nested)] Inner), #[serde(other)] Other }"#,
+            r#"#[serde(tag = "kind", content = "data")] enum Model { Value(#[validate(email)] String), Pair(#[validate(range(ge = 1))] u64, String) }"#,
+            "#[serde(untagged)] enum Model { Value(#[validate(email)] String), Unit }",
+            "enum Model { Value(#[validate(email)] String), #[serde(untagged)] Fallback(#[validate(length(min = 1))] String) }",
+            r#"#[serde(into = "String")] enum Model { #[serde(skip_serializing)] Value(#[serde(serialize_with = "write")] #[validate(email)] String) }"#,
+            r#"#[serde(tag = "kind")] enum Model { Value { #[validate(email)] email: String }, #[serde(skip)] Ignored(String, String) }"#,
+        ] {
+            let input = syn::parse_str(source).unwrap();
+            let expanded = expand_validate(&input).unwrap_or_else(|err| panic!("{source}: {err}"));
+            syn::parse2::<syn::File>(expanded).expect("generated valid Rust items");
+        }
+    }
+
+    #[test]
+    fn recursive_fields_avoid_cyclic_trait_predicates() {
+        let input = syn::parse_quote! {
+            enum Tree<T> {
+                Leaf(#[validate(nested)] T),
+                Branch(#[validate(nested)] Vec<Tree<T>>),
+                Boxed(#[validate(nested)] Box<Self>),
+            }
+        };
+        let expanded = syn::parse2::<syn::File>(expand_validate(&input).unwrap()).unwrap();
+        for item in expanded.items {
+            let syn::Item::Impl(implementation) = item else {
+                panic!("expected generated impl");
+            };
+            let predicates = &implementation.generics.where_clause.unwrap().predicates;
+            assert_eq!(predicates.len(), 1);
+            assert_eq!(
+                quote! { #predicates }.to_string(),
+                "T : fastapi_core :: validation :: Validate"
+            );
+        }
     }
 }

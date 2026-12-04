@@ -1825,3 +1825,430 @@ fn test_unit_struct_validation_always_ok() {
     let v = UnitStructTest;
     assert!(v.validate().is_ok());
 }
+
+mod enum_validation {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+    use serde_json::{Value, json};
+
+    fn locations(value: &impl fastapi_core::validation::Validate) -> Value {
+        let errors = value.validate().expect_err("expected invalid enum fields");
+        json!(
+            errors
+                .errors
+                .iter()
+                .map(|error| &error.loc)
+                .collect::<Vec<_>>()
+        )
+    }
+
+    #[derive(Debug, Serialize, Deserialize, Validate)]
+    struct Contact {
+        #[validate(length(min = 3))]
+        name: String,
+        #[validate(email)]
+        email: String,
+    }
+
+    #[derive(Debug, Serialize, Deserialize, Validate)]
+    #[serde(
+        rename_all(deserialize = "snake_case", serialize = "SCREAMING_SNAKE_CASE"),
+        rename_all_fields(deserialize = "camelCase", serialize = "SCREAMING_SNAKE_CASE")
+    )]
+    enum External {
+        Named {
+            #[validate(length(min = 3))]
+            display_name: String,
+            #[serde(rename(deserialize = "mail", serialize = "MAIL_OUT"), alias = "email")]
+            #[validate(email)]
+            address: String,
+        },
+        #[serde(
+            rename(deserialize = "payload", serialize = "PAYLOAD_OUT"),
+            alias = "legacy"
+        )]
+        Newtype(#[validate(nested)] Contact),
+        Pair(
+            #[validate(length(min = 3))] String,
+            #[validate(range(ge = 1))] i32,
+        ),
+        Maybe(#[validate(email)] Option<String>),
+        #[serde(rename_all = "kebab-case")]
+        Override {
+            #[validate(length(min = 3))]
+            display_name: String,
+        },
+        Unit,
+    }
+
+    #[test]
+    fn external_named_fields_use_canonical_directional_input_names() {
+        let value: External = serde_json::from_value(json!({
+            "named": {"displayName": "x", "email": "bad"}
+        }))
+        .unwrap();
+        assert_eq!(
+            locations(&value),
+            json!([["body", "named", "displayName"], ["body", "named", "mail"]])
+        );
+        assert_eq!(
+            serde_json::to_value(&value).unwrap(),
+            json!({"NAMED": {"DISPLAY_NAME": "x", "MAIL_OUT": "bad"}})
+        );
+        let renamed: External =
+            serde_json::from_value(json!({"override": {"display-name": "x"}})).unwrap();
+        assert_eq!(
+            locations(&renamed),
+            json!([["body", "override", "display-name"]])
+        );
+    }
+
+    #[test]
+    fn external_payloads_distinguish_newtypes_tuples_and_optional_values() {
+        let newtype: External = serde_json::from_value(json!({
+            "legacy": {"name": "x", "email": "bad"}
+        }))
+        .unwrap();
+        assert_eq!(
+            locations(&newtype),
+            json!([["body", "payload", "name"], ["body", "payload", "email"]])
+        );
+        let pair: External = serde_json::from_value(json!({"pair": ["x", 0]})).unwrap();
+        assert_eq!(
+            locations(&pair),
+            json!([["body", "pair", 0], ["body", "pair", 1]])
+        );
+        let optional: External = serde_json::from_value(json!({"maybe": "bad"})).unwrap();
+        assert_eq!(locations(&optional), json!([["body", "maybe"]]));
+        for payload in [json!({"maybe": null}), json!("unit")] {
+            assert!(
+                serde_json::from_value::<External>(payload)
+                    .unwrap()
+                    .validate()
+                    .is_ok()
+            );
+        }
+    }
+
+    #[derive(Debug, Serialize, Deserialize, Validate)]
+    #[serde(
+        tag = "kind",
+        rename_all = "snake_case",
+        rename_all_fields = "camelCase"
+    )]
+    enum Internal {
+        Named {
+            #[validate(range(ge = 1))]
+            retry_count: u32,
+            #[validate(nested)]
+            contacts: Vec<Contact>,
+        },
+        Newtype(#[validate(nested)] Contact),
+        #[serde(other)]
+        Other,
+    }
+
+    #[test]
+    fn internal_variants_validate_payload_fields_without_a_variant_segment() {
+        let value: Internal = serde_json::from_value(json!({
+            "kind": "named", "retryCount": 0,
+            "contacts": [{"name": "Ada", "email": "ada@example.com"}, {"name": "x", "email": "bad"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            locations(&value),
+            json!([
+                ["body", "retryCount"],
+                ["body", "contacts", 1, "name"],
+                ["body", "contacts", 1, "email"]
+            ])
+        );
+        let newtype: Internal = serde_json::from_value(json!({
+            "kind": "newtype", "name": "x", "email": "bad"
+        }))
+        .unwrap();
+        assert_eq!(
+            locations(&newtype),
+            json!([["body", "name"], ["body", "email"]])
+        );
+        assert!(
+            serde_json::from_value::<Internal>(json!({"kind": "future"}))
+                .unwrap()
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[derive(Debug, Serialize, Deserialize, Validate)]
+    #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+    enum Adjacent<T> {
+        Batch(#[validate(nested)] Vec<T>),
+        Named {
+            #[validate(email)]
+            email: Option<String>,
+        },
+        Pair(
+            #[validate(length(min = 2))] String,
+            #[validate(range(gt = 0))] i32,
+        ),
+        Unit,
+    }
+
+    #[test]
+    fn adjacent_variants_prefix_the_content_key_for_each_payload_shape() {
+        let batch: Adjacent<Contact> = serde_json::from_value(json!({
+            "kind": "batch", "data": [{"name": "Ada", "email": "ada@example.com"}, {"name": "Ada", "email": "bad"}]
+        }))
+        .unwrap();
+        assert_eq!(locations(&batch), json!([["body", "data", 1, "email"]]));
+        let named: Adjacent<Contact> = serde_json::from_value(json!({
+            "kind": "named", "data": {"email": "bad"}
+        }))
+        .unwrap();
+        assert_eq!(locations(&named), json!([["body", "data", "email"]]));
+        let pair: Adjacent<Contact> = serde_json::from_value(json!({
+            "kind": "pair", "data": ["x", 0]
+        }))
+        .unwrap();
+        assert_eq!(
+            locations(&pair),
+            json!([["body", "data", 0], ["body", "data", 1]])
+        );
+        assert!(
+            serde_json::from_value::<Adjacent<Contact>>(json!({"kind": "unit"}))
+                .unwrap()
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[derive(Debug, Deserialize, Validate)]
+    #[serde(untagged)]
+    enum Untagged {
+        Named {
+            #[validate(email)]
+            email: String,
+        },
+        Text(#[validate(length(min = 3))] String),
+        Pair(
+            #[validate(length(min = 3))] String,
+            #[validate(range(ge = 1))] i32,
+        ),
+        Unit,
+    }
+
+    #[derive(Debug, Deserialize, Validate)]
+    enum Mixed {
+        Known {
+            #[validate(range(ge = 1))]
+            count: u32,
+        },
+        #[serde(untagged)]
+        Fallback(#[validate(nested)] Contact),
+    }
+
+    #[test]
+    fn untagged_values_and_trailing_fallbacks_keep_their_actual_payload_paths() {
+        for (payload, expected) in [
+            (json!({"email": "bad"}), json!([["body", "email"]])),
+            (json!("x"), json!([["body"]])),
+            (json!(["x", 0]), json!([["body", 0], ["body", 1]])),
+        ] {
+            let value: Untagged = serde_json::from_value(payload).unwrap();
+            assert_eq!(locations(&value), expected);
+        }
+        assert!(
+            serde_json::from_value::<Untagged>(Value::Null)
+                .unwrap()
+                .validate()
+                .is_ok()
+        );
+        let known: Mixed = serde_json::from_value(json!({"Known": {"count": 0}})).unwrap();
+        assert_eq!(locations(&known), json!([["body", "Known", "count"]]));
+        let fallback: Mixed = serde_json::from_value(json!({"name": "x", "email": "bad"})).unwrap();
+        assert_eq!(
+            locations(&fallback),
+            json!([["body", "name"], ["body", "email"]])
+        );
+    }
+
+    #[derive(Debug, Deserialize, Validate)]
+    enum Tree<T> {
+        Leaf(#[validate(nested)] T),
+        Children(#[validate(nested)] Vec<Tree<T>>),
+        Boxed(#[validate(nested)] Box<Self>),
+        Empty,
+    }
+
+    #[test]
+    fn recursive_generic_enums_validate_each_nested_active_variant() {
+        let tree: Tree<Contact> = serde_json::from_value(json!({
+            "Children": [
+                {"Leaf": {"name": "Ada", "email": "ada@example.com"}},
+                {"Boxed": {"Leaf": {"name": "x", "email": "bad"}}},
+                "Empty"
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            locations(&tree),
+            json!([
+                ["body", "Children", 1, "Boxed", "Leaf", "name"],
+                ["body", "Children", 1, "Boxed", "Leaf", "email"]
+            ])
+        );
+        assert!(Tree::<Contact>::Empty.validate().is_ok());
+    }
+
+    #[derive(Validate)]
+    enum GenericValue<Number, Text, Child, const SIZE: usize> {
+        Number(#[validate(range(gt = 0, le = 10), multiple_of = 2)] Number),
+        Text(#[validate(length(min = 2, max = 3))] Text),
+        Children(#[validate(nested)] [Child; SIZE]),
+    }
+
+    #[derive(Validate)]
+    enum WithUnchecked<T> {
+        Value {
+            #[validate(range(ge = 1))]
+            count: u64,
+            marker: T,
+        },
+    }
+
+    #[test]
+    fn generic_constraints_use_concrete_types_without_bounding_unchecked_fields() {
+        type Model = GenericValue<u128, String, Contact, 1>;
+        assert!(Model::Number(2).validate().is_ok());
+        let number = Model::Number(u128::MAX);
+        let errors = number.validate().unwrap_err();
+        assert_eq!(errors.len(), 2);
+        assert!(
+            errors
+                .errors
+                .iter()
+                .all(|error| error.loc == vec![LocItem::field("body"), LocItem::field("Number")])
+        );
+        assert_eq!(errors.errors[0].input, Some(json!(u128::MAX)));
+        assert!(Model::Text("é🚀".to_string()).validate().is_ok());
+        assert_eq!(
+            locations(&Model::Text("é".to_string())),
+            json!([["body", "Text"]])
+        );
+        assert_eq!(
+            locations(&Model::Children([Contact {
+                name: "Ada".to_string(),
+                email: "bad".to_string()
+            }])),
+            json!([["body", "Children", 0, "email"]])
+        );
+        struct NoTraits;
+        assert!(
+            WithUnchecked::Value {
+                count: 1,
+                marker: NoTraits
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[derive(Debug, Deserialize, Validate)]
+    enum SkippedFields {
+        Pair(
+            #[serde(skip_deserializing)] String,
+            #[validate(length(min = 3))] String,
+            #[serde(skip)] u32,
+            #[validate(range(ge = 1))] i32,
+        ),
+        Named {
+            #[serde(skip_deserializing)]
+            internal: u32,
+            #[validate(email)]
+            email: String,
+            #[serde(flatten)]
+            extras: std::collections::HashMap<String, Value>,
+        },
+        #[serde(skip_deserializing)]
+        Ignored(String),
+    }
+
+    #[test]
+    fn input_skips_keep_tuple_wire_indices_and_ignore_unvalidated_internal_values() {
+        let value: SkippedFields = serde_json::from_value(json!({"Pair": ["x", 0]})).unwrap();
+        assert_eq!(
+            locations(&value),
+            json!([["body", "Pair", 0], ["body", "Pair", 1]])
+        );
+        let named: SkippedFields =
+            serde_json::from_value(json!({"Named": {"email": "bad", "extra": true}})).unwrap();
+        assert_eq!(locations(&named), json!([["body", "Named", "email"]]));
+        assert!(
+            SkippedFields::Ignored("internal".to_string())
+                .validate()
+                .is_ok()
+        );
+    }
+
+    fn not_reserved(value: &str) -> Result<(), &'static str> {
+        if value == "admin" {
+            Err("reserved username")
+        } else {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Deserialize, Validate)]
+    enum StringRules {
+        Required {
+            #[validate(email)]
+            email: String,
+            #[validate(url)]
+            url: String,
+            #[validate(phone)]
+            phone: String,
+            #[validate(regex = "^[A-Z]+$")]
+            code: String,
+            #[validate(contains = "@")]
+            handle: String,
+            #[validate(starts_with = "https://", ends_with = ".com")]
+            website: String,
+            #[validate(custom = not_reserved)]
+            username: String,
+        },
+        Optional {
+            #[validate(email)]
+            email: Option<String>,
+            #[validate(url)]
+            url: Option<String>,
+            #[validate(phone)]
+            phone: Option<String>,
+            #[validate(regex = "^[A-Z]+$")]
+            code: Option<String>,
+            #[validate(contains = "@")]
+            handle: Option<String>,
+            #[validate(starts_with = "https://", ends_with = ".com")]
+            website: Option<String>,
+        },
+    }
+
+    #[test]
+    fn enum_bindings_reuse_string_custom_and_optional_validators_without_moves() {
+        let invalid = json!({"email": "bad", "url": "bad", "phone": "bad", "code": "bad", "handle": "bad", "website": "bad", "username": "admin"});
+        for (variant, count) in [("Required", 8), ("Optional", 7)] {
+            let value: StringRules = serde_json::from_value(json!({variant: invalid})).unwrap();
+            let errors = value.validate().unwrap_err();
+            assert_eq!(errors.len(), count);
+            assert!(
+                errors
+                    .errors
+                    .iter()
+                    .all(|error| error.loc[1] == LocItem::field(variant))
+            );
+            // Validation borrows the active variant and can be repeated.
+            assert_eq!(value.validate().unwrap_err().len(), count);
+        }
+        let absent: StringRules = serde_json::from_value(json!({"Optional": {}})).unwrap();
+        assert!(absent.validate().is_ok());
+    }
+}

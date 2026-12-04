@@ -61,6 +61,220 @@ fn exact_numeric_ranges_match_served_schema_validation_and_response_values() {
     }
 }
 
+mod enum_validation {
+    use super::*;
+    use fastapi_rust::OpenApiConfig;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(JsonSchema, Serialize, Deserialize, Validate)]
+    struct CommandContact {
+        #[validate(length(min = 3))]
+        name: String,
+        #[validate(email)]
+        email: String,
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize, Validate)]
+    #[serde(
+        tag = "kind",
+        rename_all = "snake_case",
+        rename_all_fields = "camelCase"
+    )]
+    enum Command {
+        #[serde(alias = "legacy_create")]
+        Create {
+            #[validate(length(min = 3))]
+            display_name: String,
+            #[validate(range(ge = 1, le = 10))]
+            quantity: u32,
+            #[validate(nested)]
+            contacts: Vec<CommandContact>,
+        },
+        Ping,
+    }
+
+    #[derive(JsonSchema, Serialize, Deserialize, Validate)]
+    #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+    enum Message {
+        Contact(#[validate(nested)] CommandContact),
+        Pair(
+            #[validate(range(ge = 1))] u32,
+            #[validate(range(le = 10))] u32,
+        ),
+        Ping,
+    }
+
+    #[post("/validated-commands")]
+    async fn commands(
+        State(calls): State<Arc<AtomicUsize>>,
+        input: Valid<Json<Command>>,
+    ) -> Json<Command> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        input.0
+    }
+
+    #[post("/validated-messages")]
+    async fn messages(input: Valid<Json<Message>>) -> ValidatedResponse<Message> {
+        ValidatedResponse::new(input.0.0)
+    }
+
+    #[get("/invalid-enum-response")]
+    async fn invalid_response() -> ValidatedResponse<Message> {
+        ValidatedResponse::new(Message::Contact(CommandContact {
+            name: "x".to_string(),
+            email: "invalid-private-email".to_string(),
+        }))
+    }
+
+    #[test]
+    fn enum_request_constraints_match_the_served_schema_and_prevent_handler_execution() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = TestClient::new(
+            App::builder()
+                .state(Arc::clone(&calls))
+                .openapi(OpenApiConfig::new())
+                .route_entry(commands_route())
+                .build(),
+        );
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        let operation = &spec["paths"]["/validated-commands"]["post"];
+        assert_eq!(
+            operation["requestBody"]["content"]["application/json"]["schema"],
+            json!({"$ref": "#/components/schemas/Command"})
+        );
+        assert!(operation["responses"].get("422").is_some());
+        let create = spec["components"]["schemas"]["Command"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|variant| variant["properties"]["kind"]["enum"] == json!(["create"]))
+            .unwrap();
+        assert_eq!(create["properties"]["displayName"]["minLength"], 3);
+        assert_eq!(create["properties"]["quantity"]["minimum"], 1);
+        assert_eq!(create["properties"]["quantity"]["maximum"], 10);
+        assert_eq!(
+            create["properties"]["contacts"]["items"]["properties"]["email"]["format"],
+            "email"
+        );
+
+        let invalid = client
+            .post("/validated-commands")
+            .json(&json!({
+                "kind": "legacy_create", "displayName": "x", "quantity": 0,
+                "contacts": [{"name": "x", "email": "bad"}]
+            }))
+            .send();
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let errors: Value = invalid.json().unwrap();
+        assert_eq!(
+            errors["detail"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|error| error["loc"].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                json!(["body", "displayName"]),
+                json!(["body", "quantity"]),
+                json!(["body", "contacts", 0, "name"]),
+                json!(["body", "contacts", 0, "email"]),
+            ]
+        );
+        assert_eq!(errors["detail"][1]["input"], 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        for payload in [
+            json!({"kind": "create", "displayName": "Ada", "quantity": 2, "contacts": [{"name": "Ada", "email": "ada@example.com"}]}),
+            json!({"kind": "ping"}),
+        ] {
+            let response = client.post("/validated-commands").json(&payload).send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<Value>().unwrap(), payload);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn adjacent_enum_models_validate_requests_and_outgoing_responses() {
+        let client = TestClient::new(
+            App::builder()
+                .route_entry(messages_route())
+                .route_entry(invalid_response_route())
+                .build(),
+        );
+        for (payload, expected) in [
+            (
+                json!({"type": "pair", "payload": [0, 11]}),
+                json!([["body", "payload", 0], ["body", "payload", 1]]),
+            ),
+            (
+                json!({"type": "contact", "payload": {"name": "x", "email": "bad"}}),
+                json!([["body", "payload", "name"], ["body", "payload", "email"]]),
+            ),
+        ] {
+            let response = client.post("/validated-messages").json(&payload).send();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let errors: Value = response.json().unwrap();
+            assert_eq!(
+                json!(
+                    errors["detail"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|error| &error["loc"])
+                        .collect::<Vec<_>>()
+                ),
+                expected
+            );
+        }
+        for payload in [
+            json!({"type": "pair", "payload": [1, 10]}),
+            json!({"type": "contact", "payload": {"name": "Ada", "email": "ada@example.com"}}),
+            json!({"type": "ping"}),
+        ] {
+            let response = client.post("/validated-messages").json(&payload).send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<Value>().unwrap(), payload);
+        }
+        let invalid = client.get("/invalid-enum-response").send();
+        assert_eq!(invalid.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!invalid.text().contains("invalid-private-email"));
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&captured);
+        let custom = TestClient::new(
+            App::builder()
+                .exception_handler::<fastapi_rust::ResponseValidationError, _>(move |_, error| {
+                    recorded.lock().unwrap().push(error);
+                    Response::with_status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body_text("invalid enum")
+                })
+                .route_entry(invalid_response_route())
+                .build(),
+        );
+        assert_eq!(
+            custom.get("/invalid-enum-response").send().text(),
+            "invalid enum"
+        );
+        let recorded = captured.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            json!(
+                recorded[0]
+                    .errors
+                    .iter()
+                    .map(|error| &error.loc)
+                    .collect::<Vec<_>>()
+            ),
+            json!([
+                ["response", "payload", "name"],
+                ["response", "payload", "email"]
+            ])
+        );
+    }
+}
+
 #[derive(JsonSchema, Serialize, Deserialize)]
 struct Page<T>
 where

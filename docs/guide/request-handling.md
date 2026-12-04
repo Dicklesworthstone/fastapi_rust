@@ -174,6 +174,58 @@ For example, `0.1f32` and `0.1f64` describe the same decimal limit, without wide
 the `f32` value before comparison. NaN and infinities are rejected when a range is
 present. Optional numeric fields skip range checks when absent.
 
+## Enum model validation
+
+`Validate` supports Serde enums as well as structs. Put constraints on the
+variant's fields; validation checks the active variant and collects every failing
+field constraint. Enum models work with `Valid<Json<T>>`, nested models and
+collections, generic payloads, recursive models, and `ValidatedResponse<T>`:
+
+```rust
+#[derive(Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Command {
+    Create {
+        #[validate(length(min = 3))]
+        name: String,
+        #[validate(range(ge = 1, le = 10))]
+        quantity: u32,
+    },
+    Ping,
+}
+
+#[post("/commands")]
+async fn commands(input: Valid<Json<Command>>) -> ValidatedResponse<Command> {
+    ValidatedResponse::new(input.0.0)
+}
+```
+
+For `{"kind":"create","name":"x","quantity":0}`, the 422 response contains
+errors at `["body","name"]` and `["body","quantity"]`. The `ping` variant has no
+field constraints. The same field attributes supply the enum's OpenAPI schema
+constraints when `JsonSchema` is derived.
+
+Error paths follow the Serde input representation. Externally tagged enums include
+their variant name, internally tagged and untagged enums use the payload directly,
+and adjacently tagged enums include the content key. Newtype payloads have no extra
+index; tuple payloads use their input positions, accounting for skipped fields.
+Nested validation retains collection indices. A trailing `#[serde(untagged)]`
+fallback uses its own untagged payload path.
+
+Paths use canonical deserialization names, including directional `rename`,
+`rename_all`, and `rename_all_fields`. Input aliases normalize to the canonical
+name because a deserialized value does not retain the spelling used in the
+request. `Validate` uses this naming convention when called directly and by
+`ValidatedResponse`; response validation changes the root to `"response"`.
+
+An enum validator cannot infer input paths through Serde conversion types,
+identifier representations, or custom enum/variant codecs. Validated fields with
+custom input codecs, `flatten`, or input skipping also require an explicit
+`Validate` implementation. These combinations produce compile-time diagnostics;
+constraints are never silently discarded. Ordinary unvalidated skipped fields
+and variants are allowed. Variant-wide constraints likewise require an explicit
+implementation; derive attributes belong on fields.
+
 ## Multiple JSON body parameters
 
 A single `Json<T>` parameter reads the entire JSON body. With two or more JSON

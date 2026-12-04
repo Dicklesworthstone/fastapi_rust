@@ -57,17 +57,17 @@ struct SchemaAttrs {
 
 /// Serde enum representation options, validated together before expansion.
 #[derive(Default)]
-struct SerdeEnumTagging {
-    tag: Option<String>,
-    content: Option<String>,
-    untagged: bool,
-    other: bool,
+pub(crate) struct SerdeEnumTagging {
+    pub(crate) tag: Option<String>,
+    pub(crate) content: Option<String>,
+    pub(crate) untagged: bool,
+    pub(crate) other: bool,
 }
 
 /// The direction being expanded by the derive. The generated implementation
 /// selects the matching branch using its shared SchemaGenerator.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SchemaDirection {
+pub(crate) enum SchemaDirection {
     Input,
     Output,
 }
@@ -76,17 +76,17 @@ enum SchemaDirection {
 // These independent Serde attributes may coexist; they are not exclusive states.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
-struct SerdeSchemaAttrs {
-    rename: Option<String>,
-    aliases: Vec<String>,
-    rename_all: Option<String>,
-    rename_all_fields: Option<String>,
-    tagging: SerdeEnumTagging,
+pub(crate) struct SerdeSchemaAttrs {
+    pub(crate) rename: Option<String>,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) rename_all: Option<String>,
+    pub(crate) rename_all_fields: Option<String>,
+    pub(crate) tagging: SerdeEnumTagging,
     deny_unknown_fields: bool,
     default: bool,
-    skip: bool,
+    pub(crate) skip: bool,
     skip_serializing_if: bool,
-    flatten: bool,
+    pub(crate) flatten: bool,
     transparent: bool,
     custom_deserializer: bool,
     conversion_type: Option<Type>,
@@ -141,7 +141,10 @@ impl SerdeSchemaAttrs {
         Ok(())
     }
 
-    fn from_attributes(attributes: &[Attribute], direction: SchemaDirection) -> syn::Result<Self> {
+    pub(crate) fn from_attributes(
+        attributes: &[Attribute],
+        direction: SchemaDirection,
+    ) -> syn::Result<Self> {
         let mut result = Self::default();
         for attribute in attributes
             .iter()
@@ -819,7 +822,7 @@ fn generate_struct_representation(
 }
 
 /// Enum variants start in PascalCase, unlike the snake_case field renamer.
-fn rename_variant(name: &str, rule: Option<&str>) -> String {
+pub(crate) fn rename_variant(name: &str, rule: Option<&str>) -> String {
     match rule {
         Some("lowercase") => name.to_ascii_lowercase(),
         Some("UPPERCASE") => name.to_ascii_uppercase(),
