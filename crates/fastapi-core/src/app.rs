@@ -39,6 +39,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::context::RequestContext;
+use crate::dependency::{CleanupFn, CleanupStack};
 use crate::middleware::{BoxFuture, Handler, Middleware, MiddlewareStack};
 use crate::request::{Method, Request};
 use crate::response::{Response, StatusCode};
@@ -92,6 +93,55 @@ impl StartupHook {
         match self {
             Self::Sync(f) => f().map(|()| None),
             Self::AsyncFactory(f) => Ok(Some(f())),
+        }
+    }
+}
+
+/// Own user startup code through polling and destruction. An aborted or
+/// cancelled startup also drops unstarted callbacks separately: one panicking
+/// destructor must not unwind through application shutdown.
+struct StartupHookDrain {
+    hooks: std::vec::IntoIter<StartupHook>,
+    pending: Option<Pin<Box<dyn Future<Output = Result<(), StartupHookError>> + Send>>>,
+}
+
+impl StartupHookDrain {
+    async fn run_hook(&mut self, hook: StartupHook) -> Result<(), StartupHookError> {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        self.pending = catch_unwind(AssertUnwindSafe(|| hook.run()))
+            .map_err(|_| StartupHookError::new("startup hook panicked during construction"))??;
+        let Some(future) = self.pending.as_mut() else {
+            return Ok(());
+        };
+        let result = std::future::poll_fn(|task| {
+            catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(task))).unwrap_or_else(|_| {
+                std::task::Poll::Ready(Err(StartupHookError::new(
+                    "startup hook panicked during execution",
+                )))
+            })
+        })
+        .await;
+        if self.drop_pending() {
+            result
+        } else {
+            Err(StartupHookError::new(
+                "startup hook panicked during future destruction",
+            ))
+        }
+    }
+
+    fn drop_pending(&mut self) -> bool {
+        let future = self.pending.take();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(future))).is_ok()
+    }
+}
+
+impl Drop for StartupHookDrain {
+    fn drop(&mut self) {
+        self.drop_pending();
+        for hook in self.hooks.by_ref() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(hook)));
         }
     }
 }
@@ -1511,8 +1561,7 @@ pub struct AppBuilder {
     state: StateContainer,
     exception_handlers: ExceptionHandlers,
     startup_hooks: Vec<StartupHook>,
-    shutdown_hooks: Vec<Box<dyn FnOnce() + Send>>,
-    async_shutdown_hooks: Vec<Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>>,
+    shutdown_hooks: Vec<CleanupFn>,
     openapi_config: Option<OpenApiConfig>,
     docs_config: Option<crate::docs::DocsConfig>,
     /// API metadata set via [`AppBuilder::title`] / [`AppBuilder::version`] /
@@ -1533,7 +1582,6 @@ impl Default for AppBuilder {
             exception_handlers: ExceptionHandlers::default(),
             startup_hooks: Vec::new(),
             shutdown_hooks: Vec::new(),
-            async_shutdown_hooks: Vec::new(),
             openapi_config: None,
             docs_config: None,
             api_title: None,
@@ -1959,13 +2007,17 @@ impl AppBuilder {
     where
         F: FnOnce() + Send + 'static,
     {
-        self.shutdown_hooks.push(Box::new(hook));
+        self.shutdown_hooks.push(Box::new(move || {
+            hook();
+            Box::pin(std::future::ready(()))
+        }));
         self
     }
 
     /// Registers an async shutdown hook.
     ///
-    /// Async shutdown hooks are awaited in reverse registration order (LIFO).
+    /// Async and synchronous shutdown hooks share one reverse registration order
+    /// (LIFO). Each async hook completes before the preceding hook starts.
     ///
     /// # Example
     ///
@@ -1982,8 +2034,7 @@ impl AppBuilder {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.async_shutdown_hooks
-            .push(Box::new(move || Box::pin(hook())));
+        self.shutdown_hooks.push(Box::new(move || Box::pin(hook())));
         self
     }
 
@@ -1996,7 +2047,7 @@ impl AppBuilder {
     /// Returns the number of registered shutdown hooks.
     #[must_use]
     pub fn shutdown_hook_count(&self) -> usize {
-        self.shutdown_hooks.len() + self.async_shutdown_hooks.len()
+        self.shutdown_hooks.len()
     }
 
     /// Builds the application.
@@ -2161,6 +2212,11 @@ impl AppBuilder {
                 .expect("websocket route conflict during App::build()");
         }
 
+        let shutdown_hooks = CleanupStack::new();
+        for hook in self.shutdown_hooks {
+            shutdown_hooks.push(hook);
+        }
+
         App {
             config: self.config,
             routes: self.routes,
@@ -2173,8 +2229,7 @@ impl AppBuilder {
             exception_handlers: Arc::new(self.exception_handlers),
             dependency_overrides: Arc::new(crate::dependency::DependencyOverrides::new()),
             startup_hooks: parking_lot::Mutex::new(self.startup_hooks),
-            shutdown_hooks: parking_lot::Mutex::new(self.shutdown_hooks),
-            async_shutdown_hooks: parking_lot::Mutex::new(self.async_shutdown_hooks),
+            shutdown_hooks,
             openapi_config,
             openapi_route_count,
             openapi_spec,
@@ -2304,10 +2359,7 @@ pub struct App {
     exception_handlers: Arc<ExceptionHandlers>,
     dependency_overrides: Arc<crate::dependency::DependencyOverrides>,
     startup_hooks: parking_lot::Mutex<Vec<StartupHook>>,
-    shutdown_hooks: parking_lot::Mutex<Vec<Box<dyn FnOnce() + Send>>>,
-    async_shutdown_hooks: parking_lot::Mutex<
-        Vec<Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>>,
-    >,
+    shutdown_hooks: CleanupStack,
     /// Effective metadata retained for explicit generation when serving is disabled.
     openapi_config: OpenApiConfig,
     /// Number of user routes before generated documentation endpoints were appended.
@@ -2676,6 +2728,8 @@ impl App {
     ///
     /// Hooks run in registration order (FIFO). If a hook returns an error
     /// with `abort: true`, execution stops and returns `StartupOutcome::Aborted`.
+    /// A panic while constructing, polling, or dropping a startup future is
+    /// reported as a fatal startup error. Unstarted callbacks are discarded.
     ///
     /// This consumes the startup hooks - they can only be run once.
     ///
@@ -2686,25 +2740,15 @@ impl App {
     /// - `StartupOutcome::Aborted` if a fatal hook error occurred
     pub async fn run_startup_hooks(&self) -> StartupOutcome {
         let hooks: Vec<StartupHook> = std::mem::take(&mut *self.startup_hooks.lock());
+        let mut drain = StartupHookDrain {
+            hooks: hooks.into_iter(),
+            pending: None,
+        };
         let mut warnings = 0;
 
-        for hook in hooks {
-            match hook.run() {
-                Ok(None) => {
-                    // Sync hook succeeded
-                }
-                Ok(Some(fut)) => {
-                    // Async hook - await it
-                    match fut.await {
-                        Ok(()) => {}
-                        Err(e) if e.abort => {
-                            return StartupOutcome::Aborted(e);
-                        }
-                        Err(_) => {
-                            warnings += 1;
-                        }
-                    }
-                }
+        while let Some(hook) = drain.hooks.next() {
+            match drain.run_hook(hook).await {
+                Ok(()) => {}
                 Err(e) if e.abort => {
                     return StartupOutcome::Aborted(e);
                 }
@@ -2723,23 +2767,16 @@ impl App {
 
     /// Runs all shutdown hooks.
     ///
-    /// Hooks run in reverse registration order (LIFO). Errors are logged
-    /// but do not stop other hooks from running.
+    /// Synchronous and asynchronous hooks run in one reverse registration order
+    /// (LIFO). A panic while constructing, polling, or dropping one hook does not
+    /// prevent the remaining hooks from running.
     ///
-    /// This consumes the shutdown hooks - they can only be run once.
+    /// If the caller cancels this future, the pending hook future and unstarted
+    /// callbacks remain on the application. Calling this method again resumes
+    /// the same future without repeating completed work. Dropping the application
+    /// itself does not execute asynchronous cleanup.
     pub async fn run_shutdown_hooks(&self) {
-        // Run async hooks first (LIFO)
-        let async_hooks: Vec<_> = std::mem::take(&mut *self.async_shutdown_hooks.lock());
-        for hook in async_hooks.into_iter().rev() {
-            let fut = hook();
-            fut.await;
-        }
-
-        // Run sync hooks (LIFO)
-        let sync_hooks: Vec<_> = std::mem::take(&mut *self.shutdown_hooks.lock());
-        for hook in sync_hooks.into_iter().rev() {
-            hook();
-        }
+        self.shutdown_hooks.run_cleanups().await;
     }
 
     /// Transfers shutdown hooks to a [`ShutdownController`].
@@ -2749,16 +2786,10 @@ impl App {
     ///
     /// Call this when integrating with the server's shutdown mechanism.
     pub fn transfer_shutdown_hooks(&self, controller: &ShutdownController) {
-        // Transfer sync hooks (they'll run in LIFO due to how pop_hook works)
-        let sync_hooks: Vec<_> = std::mem::take(&mut *self.shutdown_hooks.lock());
-        for hook in sync_hooks {
-            controller.register_hook(hook);
-        }
-
-        // Transfer async hooks
-        let async_hooks: Vec<_> = std::mem::take(&mut *self.async_shutdown_hooks.lock());
-        for hook in async_hooks {
-            controller.register_async_hook(move || hook());
+        // take_cleanups returns LIFO; the controller expects registration order.
+        // This also transfers a retained future after an interrupted drain.
+        for hook in self.shutdown_hooks.take_cleanups().into_iter().rev() {
+            controller.register_async_hook(hook);
         }
     }
 
@@ -2771,7 +2802,7 @@ impl App {
     /// Returns the number of pending shutdown hooks.
     #[must_use]
     pub fn pending_shutdown_hooks(&self) -> usize {
-        self.shutdown_hooks.lock().len() + self.async_shutdown_hooks.lock().len()
+        self.shutdown_hooks.len()
     }
 }
 
@@ -3854,6 +3885,145 @@ mod tests {
         assert_eq!(app.pending_shutdown_hooks(), 0);
     }
 
+    #[test]
+    fn mixed_shutdown_hooks_share_lifo_order_in_app_and_controller() {
+        for transfer in [false, true] {
+            let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let first = Arc::clone(&order);
+            let second = Arc::clone(&order);
+            let third = Arc::clone(&order);
+            let fourth = Arc::clone(&order);
+            let app = App::builder()
+                .on_shutdown_async(move || async move { first.lock().push(1) })
+                .on_shutdown(move || second.lock().push(2))
+                .on_shutdown_async(move || async move { third.lock().push(3) })
+                .on_shutdown(move || fourth.lock().push(4))
+                .build();
+
+            if transfer {
+                let controller = ShutdownController::new();
+                app.transfer_shutdown_hooks(&controller);
+                assert_eq!(controller.hook_count(), 4);
+                while let Some(hook) = controller.pop_hook() {
+                    if let Some(future) = hook.run() {
+                        futures_executor::block_on(future);
+                    }
+                }
+            } else {
+                futures_executor::block_on(app.run_shutdown_hooks());
+            }
+            assert_eq!(*order.lock(), [4, 3, 2, 1]);
+            assert_eq!(app.pending_shutdown_hooks(), 0);
+        }
+    }
+
+    #[test]
+    fn shutdown_hook_panics_do_not_skip_remaining_resource_cleanup() {
+        use std::task::{Context, Poll};
+
+        struct PanicOnDrop;
+        impl Future for PanicOnDrop {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+                Poll::Ready(())
+            }
+        }
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("shutdown future destructor");
+            }
+        }
+
+        let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let first = Arc::clone(&order);
+        let second = Arc::clone(&order);
+        let third = Arc::clone(&order);
+        let fourth = Arc::clone(&order);
+        let app = App::builder()
+            .on_shutdown(move || first.lock().push(1))
+            .on_shutdown_async(|| PanicOnDrop)
+            .on_shutdown_async(move || async move { second.lock().push(2) })
+            .on_shutdown_async(|| async { panic!("shutdown future poll") })
+            .on_shutdown(move || third.lock().push(3))
+            .on_shutdown_async(|| -> std::future::Ready<()> {
+                panic!("shutdown future construction")
+            })
+            .on_shutdown_async(move || async move { fourth.lock().push(4) })
+            .on_shutdown(|| panic!("synchronous shutdown hook"))
+            .build();
+
+        futures_executor::block_on(app.run_shutdown_hooks());
+        assert_eq!(*order.lock(), [4, 3, 2, 1]);
+        assert_eq!(app.pending_shutdown_hooks(), 0);
+        futures_executor::block_on(app.run_shutdown_hooks());
+        assert_eq!(*order.lock(), [4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn cancelled_shutdown_resumes_pending_future_without_repeating_hooks() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Waker};
+
+        for transfer in [false, true] {
+            let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let ready = Arc::new(AtomicBool::new(false));
+            let factories = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let first = Arc::clone(&order);
+            let pending_order = Arc::clone(&order);
+            let last = Arc::clone(&order);
+            let factory_count = Arc::clone(&factories);
+            let poll_count = Arc::clone(&polls);
+            let can_complete = Arc::clone(&ready);
+            let app = App::builder()
+                .on_shutdown(move || first.lock().push(1))
+                .on_shutdown_async(move || {
+                    factory_count.fetch_add(1, Ordering::SeqCst);
+                    let mut started = false;
+                    std::future::poll_fn(move |_| {
+                        poll_count.fetch_add(1, Ordering::SeqCst);
+                        if !started {
+                            pending_order.lock().push(2);
+                            started = true;
+                        }
+                        if can_complete.load(Ordering::SeqCst) {
+                            pending_order.lock().push(3);
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                })
+                .on_shutdown(move || last.lock().push(4))
+                .build();
+
+            let mut drain = Box::pin(app.run_shutdown_hooks());
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(drain.as_mut().poll(&mut task).is_pending());
+            assert_eq!(*order.lock(), [4, 2]);
+            drop(drain);
+            assert_eq!(app.pending_shutdown_hooks(), 2);
+
+            ready.store(true, Ordering::SeqCst);
+            if transfer {
+                let controller = ShutdownController::new();
+                app.transfer_shutdown_hooks(&controller);
+                while let Some(hook) = controller.pop_hook() {
+                    if let Some(future) = hook.run() {
+                        futures_executor::block_on(future);
+                    }
+                }
+            } else {
+                futures_executor::block_on(app.run_shutdown_hooks());
+            }
+            assert_eq!(*order.lock(), [4, 2, 3, 1]);
+            assert_eq!(factories.load(Ordering::SeqCst), 1);
+            assert_eq!(polls.load(Ordering::SeqCst), 2);
+            assert_eq!(app.pending_shutdown_hooks(), 0);
+        }
+    }
+
     // --- Startup Hooks: Success Outcome ---
 
     #[test]
@@ -3889,6 +4059,96 @@ mod tests {
         } else {
             panic!("Expected Aborted outcome");
         }
+    }
+
+    #[test]
+    fn startup_panics_become_fatal_errors_before_later_hooks_run() {
+        use std::task::{Context, Poll};
+
+        struct PanicOnDrop;
+        impl Future for PanicOnDrop {
+            type Output = Result<(), StartupHookError>;
+
+            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("startup future destructor");
+            }
+        }
+
+        for failure in 0..4 {
+            let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let before = Arc::clone(&order);
+            let after = Arc::clone(&order);
+            let builder = App::builder().on_startup(move || {
+                before.lock().push("before");
+                Ok(())
+            });
+            let builder = match failure {
+                0 => builder.on_startup(|| panic!("synchronous startup hook")),
+                1 => builder.on_startup_async(
+                    || -> std::future::Ready<Result<(), StartupHookError>> {
+                        panic!("startup future construction")
+                    },
+                ),
+                2 => builder.on_startup_async(|| async { panic!("startup future poll") }),
+                _ => builder.on_startup_async(|| PanicOnDrop),
+            };
+            let app = builder
+                .on_startup(move || {
+                    after.lock().push("after");
+                    Ok(())
+                })
+                .build();
+
+            let StartupOutcome::Aborted(error) =
+                futures_executor::block_on(app.run_startup_hooks())
+            else {
+                panic!("panicking startup must return a fatal error");
+            };
+            assert!(error.abort);
+            assert!(error.message.contains("panicked"));
+            assert_eq!(*order.lock(), ["before"]);
+            assert_eq!(app.pending_startup_hooks(), 0);
+        }
+    }
+
+    #[test]
+    fn startup_abort_isolates_destructors_of_unstarted_callbacks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DropHook(Arc<AtomicUsize>);
+        impl Drop for DropHook {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                panic!("unstarted callback destructor");
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let first = DropHook(Arc::clone(&drops));
+        let second = DropHook(Arc::clone(&drops));
+        let app = App::builder()
+            .on_startup(|| Err(StartupHookError::new("original startup failure")))
+            .on_startup(move || {
+                drop(first);
+                Ok(())
+            })
+            .on_startup(move || {
+                drop(second);
+                Ok(())
+            })
+            .build();
+
+        let StartupOutcome::Aborted(error) = futures_executor::block_on(app.run_startup_hooks())
+        else {
+            panic!("startup must abort");
+        };
+        assert_eq!(error.message, "original startup failure");
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 
     // --- Startup Hooks: Non-Fatal Error Continues ---
