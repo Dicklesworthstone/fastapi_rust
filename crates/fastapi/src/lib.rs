@@ -337,6 +337,7 @@ pub use fastapi_core::{
     Header,
     HeaderExtractError,
     HeaderValues,
+    HeaderValuesExtractError,
     Host,
     Json,
     JsonConfig,
@@ -532,7 +533,7 @@ pub mod extractors {
     pub use fastapi_core::{
         Accept, ApiKey, ApiKeyConfig, AppState, Authorization, BackgroundTasks, BasicAuth,
         BearerToken, ContentType, Cookie, Form, FormExtractError, FormExtractErrorKind, Header,
-        HeaderValues, Host, Json, JsonConfig, MultipartForm, NamedHeader,
+        HeaderValues, HeaderValuesExtractError, Host, Json, JsonConfig, MultipartForm, NamedHeader,
         OAuth2AuthorizationCodeBearer, OAuth2PasswordBearer, OAuth2PasswordRequestForm,
         OAuth2PasswordRequestFormStrict, OpenIdConnect, Page, Pagination, PaginationConfig, Path,
         PathParams, Query, QueryParams, Security, SecurityScopeConfig, SecurityScopes, State,
@@ -545,8 +546,8 @@ pub mod extract {
     pub use fastapi_core::{
         Accept, ApiKey, ApiKeyConfig, ApiKeyError, ApiKeyErrorKind, ApiKeyLocation, AppState,
         Authorization, ContentType, Form, FormExtractError, FormExtractErrorKind, FromHeaderValue,
-        Header, HeaderExtractError, HeaderName, HeaderValues, Host, Json, JsonConfig,
-        JsonExtractError, MultipartForm, NamedHeader, OAuth2AuthorizationCodeBearer,
+        Header, HeaderExtractError, HeaderName, HeaderValues, HeaderValuesExtractError, Host, Json,
+        JsonConfig, JsonExtractError, MultipartForm, NamedHeader, OAuth2AuthorizationCodeBearer,
         OAuth2AuthorizationCodeBearerConfig, OAuth2BearerError, OAuth2BearerErrorKind,
         OAuth2PasswordBearer, OAuth2PasswordBearerConfig, OAuth2PasswordRequestForm,
         OAuth2PasswordRequestFormStrict, OpenIdConnect, OpenIdConnectConfig, OpenIdConnectError,

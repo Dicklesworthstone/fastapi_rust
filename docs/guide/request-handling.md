@@ -35,7 +35,44 @@ let content_type = req.header("Content-Type");
 
 // Get all headers
 let headers = req.headers();
+
+// Get each occurrence of one header, in arrival order
+let tags: Vec<&[u8]> = req.headers().get_all("X-Tag").collect();
 ```
+
+`Headers::append` preserves earlier occurrences; `insert` replaces them.
+Header names are case-insensitive. `get_all` keeps field boundaries, so a comma
+inside one value is not treated as another occurrence. `iter_all` visits every
+occurrence, retaining order within each header name. Existing single-value
+`get` and `iter` lookups retain their transport behavior: HTTP/1 and test requests
+use the last occurrence, while HTTP/2 retains its joined scalar view.
+Protocol-normalized Host and Content-Length fields keep their existing transport
+representation and validation.
+
+Use `HeaderValues<T, N>` for typed repeated fields:
+
+```rust
+use fastapi_rust::prelude::*;
+use fastapi_rust::extract::{HeaderName, HeaderValues};
+
+struct Tags;
+impl HeaderName for Tags {
+    const NAME: &'static str = "X-Tag";
+}
+
+#[get("/tags")]
+async fn tags(values: HeaderValues<String, Tags>) -> Json<Vec<String>> {
+    Json(values.into_inner())
+}
+```
+
+Two `X-Tag` field lines produce two values, in their original order. A single
+field containing `first, second` produces one string. Required extraction rejects
+an absent header; `Option<HeaderValues<T, N>>` returns `None` only for absence.
+Malformed supplied values still return 422, with a location such as
+`["header", "X-Tag", 1]` for the second occurrence. Their original text or invalid
+UTF-8 bytes are retained in the validation input. Register an exception handler
+for `HeaderValuesExtractError` to customize these responses.
 
 ### Method and Path
 

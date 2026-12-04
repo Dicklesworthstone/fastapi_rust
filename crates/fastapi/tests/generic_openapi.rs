@@ -1579,3 +1579,256 @@ mod directional_models {
         );
     }
 }
+
+mod repeated_headers {
+    use super::*;
+    use fastapi_rust::core::{CookieName, HeaderName};
+    use fastapi_rust::{HeaderValues, HeaderValuesExtractError, OpenApiConfig, OpenApiExt};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Tags;
+    impl HeaderName for Tags {
+        const NAME: &'static str = "X-Tag";
+    }
+
+    struct Session;
+    impl CookieName for Session {
+        const NAME: &'static str = "session";
+    }
+
+    #[get("/repeated-headers")]
+    async fn repeated(
+        values: HeaderValues<String, Tags>,
+        session: Cookie<u32, Session>,
+        request: &Request,
+    ) -> Json<Value> {
+        Json(json!({
+            "values": values.into_inner(),
+            "scalar": std::str::from_utf8(request.headers().get("x-tag").unwrap()).unwrap(),
+            "session": *session,
+        }))
+    }
+
+    #[get("/optional-repeated-headers")]
+    async fn optional(
+        values: Option<fastapi_rust::extract::HeaderValues<u32, Tags>>,
+        session: Option<Cookie<u32, Session>>,
+    ) -> Json<Value> {
+        Json(json!({
+            "values": values.map(HeaderValues::into_inner),
+            "session": session.map(|cookie| *cookie),
+        }))
+    }
+
+    #[get("/numeric-repeated-headers")]
+    async fn numeric(values: HeaderValues<u32, Tags>) -> Json<Vec<u32>> {
+        Json(values.into_inner())
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    struct Filter {
+        limit: u32,
+    }
+
+    #[get("/repeated-validation")]
+    async fn repeated_validation(
+        filter: Query<Filter>,
+        values: HeaderValues<u32, Tags>,
+        _session: Cookie<u32, Session>,
+        calls: State<Arc<AtomicUsize>>,
+    ) -> Json<Value> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Json(json!({"limit": filter.limit, "values": values.into_inner()}))
+    }
+
+    fn app() -> App {
+        App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(repeated_route())
+            .route_entry(optional_route())
+            .route_entry(numeric_route())
+            .build()
+    }
+
+    #[test]
+    fn repeated_header_routes_preserve_values_and_describe_headers_and_cookies() {
+        let app = app();
+        let exported = serde_json::to_value(app.openapi()).unwrap();
+        let client = TestClient::new(app);
+        let served: Value = client.get("/openapi.json").send().json().unwrap();
+        assert_eq!(served, exported);
+
+        for (path, required, item_type) in [
+            ("/repeated-headers", true, "string"),
+            ("/optional-repeated-headers", false, "integer"),
+        ] {
+            let parameters = served["paths"][path]["get"]["parameters"]
+                .as_array()
+                .unwrap();
+            let header = parameters
+                .iter()
+                .find(|parameter| parameter["in"] == "header")
+                .unwrap();
+            assert_eq!(header["name"], "X-Tag");
+            assert_eq!(header["required"], required);
+            assert_eq!(header["schema"]["type"], "array");
+            assert_eq!(header["schema"]["items"]["type"], item_type);
+            let cookie = parameters
+                .iter()
+                .find(|parameter| parameter["in"] == "cookie")
+                .unwrap();
+            assert_eq!(cookie["name"], "session");
+            assert_eq!(cookie["required"], required);
+            assert_eq!(cookie["schema"]["type"], "integer");
+            assert!(served["paths"][path]["get"]["responses"]["422"].is_object());
+        }
+
+        let response = client
+            .get("/repeated-headers")
+            .header_str("X-Tag", "first, second")
+            .header_str("x-tag", "")
+            .header_str("X-TAG", "last")
+            .cookie("session", "17")
+            .send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!({
+                "values": ["first, second", "", "last"],
+                "scalar": "last",
+                "session": 17,
+            })
+        );
+
+        let missing_cookie = client
+            .get("/repeated-headers")
+            .header_str("X-Tag", "one")
+            .send();
+        assert_eq!(missing_cookie.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            missing_cookie.json::<Value>().unwrap()["detail"][0]["loc"],
+            json!(["cookie", "session"])
+        );
+    }
+
+    #[test]
+    fn optional_repeated_headers_keep_missing_invalid_and_empty_distinct() {
+        let client = TestClient::new(app());
+        let absent = client.get("/optional-repeated-headers").send();
+        assert_eq!(absent.status(), StatusCode::OK);
+        assert_eq!(
+            absent.json::<Value>().unwrap(),
+            json!({"values": null, "session": null})
+        );
+        let valid = client
+            .get("/optional-repeated-headers")
+            .header_str("X-Tag", "7")
+            .header_str("x-tag", "8")
+            .cookie("session", "9")
+            .send();
+        assert_eq!(
+            valid.json::<Value>().unwrap(),
+            json!({"values": [7, 8], "session": 9})
+        );
+
+        for invalid in ["bad, value", ""] {
+            let response = client
+                .get("/optional-repeated-headers")
+                .header_str("X-Tag", "7")
+                .header_str("x-tag", invalid)
+                .send();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let error: Value = response.json().unwrap();
+            assert_eq!(error["detail"][0]["loc"], json!(["header", "X-Tag", 1]));
+            assert_eq!(error["detail"][0]["input"], invalid);
+        }
+        let invalid_utf8 = client
+            .get("/optional-repeated-headers")
+            .header_str("X-Tag", "7")
+            .header("x-tag", vec![0xff])
+            .send();
+        assert_eq!(invalid_utf8.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let error: Value = invalid_utf8.json().unwrap();
+        assert_eq!(error["detail"][0]["loc"], json!(["header", "X-Tag", 1]));
+        assert_eq!(error["detail"][0]["input"], json!([255]));
+    }
+
+    #[test]
+    fn repeated_header_errors_join_independent_validation_failures_in_order() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = TestClient::new(
+            App::builder()
+                .state(Arc::clone(&calls))
+                .route_entry(repeated_validation_route())
+                .build(),
+        );
+        let rejected = client
+            .get("/repeated-validation?limit=bad")
+            .header_str("X-Tag", "7")
+            .header_str("x-tag", "invalid")
+            .send();
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let errors: Value = rejected.json().unwrap();
+        assert_eq!(
+            errors["detail"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|error| error["loc"].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                json!(["query", "limit"]),
+                json!(["header", "X-Tag", 1]),
+                json!(["cookie", "session"]),
+            ]
+        );
+        assert_eq!(errors["detail"][1]["input"], "invalid");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let accepted = client
+            .get("/repeated-validation?limit=3")
+            .header_str("X-Tag", "7")
+            .header_str("x-tag", "8")
+            .cookie("session", "9")
+            .send();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert_eq!(
+            accepted.json::<Value>().unwrap(),
+            json!({"limit": 3, "values": [7, 8]})
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn repeated_header_errors_reach_exact_handlers_and_adjust_validation_metadata() {
+        let client = TestClient::new(
+            App::builder()
+                .openapi(OpenApiConfig::new())
+                .route_entry(numeric_route())
+                .exception_handler::<HeaderValuesExtractError, _>(|_, error| {
+                    Response::with_status(StatusCode::CONFLICT)
+                        .header("content-type", b"application/json".to_vec())
+                        .body(fastapi_rust::ResponseBody::Bytes(
+                            serde_json::to_vec(&error.into_validation_errors().errors).unwrap(),
+                        ))
+                })
+                .build(),
+        );
+        let response = client
+            .get("/numeric-repeated-headers")
+            .header_str("X-Tag", "7")
+            .header_str("x-tag", "not-a-number")
+            .send();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let errors: Value = response.json().unwrap();
+        assert_eq!(errors[0]["loc"], json!(["header", "X-Tag", 1]));
+        assert_eq!(errors[0]["input"], "not-a-number");
+        let served: Value = client.get("/openapi.json").send().json().unwrap();
+        assert!(
+            served["paths"]["/numeric-repeated-headers"]["get"]["responses"]
+                .get("422")
+                .is_none()
+        );
+    }
+}

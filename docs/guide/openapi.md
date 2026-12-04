@@ -1,7 +1,7 @@
 # OpenAPI Documentation
 
 `App` serves an OpenAPI 3.1 document from registered route metadata. Route macros
-connect JSON models and responses, named query/header fields, typed path
+connect JSON models and responses, named query/header/cookie fields, typed path
 parameters, and built-in authentication metadata to this document. Full coverage of every extractor, serde representation
 and security flow remains incomplete; see the parity matrix and Beads.
 
@@ -21,6 +21,24 @@ let spec = OpenApiBuilder::new("My API", "1.0.0")
     .server("https://api.example.com", Some("Production".into()))
     .build();
 ```
+
+## Typed Headers and Cookies
+
+`NamedHeader<T, N>` documents a scalar header, and `HeaderValues<T, N>` documents
+an array whose items use `T`'s input schema. `Cookie<T, N>` documents a parameter
+with `in: "cookie"`. Names come from the actual `HeaderName::NAME` or
+`CookieName::NAME` marker, including qualified extractor types. `Option` wrappers
+make the corresponding parameter optional while retaining validation errors for
+invalid supplied input.
+
+Repeated-header values correspond to separate field occurrences; commas within
+one occurrence are not split. Clients must send the field occurrences expected
+by the extractor. The generated parameter schema describes the resulting value
+array. Routes using these extractors include the default 422 response unless
+an exact custom exception handler overrides that rejection type.
+
+Manually constructed routes can use `.header_schema::<T, N>(required)` or
+`.cookie_schema::<T, N>(required)`; use `Vec<T>` for the array header schema.
 
 ## Typed Path Parameters
 
@@ -71,7 +89,7 @@ those numeric values.
 
 ## Input and Output Schemas
 
-Generated request bodies, forms, query fields, headers, and path parameters use
+Generated request bodies, forms, query fields, headers, cookies, and path parameters use
 Serde's deserialization representation. Responses use its serialization
 representation. A model can therefore describe both sides of an endpoint:
 

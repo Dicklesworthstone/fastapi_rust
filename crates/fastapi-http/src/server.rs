@@ -7787,15 +7787,10 @@ fn request_from_h2_headers(headers: http2::HeaderList) -> Result<H2RequestHead, 
     }
 
     for (n, v) in req_headers {
-        if let Some(mut combined) = req.headers_mut().remove(&n) {
-            // RFC 9113 section 8.2.3 permits splitting cookies for HPACK.
-            // Other repeated field lines retain their wire order as a list.
-            combined.extend_from_slice(if n == "cookie" { b"; " } else { b", " });
-            combined.extend_from_slice(&v);
-            req.headers_mut().insert(n, combined);
-        } else {
-            req.headers_mut().insert(n, v);
-        }
+        // Preserve the existing scalar view, including RFC 9113's Cookie join,
+        // while retaining raw occurrence boundaries for typed list extraction.
+        let separator = if n == "cookie" { b"; " } else { b", " };
+        req.headers_mut().append_with_separator(n, v, separator);
     }
 
     Ok(H2RequestHead {
@@ -10293,6 +10288,73 @@ mod tests {
             head.request.headers().get("accept"),
             Some(b"application/json, text/plain".as_slice())
         );
+        assert_eq!(
+            head.request.headers().get_all("cookie").collect::<Vec<_>>(),
+            vec![b"session=first".as_slice(), b"csrf=second"]
+        );
+        assert_eq!(
+            head.request.headers().get_all("accept").collect::<Vec<_>>(),
+            vec![b"application/json".as_slice(), b"text/plain"]
+        );
+    }
+
+    #[test]
+    fn repeated_header_extraction_matches_http1_and_http2_occurrences() {
+        use fastapi_core::{FromRequest, HeaderName, HeaderValues, HeaderValuesExtractError};
+
+        #[derive(Debug)]
+        struct Tags;
+        impl HeaderName for Tags {
+            const NAME: &'static str = "x-tag";
+        }
+
+        fn requests(values: &[&[u8]]) -> [Request; 2] {
+            let mut wire = b"GET / HTTP/1.1\r\nHost: example.com\r\n".to_vec();
+            let mut headers = h2_request_head(b"GET", b"/");
+            for value in values {
+                wire.extend_from_slice(b"X-Tag: ");
+                wire.extend_from_slice(value);
+                wire.extend_from_slice(b"\r\n");
+                headers.push((b"x-tag".to_vec(), value.to_vec()));
+            }
+            wire.extend_from_slice(b"\r\n");
+            [
+                crate::parser::Parser::new().parse(&wire).unwrap(),
+                request_from_h2_headers(headers).unwrap().request,
+            ]
+        }
+
+        let ctx = RequestContext::new(Cx::for_testing(), 1);
+        for mut request in requests(&[b"first, second", b"", b"last"]) {
+            let values = block_on(HeaderValues::<String, Tags>::from_request(
+                &ctx,
+                &mut request,
+            ))
+            .unwrap();
+            assert_eq!(values.values, ["first, second", "", "last"]);
+        }
+        for mut request in requests(&[b"7", b"8", b"9"]) {
+            let values =
+                block_on(HeaderValues::<u32, Tags>::from_request(&ctx, &mut request)).unwrap();
+            assert_eq!(values.values, [7, 8, 9]);
+        }
+        for mut request in requests(&[b"7", b"bad, value"]) {
+            let error =
+                block_on(HeaderValues::<u32, Tags>::from_request(&ctx, &mut request)).unwrap_err();
+            assert!(
+                matches!(error, HeaderValuesExtractError::ParseError { index: 1, value, .. } if value == "bad, value")
+            );
+        }
+        for mut request in requests(&[b"valid", &[0xff]]) {
+            let error = block_on(HeaderValues::<String, Tags>::from_request(
+                &ctx,
+                &mut request,
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(error, HeaderValuesExtractError::InvalidUtf8 { index: 1, value, .. } if value == [0xff])
+            );
+        }
     }
 
     // ========================================================================

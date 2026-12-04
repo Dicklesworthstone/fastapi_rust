@@ -8137,7 +8137,13 @@ where
 
 /// Multiple header values extractor.
 ///
-/// Extracts all values for a header that may appear multiple times.
+/// Extracts every field occurrence in wire order, using a [`HeaderName`] marker.
+/// Commas inside one field value are preserved; this extractor does not parse
+/// field-specific comma-separated list syntax.
+///
+/// At least one occurrence is required. `Option<HeaderValues<T, N>>` returns
+/// `None` only when the header is absent. Invalid supplied occurrences produce
+/// a 422 error whose location includes their zero-based occurrence index.
 #[derive(Debug, Clone)]
 pub struct HeaderValues<T, N> {
     /// All extracted header values.
@@ -8166,6 +8172,12 @@ impl<T, N> HeaderValues<T, N> {
     pub fn len(&self) -> usize {
         self.values.len()
     }
+
+    /// Consume the wrapper and return all extracted values.
+    #[must_use]
+    pub fn into_inner(self) -> Vec<T> {
+        self.values
+    }
 }
 
 impl<T, N> Deref for HeaderValues<T, N> {
@@ -8173,6 +8185,278 @@ impl<T, N> Deref for HeaderValues<T, N> {
 
     fn deref(&self) -> &Self::Target {
         &self.values
+    }
+}
+
+/// A missing or malformed repeated header field.
+#[derive(Debug)]
+pub enum HeaderValuesExtractError {
+    /// No field occurrence was supplied.
+    MissingHeader {
+        /// Expected header name.
+        name: String,
+    },
+    /// An occurrence is not valid UTF-8 text.
+    InvalidUtf8 {
+        /// Expected header name.
+        name: String,
+        /// Zero-based occurrence index.
+        index: usize,
+        /// Original bytes, preserved in the validation error input.
+        value: Vec<u8>,
+    },
+    /// A text occurrence cannot be converted to the requested type.
+    ParseError {
+        /// Expected header name.
+        name: String,
+        /// Zero-based occurrence index.
+        index: usize,
+        /// Original field value.
+        value: String,
+        /// Requested value type.
+        expected: &'static str,
+        /// Conversion failure explanation.
+        message: String,
+    },
+}
+
+impl HeaderValuesExtractError {
+    /// Convert this typed rejection into its indexed 422 validation payload.
+    #[must_use]
+    pub fn into_validation_errors(self) -> ValidationErrors {
+        let error = match self {
+            Self::MissingHeader { name } => {
+                ValidationError::missing(crate::error::loc::header(&name))
+                    .with_msg(format!("Missing required header: {name}"))
+            }
+            Self::InvalidUtf8 { name, index, value } => {
+                let mut location = crate::error::loc::header(&name);
+                location.push(crate::error::LocItem::index(index));
+                ValidationError::type_error(location, "string")
+                    .with_msg(format!(
+                        "Header '{name}' occurrence {index} contains invalid UTF-8"
+                    ))
+                    .with_input(serde_json::json!(value))
+            }
+            Self::ParseError {
+                name,
+                index,
+                value,
+                expected,
+                message,
+            } => {
+                let mut location = crate::error::loc::header(&name);
+                location.push(crate::error::LocItem::index(index));
+                ValidationError::type_error(location, expected)
+                    .with_msg(format!("Failed to parse as {expected}: {message}"))
+                    .with_input(serde_json::Value::String(value))
+            }
+        };
+        ValidationErrors::single(error)
+    }
+}
+
+impl fmt::Display for HeaderValuesExtractError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingHeader { name } => write!(formatter, "Missing required header: {name}"),
+            Self::InvalidUtf8 { name, index, .. } => {
+                write!(
+                    formatter,
+                    "Header '{name}' occurrence {index} contains invalid UTF-8"
+                )
+            }
+            Self::ParseError {
+                name,
+                index,
+                expected,
+                message,
+                ..
+            } => write!(
+                formatter,
+                "Failed to parse header '{name}' occurrence {index} as {expected}: {message}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for HeaderValuesExtractError {}
+
+impl IntoResponse for HeaderValuesExtractError {
+    fn into_validation_errors(self) -> Result<ValidationErrors, Self> {
+        Ok(HeaderValuesExtractError::into_validation_errors(self))
+    }
+
+    fn into_response(self) -> crate::response::Response {
+        self.into_validation_errors().into_response()
+    }
+}
+
+impl<T, N> FromRequest for HeaderValues<T, N>
+where
+    T: FromHeaderValue + Send + Sync + 'static,
+    N: HeaderName + Send + Sync + 'static,
+{
+    type Error = HeaderValuesExtractError;
+    const HAS_VALIDATION_RESPONSE: bool = true;
+
+    fn is_missing(error: &Self::Error) -> bool {
+        matches!(error, HeaderValuesExtractError::MissingHeader { .. })
+    }
+
+    fn validation_location() -> Vec<crate::error::LocItem> {
+        crate::error::loc::header(N::NAME)
+    }
+
+    async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
+        let mut values = Vec::new();
+        for (index, bytes) in req.headers().get_all(N::NAME).enumerate() {
+            let text =
+                std::str::from_utf8(bytes).map_err(|_| HeaderValuesExtractError::InvalidUtf8 {
+                    name: N::NAME.to_string(),
+                    index,
+                    value: bytes.to_vec(),
+                })?;
+            let value = T::from_header_value(text).map_err(|message| {
+                HeaderValuesExtractError::ParseError {
+                    name: N::NAME.to_string(),
+                    index,
+                    value: text.to_string(),
+                    expected: T::type_name(),
+                    message,
+                }
+            })?;
+            values.push(value);
+        }
+        if values.is_empty() {
+            return Err(HeaderValuesExtractError::MissingHeader {
+                name: N::NAME.to_string(),
+            });
+        }
+        Ok(Self::new(values))
+    }
+}
+
+#[cfg(test)]
+mod header_values_tests {
+    use super::*;
+    use crate::request::Method;
+
+    #[derive(Debug)]
+    struct Tags;
+
+    impl HeaderName for Tags {
+        const NAME: &'static str = "X-Tag";
+    }
+
+    fn context() -> RequestContext {
+        RequestContext::new(asupersync::Cx::for_testing(), 1)
+    }
+
+    fn payload(error: HeaderValuesExtractError) -> serde_json::Value {
+        let response = error.into_response();
+        assert_eq!(response.status().as_u16(), 422);
+        let (_, _, body) = response.into_parts();
+        let crate::response::ResponseBody::Bytes(body) = body else {
+            panic!("validation errors must be JSON bytes");
+        };
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[test]
+    fn repeated_headers_preserve_order_commas_empty_values_and_scalar_controls() {
+        let ctx = context();
+        let mut request = Request::new(Method::Get, "/");
+        for (name, value) in [("x-tag", "first, second"), ("X-TAG", ""), ("X-Tag", "last")] {
+            request
+                .headers_mut()
+                .append(name, value.as_bytes().to_vec());
+        }
+        let values = futures_executor::block_on(HeaderValues::<String, Tags>::from_request(
+            &ctx,
+            &mut request,
+        ))
+        .unwrap();
+        assert_eq!(values.into_inner(), ["first, second", "", "last"]);
+        let single = futures_executor::block_on(NamedHeader::<String, Tags>::from_request(
+            &ctx,
+            &mut request,
+        ))
+        .unwrap();
+        assert_eq!(single.value, "last");
+
+        let mut joined = Request::new(Method::Get, "/");
+        joined
+            .headers_mut()
+            .append_with_separator("X-Tag", b"10".to_vec(), b", ");
+        joined
+            .headers_mut()
+            .append_with_separator("x-tag", b"20".to_vec(), b", ");
+        let values =
+            futures_executor::block_on(HeaderValues::<u32, Tags>::from_request(&ctx, &mut joined))
+                .unwrap();
+        assert_eq!(values.values, [10, 20]);
+        assert_eq!(joined.headers().get("x-tag"), Some(b"10, 20".as_slice()));
+    }
+
+    #[test]
+    fn optional_repeated_headers_distinguish_absence_from_invalid_occurrences() {
+        let ctx = context();
+        let mut request = Request::new(Method::Get, "/");
+        let missing =
+            futures_executor::block_on(HeaderValues::<u32, Tags>::from_request(&ctx, &mut request))
+                .unwrap_err();
+        assert_eq!(
+            payload(missing)["detail"][0]["loc"],
+            serde_json::json!(["header", "X-Tag"])
+        );
+        assert!(
+            futures_executor::block_on(Option::<HeaderValues<u32, Tags>>::from_request(
+                &ctx,
+                &mut request,
+            ))
+            .unwrap()
+            .is_none()
+        );
+
+        request.headers_mut().append("x-tag", b"7".to_vec());
+        request
+            .headers_mut()
+            .append("X-Tag", b"invalid, value".to_vec());
+        let error = futures_executor::block_on(Option::<HeaderValues<u32, Tags>>::from_request(
+            &ctx,
+            &mut request,
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            &error,
+            HeaderValuesExtractError::ParseError { index: 1, .. }
+        ));
+        let payload = payload(error);
+        assert_eq!(
+            payload["detail"][0]["loc"],
+            serde_json::json!(["header", "X-Tag", 1])
+        );
+        assert_eq!(payload["detail"][0]["input"], "invalid, value");
+    }
+
+    #[test]
+    fn malformed_later_occurrence_preserves_utf8_bytes_and_index() {
+        let ctx = context();
+        let mut request = Request::new(Method::Get, "/");
+        request.headers_mut().append("x-tag", b"valid".to_vec());
+        request.headers_mut().append("x-tag", vec![0xff, 0xfe]);
+        let error = futures_executor::block_on(Option::<HeaderValues<String, Tags>>::from_request(
+            &ctx,
+            &mut request,
+        ))
+        .unwrap_err();
+        let payload = payload(error);
+        assert_eq!(
+            payload["detail"][0]["loc"],
+            serde_json::json!(["header", "X-Tag", 1])
+        );
+        assert_eq!(payload["detail"][0]["input"], serde_json::json!([255, 254]));
     }
 }
 

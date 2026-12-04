@@ -186,7 +186,78 @@ impl RequestAuthority {
 /// HTTP headers collection.
 #[derive(Debug, Default)]
 pub struct Headers {
-    inner: HashMap<String, Vec<u8>>,
+    inner: HashMap<String, HeaderEntry>,
+}
+
+/// A single field needs only its byte-buffer allocation.
+/// Repeated fields retain their boundaries independently of a transport's
+/// optional combined view for existing scalar consumers.
+#[derive(Debug)]
+enum HeaderEntry {
+    Single(Vec<u8>),
+    Repeated {
+        values: Vec<Vec<u8>>,
+        combined: Option<Vec<u8>>,
+    },
+}
+
+impl HeaderEntry {
+    fn value(&self) -> &[u8] {
+        match self {
+            Self::Single(value) => value,
+            Self::Repeated { values, combined } => combined
+                .as_deref()
+                .unwrap_or_else(|| values.last().expect("repeated headers are nonempty")),
+        }
+    }
+
+    fn values(&self) -> &[Vec<u8>] {
+        match self {
+            Self::Single(value) => std::slice::from_ref(value),
+            Self::Repeated { values, .. } => values,
+        }
+    }
+
+    fn into_value(self) -> Vec<u8> {
+        match self {
+            Self::Single(value) => value,
+            Self::Repeated {
+                mut values,
+                combined,
+            } => combined.unwrap_or_else(|| values.pop().expect("repeated headers are nonempty")),
+        }
+    }
+
+    fn append(&mut self, value: Vec<u8>, separator: Option<&[u8]>) {
+        match self {
+            Self::Single(previous) => {
+                let combined = separator.map(|separator| {
+                    let mut combined = previous.clone();
+                    combined.extend_from_slice(separator);
+                    combined.extend_from_slice(&value);
+                    combined
+                });
+                *self = Self::Repeated {
+                    values: vec![std::mem::take(previous), value],
+                    combined,
+                };
+            }
+            Self::Repeated { values, combined } => {
+                *combined = separator.map(|separator| {
+                    let mut joined = combined.take().unwrap_or_else(|| {
+                        values
+                            .last()
+                            .expect("repeated headers are nonempty")
+                            .clone()
+                    });
+                    joined.extend_from_slice(separator);
+                    joined.extend_from_slice(&value);
+                    joined
+                });
+                values.push(value);
+            }
+        }
+    }
 }
 
 impl Headers {
@@ -197,11 +268,25 @@ impl Headers {
     }
 
     /// Get a header value by name (case-insensitive).
+    ///
+    /// Appended fields use the last occurrence unless the transport supplies a
+    /// combined scalar view. Use [`Self::get_all`] for the original field values.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&[u8]> {
         self.inner
             .get(&name.to_ascii_lowercase())
-            .map(Vec::as_slice)
+            .map(HeaderEntry::value)
+    }
+
+    /// Get every occurrence of a header in its original order.
+    ///
+    /// Header names are case-insensitive. Field values remain separate even
+    /// when a value contains commas or a transport supplies a combined view.
+    pub fn get_all<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        self.inner
+            .get(&name.to_ascii_lowercase())
+            .into_iter()
+            .flat_map(|entry| entry.values().iter().map(Vec::as_slice))
     }
 
     /// Returns true if a header is present (case-insensitive).
@@ -210,10 +295,12 @@ impl Headers {
         self.inner.contains_key(&name.to_ascii_lowercase())
     }
 
-    /// Insert a header.
+    /// Insert a header, replacing all previous occurrences of the same name.
     pub fn insert(&mut self, name: impl Into<String>, value: impl Into<Vec<u8>>) {
-        self.inner
-            .insert(name.into().to_ascii_lowercase(), value.into());
+        self.inner.insert(
+            name.into().to_ascii_lowercase(),
+            HeaderEntry::Single(value.into()),
+        );
     }
 
     /// Insert a header from borrowed name/value slices.
@@ -221,22 +308,79 @@ impl Headers {
     /// This is a convenience for parsers that already have `&str`/`&[u8]` and want
     /// to avoid constructing intermediate owned buffers.
     pub fn insert_from_slice(&mut self, name: &str, value: &[u8]) {
-        self.inner.insert(name.to_ascii_lowercase(), value.to_vec());
+        self.inner.insert(
+            name.to_ascii_lowercase(),
+            HeaderEntry::Single(value.to_vec()),
+        );
     }
 
-    /// Remove a header value by name (case-insensitive).
+    /// Append a header without losing earlier occurrences.
+    ///
+    /// Scalar lookup returns this occurrence. Use [`Self::insert`] when an
+    /// explicit replacement is intended.
+    pub fn append(&mut self, name: impl Into<String>, value: impl Into<Vec<u8>>) {
+        self.append_value(name.into().to_ascii_lowercase(), value.into(), None);
+    }
+
+    /// Append borrowed parser slices without an intermediate owned name.
+    pub fn append_from_slice(&mut self, name: &str, value: &[u8]) {
+        self.append_value(name.to_ascii_lowercase(), value.to_vec(), None);
+    }
+
+    /// Append an occurrence while retaining a transport's combined scalar view.
+    ///
+    /// The previous [`Self::get`] value and new value are joined with `separator`;
+    /// [`Self::get_all`] still returns the original, unsplit occurrences. HTTP/2
+    /// uses this for its existing list and Cookie lookup behavior.
+    pub fn append_with_separator(
+        &mut self,
+        name: impl Into<String>,
+        value: impl Into<Vec<u8>>,
+        separator: &[u8],
+    ) {
+        self.append_value(
+            name.into().to_ascii_lowercase(),
+            value.into(),
+            Some(separator),
+        );
+    }
+
+    fn append_value(&mut self, name: String, value: Vec<u8>, separator: Option<&[u8]>) {
+        match self.inner.entry(name) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(HeaderEntry::Single(value));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().append(value, separator);
+            }
+        }
+    }
+
+    /// Remove all occurrences, returning the prior scalar lookup value.
     pub fn remove(&mut self, name: &str) -> Option<Vec<u8>> {
-        self.inner.remove(&name.to_ascii_lowercase())
+        self.inner
+            .remove(&name.to_ascii_lowercase())
+            .map(HeaderEntry::into_value)
     }
 
-    /// Iterate over all headers as (name, value) pairs.
+    /// Iterate over one scalar lookup value per header name.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.inner
             .iter()
-            .map(|(name, value)| (name.as_str(), value.as_slice()))
+            .map(|(name, entry)| (name.as_str(), entry.value()))
     }
 
-    /// Returns the number of headers.
+    /// Iterate over every raw field occurrence, preserving order within a name.
+    pub fn iter_all(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.inner.iter().flat_map(|(name, entry)| {
+            entry
+                .values()
+                .iter()
+                .map(move |value| (name.as_str(), value.as_slice()))
+        })
+    }
+
+    /// Returns the number of distinct header names.
     #[must_use]
     pub fn len(&self) -> usize {
         self.inner.len()
@@ -246,6 +390,70 @@ impl Headers {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::Headers;
+
+    #[test]
+    fn appended_occurrences_preserve_boundaries_and_scalar_last_value() {
+        let mut headers = Headers::new();
+        headers.append("X-Tag", b"first, quoted".to_vec());
+        headers.append_from_slice("x-TAG", b"");
+        headers.append("X-TAG", vec![0xff]);
+
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers.get("x-tag"), Some([0xff].as_slice()));
+        assert_eq!(
+            headers.get_all("X-Tag").collect::<Vec<_>>(),
+            vec![b"first, quoted".as_slice(), b"".as_slice(), &[0xff]]
+        );
+        assert_eq!(headers.iter().count(), 1);
+        assert_eq!(headers.iter_all().count(), 3);
+        assert!(headers.get_all("missing").next().is_none());
+    }
+
+    #[test]
+    fn explicit_replacement_and_removal_clear_all_occurrences() {
+        let mut headers = Headers::new();
+        headers.append("x-tag", b"first".to_vec());
+        headers.append("x-tag", b"second".to_vec());
+        headers.insert_from_slice("X-TAG", b"replacement");
+        assert_eq!(
+            headers.get_all("x-tag").collect::<Vec<_>>(),
+            vec![b"replacement".as_slice()]
+        );
+        headers.append("x-tag", b"last".to_vec());
+        assert_eq!(headers.remove("X-Tag"), Some(b"last".to_vec()));
+        assert!(!headers.contains("x-tag"));
+        assert!(headers.get_all("x-tag").next().is_none());
+        assert!(headers.is_empty());
+    }
+
+    #[test]
+    fn combined_lookup_keeps_original_values_and_reuses_the_joined_view() {
+        let mut headers = Headers::new();
+        for value in [b"a, b".as_slice(), b"c", b"d"] {
+            headers.append_with_separator("accept", value.to_vec(), b", ");
+        }
+        assert_eq!(headers.get("accept"), Some(b"a, b, c, d".as_slice()));
+        assert_eq!(
+            headers.get_all("accept").collect::<Vec<_>>(),
+            vec![b"a, b".as_slice(), b"c", b"d"]
+        );
+        assert_eq!(headers.remove("accept"), Some(b"a, b, c, d".to_vec()));
+        assert!(headers.is_empty());
+
+        headers.append_with_separator("cookie", b"a=1".to_vec(), b"; ");
+        headers.append_with_separator("COOKIE", b"b=2".to_vec(), b"; ");
+        assert_eq!(headers.get("cookie"), Some(b"a=1; b=2".as_slice()));
+        headers.insert("cookie", b"c=3".to_vec());
+        assert_eq!(
+            headers.get_all("cookie").collect::<Vec<_>>(),
+            vec![b"c=3".as_slice()]
+        );
     }
 }
 

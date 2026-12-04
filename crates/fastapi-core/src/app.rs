@@ -985,6 +985,27 @@ impl RouteEntry {
         self
     }
 
+    /// Describe a cookie using its actual CookieName marker constant.
+    #[must_use]
+    pub fn cookie_schema<T: fastapi_openapi::JsonSchema, N: crate::extract::CookieName>(
+        mut self,
+        required: bool,
+    ) -> Self {
+        let schema = self.openapi.schema::<T>();
+        self.openapi.parameters.push(fastapi_openapi::Parameter {
+            name: N::NAME.to_string(),
+            location: fastapi_openapi::ParameterLocation::Cookie,
+            required,
+            schema: Some(schema),
+            title: None,
+            description: None,
+            deprecated: false,
+            example: None,
+            examples: HashMap::new(),
+        });
+        self
+    }
+
     /// Calls the handler with the given context and request.
     pub async fn call(&self, ctx: &RequestContext, req: &mut Request) -> Response {
         (self.handler)(ctx, req).await

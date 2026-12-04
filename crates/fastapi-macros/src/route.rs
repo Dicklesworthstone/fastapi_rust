@@ -965,6 +965,14 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
                 let value = types.first()?;
                 let name = types.get(1)?;
                 Some(quote! { .header_schema::<#value, #name>(#required) })
+            } else if let Some(types) = generic_types(extractor, "HeaderValues") {
+                let value = types.first()?;
+                let name = types.get(1)?;
+                Some(quote! { .header_schema::<::std::vec::Vec<#value>, #name>(#required) })
+            } else if let Some(types) = generic_types(extractor, "Cookie") {
+                let value = types.first()?;
+                let name = types.get(1)?;
+                Some(quote! { .cookie_schema::<#value, #name>(#required) })
             } else {
                 None
             }

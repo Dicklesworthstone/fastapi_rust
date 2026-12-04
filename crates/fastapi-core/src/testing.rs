@@ -1121,7 +1121,7 @@ impl<'a, H: Handler + 'static> RequestBuilder<'a, H> {
         request.set_body(self.body);
 
         for (name, value) in self.headers {
-            request.headers_mut().insert(name, value);
+            request.headers_mut().append(name, value);
         }
 
         self.client.execute(request)
@@ -4656,7 +4656,7 @@ impl TestServer {
         for (name, value) in &parsed.headers {
             request
                 .headers_mut()
-                .insert(name.clone(), value.as_bytes().to_vec());
+                .append_from_slice(name, value.as_bytes());
         }
 
         // Set body
@@ -8499,6 +8499,48 @@ mod test_server_tests {
             }
         }
         String::from_utf8_lossy(&out).to_string()
+    }
+
+    #[test]
+    #[serial(testing_network)]
+    fn test_client_and_test_server_preserve_repeated_header_occurrences() {
+        fn app() -> App {
+            App::builder()
+                .get(
+                    "/headers",
+                    |_ctx: &RequestContext, request: &mut Request| {
+                        let values: Vec<_> = request
+                            .headers()
+                            .get_all("x-tag")
+                            .map(|value| std::str::from_utf8(value).unwrap())
+                            .collect();
+                        std::future::ready(Response::json(&values).unwrap())
+                    },
+                )
+                .build()
+        }
+
+        let client = TestClient::new(app());
+        let response = client
+            .get("/headers")
+            .header_str("X-Tag", "first, second")
+            .header_str("x-tag", "")
+            .header_str("X-TAG", "last")
+            .send();
+        let expected = serde_json::json!(["first, second", "", "last"]);
+        assert_eq!(response.json::<serde_json::Value>().unwrap(), expected);
+
+        let server = TestServer::start(app());
+        let response = send_request(
+            server.addr(),
+            b"GET /headers HTTP/1.1\r\nHost: localhost\r\nX-Tag: first, second\r\nx-tag:\r\nX-TAG: last\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            expected
+        );
     }
 
     #[test]

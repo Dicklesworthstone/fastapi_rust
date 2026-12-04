@@ -759,12 +759,12 @@ impl Parser {
         let headers =
             HeadersParser::parse_with_limits(&buffer[header_start..header_end + 4], &self.limits)?;
 
-        // Set headers (using optimized insert to avoid double allocation)
+        // Retain each raw field occurrence after framing and syntax validation.
         for header in headers.iter() {
             let header = header?;
             request
                 .headers_mut()
-                .insert_from_slice(header.name(), header.value());
+                .append_from_slice(header.name(), header.value());
         }
 
         // Set body
@@ -1049,12 +1049,12 @@ impl StatefulParser {
                     let header_slice = &self.buffer[header_start..body_start];
                     let headers = HeadersParser::parse_with_limits(header_slice, &self.limits)?;
 
-                    // Use optimized insert to avoid double allocation
+                    // Preserve repeated fields without changing scalar lookup.
                     for header in headers.iter() {
                         let header = header?;
                         request
                             .headers_mut()
-                            .insert_from_slice(header.name(), header.value());
+                            .append_from_slice(header.name(), header.value());
                     }
 
                     let body_length = headers.body_length();
@@ -2667,6 +2667,77 @@ mod tests {
         assert!(request.headers().get("Host").is_some());
         assert!(request.headers().get("X-Custom").is_some());
         assert!(request.headers().get("Accept").is_some());
+    }
+
+    #[test]
+    fn owned_parsers_preserve_repeated_header_occurrences_and_last_scalar_value() {
+        let wire = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Tag: first, second\r\nx-tag:\r\nX-TAG: last\r\n\r\n";
+        let direct = Parser::new().parse(wire).unwrap();
+        let mut parser = StatefulParser::new();
+        let split = wire.len() - 8;
+        assert!(matches!(
+            parser.feed(&wire[..split]).unwrap(),
+            ParseStatus::Incomplete
+        ));
+        let ParseStatus::Complete {
+            request: incremental,
+            ..
+        } = parser.feed(&wire[split..]).unwrap()
+        else {
+            panic!("complete request expected");
+        };
+
+        for request in [direct, incremental] {
+            assert_eq!(
+                request.headers().get_all("x-tag").collect::<Vec<_>>(),
+                vec![b"first, second".as_slice(), b"", b"last"]
+            );
+            assert_eq!(request.headers().get("X-Tag"), Some(b"last".as_slice()));
+            assert_eq!(
+                request.headers().get("host"),
+                Some(b"example.com".as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_handoff_preserves_duplicates_after_framing_validation() {
+        let wire = b"POST / HTTP/1.1\r\nHost: example.com\r\nX-Tag: first\r\nContent-Length: 8\r\nx-tag: second\r\nContent-Length: 8\r\n\r\nab";
+        let mut parser = StatefulParser::new();
+        assert!(matches!(
+            parser.feed_for_streaming(wire, 0).unwrap(),
+            ParseStatus::Incomplete
+        ));
+        let head = parser.take_streaming_head().unwrap();
+        assert_eq!(head.body_length, BodyLength::ContentLength(8));
+        assert_eq!(head.buffered, b"ab");
+        assert_eq!(
+            head.request.headers().get_all("x-tag").collect::<Vec<_>>(),
+            vec![b"first".as_slice(), b"second"]
+        );
+        assert_eq!(
+            head.request
+                .headers()
+                .get_all("content-length")
+                .collect::<Vec<_>>(),
+            vec![b"8".as_slice(), b"8"]
+        );
+        assert_eq!(
+            head.request.headers().get("content-length"),
+            Some(b"8".as_slice())
+        );
+
+        for invalid in [
+            b"POST / HTTP/1.1\r\nContent-Length: 8\r\nContent-Length: 9\r\n\r\n".as_slice(),
+            b"POST / HTTP/1.1\r\nContent-Length: 8\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ] {
+            assert!(Parser::new().parse(invalid).is_err());
+            assert!(
+                StatefulParser::new()
+                    .feed_for_streaming(invalid, 0)
+                    .is_err()
+            );
+        }
     }
 
     // ========================================================================
