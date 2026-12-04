@@ -59,17 +59,18 @@ mod dependency;
 pub mod digest;
 pub mod docs;
 pub mod error;
-mod extract;
+pub mod extract;
 pub mod logging;
 pub mod middleware;
 pub mod multipart;
 mod password;
 pub mod range;
-mod request;
-mod response;
+pub mod request;
+pub mod response;
 pub mod routing;
 mod security;
 pub mod shutdown;
+pub mod sse;
 pub mod static_files;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -114,6 +115,9 @@ pub use request::{
     BackgroundTasks, BackgroundTasksInner, Body, Headers, HttpVersion, Method, Request,
     RequestAuthority, RequestBodyStream, RequestBodyStreamError,
 };
+// Shared transport adapter used by HTTP owners and integration tests.
+#[doc(hidden)]
+pub use response::poll_body_chunk;
 pub use response::{
     Binary, BodyStream, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BUFFER_SIZE, FileResponse, FileStream,
     Html, IntoResponse, Link, LinkHeader, LinkRel, NoContent, Redirect, Response, ResponseBody,
@@ -123,6 +127,7 @@ pub use response::{
     exclude_fields, include_fields, mime_type_for_extension,
 };
 pub use security::{Security, SecurityScopeConfig, SecurityScopes};
+pub use sse::{SseConfig, SseEvent, SseResponse, SseStream, sse_response};
 pub use static_files::{StaticFiles, StaticFilesConfig};
 pub use websocket::{
     Frame as WebSocketFrame, Message as WebSocketMessage, OpCode as WebSocketOpCode, WS_GUID,

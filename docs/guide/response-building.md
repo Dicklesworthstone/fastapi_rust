@@ -394,6 +394,74 @@ For a custom handler, `StaticFiles::serve_request(ctx, request)` honors the actu
 request method, headers, and cancellation context. `serve(path)` is a GET-only
 convenience method for direct use.
 
+## Server-Sent Events
+
+Return the nameable `SseResponse` type from a typed route to send an event stream
+and document `text/event-stream` in OpenAPI:
+
+```rust
+use fastapi_rust::prelude::*;
+
+#[get("/events")]
+async fn events() -> SseResponse {
+    let source = asupersync::stream::iter(vec![
+        SseEvent::new("connected").event_type("status").id("1"),
+        SseEvent::new("first line\nsecond line\n"),
+    ]);
+    SseResponse::with_config(
+        source,
+        SseConfig::new()
+            .keep_alive_secs(15)
+            .keep_alive_comment("heartbeat"),
+    )
+}
+
+let app = App::builder().route_entry(events_route()).build();
+```
+
+The example source is finite. A long-lived source may wait asynchronously for
+application events; it must implement `asupersync::stream::Stream<Item = SseEvent>`
+and be `Send + 'static`. The response pins and boxes its source, so `!Unpin`
+streams and async stream adapters work without exposing their concrete type in
+the handler signature. `Result<SseResponse, HttpError>` also preserves the SSE
+success contract and normal error handling. As with other return types, an
+opaque `impl IntoResponse` signature cannot supply inferred OpenAPI metadata.
+
+Idle sources send comment heartbeats every 30 seconds by default. Configuration
+changes that interval and comment; `disable_keep_alive()` or
+`keep_alive_secs(0)` disables heartbeats. The owned timer starts on the first
+body poll, and each event or heartbeat starts a fresh interval. Ready events and
+source completion take priority over a due heartbeat. Delayed polling emits at
+most one heartbeat at a time. Comments do not dispatch browser message events
+or change the last event ID.
+
+SSE uses an explicit HTTP 200 response with `Content-Type: text/event-stream`,
+`Cache-Control: no-cache`, and `X-Accel-Buffering: no`. Keep the route's normal
+200 status for an EventSource endpoint. Like file and explicit responses, SSE
+preserves its own status and headers instead of applying staged
+`ResponseContext` metadata. For custom response headers, convert with
+`IntoResponse::into_response_with_context` and then use the ordinary `Response`
+header methods; explicit route documentation is available for a `Response`
+return type. Connection framing belongs to the HTTP transport, so the same SSE
+response works over HTTP/1 and HTTP/2 without a connection-specific header.
+
+The encoder prefixes every data/comment line, normalizes CR/LF/CRLF line endings,
+and preserves trailing data newlines. Event types and IDs have CR/LF removed to
+keep them within a single field; IDs containing NUL are omitted, and an empty
+ID clears the client's saved ID. `retry_ms` sets the client's reconnect delay.
+An ID does not retain events on the server: applications implement their own
+replay policy using the client's `Last-Event-ID` request header.
+
+Typed SSE responses observe request cancellation even with heartbeats disabled.
+Cancellation ends the body with an error, and dropping the body releases the
+source, heartbeat timer, and cancellation observer. A closed connection is
+detected by transport I/O; periodic heartbeats let a quiet HTTP/1 stream notice
+failed writes. A peer closing only its send direction may still receive events.
+Dependency cleanup follows the normal response lifecycle, and interrupted
+streams do not run successful-response background work. `TestClient` collects
+finite SSE bodies; use a live connection to exercise unbounded streams,
+heartbeats, and client disconnects.
+
 ## Next Steps
 
 - [Error Handling](error-handling.md) - Structured error responses

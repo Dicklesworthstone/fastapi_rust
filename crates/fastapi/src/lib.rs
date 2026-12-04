@@ -299,10 +299,10 @@ pub use fastapi_core::{
     OpenApiConfig, Request, RequestAuthority, RequestId, RequestIdConfig, RequestIdMiddleware,
     Response, ResponseBody, ResponseContext, ResponseDef, ResponseFieldSelection, ResponseModel,
     ResponseModelConfig, ResponseValidationError, RouterDependency, RouterRoute, Security,
-    SecurityScopeConfig, SecurityScopes, StateContainer, StaticFiles, StaticFilesConfig,
-    StatusCode, StreamConfig, StreamError, ValidatedResponse, ValidationError, ValidationErrors,
-    WebSocket, WebSocketError, WebSocketFrame, WebSocketHandshakeError, WebSocketMessage,
-    WebSocketOpCode,
+    SecurityScopeConfig, SecurityScopes, SseConfig, SseEvent, SseResponse, SseStream,
+    StateContainer, StaticFiles, StaticFilesConfig, StatusCode, StreamConfig, StreamError,
+    ValidatedResponse, ValidationError, ValidationErrors, WebSocket, WebSocketError,
+    WebSocketFrame, WebSocketHandshakeError, WebSocketMessage, WebSocketOpCode, sse_response,
 };
 
 // Re-export extractors
@@ -489,6 +489,10 @@ pub mod prelude {
         // Server
         Server,
         ServerConfig,
+        SseConfig,
+        SseEvent,
+        SseResponse,
+        SseStream,
         State,
         StaticFiles,
         StaticFilesConfig,
@@ -516,6 +520,7 @@ pub mod prelude {
         post,
         put,
         serve,
+        sse_response,
     };
     // Crate names the proc-macro expansions refer to; see the note at the crate root.
     #[doc(hidden)]

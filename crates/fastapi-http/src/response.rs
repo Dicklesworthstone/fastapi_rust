@@ -147,7 +147,7 @@ impl Stream for ChunkedEncoder {
         let Some(body) = self.body.as_mut() else {
             return Poll::Ready(None);
         };
-        match fastapi_core::response::poll_body_chunk(body, cx) {
+        match fastapi_core::poll_body_chunk(body, cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(Self::encode_chunk(&chunk)))),
             Poll::Ready(Some(Err(error))) => {

@@ -19,6 +19,363 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+mod server_sent_events {
+    use super::*;
+    use asupersync::signal::ShutdownController;
+    use asupersync::stream::Stream;
+    use fastapi_core::{IntoResponse, SseConfig, SseEvent, SseResponse};
+    use std::future::Future;
+    use std::net::Shutdown;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll};
+
+    const HEARTBEAT: &[u8] = b": wire\n: data: hidden\n\n";
+    const EVENT: &[u8] = b"event: update\nid: final\ndata: one\ndata: two\ndata: \n\n";
+    type Events = Arc<Mutex<Vec<&'static str>>>;
+
+    struct Source {
+        ready: Pin<Box<dyn Future<Output = ()> + Send>>,
+        sent: bool,
+        events: Events,
+    }
+
+    impl Stream for Source {
+        type Item = SseEvent;
+
+        fn poll_next(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Option<SseEvent>> {
+            if self.sent {
+                return Poll::Ready(None);
+            }
+            std::task::ready!(self.ready.as_mut().poll(task));
+            self.sent = true;
+            self.events.lock().unwrap().push("event");
+            Poll::Ready(Some(
+                SseEvent::new("one\r\ntwo\n")
+                    .event_type("update")
+                    .id("final"),
+            ))
+        }
+    }
+
+    impl Drop for Source {
+        fn drop(&mut self) {
+            self.events.lock().unwrap().push("producer dropped");
+        }
+    }
+
+    struct Fixture {
+        server: Arc<TcpServer>,
+        addr: SocketAddr,
+        thread: Option<std::thread::JoinHandle<()>>,
+        gate: Arc<ShutdownController>,
+        events: Events,
+        cleaned: mpsc::Receiver<()>,
+    }
+
+    impl Fixture {
+        fn spawn(handler_mode: bool) -> Self {
+            let gate = Arc::new(ShutdownController::new());
+            let handler_gate = Arc::clone(&gate);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let handler_events = Arc::clone(&events);
+            let (cleaned_tx, cleaned) = mpsc::channel();
+            let app = App::builder()
+                .get(
+                    "/events",
+                    move |ctx: &RequestContext, request: &mut Request| {
+                        let cleanup_events = Arc::clone(&handler_events);
+                        let cleaned_tx = cleaned_tx.clone();
+                        ctx.cleanup_stack().push(Box::new(move || {
+                            Box::pin(async move {
+                                let mut events = cleanup_events.lock().unwrap();
+                                assert!(events.contains(&"producer dropped"));
+                                assert!(!events.contains(&"cleanup"));
+                                events.push("cleanup");
+                                cleaned_tx.send(()).unwrap();
+                            })
+                        }));
+                        let background_events = Arc::clone(&handler_events);
+                        let background = fastapi_core::BackgroundTasks::new();
+                        background
+                            .add(move || background_events.lock().unwrap().push("background"));
+                        request.insert_extension(background);
+                        let gate = Arc::clone(&handler_gate);
+                        let source = Source {
+                            ready: Box::pin(async move { gate.subscribe().wait().await }),
+                            sent: false,
+                            events: Arc::clone(&handler_events),
+                        };
+                        std::future::ready(
+                            SseResponse::with_config(
+                                source,
+                                SseConfig::new()
+                                    .keep_alive_secs(1)
+                                    .keep_alive_comment("wire\rdata: hidden"),
+                            )
+                            .into_response_with_context(ctx, request),
+                        )
+                    },
+                )
+                .build();
+            let config = ServerConfig::new("127.0.0.1:0")
+                .with_request_timeout_secs(5)
+                .with_response_write_timeout(Duration::from_millis(100))
+                .with_drain_timeout(Duration::from_millis(200));
+            let (server, addr, thread) = spawn_configured_cleanup_server(app, handler_mode, config);
+            Self {
+                server,
+                addr,
+                thread: Some(thread),
+                gate,
+                events,
+                cleaned,
+            }
+        }
+
+        fn connect(&self) -> TcpStream {
+            let client = TcpStream::connect(self.addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+        }
+
+        fn http1(&self) -> TcpStream {
+            let mut client = self.connect();
+            client
+                .write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                client.read_exact(&mut byte).unwrap();
+                header.push(byte[0]);
+                assert!(header.len() < 8192);
+            }
+            let header = String::from_utf8(header).unwrap().to_ascii_lowercase();
+            assert!(header.starts_with("http/1.1 200 "));
+            assert!(header.contains("\r\ncontent-type: text/event-stream\r\n"));
+            assert!(header.contains("\r\ntransfer-encoding: chunked\r\n"));
+            client
+        }
+
+        fn cleanup(&self, success: bool) {
+            self.cleaned
+                .recv_timeout(Duration::from_secs(5))
+                .expect("bounded SSE cleanup");
+            let events = self.events.lock().unwrap();
+            for once in ["producer dropped", "cleanup"] {
+                assert_eq!(events.iter().filter(|event| **event == once).count(), 1);
+            }
+            assert_eq!(events.contains(&"event"), success);
+            assert_eq!(events.contains(&"background"), success);
+            let position = |event| events.iter().position(|seen| *seen == event).unwrap();
+            assert!(position("producer dropped") < position("cleanup"));
+            if success {
+                assert!(position("event") < position("producer dropped"));
+                assert!(position("producer dropped") < position("background"));
+                assert!(position("background") < position("cleanup"));
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.server.shutdown();
+            self.gate.shutdown();
+            drop(TcpStream::connect(self.addr));
+            if let Some(thread) = self.thread.take() {
+                let result = thread.join();
+                if !std::thread::panicking() {
+                    result.expect("SSE server join");
+                }
+            }
+        }
+    }
+
+    fn read_chunk(client: &mut TcpStream) -> Vec<u8> {
+        let mut line = Vec::new();
+        while !line.ends_with(b"\r\n") {
+            let mut byte = [0];
+            client.read_exact(&mut byte).unwrap();
+            line.push(byte[0]);
+            assert!(line.len() < 32);
+        }
+        let len = usize::from_str_radix(std::str::from_utf8(&line[..line.len() - 2]).unwrap(), 16)
+            .unwrap();
+        assert!(len < 8192);
+        let mut chunk = vec![0; len];
+        client.read_exact(&mut chunk).unwrap();
+        let mut crlf = [0; 2];
+        client.read_exact(&mut crlf).unwrap();
+        assert_eq!(&crlf, b"\r\n");
+        chunk
+    }
+
+    #[test]
+    fn http1_sse_heartbeat_survives_write_idle_and_peer_send_half_close() {
+        for handler_mode in [false, true] {
+            let fixture = Fixture::spawn(handler_mode);
+            let mut client = fixture.http1();
+            client.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(read_chunk(&mut client), HEARTBEAT);
+            assert!(matches!(
+                fixture.cleaned.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            fixture.gate.shutdown();
+            let mut event = read_chunk(&mut client);
+            for _ in 0..3 {
+                if event != HEARTBEAT {
+                    break;
+                }
+                event = read_chunk(&mut client);
+            }
+            assert_eq!(event, EVENT);
+            assert!(
+                read_chunk(&mut client).is_empty(),
+                "EOF ends chunked response successfully"
+            );
+            fixture.cleanup(true);
+        }
+    }
+
+    #[test]
+    fn http1_sse_heartbeat_detects_disconnected_quiet_client_and_releases_producer() {
+        for handler_mode in [false, true] {
+            let fixture = Fixture::spawn(handler_mode);
+            let mut client = fixture.http1();
+            assert_eq!(read_chunk(&mut client), HEARTBEAT);
+            client.shutdown(Shutdown::Both).unwrap();
+            drop(client);
+            fixture.cleanup(false);
+        }
+    }
+
+    fn write_frame(client: &mut TcpStream, kind: u8, flags: u8, id: u32, body: &[u8]) {
+        let length = u32::try_from(body.len()).unwrap().to_be_bytes();
+        client.write_all(&length[1..]).unwrap();
+        client.write_all(&[kind, flags]).unwrap();
+        client.write_all(&id.to_be_bytes()).unwrap();
+        client.write_all(body).unwrap();
+    }
+
+    fn read_frame(client: &mut TcpStream) -> (u8, u8, u32, Vec<u8>) {
+        let mut header = [0; 9];
+        client.read_exact(&mut header).unwrap();
+        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        assert!(length <= 16_384);
+        let mut body = vec![0; length];
+        client.read_exact(&mut body).unwrap();
+        let id = u32::from_be_bytes(header[5..9].try_into().unwrap()) & 0x7fff_ffff;
+        (header[3], header[4], id, body)
+    }
+
+    #[test]
+    fn http2_sse_heartbeat_eof_and_stream_reset_preserve_body_ownership() {
+        for reset in [false, true] {
+            let fixture = Fixture::spawn(false);
+            let mut client = fixture.connect();
+            client
+                .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                .unwrap();
+            write_frame(&mut client, 0x4, 0, 0, &[]);
+            let mut headers = Vec::new();
+            for (name, value) in [
+                (":method", "GET"),
+                (":path", "/events"),
+                (":scheme", "http"),
+                (":authority", "localhost"),
+            ] {
+                fastapi_http::http2::hpack_encode_literal_without_indexing(
+                    &mut headers,
+                    name.as_bytes(),
+                    value.as_bytes(),
+                );
+            }
+            write_frame(&mut client, 0x1, 0x5, 1, &headers);
+            let mut saw_headers = false;
+            let mut saw_heartbeat = false;
+            for _ in 0..8 {
+                let (kind, flags, id, payload) = read_frame(&mut client);
+                match kind {
+                    0x4 if flags & 1 == 0 => write_frame(&mut client, 0x4, 1, 0, &[]),
+                    0x1 => {
+                        assert_eq!((id, flags & 0x5), (1, 0x4));
+                        let fields = fastapi_http::http2::HpackDecoder::new()
+                            .decode(&payload)
+                            .unwrap();
+                        assert!(
+                            fields.contains(&(
+                                b"content-type".to_vec(),
+                                b"text/event-stream".to_vec()
+                            ))
+                        );
+                        assert!(!fields.iter().any(|(name, _)| name == b"connection"));
+                        saw_headers = true;
+                    }
+                    0x0 => {
+                        assert_eq!((id, flags & 1), (1, 0));
+                        assert_eq!(payload, HEARTBEAT);
+                        saw_heartbeat = true;
+                        break;
+                    }
+                    0x4 => {}
+                    _ => panic!("unexpected SSE HTTP/2 frame {kind}"),
+                }
+            }
+            assert!(saw_headers && saw_heartbeat);
+            if reset {
+                write_frame(&mut client, 0x3, 0, 1, &8_u32.to_be_bytes());
+                fixture.cleanup(false);
+                write_frame(&mut client, 0x6, 0, 0, b"still-up");
+                let mut acknowledged = false;
+                for _ in 0..8 {
+                    let (kind, flags, id, payload) = read_frame(&mut client);
+                    if kind == 0x6 {
+                        assert_eq!((flags, id), (1, 0));
+                        assert_eq!(payload, b"still-up");
+                        acknowledged = true;
+                        break;
+                    }
+                    assert_eq!(
+                        (kind, id),
+                        (0x0, 1),
+                        "only already queued stream data may precede PING"
+                    );
+                }
+                assert!(
+                    acknowledged,
+                    "reset must leave sibling connection traffic usable"
+                );
+            } else {
+                fixture.gate.shutdown();
+                let mut body = Vec::new();
+                let mut ended = false;
+                for _ in 0..8 {
+                    let (kind, flags, id, payload) = read_frame(&mut client);
+                    assert_eq!((kind, id), (0x0, 1));
+                    if payload != HEARTBEAT {
+                        body.extend_from_slice(&payload);
+                    }
+                    if flags & 1 != 0 {
+                        ended = true;
+                        break;
+                    }
+                }
+                assert!(ended, "finite SSE source must end the HTTP/2 stream");
+                assert_eq!(body, EVENT);
+                fixture.cleanup(true);
+            }
+            client.shutdown(Shutdown::Both).unwrap();
+        }
+    }
+}
+
 mod response_output_idle {
     use super::*;
     use asupersync::signal::ShutdownController;

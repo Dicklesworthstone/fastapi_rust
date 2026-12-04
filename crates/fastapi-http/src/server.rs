@@ -2652,7 +2652,7 @@ impl H2ResponseOutput {
             return Poll::Ready(Ok(()));
         };
         let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fastapi_core::response::poll_body_chunk(stream, task)
+            fastapi_core::poll_body_chunk(stream, task)
         }));
         let polled = match polled {
             Ok(polled) => polled,
@@ -4501,7 +4501,7 @@ async fn write_h2_response(
                     peer,
                     stream_id,
                     peer_max_frame_size,
-                    poll_fn(|cx| fastapi_core::response::poll_body_chunk(&mut s, cx)),
+                    poll_fn(|cx| fastapi_core::poll_body_chunk(&mut s, cx)),
                 )
                 .await?
                 else {
@@ -8909,7 +8909,7 @@ mod tests {
         config: &'a ServerConfig,
     ) -> (
         H2Multiplexer<'a, H2TestDispatch, H2TestFuture>,
-        fastapi_core::request::RequestBodyStream,
+        fastapi_core::RequestBodyStream,
     ) {
         let (incoming, body) = H2IncomingBodyOwner::new(None);
         let (reader, _) = body.into_stream().unwrap();

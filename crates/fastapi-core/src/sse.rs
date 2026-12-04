@@ -48,21 +48,27 @@
 //!
 //! # Keep-Alive
 //!
-//! Use [`SseEvent::comment()`] to send keep-alive comments that prevent
-//! connection timeouts without sending actual events.
+//! Idle streams send a keep-alive comment every 30 seconds by default.
+//! [`SseConfig`] changes the interval and comment, or disables heartbeats.
+//! [`SseEvent::comment()`] also allows application-supplied comments.
 //!
 //! # Cancellation
 //!
-//! SSE streams integrate with asupersync's cancellation. When the client
-//! disconnects, the stream will be cancelled at the next checkpoint.
+//! Typed SSE responses bind the request's cancellation context. Transport failures
+//! are detected by normal response writes, including heartbeats. Dropping the
+//! response drops its event source and owned timer; cancellation is a body error,
+//! so an interrupted stream is not reported as a successfully completed response.
 
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use asupersync::stream::Stream;
+use asupersync::time::{Sleep, wall_now};
+use asupersync::{Cx, Time};
 
-use crate::response::{Response, ResponseBody, StatusCode};
+use crate::response::{IntoResponse, Response, ResponseBody, StatusCode, StreamError};
 
 /// A Server-Sent Event.
 ///
@@ -148,6 +154,9 @@ impl SseEvent {
 
     /// Set the event type.
     ///
+    /// Carriage returns and line feeds are removed when encoding this single-line
+    /// field, so a field value cannot inject additional events or fields.
+    ///
     /// If not set, the event type defaults to "message".
     ///
     /// # Example
@@ -163,6 +172,10 @@ impl SseEvent {
     }
 
     /// Set the event ID.
+    ///
+    /// Carriage returns and line feeds are removed when encoding. IDs containing
+    /// a NUL character are omitted, as required by the event-stream parser.
+    /// An empty ID is preserved to reset the client's last event ID.
     ///
     /// The client stores this ID and sends it in the `Last-Event-ID` header
     /// when reconnecting, allowing the server to resume from where it left off.
@@ -208,7 +221,7 @@ impl SseEvent {
     /// ```
     #[must_use]
     pub fn retry(self, duration: Duration) -> Self {
-        self.retry_ms(duration.as_millis() as u64)
+        self.retry_ms(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
     }
 
     /// Format the event as SSE wire format.
@@ -220,24 +233,22 @@ impl SseEvent {
 
         // Write comment if present
         if let Some(ref comment) = self.comment {
-            for line in comment.lines() {
-                output.extend_from_slice(b": ");
-                output.extend_from_slice(line.as_bytes());
-                output.push(b'\n');
-            }
+            write_lines(&mut output, b": ", comment);
         }
 
         // Write event type if present
         if let Some(ref event_type) = self.event_type {
             output.extend_from_slice(b"event: ");
-            output.extend_from_slice(event_type.as_bytes());
+            write_single_line(&mut output, event_type);
             output.push(b'\n');
         }
 
         // Write ID if present
-        if let Some(ref id) = self.id {
+        if let Some(ref id) = self.id
+            && !id.contains('\0')
+        {
             output.extend_from_slice(b"id: ");
-            output.extend_from_slice(id.as_bytes());
+            write_single_line(&mut output, id);
             output.push(b'\n');
         }
 
@@ -250,15 +261,7 @@ impl SseEvent {
 
         // Write data lines (each line gets "data: " prefix)
         if let Some(ref data) = self.data {
-            for line in data.lines() {
-                output.extend_from_slice(b"data: ");
-                output.extend_from_slice(line.as_bytes());
-                output.push(b'\n');
-            }
-            // Handle case where data is empty or ends with newline
-            if data.is_empty() {
-                output.extend_from_slice(b"data: \n");
-            }
+            write_lines(&mut output, b"data: ", data);
         }
 
         // Events are terminated by a blank line
@@ -266,6 +269,30 @@ impl SseEvent {
 
         output
     }
+}
+
+// The event-stream grammar recognizes CR, LF, and CRLF as line endings. Preserve
+// the final empty line: the browser removes exactly one trailing LF from data.
+fn write_lines(output: &mut Vec<u8>, prefix: &[u8], mut value: &str) {
+    loop {
+        let end = value.find(['\r', '\n']).unwrap_or(value.len());
+        output.extend_from_slice(prefix);
+        output.extend_from_slice(value[..end].as_bytes());
+        output.push(b'\n');
+        if end == value.len() {
+            break;
+        }
+        let delimiter = if value[end..].starts_with("\r\n") {
+            2
+        } else {
+            1
+        };
+        value = &value[end + delimiter..];
+    }
+}
+
+fn write_single_line(output: &mut Vec<u8>, value: &str) {
+    output.extend(value.bytes().filter(|byte| !matches!(byte, b'\r' | b'\n')));
 }
 
 impl From<&str> for SseEvent {
@@ -282,15 +309,61 @@ impl From<String> for SseEvent {
 
 /// A wrapper that converts an async stream of SSE events into formatted bytes.
 ///
-/// This stream produces `Vec<u8>` chunks suitable for sending over HTTP.
+/// This stream produces fallible byte chunks suitable for [`ResponseBody::try_stream`].
+/// Cancellation is an error; source completion is the only successful end-of-stream.
 pub struct SseStream<S> {
-    inner: S,
+    inner: Option<S>,
+    interval: Duration,
+    heartbeat: Vec<u8>,
+    last_output_at: Option<Time>,
+    timer: Option<Sleep>,
+    cancel_cx: Option<Cx>,
+    cancel_wait: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl<S> SseStream<S> {
-    /// Create a new SSE stream wrapper.
+    /// Create a stream with the default 30-second idle heartbeat.
+    #[must_use]
     pub fn new(stream: S) -> Self {
-        Self { inner: stream }
+        Self::with_config(stream, SseConfig::default())
+    }
+
+    /// Create a stream with a configurable idle heartbeat.
+    ///
+    /// The timer starts when the stream is first polled, not when it is built.
+    /// Each delivered event or heartbeat starts a fresh interval. A zero interval
+    /// disables the timer. Ready events and end-of-stream take priority over it.
+    #[must_use]
+    pub fn with_config(stream: S, config: SseConfig) -> Self {
+        Self {
+            inner: Some(stream),
+            interval: Duration::from_secs(config.keep_alive_secs),
+            heartbeat: SseEvent::comment(config.keep_alive_comment).to_bytes(),
+            last_output_at: None,
+            timer: None,
+            cancel_cx: None,
+            cancel_wait: None,
+        }
+    }
+
+    /// Bind cancellation to the request that owns this stream.
+    #[must_use]
+    pub fn with_cx(mut self, cx: Cx) -> Self {
+        self.cancel_cx = Some(cx.clone());
+        self.cancel_wait = Some(Box::pin(async move { cx.cancelled().await }));
+        self
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel_cx.as_ref().is_some_and(Cx::is_cancel_requested)
+            || Cx::current().as_ref().is_some_and(Cx::is_cancel_requested)
+    }
+
+    fn finish(&mut self) {
+        self.timer = None;
+        self.cancel_wait = None;
+        self.inner = None;
+        self.last_output_at = None;
     }
 }
 
@@ -298,14 +371,68 @@ impl<S> Stream for SseStream<S>
 where
     S: Stream<Item = SseEvent> + Unpin,
 {
-    type Item = Vec<u8>;
+    type Item = Result<Vec<u8>, StreamError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match Pin::new(&mut self.inner).poll_next(cx) {
-            Poll::Ready(Some(event)) => Poll::Ready(Some(event.to_bytes())),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
+        if self.inner.is_none() {
+            return Poll::Ready(None);
         }
+        if self.cancelled() {
+            self.finish();
+            return Poll::Ready(Some(Err(StreamError::Cancelled)));
+        }
+
+        let next = Pin::new(self.inner.as_mut().expect("active SSE source")).poll_next(cx);
+        if self.cancelled() {
+            self.finish();
+            return Poll::Ready(Some(Err(StreamError::Cancelled)));
+        }
+        match next {
+            Poll::Ready(Some(event)) => {
+                self.timer = None;
+                self.last_output_at = Some(wall_now());
+                return Poll::Ready(Some(Ok(event.to_bytes())));
+            }
+            Poll::Ready(None) => {
+                self.finish();
+                return Poll::Ready(None);
+            }
+            Poll::Pending => {}
+        }
+        if let Some(cancelled) = &mut self.cancel_wait
+            && cancelled.as_mut().poll(cx).is_ready()
+        {
+            self.finish();
+            return Poll::Ready(Some(Err(StreamError::Cancelled)));
+        }
+        if self.cancelled() {
+            self.finish();
+            return Poll::Ready(Some(Err(StreamError::Cancelled)));
+        }
+        if self.interval.is_zero() {
+            return Poll::Pending;
+        }
+
+        if self.timer.is_none() {
+            let started = *self.last_output_at.get_or_insert_with(wall_now);
+            self.timer = Some(Sleep::after(started, self.interval));
+        }
+        if Pin::new(self.timer.as_mut().expect("active SSE heartbeat"))
+            .poll(cx)
+            .is_pending()
+        {
+            return Poll::Pending;
+        }
+
+        // Sleep also completes when its ambient task is cancelled. That must
+        // terminate the body with an error, never emit a spurious heartbeat.
+        if self.cancelled() {
+            self.finish();
+            return Poll::Ready(Some(Err(StreamError::Cancelled)));
+        }
+        self.timer = None;
+        self.last_output_at = Some(wall_now());
+        Poll::Ready(Some(Ok(self.heartbeat.clone())))
     }
 }
 
@@ -364,38 +491,45 @@ impl SseConfig {
 /// use fastapi_core::sse::{SseEvent, SseResponse};
 /// use asupersync::stream;
 ///
-/// async fn events() -> Response {
+/// async fn events() -> SseResponse {
 ///     let events = stream::iter(vec![
 ///         SseEvent::message("Hello"),
 ///         SseEvent::message("World"),
 ///     ]);
 ///
 ///     SseResponse::new(events)
-///         .into_response()
 /// }
 /// ```
-pub struct SseResponse<S> {
-    stream: S,
-    _config: SseConfig,
+pub struct SseResponse {
+    stream: Pin<Box<dyn Stream<Item = SseEvent> + Send>>,
+    config: SseConfig,
 }
 
-impl<S> SseResponse<S>
-where
-    S: Stream<Item = SseEvent> + Send + Unpin + 'static,
-{
+impl SseResponse {
     /// Create a new SSE response from an event stream.
-    pub fn new(stream: S) -> Self {
+    ///
+    /// The source is pinned and boxed so handlers can return this nameable type
+    /// directly, including when their source does not implement Unpin.
+    #[must_use]
+    pub fn new<S>(stream: S) -> Self
+    where
+        S: Stream<Item = SseEvent> + Send + 'static,
+    {
         Self {
-            stream,
-            _config: SseConfig::default(),
+            stream: Box::pin(stream),
+            config: SseConfig::default(),
         }
     }
 
     /// Create an SSE response with custom configuration.
-    pub fn with_config(stream: S, config: SseConfig) -> Self {
+    #[must_use]
+    pub fn with_config<S>(stream: S, config: SseConfig) -> Self
+    where
+        S: Stream<Item = SseEvent> + Send + 'static,
+    {
         Self {
-            stream,
-            _config: config,
+            stream: Box::pin(stream),
+            config,
         }
     }
 
@@ -404,17 +538,53 @@ where
     /// Sets the appropriate headers for SSE:
     /// - `Content-Type: text/event-stream`
     /// - `Cache-Control: no-cache`
-    /// - `Connection: keep-alive`
+    /// - `X-Accel-Buffering: no`
     #[must_use]
     pub fn into_response(self) -> Response {
-        let sse_stream = SseStream::new(self.stream);
+        self.build_response(None)
+    }
+
+    fn build_response(self, cx: Option<Cx>) -> Response {
+        let mut sse_stream = SseStream::with_config(self.stream, self.config);
+        if let Some(cx) = cx {
+            sse_stream = sse_stream.with_cx(cx);
+        }
 
         Response::with_status(StatusCode::OK)
             .header("content-type", b"text/event-stream".to_vec())
             .header("cache-control", b"no-cache".to_vec())
-            .header("connection", b"keep-alive".to_vec())
             .header("x-accel-buffering", b"no".to_vec()) // Disable nginx buffering
-            .body(ResponseBody::stream(sse_stream))
+            .body(ResponseBody::try_stream(sse_stream))
+    }
+}
+
+impl IntoResponse for SseResponse {
+    fn openapi_success_response() -> Option<(StatusCode, fastapi_openapi::Response)> {
+        Some((
+            StatusCode::OK,
+            fastapi_openapi::Response {
+                description: "Server-sent event stream".to_owned(),
+                content: std::collections::HashMap::from([(
+                    "text/event-stream".to_owned(),
+                    fastapi_openapi::MediaType {
+                        schema: Some(fastapi_openapi::Schema::string()),
+                        example: None,
+                    },
+                )]),
+            },
+        ))
+    }
+
+    fn into_response(self) -> Response {
+        self.build_response(None)
+    }
+
+    fn into_response_with_context(
+        self,
+        ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+    ) -> Response {
+        self.build_response(Some(ctx.cx().clone()))
     }
 }
 
@@ -434,7 +604,7 @@ where
 /// ```
 pub fn sse_response<S>(stream: S) -> Response
 where
-    S: Stream<Item = SseEvent> + Send + Unpin + 'static,
+    S: Stream<Item = SseEvent> + Send + 'static,
 {
     SseResponse::new(stream).into_response()
 }
@@ -571,5 +741,258 @@ mod tests {
         let bytes = event.to_bytes();
         let output = String::from_utf8_lossy(&bytes);
         assert!(output.contains("retry: 10000\n"));
+    }
+
+    #[test]
+    fn encoder_preserves_trailing_data_and_contains_field_injection() {
+        assert_eq!(
+            SseEvent::new("one\r\ntwo\rthree\n\n").to_bytes(),
+            b"data: one\ndata: two\ndata: three\ndata: \ndata: \n\n"
+        );
+        assert_eq!(
+            SseEvent::comment("beat\r\ndata: forged\r\rid: forged\n").to_bytes(),
+            b": beat\n: data: forged\n: \n: id: forged\n: \n\n"
+        );
+        assert_eq!(
+            SseEvent::new("hello")
+                .event_type("update\r\nid: forged")
+                .id("123\n\ndata: forged")
+                .to_bytes(),
+            b"event: updateid: forged\nid: 123data: forged\ndata: hello\n\n"
+        );
+        assert_eq!(SseEvent::comment("").to_bytes(), b": \n\n");
+        assert_eq!(SseEvent::new("").to_bytes(), b"data: \n\n");
+        assert_eq!(
+            SseEvent::new("unicode: \u{1f30d}\0")
+                .id("bad\0id")
+                .to_bytes(),
+            "data: unicode: \u{1f30d}\0\n\n".as_bytes()
+        );
+        assert_eq!(
+            SseEvent::new("reset").id("").to_bytes(),
+            b"id: \ndata: reset\n\n"
+        );
+        assert_eq!(
+            SseEvent::new("retry").retry(Duration::MAX).to_bytes(),
+            format!("retry: {}\ndata: retry\n\n", u64::MAX).as_bytes()
+        );
+    }
+
+    use asupersync::runtime::RuntimeBuilder;
+    use asupersync::time::{TimerDriverHandle, VirtualClock};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Wake, Waker};
+
+    #[derive(Default)]
+    struct SourceState {
+        ready: VecDeque<SseEvent>,
+        eof: bool,
+        polls: usize,
+        drops: usize,
+    }
+
+    struct ControlledSource(Arc<Mutex<SourceState>>);
+
+    impl Stream for ControlledSource {
+        type Item = SseEvent;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<SseEvent>> {
+            let mut state = self.0.lock().unwrap();
+            state.polls += 1;
+            if let Some(event) = state.ready.pop_front() {
+                Poll::Ready(Some(event))
+            } else if state.eof {
+                Poll::Ready(None)
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl Drop for ControlledSource {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().drops += 1;
+        }
+    }
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn with_native_clock(test: impl FnOnce(Arc<VirtualClock>, TimerDriverHandle)) {
+        let clock = Arc::new(VirtualClock::starting_at(Time::from_secs(10)));
+        let timers = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let runtime = RuntimeBuilder::current_thread()
+            .with_timer_driver(timers.clone())
+            .build()
+            .expect("native SSE timer runtime");
+        runtime.block_on(async move {
+            assert_eq!(wall_now(), Time::from_secs(10));
+            test(clock, timers);
+        });
+    }
+
+    fn take_chunk<S: Stream<Item = SseEvent> + Unpin>(
+        stream: &mut SseStream<S>,
+        cx: &mut Context<'_>,
+    ) -> Vec<u8> {
+        match Pin::new(stream).poll_next(cx) {
+            Poll::Ready(Some(Ok(bytes))) => bytes,
+            value => panic!("expected a ready SSE chunk, got {value:?}"),
+        }
+    }
+
+    #[test]
+    fn native_heartbeat_wakes_lazily_without_catch_up_and_drops_timer() {
+        with_native_clock(|clock, timers| {
+            let state = Arc::new(Mutex::new(SourceState::default()));
+            let mut stream = SseStream::with_config(
+                ControlledSource(Arc::clone(&state)),
+                SseConfig::new()
+                    .keep_alive_secs(1)
+                    .keep_alive_comment("tick\r\n"),
+            );
+            let wakes = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&waker);
+            assert_eq!(timers.pending_count(), 0);
+            clock.advance(10_000_000_000);
+            assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+            assert_eq!(timers.next_deadline(), Some(Time::from_secs(21)));
+            assert_eq!(timers.pending_count(), 1);
+            clock.advance(999_000_000);
+            assert_eq!(timers.process_timers(), 0);
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+            clock.advance(1_000_000);
+            assert_eq!(timers.process_timers(), 1);
+            assert!(wakes.0.load(Ordering::SeqCst) > 0);
+            assert_eq!(take_chunk(&mut stream, &mut cx), b": tick\n: \n\n");
+
+            clock.advance(10_000_000_000);
+            assert_eq!(take_chunk(&mut stream, &mut cx), b": tick\n: \n\n");
+            assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+            assert_eq!(timers.next_deadline(), Some(Time::from_secs(32)));
+            assert_eq!(timers.pending_count(), 1);
+            drop(stream);
+            assert_eq!(timers.pending_count(), 0);
+            assert_eq!(state.lock().unwrap().drops, 1);
+        });
+    }
+
+    #[test]
+    fn native_events_reset_idle_and_events_or_eof_win_due_heartbeats() {
+        with_native_clock(|clock, timers| {
+            let state = Arc::new(Mutex::new(SourceState::default()));
+            let mut stream = SseStream::with_config(
+                ControlledSource(Arc::clone(&state)),
+                SseConfig::new().keep_alive_secs(1),
+            );
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+            clock.advance(500_000_000);
+            state
+                .lock()
+                .unwrap()
+                .ready
+                .push_back(SseEvent::new("first"));
+            assert_eq!(take_chunk(&mut stream, &mut cx), b"data: first\n\n");
+            assert_eq!(timers.pending_count(), 0);
+            assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+            clock.advance(500_000_000);
+            assert_eq!(timers.process_timers(), 0, "event reset the old deadline");
+            assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+            clock.advance(500_000_000);
+            assert_eq!(timers.process_timers(), 1);
+            state.lock().unwrap().ready.push_back(SseEvent::new("due"));
+            assert_eq!(take_chunk(&mut stream, &mut cx), b"data: due\n\n");
+            assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+            clock.advance(1_000_000_000);
+            assert_eq!(timers.process_timers(), 1);
+            state.lock().unwrap().eof = true;
+            assert!(matches!(
+                Pin::new(&mut stream).poll_next(&mut cx),
+                Poll::Ready(None)
+            ));
+            assert_eq!(timers.pending_count(), 0);
+            assert_eq!(state.lock().unwrap().drops, 1);
+            let polls = state.lock().unwrap().polls;
+            assert!(matches!(
+                Pin::new(&mut stream).poll_next(&mut cx),
+                Poll::Ready(None)
+            ));
+            assert_eq!(state.lock().unwrap().polls, polls, "EOF is fused");
+        });
+    }
+
+    #[test]
+    fn native_disabled_heartbeat_has_no_timer_and_typed_cancellation_is_an_error() {
+        with_native_clock(|clock, timers| {
+            let state = Arc::new(Mutex::new(SourceState::default()));
+            let request_cx = crate::RequestContext::new(Cx::for_testing(), 1);
+            let request = crate::Request::new(crate::Method::Get, "/events");
+            let response = SseResponse::with_config(
+                ControlledSource(Arc::clone(&state)),
+                SseConfig::new().disable_keep_alive(),
+            )
+            .into_response_with_context(&request_cx, &request);
+            let ResponseBody::Stream(mut body) = response.into_parts().2 else {
+                panic!("SSE response must stream");
+            };
+            let wakes = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&waker);
+            assert!(body.as_mut().poll_next(&mut cx).is_pending());
+            clock.advance(3_600_000_000_000);
+            assert_eq!(timers.process_timers(), 0);
+            assert!(body.as_mut().poll_next(&mut cx).is_pending());
+            assert_eq!(timers.pending_count(), 0);
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+            request_cx
+                .cx()
+                .cancel_fast(asupersync::types::CancelKind::User);
+            assert!(
+                wakes.0.load(Ordering::SeqCst) > 0,
+                "bound request cancellation must wake a parked source"
+            );
+            assert!(matches!(
+                body.as_mut().poll_next(&mut cx),
+                Poll::Ready(Some(Err(StreamError::Cancelled)))
+            ));
+            assert_eq!(state.lock().unwrap().drops, 1);
+            assert!(matches!(
+                body.as_mut().poll_next(&mut cx),
+                Poll::Ready(None)
+            ));
+        });
+    }
+
+    #[test]
+    fn dropped_sse_unregisters_request_cancellation_observer() {
+        let state = Arc::new(Mutex::new(SourceState::default()));
+        let request_cx = Cx::for_testing();
+        let mut stream = SseStream::with_config(
+            ControlledSource(Arc::clone(&state)),
+            SseConfig::new().disable_keep_alive(),
+        )
+        .with_cx(request_cx.clone());
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+        drop(stream);
+        assert_eq!(state.lock().unwrap().drops, 1);
+        request_cx.cancel_fast(asupersync::types::CancelKind::User);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
     }
 }

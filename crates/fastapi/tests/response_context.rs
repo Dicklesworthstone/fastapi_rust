@@ -4,7 +4,7 @@
 #![allow(clippy::unused_async, clippy::result_large_err)]
 
 use fastapi_rust::core::middleware::{BoxFuture, Middleware};
-use fastapi_rust::core::response::{Redirect, SetCookie};
+use fastapi_rust::core::{Redirect, SetCookie};
 use fastapi_rust::prelude::*;
 use fastapi_rust::testing::{TestClient, TestResponse};
 use serde_json::{Value, json};
@@ -340,4 +340,101 @@ fn injected_response_metadata_adds_no_request_parameters_or_dynamic_openapi_stat
     let no_input = &served["paths"]["/revive-body"]["post"];
     assert!(no_input.get("requestBody").is_none());
     assert!(no_input["responses"].get("422").is_none());
+}
+
+mod server_sent_events {
+    use super::*;
+    use asupersync::stream::{self, StreamExt};
+
+    const WIRE: &[u8] =
+        b": greeting\n: data: hidden\n\nevent: update\nid: 1\ndata: hello\ndata: world\ndata: \n\n";
+
+    fn reply() -> SseResponse {
+        // The async adapter's future is not Unpin. The public response must
+        // accept it without exposing its concrete type in the handler signature.
+        let source = stream::iter(vec![
+            SseEvent::comment("greeting\rdata: hidden"),
+            SseEvent::new("hello\r\nworld\n")
+                .event_type("update")
+                .id("1"),
+        ])
+        .then(|event| async move { event });
+        SseResponse::with_config(source, SseConfig::new().disable_keep_alive())
+    }
+
+    #[get("/events")]
+    async fn events() -> SseResponse {
+        reply()
+    }
+
+    #[get("/maybe-events/{allowed}")]
+    async fn maybe_events(Path(allowed): Path<bool>) -> Result<SseResponse, HttpError> {
+        if allowed {
+            Ok(reply())
+        } else {
+            Err(HttpError::forbidden())
+        }
+    }
+
+    #[get("/head-events")]
+    async fn head_events() -> SseResponse {
+        SseResponse::new(stream::iter(std::iter::once_with(|| -> SseEvent {
+            panic!("HEAD must not poll the SSE producer");
+        })))
+    }
+
+    fn app() -> App {
+        App::builder()
+            .dependency(RouterDependency::from_extractor::<Depends<RefreshSession>>())
+            .route_entry(events_route())
+            .route_entry(maybe_events_route())
+            .route_entry(head_events_route())
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .build()
+    }
+
+    #[test]
+    fn typed_sse_and_result_preserve_wire_headers_and_error_semantics() {
+        let client = TestClient::new(app());
+        for path in ["/events", "/maybe-events/true"] {
+            let response = client.get(path).send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.header_str("content-type"),
+                Some("text/event-stream")
+            );
+            assert_eq!(response.header_str("cache-control"), Some("no-cache"));
+            assert_eq!(response.header_str("x-accel-buffering"), Some("no"));
+            assert!(response.header("connection").is_none());
+            assert_eq!(response.bytes(), WIRE);
+            assert_no_dependency_metadata(&response);
+        }
+        let forbidden = client.get("/maybe-events/false").send();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert_ne!(
+            forbidden.header_str("content-type"),
+            Some("text/event-stream")
+        );
+        assert_no_dependency_metadata(&forbidden);
+        let head = client.head("/head-events").send();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.header_str("content-type"), Some("text/event-stream"));
+        assert!(head.bytes().is_empty());
+    }
+
+    #[test]
+    fn typed_sse_openapi_matches_served_event_stream_for_plain_and_result_handlers() {
+        let app = app();
+        let exported = serde_json::to_value(app.openapi_builder().build()).unwrap();
+        let client = TestClient::new(app);
+        let served = client.get("/openapi.json").send().json::<Value>().unwrap();
+        assert_eq!(served, exported);
+        for path in ["/events", "/maybe-events/{allowed}", "/head-events"] {
+            let response = &served["paths"][path]["get"]["responses"]["200"];
+            let content = response["content"].as_object().unwrap();
+            assert_eq!(content.len(), 1);
+            assert_eq!(content["text/event-stream"]["schema"]["type"], "string");
+            assert!(content.get("application/json").is_none());
+        }
+    }
 }
