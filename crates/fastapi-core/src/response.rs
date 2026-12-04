@@ -1397,6 +1397,34 @@ pub trait IntoResponse {
     {
         self.into_response()
     }
+
+    /// Convert a handler value using the route's declared default status.
+    ///
+    /// Value responses such as `Json`, `Text`, and `()` use this status after
+    /// successful conversion. Explicit responses, redirects, files, and custom
+    /// response types preserve their own status by default. Custom value
+    /// responders can override this hook to opt into route defaults.
+    /// `Result` applies the default only to its successful branch, preserving
+    /// errors and exact-type exception handlers.
+    fn into_response_with_status(
+        self,
+        ctx: &crate::context::RequestContext,
+        req: &crate::request::Request,
+        _status: StatusCode,
+    ) -> Response
+    where
+        Self: Sized,
+    {
+        self.into_response_with_context(ctx, req)
+    }
+}
+
+fn apply_default_status(mut response: Response, status: StatusCode) -> Response {
+    response.status = status;
+    if !status.allows_body() {
+        response.body = ResponseBody::Empty;
+    }
+    response
 }
 
 impl IntoResponse for Response {
@@ -1413,6 +1441,15 @@ impl IntoResponse for () {
     fn into_response(self) -> Response {
         Response::no_content()
     }
+
+    fn into_response_with_status(
+        self,
+        _ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+        status: StatusCode,
+    ) -> Response {
+        Response::with_status(status)
+    }
 }
 
 impl IntoResponse for &'static str {
@@ -1423,6 +1460,15 @@ impl IntoResponse for &'static str {
     fn into_response(self) -> Response {
         Response::ok().body_text(self)
     }
+
+    fn into_response_with_status(
+        self,
+        _ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+        status: StatusCode,
+    ) -> Response {
+        apply_default_status(self.into_response(), status)
+    }
 }
 
 impl IntoResponse for String {
@@ -1432,6 +1478,15 @@ impl IntoResponse for String {
 
     fn into_response(self) -> Response {
         Response::ok().body_text(self)
+    }
+
+    fn into_response_with_status(
+        self,
+        _ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+        status: StatusCode,
+    ) -> Response {
+        apply_default_status(self.into_response(), status)
     }
 }
 
@@ -1457,6 +1512,18 @@ impl<T: IntoResponse, E: IntoResponse + 'static> IntoResponse for Result<T, E> {
             Err(e) => crate::app::resolve_exception_or_into_response(ctx, req, e),
         }
     }
+
+    fn into_response_with_status(
+        self,
+        ctx: &crate::context::RequestContext,
+        req: &crate::request::Request,
+        status: StatusCode,
+    ) -> Response {
+        match self {
+            Ok(value) => value.into_response_with_status(ctx, req, status),
+            Err(error) => crate::app::resolve_exception_or_into_response(ctx, req, error),
+        }
+    }
 }
 
 impl IntoResponse for std::convert::Infallible {
@@ -1473,6 +1540,18 @@ impl<T: Serialize> IntoResponse for crate::extract::Json<T> {
     fn into_response(self) -> Response {
         match Response::json(&self.0) {
             Ok(response) => response,
+            Err(_) => crate::error::HttpError::internal().into_response(),
+        }
+    }
+
+    fn into_response_with_status(
+        self,
+        _ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+        status: StatusCode,
+    ) -> Response {
+        match Response::json(&self.0) {
+            Ok(response) => apply_default_status(response, status),
             Err(_) => crate::error::HttpError::internal().into_response(),
         }
     }
@@ -1717,6 +1796,15 @@ impl IntoResponse for Html {
             .header("content-type", b"text/html; charset=utf-8".to_vec())
             .body(ResponseBody::Bytes(self.0.into_bytes()))
     }
+
+    fn into_response_with_status(
+        self,
+        _ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+        status: StatusCode,
+    ) -> Response {
+        apply_default_status(self.into_response(), status)
+    }
 }
 
 impl<S: Into<String>> From<S> for Html {
@@ -1767,6 +1855,15 @@ impl IntoResponse for Text {
             .header("content-type", b"text/plain; charset=utf-8".to_vec())
             .body(ResponseBody::Bytes(self.0.into_bytes()))
     }
+
+    fn into_response_with_status(
+        self,
+        _ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+        status: StatusCode,
+    ) -> Response {
+        apply_default_status(self.into_response(), status)
+    }
 }
 
 impl<S: Into<String>> From<S> for Text {
@@ -1804,6 +1901,15 @@ impl IntoResponse for NoContent {
 
     fn into_response(self) -> Response {
         Response::no_content()
+    }
+
+    fn into_response_with_status(
+        self,
+        _ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+        status: StatusCode,
+    ) -> Response {
+        Response::with_status(status)
     }
 }
 
@@ -1856,6 +1962,15 @@ impl IntoResponse for Binary {
             .header("content-type", b"application/octet-stream".to_vec())
             .body(ResponseBody::Bytes(self.0))
     }
+
+    fn into_response_with_status(
+        self,
+        _ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+        status: StatusCode,
+    ) -> Response {
+        apply_default_status(self.into_response(), status)
+    }
 }
 
 impl From<Vec<u8>> for Binary {
@@ -1903,6 +2018,15 @@ impl IntoResponse for BinaryWithType {
         Response::ok()
             .header("content-type", self.content_type.into_bytes())
             .body(ResponseBody::Bytes(self.data))
+    }
+
+    fn into_response_with_status(
+        self,
+        _ctx: &crate::context::RequestContext,
+        _req: &crate::request::Request,
+        status: StatusCode,
+    ) -> Response {
+        apply_default_status(self.into_response(), status)
     }
 }
 
@@ -3038,6 +3162,18 @@ impl<T: ResponseModel> IntoResponse for ValidatedResponse<T> {
         self.try_into_response().unwrap_or_else(|error| {
             crate::app::resolve_exception_or_into_response(ctx, req, *error)
         })
+    }
+
+    fn into_response_with_status(
+        self,
+        ctx: &crate::context::RequestContext,
+        req: &crate::request::Request,
+        status: StatusCode,
+    ) -> Response {
+        match self.try_into_response() {
+            Ok(response) => apply_default_status(response, status),
+            Err(error) => crate::app::resolve_exception_or_into_response(ctx, req, *error),
+        }
     }
 }
 

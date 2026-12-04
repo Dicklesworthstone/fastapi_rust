@@ -20,6 +20,213 @@ use fastapi_rust::testing::TestClient;
 use fastapi_rust::{PathParams, ResponseBody};
 use std::sync::{Arc, Mutex};
 
+mod route_status_defaults {
+    use super::*;
+    use fastapi_rust::core::response::{Redirect, Text};
+    use serde_json::{Value, json};
+
+    #[derive(Serialize, Deserialize, JsonSchema, Validate)]
+    struct CreatedItem {
+        #[validate(range(min = 1))]
+        quantity: u32,
+    }
+
+    #[post(
+        "/created",
+        status_code = 201,
+        response(201, CreatedItem, "Created item")
+    )]
+    async fn created(Json(item): Json<CreatedItem>) -> Result<Json<CreatedItem>, HttpError> {
+        if item.quantity == 0 {
+            Err(HttpError::bad_request())
+        } else {
+            Ok(Json(item))
+        }
+    }
+
+    #[post("/inferred", status_code = 201)]
+    async fn inferred() -> Json<CreatedItem> {
+        Json(CreatedItem { quantity: 2 })
+    }
+
+    #[post("/validated", status_code = 201)]
+    async fn validated() -> ValidatedResponse<CreatedItem> {
+        ValidatedResponse::new(CreatedItem { quantity: 0 })
+    }
+
+    #[post("/accepted", status_code = 202)]
+    async fn accepted() -> Text {
+        Text::new("queued")
+    }
+
+    #[post("/opaque", status_code = 202)]
+    async fn opaque() -> impl IntoResponse {
+        "queued"
+    }
+
+    #[delete("/empty", status_code = 204)]
+    async fn empty() -> Json<Value> {
+        Json(json!({"discarded": true}))
+    }
+
+    #[post("/unit", status_code = 202)]
+    async fn unit() {}
+
+    #[post("/explicit", status_code = 201)]
+    async fn explicit() -> Response {
+        Response::ok().body_text("explicit 200")
+    }
+
+    #[post("/redirect", status_code = 201)]
+    async fn redirect() -> Redirect {
+        Redirect::see_other("/created")
+    }
+
+    struct AcceptedError;
+
+    impl IntoResponse for AcceptedError {
+        fn into_response(self) -> Response {
+            Response::with_status(StatusCode::ACCEPTED)
+        }
+    }
+
+    #[post("/custom-error", status_code = 201)]
+    async fn custom_error() -> Result<Json<CreatedItem>, AcceptedError> {
+        Err(AcceptedError)
+    }
+
+    #[derive(JsonSchema)]
+    struct CannotSerialize;
+
+    impl Serialize for CannotSerialize {
+        fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom(
+                "intentional serialization failure",
+            ))
+        }
+    }
+
+    #[post("/serialization-error", status_code = 201)]
+    async fn serialization_error() -> Json<CannotSerialize> {
+        Json(CannotSerialize)
+    }
+
+    fn app() -> App {
+        App::builder()
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .route_entry(created_route())
+            .route_entry(inferred_route())
+            .route_entry(validated_route())
+            .route_entry(accepted_route())
+            .route_entry(opaque_route())
+            .route_entry(empty_route())
+            .route_entry(unit_route())
+            .route_entry(explicit_route())
+            .route_entry(redirect_route())
+            .route_entry(custom_error_route())
+            .route_entry(serialization_error_route())
+            .exception_handler::<AcceptedError, _>(|_, _| Response::ok().body_text("handled"))
+            .exception_handler::<fastapi_rust::ResponseValidationError, _>(|_, _| {
+                Response::ok().body_text("invalid output")
+            })
+            .build()
+    }
+
+    #[test]
+    fn declared_status_applies_to_values_and_matches_served_and_exported_openapi() {
+        let app = app();
+        let exported = serde_json::to_value(app.openapi_builder().build()).unwrap();
+        let client = TestClient::new(app);
+        let response = client.post("/created").json(&json!({"quantity": 3})).send();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.json::<Value>().unwrap(), json!({"quantity": 3}));
+        assert_eq!(
+            client.post("/inferred").send().status(),
+            StatusCode::CREATED
+        );
+        for path in ["/accepted", "/opaque", "/unit"] {
+            assert_eq!(
+                client.post(path).send().status(),
+                StatusCode::ACCEPTED,
+                "{path}"
+            );
+        }
+        let served = client.get("/openapi.json").send().json::<Value>().unwrap();
+        assert_eq!(served, exported);
+        for (path, status) in [
+            ("/created", "201"),
+            ("/inferred", "201"),
+            ("/accepted", "202"),
+            ("/opaque", "202"),
+            ("/unit", "202"),
+        ] {
+            let responses = &served["paths"][path]["post"]["responses"];
+            assert!(responses.get(status).is_some(), "{path}: {responses}");
+            assert!(responses.get("200").is_none(), "{path}: {responses}");
+            assert!(responses.get("204").is_none(), "{path}: {responses}");
+        }
+        let created = &served["paths"]["/created"]["post"]["responses"]["201"];
+        assert_eq!(created["description"], "Created item");
+        let reference = created["content"]["application/json"]["schema"]["$ref"]
+            .as_str()
+            .unwrap();
+        assert!(
+            served
+                .pointer(reference.strip_prefix('#').unwrap())
+                .is_some()
+        );
+        assert_eq!(
+            served["paths"]["/accepted"]["post"]["responses"]["202"]["content"]["text/plain"]["schema"]
+                ["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn declared_status_preserves_errors_custom_handlers_and_explicit_responses() {
+        let client = TestClient::new(app());
+        assert_eq!(
+            client
+                .post("/created")
+                .json(&json!({"quantity": 0}))
+                .send()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .post("/created")
+                .json(&json!({"quantity": "bad"}))
+                .send()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(client.post("/custom-error").send().status(), StatusCode::OK);
+        assert_eq!(client.post("/validated").send().status(), StatusCode::OK);
+        assert_eq!(client.post("/explicit").send().status(), StatusCode::OK);
+        assert_eq!(
+            client.post("/redirect").send().status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            client.post("/serialization-error").send().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[test]
+    fn bodyless_route_status_suppresses_json_and_its_openapi_content() {
+        let client = TestClient::new(app());
+        let response = client.delete("/empty").send();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(response.bytes().is_empty());
+        let spec = client.get("/openapi.json").send().json::<Value>().unwrap();
+        let responses = &spec["paths"]["/empty"]["delete"]["responses"];
+        assert!(responses.get("200").is_none());
+        assert!(responses["204"].get("content").is_none());
+    }
+}
+
 mod multiple_json_body_parameters {
     use super::*;
     use serde_json::{Value, json};
@@ -2282,6 +2489,190 @@ fn openapi_validation_response_matches_runtime_and_extractor_optionality() {
     assert!(first["msg"].is_string());
     assert!(first["type"].is_string());
     assert_eq!(first["loc"][0], "query");
+}
+
+mod body_read_control {
+    use super::*;
+    use fastapi_rust::extract::JsonExtractError;
+    use fastapi_rust::{Body, Request, RequestContext};
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    #[post("/body-control/optional")]
+    async fn optional(body: Option<Json<u32>>, calls: State<Arc<AtomicUsize>>) -> Json<u32> {
+        calls.0.fetch_add(1, Ordering::SeqCst);
+        Json(body.map_or(0, |value| value.0))
+    }
+
+    #[post("/body-control/shared")]
+    async fn shared(
+        first: Json<u32>,
+        second: Json<u32>,
+        calls: State<Arc<AtomicUsize>>,
+    ) -> Json<u32> {
+        calls.0.fetch_add(1, Ordering::SeqCst);
+        Json(first.0 + second.0)
+    }
+
+    fn app() -> App {
+        App::builder()
+            .state(Arc::new(AtomicUsize::new(0)))
+            .exception_handler::<JsonExtractError, _>(|_, error| {
+                let (status, detail) = match error {
+                    JsonExtractError::Cancelled => (StatusCode::CLIENT_CLOSED_REQUEST, "cancelled"),
+                    JsonExtractError::DeadlineExceeded => (StatusCode::GATEWAY_TIMEOUT, "deadline"),
+                    other => return other.into_response(),
+                };
+                Response::with_status(status)
+                    .header("x-body-control", detail.as_bytes().to_vec())
+                    .body_text(detail)
+            })
+            .route_entry(optional_route())
+            .route_entry(shared_route())
+            .build()
+    }
+
+    fn request(path: &str, body: Body) -> Request {
+        let mut request = Request::new(Method::Post, path);
+        request
+            .headers_mut()
+            .insert("content-type", b"application/json".to_vec());
+        request.set_body(body);
+        request
+    }
+
+    fn assert_rejection(response: &Response, status: StatusCode, detail: &[u8]) {
+        assert_eq!(response.status(), status);
+        assert!(
+            response
+                .headers()
+                .iter()
+                .any(|(name, value)| name == "x-body-control" && value == detail),
+            "the exact JsonExtractError must reach its registered exception handler"
+        );
+    }
+
+    const CASES: [(&str, &[u8]); 2] = [
+        ("/body-control/optional", b"42"),
+        ("/body-control/shared", br#"{"first":40,"second":2}"#),
+    ];
+
+    #[test]
+    fn macro_body_readers_reject_cancellation_during_a_ready_read_before_calling_handlers() {
+        let app = app();
+        for (path, wire) in CASES {
+            let ctx = RequestContext::new(Cx::for_testing(), 1);
+            let cancel = ctx.cx().clone();
+            let chunks = [Ok(wire.to_vec())].into_iter().inspect(move |_| {
+                cancel.cancel_fast(asupersync::types::CancelKind::User);
+            });
+            let mut request = request(path, Body::streaming(asupersync::stream::iter(chunks)));
+            let response = futures_executor::block_on(async {
+                let response = app.handle(&ctx, &mut request).await;
+                ctx.run_request_cleanups().await;
+                response
+            });
+            assert_rejection(&response, StatusCode::CLIENT_CLOSED_REQUEST, b"cancelled");
+        }
+        assert_eq!(
+            app.get_state::<Arc<AtomicUsize>>()
+                .unwrap()
+                .load(Ordering::SeqCst),
+            0
+        );
+
+        let client = TestClient::new(app);
+        for (path, wire) in CASES {
+            let response = client
+                .post(path)
+                .header("content-type", "application/json")
+                .body(wire.to_vec())
+                .send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<u32>().unwrap(), 42);
+        }
+    }
+
+    #[test]
+    fn macro_body_readers_preserve_typed_deadlines_without_consuming_input() {
+        let app = app();
+        for (path, wire) in CASES {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&reads);
+            let chunks = [Ok(wire.to_vec())].into_iter().inspect(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            });
+            let mut request = request(path, Body::streaming(asupersync::stream::iter(chunks)));
+            let ctx =
+                RequestContext::new(Cx::for_testing(), 1).with_deadline(asupersync::Time::ZERO);
+            let response = futures_executor::block_on(async {
+                let response = app.handle(&ctx, &mut request).await;
+                ctx.run_request_cleanups().await;
+                response
+            });
+            assert_rejection(&response, StatusCode::GATEWAY_TIMEOUT, b"deadline");
+            assert_eq!(reads.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(
+            app.get_state::<Arc<AtomicUsize>>()
+                .unwrap()
+                .load(Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn macro_body_readers_return_control_before_draining_a_ready_upload() {
+        let app = app();
+        for (path, wire) in CASES {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&reads);
+            let chunks = (0..1024)
+                .map(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                })
+                .chain([Ok(wire.to_vec())]);
+            let mut request = request(path, Body::streaming(asupersync::stream::iter(chunks)));
+            let ctx = RequestContext::new(Cx::for_testing(), 1);
+            let mut handling = Box::pin(app.handle(&ctx, &mut request));
+            let wakes = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut task = Context::from_waker(&waker);
+            assert!(handling.as_mut().poll(&mut task).is_pending());
+            let before = reads.load(Ordering::SeqCst);
+            assert!((1..1024).contains(&before));
+            assert!(wakes.0.load(Ordering::SeqCst) > 0);
+            ctx.cx().cancel_fast(asupersync::types::CancelKind::User);
+            let Poll::Ready(response) = handling.as_mut().poll(&mut task) else {
+                panic!("cancelled request must finish without another body read");
+            };
+            assert_rejection(&response, StatusCode::CLIENT_CLOSED_REQUEST, b"cancelled");
+            assert_eq!(reads.load(Ordering::SeqCst), before);
+            drop(handling);
+            futures_executor::block_on(ctx.run_request_cleanups());
+        }
+        assert_eq!(
+            app.get_state::<Arc<AtomicUsize>>()
+                .unwrap()
+                .load(Ordering::SeqCst),
+            0
+        );
+    }
 }
 
 #[test]

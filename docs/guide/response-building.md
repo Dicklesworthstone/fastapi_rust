@@ -46,6 +46,40 @@ let response = Response::ok()
 
 ## Status Codes
 
+Route macros accept a default `status_code` for typed handler values. The same
+code is used in the generated OpenAPI response, including inferred JSON schemas:
+
+```rust
+use fastapi_rust::prelude::*;
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct Item {
+    name: String,
+}
+
+#[post("/items", status_code = 201)]
+async fn create_item(Json(item): Json<Item>) -> Result<Json<Item>, HttpError> {
+    Ok(Json(item))
+}
+
+#[delete("/items/{id}", status_code = 204)]
+async fn delete_item(Path(_id): Path<u64>) {}
+```
+
+The default applies to successful `Json`, `ValidatedResponse`, text, HTML,
+binary, unit and `NoContent` values. Extraction errors, `Result::Err`, response
+validation or serialization failures, and custom exception-handler responses
+retain their own status. Explicit `Response` values, redirects, and file
+responses also retain their status, including conditional and range responses.
+Custom value responders can opt into defaults through
+`IntoResponse::into_response_with_status`.
+
+Bodyless statuses such as 204, 205 and 304 suppress the converted body and its
+OpenAPI content. `response(201, Item, "Created item")` can supply a description
+and schema for the configured status; additional responses remain independent.
+Codes must be final response statuses from 200 through 599. Without
+`status_code`, each response type keeps its existing default.
+
 Common status codes:
 
 | Code | Constant | Meaning |

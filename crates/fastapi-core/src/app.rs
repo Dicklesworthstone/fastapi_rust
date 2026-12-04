@@ -792,6 +792,28 @@ impl RouteEntry {
         self
     }
 
+    /// Record a route macro's default status after its return-type metadata.
+    /// Runtime conversion uses `IntoResponse::into_response_with_status`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn default_response_status_schema(mut self, status: StatusCode) -> Self {
+        let (_, mut response) = self.openapi.success_response.take().unwrap_or_else(|| {
+            (
+                status,
+                fastapi_openapi::Response {
+                    description: "Successful response".into(),
+                    content: HashMap::new(),
+                },
+            )
+        });
+        if !status.allows_body() {
+            response.content.clear();
+        }
+        response.description = status.canonical_reason().to_string();
+        self.openapi.success_response = Some((status, response));
+        self
+    }
+
     /// Describe a typed JSON response using its serialization schema,
     /// preserving its status and description. A model whose output differs
     /// from its input uses a separate output component.
@@ -801,20 +823,25 @@ impl RouteEntry {
         status: u16,
         description: impl Into<String>,
     ) -> Self {
-        let schema = self
-            .openapi
-            .schema_for::<T>(fastapi_openapi::SchemaMode::Output);
+        let content = if StatusCode::from_u16(status).allows_body() {
+            let schema = self
+                .openapi
+                .schema_for::<T>(fastapi_openapi::SchemaMode::Output);
+            HashMap::from([(
+                "application/json".to_string(),
+                fastapi_openapi::MediaType {
+                    schema: Some(schema),
+                    example: None,
+                },
+            )])
+        } else {
+            HashMap::new()
+        };
         self.openapi.responses.insert(
             status.to_string(),
             fastapi_openapi::Response {
                 description: description.into(),
-                content: HashMap::from([(
-                    "application/json".to_string(),
-                    fastapi_openapi::MediaType {
-                        schema: Some(schema),
-                        example: None,
-                    },
-                )]),
+                content,
             },
         );
         self

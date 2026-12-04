@@ -43,6 +43,8 @@ struct RouteAttrs {
     tags: Vec<String>,
     /// Whether the route is deprecated.
     deprecated: bool,
+    /// Default status for successfully converted handler values.
+    status_code: Option<u16>,
     /// Declared response types for compile-time checking and OpenAPI.
     responses: Vec<ResponseDecl>,
 }
@@ -59,6 +61,7 @@ impl Parse for RouteAttrs {
             operation_id: None,
             tags: Vec::new(),
             deprecated: false,
+            status_code: None,
             responses: Vec::new(),
         };
 
@@ -78,6 +81,23 @@ impl Parse for RouteAttrs {
                 "deprecated" => {
                     // `deprecated` is a flag, no value needed
                     attrs.deprecated = true;
+                }
+                "status_code" => {
+                    input.parse::<Token![=]>()?;
+                    let value: syn::LitInt = input.parse()?;
+                    let status: u16 = value.base10_parse()?;
+                    if !(200..=599).contains(&status) {
+                        return Err(syn::Error::new(
+                            value.span(),
+                            "status_code must be a final HTTP response code between 200 and 599",
+                        ));
+                    }
+                    if attrs.status_code.replace(status).is_some() {
+                        return Err(syn::Error::new(
+                            ident.span(),
+                            "status_code may only be specified once",
+                        ));
+                    }
                 }
                 "summary" | "description" | "operation_id" => {
                     input.parse::<Token![=]>()?;
@@ -141,7 +161,7 @@ impl Parse for RouteAttrs {
                         ident.span(),
                         format!(
                             "unknown route attribute `{ident_str}`.\n\
-                             Valid attributes: summary, description, operation_id, tags, deprecated, response"
+                             Valid attributes: summary, description, operation_id, tags, deprecated, status_code, response"
                         ),
                     ));
                 }
@@ -889,6 +909,10 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     let return_type_call = return_ty
         .as_ref()
         .map(|ty| quote! { .return_type::<#ty>() });
+    let success_status = attrs.status_code.unwrap_or(200);
+    let status_schema_call = attrs.status_code.map(|status| {
+        quote! { .default_response_status_schema(fastapi_core::StatusCode::from_u16(#status)) }
+    });
     let mut typed_response_calls: Vec<proc_macro2::TokenStream> = attrs
         .responses
         .iter()
@@ -903,7 +927,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         && !attrs
             .responses
             .iter()
-            .any(|response| response.status == 200)
+            .any(|response| response.status == success_status)
         && let ReturnType::Type(_, return_ty) = fn_output
     {
         let success_ty = generic_types(return_ty, "Result")
@@ -914,7 +938,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         {
             let ty = info.ty;
             typed_response_calls
-                .push(quote! { .response_schema::<#ty>(200, "Successful response") });
+                .push(quote! { .response_schema::<#ty>(#success_status, "Successful response") });
         }
     }
 
@@ -984,7 +1008,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     // This uses a marker trait to verify the handler's return type can produce the declared schema
     let response_type_checks: Vec<proc_macro2::TokenStream> =
         if let Some(return_ty) = get_return_type(fn_output) {
-            // A declared 200 schema describes the successful branch, while
+            // The declared default schema describes the successful branch, while
             // errors retain their own status and response conversion.
             let return_ty = match fn_output {
                 ReturnType::Type(_, ty) => {
@@ -998,7 +1022,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             attrs
                 .responses
                 .iter()
-                .filter(|r| r.status == 200) // Only check 200 responses against return type
+                .filter(|r| r.status == success_status)
                 .map(|resp| {
                     let check_fn_name = syn::Ident::new(
                         &format!("__assert_response_type_{fn_name}"),
@@ -1173,6 +1197,16 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     } else {
         quote! { #fn_name(#(#call_args),*) }
     };
+    let convert_handler_response = attrs.status_code.map_or_else(
+        || quote! { v.into_response_with_context(ctx, req) },
+        |status| {
+            quote! {
+                v.into_response_with_status(
+                    ctx, req, fastapi_core::StatusCode::from_u16(#status)
+                )
+            }
+        },
+    );
 
     // Generate the expanded code
     let expanded = quote! {
@@ -1189,7 +1223,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         // Compile-time assertions: declared response types must implement JsonSchema
         #(#response_schema_checks)*
 
-        // Compile-time assertion: return type matches declared 200 response
+        // Compile-time assertion: return type matches the declared default response
         #(#response_type_checks)*
 
         #[doc(hidden)]
@@ -1219,7 +1253,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
                 req: &fastapi_core::Request,
                 v: T,
             ) -> fastapi_core::Response {
-                v.into_response_with_context(ctx, req)
+                #convert_handler_response
             }
 
             #[allow(dead_code)]
@@ -1244,6 +1278,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             #request_schema_call
             __entry
             #return_type_call
+            #status_schema_call
             #(#typed_response_calls)*
             #(#parameter_calls)*
             #(#extractor_metadata_calls)*
@@ -1267,6 +1302,46 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn route_status_accepts_final_codes_and_preserves_explicit_responses() {
+        let attrs: super::RouteAttrs = syn::parse_quote! {
+            "/items", status_code = 201, response(201, Item, "Created item"),
+            response(409, Conflict, "Already exists")
+        };
+        assert_eq!(attrs.status_code, Some(201));
+        assert_eq!(attrs.responses.len(), 2);
+        assert_eq!(attrs.responses[0].status, 201);
+        assert_eq!(
+            attrs.responses[0].description.as_deref(),
+            Some("Created item")
+        );
+
+        for status in [200_u16, 204, 205, 299, 304, 404, 599] {
+            let attrs: super::RouteAttrs =
+                syn::parse2(quote::quote! { "/items", status_code = #status }).unwrap();
+            assert_eq!(attrs.status_code, Some(status));
+        }
+        let attrs: super::RouteAttrs = syn::parse_quote! { "/items" };
+        assert_eq!(attrs.status_code, None);
+    }
+
+    #[test]
+    fn route_status_rejects_informational_invalid_and_duplicate_codes() {
+        for status in [0_u16, 99, 100, 101, 199, 600, 999] {
+            let error =
+                syn::parse2::<super::RouteAttrs>(quote::quote! { "/items", status_code = #status })
+                    .err()
+                    .expect("invalid final response status");
+            assert!(error.to_string().contains("between 200 and 599"));
+        }
+        let error = syn::parse2::<super::RouteAttrs>(
+            quote::quote! { "/items", status_code = 201, status_code = 202 },
+        )
+        .err()
+        .expect("duplicate status");
+        assert!(error.to_string().contains("only be specified once"));
+    }
 
     #[test]
     fn multiple_json_parameters_keep_names_models_and_requiredness() {
