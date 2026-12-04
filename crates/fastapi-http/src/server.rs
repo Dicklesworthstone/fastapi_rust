@@ -1257,48 +1257,6 @@ impl<'a> H2PeerStreams<'a> {
         }
     }
 
-    /// Consume the final field section without merging it into the request headers.
-    fn request_trailers(&mut self, frame: &http2::Frame) -> Result<(), ServerError> {
-        let (end_stream, fields) = self.headers(frame)?;
-        if !end_stream {
-            return Err(http2::Http2Error::Protocol("trailers must end the stream").into());
-        }
-        for (name, value) in fields {
-            // Pseudo-fields contain ':' and fail regular field-name validation.
-            let name = h2_regular_field_name(name)?;
-            validate_h2_field_value(&value)?;
-            // These fields govern framing, routing, authentication, or how
-            // the request is processed before its content has been received.
-            if is_h2_forbidden_header_name(&name)
-                || matches!(
-                    name.as_str(),
-                    "content-length"
-                        | "host"
-                        | "trailer"
-                        | "expect"
-                        | "max-forwards"
-                        | "authorization"
-                        | "proxy-authorization"
-                        | "cookie"
-                        | "range"
-                        | "if-match"
-                        | "if-none-match"
-                        | "if-modified-since"
-                        | "if-unmodified-since"
-                        | "if-range"
-                        | "content-encoding"
-                        | "content-type"
-                        | "content-range"
-                )
-            {
-                return Err(
-                    http2::Http2Error::Protocol("field is forbidden in request trailers").into(),
-                );
-            }
-        }
-        Ok(())
-    }
-
     /// Consume frames belonging to refused streams at their wire position.
     /// No handler, body buffer, or stream-level credit is allocated for them.
     async fn consume_refused(
@@ -3028,28 +2986,47 @@ where
     ) -> Result<(), ServerError> {
         let id = frame.header.stream_id;
         if let Some(index) = self.streams.iter().position(|stream| stream.id == id) {
-            self.peer.request_trailers(frame)?;
-            if self.streams[index].reset
-                || (!self.streams[index].remote_closed
-                    && self.streams[index].ctx.is_none()
-                    && matches!(
-                        self.streams[index].work,
-                        Some(H2StreamWork::Responding { .. })
-                    ))
-            {
-                self.streams[index].remote_closed = true;
+            // Compression/framing failures are connection errors. Decode the
+            // complete section first so a malformed message cannot desynchronize
+            // the HPACK table shared by otherwise valid sibling streams.
+            let (end_stream, fields) = self.peer.headers(frame)?;
+            if self.streams[index].reset {
+                self.streams[index].remote_closed |= end_stream;
                 return Ok(());
             }
+            let rejected_head = !self.streams[index].remote_closed
+                && self.streams[index].ctx.is_none()
+                && matches!(
+                    self.streams[index].work,
+                    Some(H2StreamWork::Responding { .. })
+                );
             if self.streams[index].remote_closed
-                || (self.streams[index].incoming.is_none()
+                || (!rejected_head
+                    && self.streams[index].incoming.is_none()
                     && !matches!(
                         self.streams[index].work,
                         Some(H2StreamWork::Receiving { .. })
                     ))
             {
-                return Err(
-                    http2::Http2Error::Protocol("HEADERS on a closed request stream").into(),
-                );
+                // RFC 9113 §5.1: fields on a half-closed (remote) stream
+                // cannot terminate unrelated work on the connection.
+                self.reset_wire(id, h2_error_code::STREAM_CLOSED, Some(started))?;
+                self.reset_stream(index);
+                return Ok(());
+            }
+            if let Err(error) = validate_h2_request_trailers(end_stream, fields) {
+                if let Some(incoming) = &self.streams[index].incoming {
+                    incoming.fail(RequestBodyStreamError::InvalidFraming(error.to_string()));
+                }
+                // RFC 9113 §8.1.1: valid frames carrying invalid HTTP fields
+                // are a message error, confined to this request stream.
+                self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
+                self.reset_stream(index);
+                return Ok(());
+            }
+            if rejected_head {
+                self.streams[index].remote_closed = true;
+                return Ok(());
             }
             if check_h2_body_length(
                 self.streams[index].content_length,
@@ -3078,10 +3055,12 @@ where
         }
         if let Some(index) = self.peer.refused.iter().position(|&stream| stream == id) {
             let (ends, _) = self.peer.headers(frame)?;
-            if !ends {
-                return Err(http2::Http2Error::Protocol("trailers must end the stream").into());
+            // A locally reset stream may still have fields in flight. They
+            // affect HPACK, but their message semantics cannot reopen it or
+            // turn an already isolated refusal into a connection failure.
+            if ends {
+                self.peer.refused.remove(index);
             }
-            self.peer.refused.remove(index);
             return Ok(());
         }
         self.peer.open(id)?;
@@ -3096,7 +3075,10 @@ where
             self.reset_wire(id, h2_error_code::REFUSED_STREAM, Some(started))?;
             return Ok(());
         }
-        let mut head = request_from_h2_headers(fields)?;
+        let Ok(mut head) = request_from_h2_headers(fields) else {
+            self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
+            return Ok(());
+        };
         let rejection = if head
             .content_length
             .is_some_and(|length| length > self.body_limit)
@@ -7284,6 +7266,51 @@ fn extract_data_payload(flags: u8, payload: &[u8]) -> Result<(&[u8], bool), http
 struct H2RequestHead {
     request: Request,
     content_length: Option<usize>,
+}
+
+/// Validate decoded trailers independently of HPACK. Message errors reset one
+/// stream; decoding errors remain fatal to the shared compression context.
+fn validate_h2_request_trailers(
+    end_stream: bool,
+    fields: http2::HeaderList,
+) -> Result<(), http2::Http2Error> {
+    if !end_stream {
+        return Err(http2::Http2Error::Protocol("trailers must end the stream"));
+    }
+    for (name, value) in fields {
+        // Pseudo-fields contain ':' and fail regular field-name validation.
+        let name = h2_regular_field_name(name)?;
+        validate_h2_field_value(&value)?;
+        // These fields govern framing, routing, authentication, or how
+        // the request is processed before its content has been received.
+        if is_h2_forbidden_header_name(&name)
+            || matches!(
+                name.as_str(),
+                "content-length"
+                    | "host"
+                    | "trailer"
+                    | "expect"
+                    | "max-forwards"
+                    | "authorization"
+                    | "proxy-authorization"
+                    | "cookie"
+                    | "range"
+                    | "if-match"
+                    | "if-none-match"
+                    | "if-modified-since"
+                    | "if-unmodified-since"
+                    | "if-range"
+                    | "content-encoding"
+                    | "content-type"
+                    | "content-range"
+            )
+        {
+            return Err(http2::Http2Error::Protocol(
+                "field is forbidden in request trailers",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn request_from_h2_headers(headers: http2::HeaderList) -> Result<H2RequestHead, http2::Http2Error> {

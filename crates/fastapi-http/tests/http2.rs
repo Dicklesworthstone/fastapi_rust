@@ -4911,33 +4911,27 @@ mod request_header_admission {
                     value.as_bytes(),
                 );
                 write_frame(&mut stream, 0x1, flags, 1, &trailers);
-                if case == "incomplete body" {
-                    assert_eq!(
-                        read_frame(&mut stream),
-                        (0x3, 0, 1, rst_stream_payload(0x1).to_vec()),
-                        "{mode:?}: truncated body must reset only its stream"
-                    );
-                } else {
-                    assert_connection_closed(&mut stream);
-                }
+                assert_eq!(
+                    read_frame(&mut stream),
+                    (0x3, 0, 1, rst_stream_payload(0x1).to_vec()),
+                    "{mode:?}: {case} must reset only its stream"
+                );
                 assert_eq!(
                     calls.load(Ordering::SeqCst),
                     calls_before,
                     "{mode:?}: {case}"
                 );
-                if case == "incomplete body" {
-                    send_headers(&mut stream, 3, &request_headers());
-                    let fields = fastapi_http::http2::HpackDecoder::new()
-                        .decode(&read_header_block(&mut stream, 3))
-                        .unwrap();
-                    assert!(fields.contains(&(b":status".to_vec(), b"200".to_vec())));
-                    assert_eq!(
-                        read_data_body(&mut stream, 3),
-                        b"host=localhost\ncookie=<absent>\naccept=<absent>\ncontent-length=<absent>"
-                    );
-                    assert_eq!(calls.load(Ordering::SeqCst), calls_before + 1);
-                    stream.shutdown(Shutdown::Both).unwrap();
-                }
+                send_headers(&mut stream, 3, &request_headers());
+                let fields = fastapi_http::http2::HpackDecoder::new()
+                    .decode(&read_header_block(&mut stream, 3))
+                    .unwrap();
+                assert!(fields.contains(&(b":status".to_vec(), b"200".to_vec())));
+                assert_eq!(
+                    read_data_body(&mut stream, 3),
+                    b"host=localhost\ncookie=<absent>\naccept=<absent>\ncontent-length=<absent>"
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), calls_before + 1);
+                stream.shutdown(Shutdown::Both).unwrap();
             }
             server.shutdown();
             drop(TcpStream::connect(addr));
@@ -4990,14 +4984,30 @@ mod request_header_admission {
             let calls = Arc::new(AtomicUsize::new(0));
             let (server, addr, server_thread) = spawn_admission_server(mode, Arc::clone(&calls));
             for (label, headers) in &cases {
+                let calls_before = calls.load(Ordering::SeqCst);
                 let mut stream = connect_h2(addr);
                 send_headers(&mut stream, 1, headers);
-                assert_connection_closed(&mut stream);
+                assert_eq!(
+                    read_frame(&mut stream),
+                    (0x3, 0, 1, rst_stream_payload(0x1).to_vec()),
+                    "{mode:?}: {label} must reset only its stream"
+                );
                 assert_eq!(
                     calls.load(Ordering::SeqCst),
-                    0,
+                    calls_before,
                     "{mode:?}: {label} reached application"
                 );
+                send_headers(&mut stream, 3, &request_headers());
+                let fields = fastapi_http::http2::HpackDecoder::new()
+                    .decode(&read_header_block(&mut stream, 3))
+                    .unwrap();
+                assert!(fields.contains(&(b":status".to_vec(), b"200".to_vec())));
+                assert!(
+                    String::from_utf8_lossy(&read_data_body(&mut stream, 3))
+                        .contains("host=localhost")
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), calls_before + 1);
+                stream.shutdown(Shutdown::Both).unwrap();
             }
 
             // Rejecting malformed clients must not stop healthy connections.
@@ -5014,7 +5024,7 @@ mod request_header_admission {
             assert!(
                 String::from_utf8_lossy(&read_data_body(&mut stream, 1)).contains("host=localhost")
             );
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), cases.len() + 1);
             stream.shutdown(Shutdown::Both).unwrap();
             server.shutdown();
             drop(TcpStream::connect(addr));
@@ -6396,12 +6406,18 @@ mod multiplexed_streams {
     #[test]
     fn malformed_streams_preserve_pending_siblings_and_new_dispatch() {
         for mode in 0..3 {
-            for failure in ["length", "zero window", "window overflow", "data after end"] {
+            for failure in [
+                "length",
+                "zero window",
+                "window overflow",
+                "data after end",
+                "headers after end",
+            ] {
                 let mut fixture = Fixture::spawn(mode, Duration::from_secs(10));
                 let mut client = fixture.connect(65_535);
                 write_frame(&mut client, 1, 5, 1, &headers(1, "/never"));
                 fixture.await_event((1, "started"));
-                let ended = failure == "data after end";
+                let ended = matches!(failure, "data after end" | "headers after end");
                 let mut bad = headers(3, if ended { "/never" } else { "/echo" });
                 if failure == "length" {
                     fastapi_http::http2::hpack_encode_literal_without_indexing(
@@ -6429,6 +6445,11 @@ mod multiplexed_streams {
                         write_frame(&mut client, 0, 1, 3, b"late");
                         5
                     }
+                    "headers after end" => {
+                        fixture.await_event((3, "started"));
+                        write_frame(&mut client, 1, 5, 3, &[]);
+                        5
+                    }
                     _ => unreachable!(),
                 };
                 receive_reset(&mut client, 3, code);
@@ -6447,6 +6468,131 @@ mod multiplexed_streams {
                 }
                 write_frame(&mut client, 3, 0, 1, &rst_stream_payload(8));
                 fixture.await_event((1, "cleanup"));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_request_heads_reset_only_their_stream_and_preserve_hpack() {
+        for mode in 0..3 {
+            let mut fixture = Fixture::spawn(mode, Duration::from_secs(10));
+            let mut client = fixture.connect(65_535);
+            write_frame(&mut client, 1, 5, 1, &headers(1, "/slow"));
+            fixture.await_event((1, "started"));
+            for (case, (name, value)) in [
+                (b":method".as_slice(), b"GET".as_slice()),
+                (b"x-Upper", b"value"),
+                (b"content-length", b"1, 2"),
+                (b"x-field", b"value\r\ninjected: true"),
+                (b"te", b"gzip"),
+                (b"host", b"other.example"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = 3 + u32::try_from(case).unwrap() * 4;
+                let mut bad = headers(id, "/echo");
+                fastapi_http::http2::hpack_encode_literal_without_indexing(
+                    &mut bad, name, value,
+                );
+                // Even fields after the semantic error must update the shared
+                // decoder. The next request refers to this exact dynamic entry.
+                bad.extend_from_slice(b"\x40\x07x-proof\x06shared");
+                let split = bad.len() - 3;
+                write_frame(&mut client, 1, 1, id, &bad[..split]);
+                write_frame(&mut client, 9, 4, id, &bad[split..]);
+                receive_reset(&mut client, id, 1);
+
+                let mut next = headers(id + 2, "/echo");
+                next.push(0xbe);
+                write_frame(&mut client, 1, 5, id + 2, &next);
+                let mut replies = BTreeMap::new();
+                receive_until(&mut client, &mut replies, &[id + 2]);
+                assert_eq!(replies[&(id + 2)].status, "200");
+                assert_eq!(replies[&(id + 2)].body, b"shared:");
+                fixture.seen.extend(fixture.events.try_iter());
+                assert!(!fixture.seen.contains(&(id, "started")));
+                assert!(!fixture.seen.contains(&(1, "dropped")));
+            }
+            fixture.gate.shutdown();
+            let mut replies = BTreeMap::new();
+            receive_until(&mut client, &mut replies, &[1]);
+            assert_eq!(replies[&1].body, b"released");
+            fixture.await_event((1, "cleanup"));
+        }
+    }
+
+    #[test]
+    fn malformed_request_trailers_reset_only_their_stream_and_preserve_hpack() {
+        for mode in 0..3 {
+            let mut fixture = Fixture::spawn(mode, Duration::from_secs(10));
+            let mut client = fixture.connect(65_535);
+            write_frame(&mut client, 1, 5, 1, &headers(1, "/slow"));
+            fixture.await_event((1, "started"));
+            for (case, (ends, name, value)) in [
+                (false, b"x-field".as_slice(), b"value".as_slice()),
+                (true, b":path", b"/changed"),
+                (true, b"content-length", b"3"),
+                (true, b"x-Upper", b"value"),
+                (true, b"x-field", b"bad\0value"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = 3 + u32::try_from(case).unwrap() * 4;
+                write_frame(&mut client, 1, 4, id, &headers(id, "/echo"));
+                write_frame(&mut client, 0, 0, id, b"abc");
+                let mut trailers = Vec::new();
+                fastapi_http::http2::hpack_encode_literal_without_indexing(
+                    &mut trailers, name, value,
+                );
+                trailers.extend_from_slice(b"\x40\x07x-proof\x07trailer");
+                let split = trailers.len() - 3;
+                write_frame(&mut client, 1, u8::from(ends), id, &trailers[..split]);
+                write_frame(&mut client, 9, 4, id, &trailers[split..]);
+                receive_reset(&mut client, id, 1);
+
+                let mut next = headers(id + 2, "/echo");
+                next.push(0xbe);
+                write_frame(&mut client, 1, 5, id + 2, &next);
+                let mut replies = BTreeMap::new();
+                receive_until(&mut client, &mut replies, &[id + 2]);
+                assert_eq!(replies[&(id + 2)].status, "200");
+                assert_eq!(replies[&(id + 2)].body, b"trailer:");
+                fixture.seen.extend(fixture.events.try_iter());
+                assert!(!fixture.seen.contains(&(id, "started")));
+                assert!(!fixture.seen.contains(&(1, "dropped")));
+            }
+            fixture.gate.shutdown();
+            let mut replies = BTreeMap::new();
+            receive_until(&mut client, &mut replies, &[1]);
+            assert_eq!(replies[&1].body, b"released");
+            fixture.await_event((1, "cleanup"));
+        }
+    }
+
+    #[test]
+    fn malformed_hpack_and_continuations_still_abort_and_clean_up_siblings() {
+        for mode in 0..3 {
+            for malformed_hpack in [true, false] {
+                let mut fixture = Fixture::spawn(mode, Duration::from_secs(10));
+                let mut client = fixture.connect(65_535);
+                write_frame(&mut client, 1, 5, 1, &headers(1, "/never"));
+                fixture.await_event((1, "started"));
+                if malformed_hpack {
+                    // An indexed HPACK field with index zero is invalid.
+                    write_frame(&mut client, 1, 5, 3, &[0x80]);
+                } else {
+                    let block = headers(3, "/echo");
+                    write_frame(&mut client, 1, 1, 3, &block[..block.len() / 2]);
+                    // PING cannot interleave a contiguous field section.
+                    write_frame(&mut client, 6, 0, 0, b"badorder");
+                }
+                assert_connection_closed(&mut client);
+                fixture.await_event((1, "cleanup"));
+                assert!(fixture.seen.contains(&(1, "dropped")));
+                assert!(!fixture.seen.contains(&(1, "background")));
+                assert!(!fixture.seen.contains(&(3, "started")));
             }
         }
     }
@@ -6833,6 +6979,53 @@ mod progressive_uploads {
                 assert_response(&mut client, 1, b"10");
                 fixture.await_event(Event::Cleaned(1));
                 assert!(fixture.seen.contains(&Event::Background(1)));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_trailers_cancel_only_their_live_upload_and_revoke_retained_input() {
+        for mode in 0..3 {
+            for end_stream in [false, true] {
+                let mut fixture = Fixture::spawn(mode, config(), 1_048_576);
+                let mut client = fixture.connect();
+                for id in [1, 3] {
+                    write_frame(&mut client, 1, 4, id, &headers(id, "/retain", None));
+                    fixture.await_event(Event::Started(id, true, None));
+                }
+                write_frame(&mut client, 0, 0, 3, b"queued upload");
+                let mut trailers = Vec::new();
+                fastapi_http::http2::hpack_encode_literal_without_indexing(
+                    &mut trailers,
+                    if end_stream { b":path" } else { b"x-end" },
+                    b"/changed",
+                );
+                write_frame(&mut client, 1, 4 | u8::from(end_stream), 3, &trailers);
+                assert_reset(&mut client, 3, 1);
+                fixture.assert_cancelled(3, true);
+                assert_eq!(
+                    fixture
+                        .seen
+                        .iter()
+                        .filter(|event| **event == Event::Cleaned(3))
+                        .count(),
+                    1,
+                    "invalid trailers must finalize exactly once"
+                );
+                assert!(!fixture.seen.contains(&Event::Dropped(1)));
+
+                // In-flight fields after the reset still update HPACK even
+                // without END_STREAM, without reopening or killing a request.
+                write_frame(&mut client, 1, 4, 3, b"\x40\x07x-proof\x05reset");
+                let mut next = headers(5, "/fast", Some(0));
+                next.push(0xbe);
+                write_frame(&mut client, 1, 5, 5, &next);
+                assert_response(&mut client, 5, b"0");
+                fixture.seen.extend(fixture.events.try_iter());
+                assert!(!fixture.seen.contains(&Event::Dropped(1)));
+                assert!(!fixture.seen.contains(&Event::Background(3)));
+                write_frame(&mut client, 3, 0, 1, &rst_stream_payload(8));
+                fixture.assert_cancelled(1, true);
             }
         }
     }
