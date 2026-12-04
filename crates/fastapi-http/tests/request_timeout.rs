@@ -19,6 +19,410 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+mod ndjson_streaming {
+    use super::*;
+    use asupersync::signal::ShutdownController;
+    use asupersync::stream::Stream;
+    use fastapi_core::{IntoResponse, NdjsonResponse, StreamError};
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::net::Shutdown;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll};
+
+    // Empty maps serialize normally; a sequence key fails after the JSON map
+    // prefix has been written into the per-record serialization buffer.
+    type Record = BTreeMap<Vec<u8>, u8>;
+    type Events = Arc<Mutex<Vec<&'static str>>>;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Mode {
+        Success,
+        Serialization,
+        Source,
+        Cancellation,
+    }
+
+    struct Source {
+        step: u8,
+        ready: Pin<Box<dyn Future<Output = ()> + Send>>,
+        mode: Mode,
+        events: Events,
+    }
+
+    impl Stream for Source {
+        type Item = Result<Record, StreamError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match self.step {
+                0 => {
+                    self.step = 1;
+                    self.events.lock().unwrap().push("first");
+                    Poll::Ready(Some(Ok(Record::new())))
+                }
+                1 => {
+                    std::task::ready!(self.ready.as_mut().poll(task));
+                    self.step = 2;
+                    self.events.lock().unwrap().push("second");
+                    Poll::Ready(Some(match self.mode {
+                        Mode::Success => Ok(Record::new()),
+                        Mode::Serialization => Ok(BTreeMap::from([(vec![1, 2], 3)])),
+                        Mode::Source => Err(StreamError::Io(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "query interrupted",
+                        ))),
+                        Mode::Cancellation => Err(StreamError::Cancelled),
+                    }))
+                }
+                _ => {
+                    assert_eq!(
+                        self.mode,
+                        Mode::Success,
+                        "failed producer must never be polled again"
+                    );
+                    self.events.lock().unwrap().push("eof");
+                    Poll::Ready(None)
+                }
+            }
+        }
+    }
+
+    impl Drop for Source {
+        fn drop(&mut self) {
+            self.events.lock().unwrap().push("drop");
+        }
+    }
+
+    struct Fixture {
+        server: Arc<TcpServer>,
+        addr: SocketAddr,
+        thread: Option<std::thread::JoinHandle<()>>,
+        gate: Arc<ShutdownController>,
+        events: Events,
+        cleaned: mpsc::Receiver<()>,
+    }
+
+    impl Fixture {
+        fn spawn(mode: Mode, handler_mode: bool) -> Self {
+            let gate = Arc::new(ShutdownController::new());
+            let handler_gate = Arc::clone(&gate);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let handler_events = Arc::clone(&events);
+            let (cleaned_tx, cleaned) = mpsc::channel();
+            let app = App::builder()
+                .get(
+                    "/records",
+                    move |ctx: &RequestContext, request: &mut Request| {
+                        let cleanup_events = Arc::clone(&handler_events);
+                        let cleaned_tx = cleaned_tx.clone();
+                        ctx.cleanup_stack().push(Box::new(move || {
+                            Box::pin(async move {
+                                let mut events = cleanup_events.lock().unwrap();
+                                assert!(
+                                    events.contains(&"drop"),
+                                    "producer must drop before cleanup"
+                                );
+                                assert!(!events.contains(&"cleanup"));
+                                events.push("cleanup");
+                                cleaned_tx.send(()).unwrap();
+                            })
+                        }));
+                        let background_events = Arc::clone(&handler_events);
+                        let background = fastapi_core::BackgroundTasks::new();
+                        background
+                            .add(move || background_events.lock().unwrap().push("background"));
+                        request.insert_extension(background);
+                        let gate = Arc::clone(&handler_gate);
+                        let source = Source {
+                            step: 0,
+                            ready: Box::pin(async move { gate.subscribe().wait().await }),
+                            mode,
+                            events: Arc::clone(&handler_events),
+                        };
+                        std::future::ready(
+                            NdjsonResponse::try_new(source)
+                                .into_response_with_context(ctx, request),
+                        )
+                    },
+                )
+                .get("/health", |_, _| async {
+                    Response::ok().body_text("healthy")
+                })
+                .build();
+            let config = ServerConfig::new("127.0.0.1:0")
+                .with_request_timeout_secs(5)
+                .with_drain_timeout(Duration::from_millis(200));
+            let (server, addr, thread) = spawn_configured_cleanup_server(app, handler_mode, config);
+            Self {
+                server,
+                addr,
+                thread: Some(thread),
+                gate,
+                events,
+                cleaned,
+            }
+        }
+
+        fn connect(&self) -> TcpStream {
+            let client = TcpStream::connect(self.addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+        }
+
+        fn cleanup(&self, mode: Mode) {
+            self.cleaned
+                .recv_timeout(Duration::from_secs(5))
+                .expect("bounded NDJSON cleanup");
+            let expected: &[&str] = if mode == Mode::Success {
+                &["first", "second", "eof", "drop", "background", "cleanup"]
+            } else {
+                &["first", "second", "drop", "cleanup"]
+            };
+            assert_eq!(self.events.lock().unwrap().as_slice(), expected);
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.server.shutdown();
+            self.gate.shutdown();
+            drop(TcpStream::connect(self.addr));
+            if let Some(thread) = self.thread.take() {
+                let result = thread.join();
+                if !std::thread::panicking() {
+                    result.expect("NDJSON server join");
+                }
+            }
+        }
+    }
+
+    fn read_chunk(client: &mut TcpStream) -> Vec<u8> {
+        let mut line = Vec::new();
+        while !line.ends_with(b"\r\n") {
+            let mut byte = [0];
+            client.read_exact(&mut byte).unwrap();
+            line.push(byte[0]);
+            assert!(line.len() < 32);
+        }
+        let len = usize::from_str_radix(std::str::from_utf8(&line[..line.len() - 2]).unwrap(), 16)
+            .unwrap();
+        assert!(len < 8192);
+        let mut bytes = vec![0; len];
+        client.read_exact(&mut bytes).unwrap();
+        let mut delimiter = [0; 2];
+        client.read_exact(&mut delimiter).unwrap();
+        assert_eq!(&delimiter, b"\r\n");
+        bytes
+    }
+
+    #[test]
+    fn http1_ndjson_streams_before_eof_and_late_failures_never_complete_successfully() {
+        for handler_mode in [false, true] {
+            for mode in [
+                Mode::Success,
+                Mode::Serialization,
+                Mode::Source,
+                Mode::Cancellation,
+            ] {
+                let fixture = Fixture::spawn(mode, handler_mode);
+                let mut client = fixture.connect();
+                client
+                    .write_all(
+                        b"GET /records HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    client.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                    assert!(head.len() < 8192);
+                }
+                let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+                assert!(head.starts_with("http/1.1 200 "));
+                assert!(head.contains("\r\ncontent-type: application/x-ndjson\r\n"));
+                assert_eq!(read_chunk(&mut client), b"{}\n");
+                assert_eq!(fixture.events.lock().unwrap().as_slice(), ["first"]);
+                fixture.gate.shutdown();
+                if mode == Mode::Success {
+                    assert_eq!(read_chunk(&mut client), b"{}\n");
+                    assert!(
+                        read_chunk(&mut client).is_empty(),
+                        "successful EOF must terminate HTTP/1 chunks"
+                    );
+                }
+                let mut tail = Vec::new();
+                match client.read_to_end(&mut tail) {
+                    Ok(_) => {}
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::ConnectionReset
+                            && mode != Mode::Success => {}
+                    Err(error) => panic!("response must actually close, not time out: {error}"),
+                }
+                assert!(
+                    tail.is_empty(),
+                    "failed record/error object/success terminator must not appear: {tail:?}"
+                );
+                fixture.cleanup(mode);
+            }
+        }
+    }
+
+    fn write_frame(client: &mut TcpStream, kind: u8, flags: u8, id: u32, body: &[u8]) {
+        let length = u32::try_from(body.len()).unwrap().to_be_bytes();
+        client.write_all(&length[1..]).unwrap();
+        client.write_all(&[kind, flags]).unwrap();
+        client.write_all(&id.to_be_bytes()).unwrap();
+        client.write_all(body).unwrap();
+    }
+
+    fn read_frame(client: &mut TcpStream) -> (u8, u8, u32, Vec<u8>) {
+        let mut header = [0; 9];
+        client.read_exact(&mut header).unwrap();
+        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        assert!(length <= 16_384);
+        let mut body = vec![0; length];
+        client.read_exact(&mut body).unwrap();
+        (
+            header[3],
+            header[4],
+            u32::from_be_bytes(header[5..9].try_into().unwrap()) & 0x7fff_ffff,
+            body,
+        )
+    }
+
+    fn get(client: &mut TcpStream, id: u32, path: &str) {
+        let mut block = Vec::new();
+        for (name, value) in [
+            (":method", "GET"),
+            (":path", path),
+            (":scheme", "http"),
+            (":authority", "localhost"),
+        ] {
+            fastapi_http::http2::hpack_encode_literal_without_indexing(
+                &mut block,
+                name.as_bytes(),
+                value.as_bytes(),
+            );
+        }
+        write_frame(client, 0x1, 0x5, id, &block);
+    }
+
+    #[test]
+    fn http2_ndjson_late_failures_reset_only_the_response_and_preserve_connection_reuse() {
+        for handler_mode in [false, true] {
+            for mode in [
+                Mode::Success,
+                Mode::Serialization,
+                Mode::Source,
+                Mode::Cancellation,
+            ] {
+                let fixture = Fixture::spawn(mode, handler_mode);
+                let mut client = fixture.connect();
+                client
+                    .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                    .unwrap();
+                write_frame(&mut client, 0x4, 0, 0, &[]);
+                get(&mut client, 1, "/records");
+                let mut decoder = fastapi_http::http2::HpackDecoder::new();
+                let mut got_headers = false;
+                let mut got_first = false;
+                for _ in 0..8 {
+                    let (kind, flags, id, bytes) = read_frame(&mut client);
+                    match kind {
+                        0x4 if flags & 1 == 0 => write_frame(&mut client, 0x4, 1, 0, &[]),
+                        0x4 => {}
+                        0x1 => {
+                            assert_eq!((id, flags & 0x5), (1, 0x4));
+                            let fields = decoder.decode(&bytes).unwrap();
+                            assert!(fields.contains(&(
+                                b"content-type".to_vec(),
+                                b"application/x-ndjson".to_vec()
+                            )));
+                            got_headers = true;
+                        }
+                        0x0 => {
+                            assert_eq!((id, flags & 1), (1, 0));
+                            assert_eq!(bytes, b"{}\n");
+                            got_first = true;
+                            break;
+                        }
+                        _ => panic!("unexpected NDJSON frame {kind}"),
+                    }
+                }
+                assert!(
+                    got_headers && got_first,
+                    "first record must arrive while producer is still pending"
+                );
+                assert_eq!(fixture.events.lock().unwrap().as_slice(), ["first"]);
+                fixture.gate.shutdown();
+                let mut tail = Vec::new();
+                let mut ended = false;
+                for _ in 0..8 {
+                    let (kind, flags, id, bytes) = read_frame(&mut client);
+                    assert_eq!(id, 1);
+                    if mode == Mode::Success {
+                        assert_eq!(kind, 0x0);
+                        tail.extend_from_slice(&bytes);
+                        if flags & 1 != 0 {
+                            ended = true;
+                            break;
+                        }
+                    } else {
+                        assert_eq!(
+                            kind, 0x3,
+                            "failure must reset, never emit a record or END_STREAM"
+                        );
+                        let code = u32::from_be_bytes(bytes.try_into().unwrap());
+                        assert_eq!(code, if mode == Mode::Cancellation { 8 } else { 2 });
+                        ended = true;
+                        break;
+                    }
+                }
+                assert!(ended);
+                assert_eq!(
+                    tail.as_slice(),
+                    if mode == Mode::Success {
+                        b"{}\n".as_slice()
+                    } else {
+                        b"".as_slice()
+                    }
+                );
+                fixture.cleanup(mode);
+
+                get(&mut client, 3, "/health");
+                let mut health = Vec::new();
+                let mut complete = false;
+                for _ in 0..8 {
+                    let (kind, flags, id, bytes) = read_frame(&mut client);
+                    assert_eq!(id, 3, "failed stream must leave later requests usable");
+                    match kind {
+                        0x1 => {
+                            let fields = decoder.decode(&bytes).unwrap();
+                            assert!(fields.contains(&(b":status".to_vec(), b"200".to_vec())));
+                        }
+                        0x0 => health.extend_from_slice(&bytes),
+                        _ => panic!("unexpected health response frame {kind}"),
+                    }
+                    if flags & 1 != 0 {
+                        complete = true;
+                        break;
+                    }
+                }
+                assert!(complete);
+                assert_eq!(health, b"healthy");
+                client.shutdown(Shutdown::Both).unwrap();
+            }
+        }
+    }
+}
+
 mod server_sent_events {
     use super::*;
     use asupersync::signal::ShutdownController;

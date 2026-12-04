@@ -342,6 +342,152 @@ fn injected_response_metadata_adds_no_request_parameters_or_dynamic_openapi_stat
     assert!(no_input["responses"].get("422").is_none());
 }
 
+mod ndjson_streaming {
+    use super::*;
+    use asupersync::stream::{self, StreamExt};
+
+    // Serialize is sufficient: the streamed representation is not one JSON
+    // document, so its OpenAPI schema must not pretend to be Record or Vec<Record>.
+    #[derive(Serialize)]
+    struct Record {
+        id: u64,
+        text: &'static str,
+    }
+
+    fn reply() -> NdjsonResponse<Record> {
+        NdjsonResponse::new(
+            stream::iter([
+                Record {
+                    id: 1,
+                    text: "one\ntwo\r\n",
+                },
+                Record {
+                    id: u64::MAX,
+                    text: "last",
+                },
+            ])
+            .then(|record| async move { record }),
+        )
+    }
+
+    #[get("/records")]
+    async fn records() -> NdjsonResponse<Record> {
+        reply()
+    }
+
+    #[get("/maybe-records/{allowed}")]
+    async fn maybe_records(Path(allowed): Path<bool>) -> Result<NdjsonResponse<Record>, HttpError> {
+        if allowed {
+            Ok(reply())
+        } else {
+            Err(HttpError::forbidden())
+        }
+    }
+
+    #[get("/empty-records")]
+    async fn empty_records() -> NdjsonResponse<Record> {
+        NdjsonResponse::new(stream::iter(Vec::<Record>::new()))
+    }
+
+    #[get("/head-records")]
+    async fn head_records() -> NdjsonResponse<Record> {
+        NdjsonResponse::new(stream::iter(std::iter::once_with(|| -> Record {
+            panic!("HEAD must not poll the NDJSON source");
+        })))
+    }
+
+    #[get("/failed-records")]
+    async fn failed_records() -> NdjsonResponse<Record> {
+        NdjsonResponse::try_new(stream::iter([
+            Ok(Record {
+                id: 1,
+                text: "before failure",
+            }),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "query interrupted",
+            )),
+        ]))
+    }
+
+    fn app() -> App {
+        App::builder()
+            .dependency(RouterDependency::from_extractor::<Depends<RefreshSession>>())
+            .route_entry(records_route())
+            .route_entry(maybe_records_route())
+            .route_entry(empty_records_route())
+            .route_entry(head_records_route())
+            .route_entry(failed_records_route())
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .build()
+    }
+
+    #[test]
+    fn typed_ndjson_and_result_preserve_exact_lines_and_response_metadata() {
+        let client = TestClient::new(app());
+        for path in ["/records", "/maybe-records/true"] {
+            let response = client.get(path).send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.header_str("content-type"),
+                Some("application/x-ndjson")
+            );
+            assert_eq!(response.header_str("cache-control"), Some("no-cache"));
+            assert_eq!(response.header_str("x-accel-buffering"), Some("no"));
+            assert_eq!(
+                response.bytes(),
+                b"{\"id\":1,\"text\":\"one\\ntwo\\r\\n\"}\n{\"id\":18446744073709551615,\"text\":\"last\"}\n"
+            );
+            assert_no_dependency_metadata(&response);
+        }
+        let denied = client.get("/maybe-records/false").send();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_no_dependency_metadata(&denied);
+        for response in [
+            client.get("/empty-records").send(),
+            client.head("/head-records").send(),
+        ] {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.header_str("content-type"),
+                Some("application/x-ndjson")
+            );
+            assert!(response.bytes().is_empty());
+        }
+        assert!(matches!(
+            client.get("/failed-records").try_send(),
+            Err(StreamError::Io(error))
+                if error.kind() == std::io::ErrorKind::BrokenPipe && error.to_string() == "query interrupted"
+        ));
+    }
+
+    #[test]
+    fn typed_ndjson_openapi_documents_line_stream_in_plain_and_result_routes() {
+        let app = app();
+        let exported = serde_json::to_value(app.openapi_builder().build()).unwrap();
+        let client = TestClient::new(app);
+        let served = client.get("/openapi.json").send().json::<Value>().unwrap();
+        assert_eq!(served, exported);
+        for path in [
+            "/records",
+            "/maybe-records/{allowed}",
+            "/empty-records",
+            "/head-records",
+            "/failed-records",
+        ] {
+            let content = served["paths"][path]["get"]["responses"]["200"]["content"]
+                .as_object()
+                .unwrap();
+            assert_eq!(content.len(), 1);
+            let schema = &content["application/x-ndjson"]["schema"];
+            assert_eq!(schema["type"], "string");
+            assert!(schema.get("items").is_none());
+            assert!(schema.get("$ref").is_none());
+            assert!(content.get("application/json").is_none());
+        }
+    }
+}
+
 mod server_sent_events {
     use super::*;
     use asupersync::stream::{self, StreamExt};

@@ -63,6 +63,7 @@ pub mod extract;
 pub mod logging;
 pub mod middleware;
 pub mod multipart;
+pub mod ndjson;
 mod password;
 pub mod range;
 pub mod request;
@@ -111,6 +112,7 @@ pub use multipart::{
     DEFAULT_MAX_FIELDS, DEFAULT_MAX_FILE_SIZE, DEFAULT_MAX_TOTAL_SIZE, MultipartConfig,
     MultipartError, MultipartForm, MultipartParser, Part, UploadFile, parse_boundary,
 };
+pub use ndjson::{NDJSON_CONTENT_TYPE, NdjsonResponse, NdjsonStream, ndjson_iter, ndjson_response};
 pub use request::{
     BackgroundTasks, BackgroundTasksInner, Body, Headers, HttpVersion, Method, Request,
     RequestAuthority, RequestBodyStream, RequestBodyStreamError,

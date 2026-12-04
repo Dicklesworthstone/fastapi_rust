@@ -25,6 +25,9 @@ fastapi-output = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+[dev-dependencies]
+asupersync = { workspace = true }
+
 [features]
 default = ["output", "testing"]
 output = ["dep:fastapi-output", "fastapi-output/rich"]

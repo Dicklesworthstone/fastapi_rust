@@ -482,6 +482,85 @@ For a custom handler, `StaticFiles::serve_request(ctx, request)` honors the actu
 request method, headers, and cancellation context. `serve(path)` is a GET-only
 convenience method for direct use.
 
+## Newline-Delimited JSON
+
+Return `NdjsonResponse<T>` to serialize records incrementally as
+`application/x-ndjson`. The item type needs `Serialize`, `Send`, and `'static`;
+it does not need `JsonSchema` or `Unpin`:
+
+```rust
+use fastapi_rust::prelude::*;
+
+#[derive(Serialize)]
+struct Record {
+    id: u64,
+    message: String,
+}
+
+#[get("/records")]
+async fn records() -> NdjsonResponse<Record> {
+    let source = asupersync::stream::iter(vec![
+        Record { id: 1, message: "first".into() },
+        Record { id: 2, message: "second\nline".into() },
+    ]);
+    NdjsonResponse::new(source)
+}
+
+let app = App::builder().route_entry(records_route()).build();
+```
+
+Each item produces one compact UTF-8 JSON value followed by LF, including the
+last item. Embedded newlines in strings are escaped as JSON string content.
+Empty sources produce an empty body. The implementation buffers one serialized
+record at a time, so the first record can arrive while the source is still
+waiting for later records. Source streams are boxed and pinned; async adapters
+and `!Unpin` sources are supported. Encoding memory scales with the largest
+record, plus any storage owned by the source.
+
+The format follows the [NDJSON serialization rules](https://github.com/ndjson/ndjson-spec#31-serialization).
+There is no pretty-printing, custom-media-type, or trailing-newline option that
+could contradict the advertised format. A `serde_json::value::RawValue` that
+retains literal CR/LF whitespace is rejected as a framing error; supply compact
+raw JSON instead. Ordinary nested objects and arrays are serialized compactly.
+
+Use `NdjsonResponse::try_new(source)` for a stream of `Result<T, E>`, where
+`E: Into<StreamError>`. `std::io::Error` and `StreamError` work directly. For
+example, a query source can yield records and then report an I/O failure:
+
+```rust
+let source = asupersync::stream::iter([
+    Ok(1_u64),
+    Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "query interrupted")),
+]);
+let response = fastapi_rust::NdjsonResponse::try_new(source);
+```
+
+Serialization errors are reported as `StreamError::Io` with `InvalidData`;
+source errors retain their original kind. The first failure stops polling the
+source and drops it before response cleanup. No partial failed record or
+fabricated `{"error": ...}` record is sent. Already transmitted records remain
+valid, but HTTP/1 closes without a successful final chunk and HTTP/2 resets the
+affected stream. Clients must check transport completion before treating an
+export as complete. Successful-response background work is skipped on failure.
+
+Typed responses bind request cancellation with an owned wake registration, so
+a quiet source stops even when it has no events to wake it. The bound request
+owns cancellation; an unrelated ambient context cannot abort it. Dropping the body
+also drops the source and registration. `NdjsonStream<T>` exposes the same
+fallible byte stream for custom response bodies and can be bound with `with_cx`.
+`ndjson_iter` and `ndjson_response` are convenience functions returning an
+ordinary `Response`.
+
+`NdjsonResponse<T>` is an explicit HTTP 200 response with no-cache and disabled
+proxy buffering headers; it preserves its own status and headers rather than
+applying staged `ResponseContext` metadata. Use the normal 200 route status.
+Plain and `Result<NdjsonResponse<T>, E>` typed handlers infer an OpenAPI response
+with media type `application/x-ndjson` and a string body schema. The stream is
+neither a single `T` nor a JSON array of `T`, so the generated schema does not
+claim either representation. `TestClient` collects finite bodies and exposes
+late failures through `try_send()`; live connections test incremental delivery
+and incomplete exports.
+
 ## Next Steps
 
 - [Error Handling](error-handling.md) - Structured error responses

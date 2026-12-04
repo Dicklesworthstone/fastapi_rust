@@ -901,6 +901,7 @@ dependencies = [
 name = "fastapi-rust"
 version = "0.6.0"
 dependencies = [
+ "asupersync",
  "fastapi-core",
  "fastapi-http",
  "fastapi-macros",
