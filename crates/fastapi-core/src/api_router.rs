@@ -88,13 +88,15 @@ pub type BoxDependency = Arc<
 /// A shared dependency that runs before route handlers.
 ///
 /// Dependencies can be used for authentication, validation, or any
-/// pre-processing that should apply to all routes in a router.
+/// pre-processing that should apply to all routes in an application or router.
 #[derive(Clone)]
 pub struct RouterDependency {
     /// The dependency function.
     pub(crate) handler: BoxDependency,
     /// Name for debugging/logging.
     pub(crate) name: String,
+    /// Typed metadata is applied to each route before OpenAPI generation.
+    configure: Option<fn(RouteEntry) -> RouteEntry>,
 }
 
 impl RouterDependency {
@@ -121,6 +123,47 @@ impl RouterDependency {
         Self {
             handler: Arc::new(f),
             name: name.into(),
+            configure: None,
+        }
+    }
+
+    /// Resolve a typed extractor before the handler and discard its result.
+    ///
+    /// Use `Depends<T>` or `DependsCleanup<T>` to share a provider's cached value
+    /// and cleanup with later extraction in the handler. `Security<T, S>` retains
+    /// its required scopes. Extraction uses the same request context, state,
+    /// dependency overrides, and typed exception handlers as route parameters.
+    ///
+    /// Authentication and default validation-response metadata exposed by
+    /// [`crate::FromRequest`] are included on every affected HTTP operation.
+    /// Arbitrary provider bodies and their query/body inputs are not inspected.
+    /// A body-consuming extractor consumes the body just as it would in a
+    /// handler; use a cached provider if the handler also needs its value.
+    #[must_use]
+    pub fn from_extractor<T>() -> Self
+    where
+        T: crate::extract::FromRequest + 'static,
+        T::Error: 'static,
+    {
+        let mut dependency = Self::new_boxed(std::any::type_name::<T>(), |ctx, req| {
+            Box::pin(async move {
+                match T::from_request(ctx, req).await {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(crate::app::resolve_exception_or_into_response(
+                        ctx, req, error,
+                    )),
+                }
+            })
+        });
+        dependency.configure =
+            Some(|entry| entry.security_schema::<T>().validation_error_schema::<T>());
+        dependency
+    }
+
+    pub(crate) fn configure_route(&self, entry: RouteEntry) -> RouteEntry {
+        match self.configure {
+            Some(configure) => configure(entry),
+            None => entry,
         }
     }
 

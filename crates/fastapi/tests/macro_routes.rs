@@ -4823,3 +4823,626 @@ mod response_projection {
         }
     }
 }
+
+mod global_dependencies {
+    use super::*;
+    use fastapi_rust::core::middleware::{BoxFuture, ControlFlow, Middleware};
+    use fastapi_rust::extract::{HeaderName, NamedHeader};
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    fn ready<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("this test uses immediately ready dependencies"),
+        }
+    }
+
+    fn events() -> CleanupEvents {
+        CleanupEvents(Arc::new(Mutex::new(Vec::new())))
+    }
+
+    struct ObserveMiddleware(CleanupEvents);
+
+    impl Middleware for ObserveMiddleware {
+        fn before<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            _req: &'a mut Request,
+        ) -> BoxFuture<'a, ControlFlow> {
+            self.0.record("before");
+            Box::pin(std::future::ready(ControlFlow::Continue))
+        }
+
+        fn after<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            _req: &'a Request,
+            response: Response,
+        ) -> BoxFuture<'a, Response> {
+            self.0.record("after");
+            Box::pin(std::future::ready(
+                response.header("x-global-after", b"yes".to_vec()),
+            ))
+        }
+    }
+
+    fn recording_dependency(name: &'static str) -> RouterDependency {
+        RouterDependency::new_boxed(name, move |ctx, req| {
+            Box::pin(async move {
+                let State(events) = State::<CleanupEvents>::from_request(ctx, req)
+                    .await
+                    .unwrap();
+                let Path(id) = Path::<String>::from_request(ctx, req).await.unwrap();
+                events.record(name);
+                if name == "global" && id == "blocked" {
+                    return Err(Response::with_status(StatusCode::FORBIDDEN));
+                }
+                req.insert_extension(id);
+                Ok(())
+            })
+        })
+    }
+
+    #[get("/global-order/{id}")]
+    async fn ordered(
+        Path(id): Path<String>,
+        State(events): State<CleanupEvents>,
+        req: &mut Request,
+    ) -> Json<String> {
+        assert_eq!(req.get_extension::<String>(), Some(&id));
+        events.record("handler");
+        Json(id)
+    }
+
+    #[test]
+    fn global_guards_prepend_to_included_routes_and_short_circuit_inside_middleware() {
+        let events = events();
+        let app = App::builder()
+            .dependency(recording_dependency("replaced"))
+            .route_entry(ordered_route())
+            .dependencies(vec![recording_dependency("global")])
+            .include_router_with_config(
+                APIRouter::new()
+                    .prefix("/included")
+                    .dependency(recording_dependency("router"))
+                    .route_entry(ordered_route()),
+                IncludeConfig::new().dependency(recording_dependency("include")),
+            )
+            .dependency(recording_dependency("last global"))
+            .state(events.clone())
+            .middleware(ObserveMiddleware(events.clone()))
+            .build();
+        let client = TestClient::new(app);
+        for (path, expected) in [
+            (
+                "/global-order/42",
+                vec!["before", "global", "last global", "handler", "after"],
+            ),
+            (
+                "/included/global-order/42",
+                vec![
+                    "before",
+                    "global",
+                    "last global",
+                    "include",
+                    "router",
+                    "handler",
+                    "after",
+                ],
+            ),
+        ] {
+            events.0.lock().unwrap().clear();
+            let response = client.get(path).send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<String>().unwrap(), "42");
+            assert_eq!(response.header_str("x-global-after"), Some("yes"));
+            assert_eq!(events.snapshot(), expected);
+        }
+        events.0.lock().unwrap().clear();
+        let rejected = client.get("/included/global-order/blocked").send();
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        assert_eq!(rejected.header_str("x-global-after"), Some("yes"));
+        assert_eq!(events.snapshot(), ["before", "global", "after"]);
+    }
+
+    #[test]
+    fn explicit_hidden_static_head_and_options_routes_are_guarded_but_generated_docs_are_public() {
+        let events = events();
+        let recorded = events.clone();
+        let client = TestClient::new(
+            App::builder()
+                .config(
+                    AppConfig::new().trailing_slash_mode(
+                        fastapi_rust::core::routing::TrailingSlashMode::Redirect,
+                    ),
+                )
+                .route_entry(ordered_route().include_in_schema(false))
+                .static_files(
+                    fastapi_rust::StaticFiles::new("missing-global-test-files").prefix("/assets"),
+                )
+                .route("/explicit-options", Method::Options, |_, _| async {
+                    StatusCode::OK
+                })
+                .dependency(RouterDependency::new("deny", move |_, _| {
+                    recorded.record("guard");
+                    std::future::ready(Err(Response::with_status(StatusCode::FORBIDDEN)))
+                }))
+                .enable_docs(fastapi_rust::core::docs::DocsConfig::default())
+                .build(),
+        );
+        for (method, path) in [
+            (Method::Get, "/global-order/42"),
+            (Method::Head, "/global-order/42"),
+            (Method::Get, "/assets/missing.txt"),
+            (Method::Options, "/explicit-options"),
+        ] {
+            assert_eq!(
+                client.request(method, path).send().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(events.snapshot().len(), 4);
+        for path in ["/openapi.json", "/docs", "/redoc", "/docs/oauth2-redirect"] {
+            assert_eq!(client.get(path).send().status(), StatusCode::OK, "{path}");
+        }
+        for (method, path, status) in [
+            (Method::Get, "/missing", StatusCode::NOT_FOUND),
+            (
+                Method::Post,
+                "/global-order/42",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (Method::Options, "/global-order/42", StatusCode::NO_CONTENT),
+            (
+                Method::Get,
+                "/global-order/42/",
+                StatusCode::PERMANENT_REDIRECT,
+            ),
+        ] {
+            assert_eq!(
+                client.request(method, path).send().status(),
+                status,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            events.snapshot().len(),
+            4,
+            "routing and generated docs must skip guards"
+        );
+    }
+
+    #[derive(Clone)]
+    struct User(String);
+
+    impl FromDependency for User {
+        type Error = HttpError;
+
+        async fn from_dependency(
+            ctx: &RequestContext,
+            req: &mut Request,
+        ) -> Result<Self, Self::Error> {
+            let State(events) = State::<CleanupEvents>::from_request(ctx, req)
+                .await
+                .unwrap();
+            events.record("resolve user");
+            let user = req
+                .headers()
+                .get("x-user")
+                .ok_or_else(HttpError::unauthorized)?;
+            Ok(Self(String::from_utf8_lossy(user).into_owned()))
+        }
+    }
+
+    #[get("/global-user")]
+    async fn user(user: Depends<User>, State(events): State<CleanupEvents>) -> Json<String> {
+        events.record("handler");
+        Json(user.into_inner().0)
+    }
+
+    #[test]
+    fn typed_global_dependencies_share_cache_overrides_and_exact_exception_handlers() {
+        let events = events();
+        let app = Arc::new(
+            App::builder()
+                .route_entry(user_route())
+                .dependency(RouterDependency::from_extractor::<Depends<User>>())
+                .state(events.clone())
+                .exception_handler(|_, _: HttpError| {
+                    Response::with_status(StatusCode::UNAUTHORIZED)
+                        .header("x-global-error", b"typed".to_vec())
+                })
+                .build(),
+        );
+        let client = TestClient::new(Arc::clone(&app));
+        assert_eq!(
+            client
+                .get("/global-user")
+                .header("x-user", "alice")
+                .send()
+                .json::<String>()
+                .unwrap(),
+            "alice",
+        );
+        assert_eq!(events.snapshot(), ["resolve user", "handler"]);
+        events.0.lock().unwrap().clear();
+        app.override_dependency_value(User("override".to_owned()));
+        assert_eq!(
+            client.get("/global-user").send().json::<String>().unwrap(),
+            "override"
+        );
+        assert_eq!(events.snapshot(), ["handler"]);
+        app.clear_dependency_overrides();
+        events.0.lock().unwrap().clear();
+        let rejected = client.get("/global-user").send();
+        assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(rejected.header_str("x-global-error"), Some("typed"));
+        assert_eq!(events.snapshot(), ["resolve user"]);
+    }
+
+    #[derive(Clone)]
+    struct Managed<const FUNCTION: bool>(CleanupEvents);
+
+    impl<const FUNCTION: bool> FromDependencyWithCleanup for Managed<FUNCTION> {
+        type Value = Self;
+        type Error = HttpError;
+
+        async fn setup(
+            ctx: &RequestContext,
+            req: &mut Request,
+        ) -> Result<(Self, Option<CleanupFn>), Self::Error> {
+            let State(events) = State::<CleanupEvents>::from_request(ctx, req)
+                .await
+                .unwrap();
+            events.record(if FUNCTION {
+                "setup function"
+            } else {
+                "setup request"
+            });
+            let cleanup_events = events.clone();
+            let cleanup: CleanupFn = Box::new(move || {
+                Box::pin(async move {
+                    cleanup_events.record(if FUNCTION {
+                        "cleanup function"
+                    } else {
+                        "cleanup request"
+                    });
+                })
+            });
+            Ok((Self(events), Some(cleanup)))
+        }
+    }
+
+    #[get("/global-managed")]
+    async fn managed(
+        function: DependsCleanup<Managed<true>, FunctionScope>,
+        request: DependsCleanup<Managed<false>>,
+        req: &mut Request,
+    ) -> Response {
+        assert!(Arc::ptr_eq(&function.0.0.0, &request.0.0.0));
+        function.0.0.record("handler");
+        req.background_tasks().add(move || {
+            assert!(request.0.0.snapshot().contains(&"cleanup function"));
+            assert!(!request.0.0.snapshot().contains(&"cleanup request"));
+            request.0.0.record("background");
+        });
+        Response::ok().body(ResponseBody::stream(
+            fastapi_rust::http::streaming::ChunkedBytes::new(b"protected stream".to_vec(), 5),
+        ))
+    }
+
+    #[test]
+    fn global_managed_dependencies_retain_scopes_on_streams_and_rejections() {
+        for rejected in [false, true] {
+            let events = events();
+            let app = App::builder()
+                .state(events.clone())
+                .dependency(RouterDependency::from_extractor::<
+                    DependsCleanup<Managed<true>, FunctionScope>,
+                >())
+                .dependency(RouterDependency::from_extractor::<
+                    DependsCleanup<Managed<false>>,
+                >())
+                .dependency(RouterDependency::new("policy", move |_, _| {
+                    std::future::ready(if rejected {
+                        Err(Response::with_status(StatusCode::FORBIDDEN))
+                    } else {
+                        Ok(())
+                    })
+                }))
+                .route_entry(managed_route())
+                .build();
+            let ctx = RequestContext::new(Cx::for_testing(), 1);
+            let mut req = Request::new(Method::Get, "/global-managed");
+            let response = ready(app.handle(&ctx, &mut req));
+            assert_eq!(ctx.function_cleanup_stack().len(), 0);
+            assert_eq!(ctx.cleanup_stack().len(), 1);
+            if rejected {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                assert_eq!(
+                    events.snapshot(),
+                    ["setup function", "setup request", "cleanup function"]
+                );
+                assert!(App::take_background_tasks(&mut req).is_none());
+                drop(response);
+            } else {
+                assert_eq!(
+                    events.snapshot(),
+                    [
+                        "setup function",
+                        "setup request",
+                        "handler",
+                        "cleanup function"
+                    ]
+                );
+                let (_, _, body) = response.into_parts();
+                let ResponseBody::Stream(mut stream) = body else {
+                    panic!("stream must be unconsumed")
+                };
+                let mut bytes = Vec::new();
+                while let Some(chunk) = ready(std::future::poll_fn(|task| {
+                    fastapi_rust::core::response::poll_body_chunk(&mut stream, task)
+                })) {
+                    assert!(!events.snapshot().contains(&"cleanup request"));
+                    bytes.extend(chunk.unwrap());
+                }
+                assert_eq!(bytes, b"protected stream");
+                drop(stream);
+                ready(App::take_background_tasks(&mut req).unwrap().execute_all());
+            }
+            assert_eq!(ready(ctx.run_request_cleanups()), 1);
+            assert_eq!(events.snapshot().last(), Some(&"cleanup request"));
+        }
+    }
+
+    struct ReadScope;
+
+    impl SecurityScopeConfig for ReadScope {
+        const SCOPES: &'static [&'static str] = &["read"];
+    }
+
+    #[derive(Clone)]
+    struct Account(Vec<String>);
+
+    impl FromDependency for Account {
+        type Error = HttpError;
+
+        fn security_metadata_with_state(
+            state: &fastapi_rust::StateContainer,
+        ) -> Option<fastapi_rust::openapi::SecurityMetadata> {
+            OAuth2PasswordBearer::security_metadata_with_state(state)
+        }
+
+        async fn from_dependency(
+            ctx: &RequestContext,
+            req: &mut Request,
+        ) -> Result<Self, Self::Error> {
+            let token = OAuth2PasswordBearer::from_request(ctx, req)
+                .await
+                .map_err(|_| HttpError::unauthorized())?;
+            let scopes = ctx.security_scopes().scopes.clone();
+            if token.token() != "allowed" || scopes.iter().any(|scope| scope != "read") {
+                return Err(HttpError::forbidden());
+            }
+            let State(events) = State::<CleanupEvents>::from_request(ctx, req)
+                .await
+                .unwrap();
+            events.record("authorize");
+            Ok(Self(scopes))
+        }
+    }
+
+    #[get("/global-security")]
+    async fn secured(account: Security<Account, ReadScope>) -> Json<Vec<String>> {
+        Json(account.into_inner().0)
+    }
+
+    #[test]
+    fn global_security_uses_final_state_and_combines_with_router_metadata_and_cached_scopes() {
+        let events = events();
+        let app = App::builder()
+            .dependency(RouterDependency::from_extractor::<
+                Security<Account, ReadScope>,
+            >())
+            .route_entry(secured_route())
+            .include_router(
+                APIRouter::new()
+                    .prefix("/included")
+                    .dependency(RouterDependency::from_extractor::<Option<ApiKey>>())
+                    .route_entry(secured_route()),
+            )
+            .state(events.clone())
+            .state(
+                fastapi_rust::OAuth2PasswordBearerConfig::new("/accounts/token")
+                    .with_scheme_name("Accounts")
+                    .with_scope("read", "Read accounts"),
+            )
+            .state(ApiKeyConfig::header("X-Optional-Key"))
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .build();
+        let exported = serde_json::to_value(app.openapi_builder().build()).unwrap();
+        let client = TestClient::new(app);
+        let document = client
+            .get("/openapi.json")
+            .send()
+            .json::<serde_json::Value>()
+            .unwrap();
+        assert_eq!(document, exported);
+        assert_eq!(
+            document["components"]["securitySchemes"]["Accounts"]["flows"]["password"]["tokenUrl"],
+            "/accounts/token"
+        );
+        assert_eq!(
+            document["components"]["securitySchemes"]["ApiKey"]["name"],
+            "X-Optional-Key"
+        );
+        assert_eq!(
+            document["paths"]["/global-security"]["get"]["security"],
+            serde_json::json!([{"Accounts": ["read"]}])
+        );
+        assert_eq!(
+            document["paths"]["/included/global-security"]["get"]["security"],
+            serde_json::json!([{"Accounts": ["read"]}])
+        );
+        for path in ["/global-security", "/included/global-security"] {
+            let response = client
+                .get(path)
+                .header("authorization", "Bearer allowed")
+                .send();
+            assert_eq!(response.json::<Vec<String>>().unwrap(), ["read"]);
+        }
+        assert_eq!(
+            events.snapshot(),
+            ["authorize", "authorize"],
+            "guard and handler share the scoped cache"
+        );
+        assert_eq!(
+            client.get("/global-security").send().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    struct TenantRevision;
+
+    impl HeaderName for TenantRevision {
+        const NAME: &'static str = "x-tenant-revision";
+    }
+
+    #[test]
+    fn optional_global_validation_preserves_rejections_and_custom_error_contracts() {
+        for custom_error in [false, true] {
+            let mut builder = App::builder()
+                .dependency(RouterDependency::from_extractor::<
+                    Option<NamedHeader<u32, TenantRevision>>,
+                >())
+                .get("/optional-tenant", |_, _| async { StatusCode::OK })
+                .openapi(fastapi_rust::OpenApiConfig::new());
+            if custom_error {
+                builder = builder.exception_handler(|_, _: fastapi_rust::HeaderExtractError| {
+                    Response::with_status(StatusCode::BAD_REQUEST)
+                        .header("x-global-error", b"header".to_vec())
+                });
+            }
+            let client = TestClient::new(builder.build());
+            assert_eq!(
+                client.get("/optional-tenant").send().status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                client
+                    .get("/optional-tenant")
+                    .header("x-tenant-revision", "7")
+                    .send()
+                    .status(),
+                StatusCode::OK
+            );
+            let rejected = client
+                .get("/optional-tenant")
+                .header("x-tenant-revision", "bad")
+                .send();
+            assert_eq!(
+                rejected.status(),
+                if custom_error {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                }
+            );
+            if custom_error {
+                assert_eq!(rejected.header_str("x-global-error"), Some("header"));
+            }
+            let document = client
+                .get("/openapi.json")
+                .send()
+                .json::<serde_json::Value>()
+                .unwrap();
+            assert_eq!(
+                document["paths"]["/optional-tenant"]["get"]["responses"]
+                    .get("422")
+                    .is_some(),
+                !custom_error
+            );
+        }
+    }
+
+    #[test]
+    fn global_websocket_dependencies_gate_admission_and_retain_resources_until_finalization() {
+        for allowed in [false, true] {
+            let events = events();
+            let app = App::builder()
+                .state(events.clone())
+                .middleware(ObserveMiddleware(events.clone()))
+                .dependency(RouterDependency::from_extractor::<
+                    DependsCleanup<Managed<true>, FunctionScope>,
+                >())
+                .dependency(RouterDependency::from_extractor::<
+                    DependsCleanup<Managed<false>>,
+                >())
+                .dependency(recording_dependency("ws guard"))
+                .dependency(RouterDependency::from_extractor::<
+                    NamedHeader<u32, TenantRevision>,
+                >())
+                .exception_handler(|_, _: fastapi_rust::HeaderExtractError| {
+                    Response::with_status(StatusCode::UNAUTHORIZED)
+                        .header("x-global-error", b"websocket".to_vec())
+                })
+                .websocket("/global-ws/{id}", |_, _, _| async { Ok(()) })
+                .build();
+            let ctx = RequestContext::new(Cx::for_testing(), 1);
+            let mut req = Request::new(Method::Get, "/global-ws/42");
+            if allowed {
+                req.headers_mut().insert("x-tenant-revision", b"7".to_vec());
+            }
+            let response = ready(app.handle_websocket_upgrade(&ctx, &mut req, "test-accept"));
+            assert_eq!(
+                response.status(),
+                if allowed {
+                    StatusCode::SWITCHING_PROTOCOLS
+                } else {
+                    StatusCode::UNAUTHORIZED
+                }
+            );
+            assert_eq!(
+                req.get_extension::<String>().map(String::as_str),
+                Some("42")
+            );
+            assert_eq!(
+                events.snapshot(),
+                [
+                    "before",
+                    "setup function",
+                    "setup request",
+                    "ws guard",
+                    "after"
+                ]
+            );
+            assert_eq!(ctx.function_cleanup_stack().len(), 1);
+            assert_eq!(ctx.cleanup_stack().len(), 1);
+            drop(response);
+            assert_eq!(ready(ctx.run_request_cleanups()), 2);
+            assert_eq!(
+                &events.snapshot()[5..],
+                ["cleanup function", "cleanup request"]
+            );
+        }
+
+        // A guard cannot forge successful admission without reaching the terminal handler.
+        let app = App::builder()
+            .dependency(RouterDependency::new("forged upgrade", |_, _| async {
+                Err(Response::with_status(StatusCode::SWITCHING_PROTOCOLS))
+            }))
+            .websocket("/forged", |_, _, _| async { Ok(()) })
+            .build();
+        let ctx = RequestContext::new(Cx::for_testing(), 1);
+        let mut req = Request::new(Method::Get, "/forged");
+        assert_eq!(
+            ready(app.handle_websocket_upgrade(&ctx, &mut req, "test-accept")).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+}

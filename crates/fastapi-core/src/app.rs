@@ -625,7 +625,18 @@ impl RouteEntry {
         }
         self.meta = Some(route);
 
+        self.prepend_dependencies(dependencies)
+    }
+
+    /// Share runtime guards and their typed metadata across router/app defaults.
+    pub(crate) fn prepend_dependencies(
+        mut self,
+        dependencies: Vec<crate::api_router::RouterDependency>,
+    ) -> Self {
         if !dependencies.is_empty() {
+            for dependency in &dependencies {
+                self = dependency.configure_route(self);
+            }
             let handler = self.handler;
             let dependencies = Arc::new(dependencies);
             self.handler = Arc::new(Box::new(move |ctx, req| {
@@ -1584,6 +1595,7 @@ pub struct AppBuilder {
     config: AppConfig,
     routes: Vec<RouteEntry>,
     ws_routes: Vec<WebSocketRouteEntry>,
+    dependencies: Vec<crate::api_router::RouterDependency>,
     middleware: Vec<Arc<dyn Middleware>>,
     state: StateContainer,
     exception_handlers: ExceptionHandlers,
@@ -1604,6 +1616,7 @@ impl Default for AppBuilder {
             config: AppConfig::default(),
             routes: Vec::new(),
             ws_routes: Vec::new(),
+            dependencies: Vec::new(),
             middleware: Vec::new(),
             state: StateContainer::default(),
             exception_handlers: ExceptionHandlers::default(),
@@ -1722,6 +1735,35 @@ impl AppBuilder {
         }
 
         self.docs_config = Some(config);
+        self
+    }
+
+    /// Adds a dependency that runs before every explicit application route.
+    ///
+    /// Dependencies run in registration order, before included-router and
+    /// route dependencies, inside the middleware stack. They share the handler's
+    /// request context, state, cache, overrides, and cleanup lifetimes. A rejected
+    /// dependency skips the remaining dependencies and the handler. WebSocket
+    /// dependencies run during admission, before the 101 response, and are not
+    /// repeated when the accepted session starts.
+    ///
+    /// This applies to routes registered before or after the dependency,
+    /// including hidden routes and static files. Generated OpenAPI/Swagger/ReDoc
+    /// endpoints and routing responses (404, 405, slash redirects, automatic
+    /// OPTIONS) do not execute these dependencies. Use middleware when those
+    /// endpoints also need protection.
+    #[must_use]
+    pub fn dependency(mut self, dependency: crate::api_router::RouterDependency) -> Self {
+        self.dependencies.push(dependency);
+        self
+    }
+
+    /// Replaces the application-wide dependencies with the supplied ordered list.
+    ///
+    /// See [`Self::dependency`] for routing, documentation, and lifetime semantics.
+    #[must_use]
+    pub fn dependencies(mut self, dependencies: Vec<crate::api_router::RouterDependency>) -> Self {
+        self.dependencies = dependencies;
         self
     }
 
@@ -2114,6 +2156,17 @@ impl AppBuilder {
             openapi_config.description = Some(description);
         }
 
+        // Apply globals after all registrations, preserving builder-call order
+        // independence and prepending them to already-wrapped router handlers.
+        // Generated documentation routes are appended later and remain public.
+        if !self.dependencies.is_empty() {
+            self.routes = self
+                .routes
+                .into_iter()
+                .map(|entry| entry.prepend_dependencies(self.dependencies.clone()))
+                .collect();
+        }
+
         // Preserve the user routes separately from generated documentation endpoints.
         let openapi_route_count = self.routes.len();
         let (openapi_spec, openapi_path) = if openapi_config.enabled {
@@ -2248,6 +2301,7 @@ impl AppBuilder {
             config: self.config,
             routes: self.routes,
             ws_routes: self.ws_routes,
+            dependencies: self.dependencies,
             router,
             ws_router,
             url_registry: Arc::new(url_registry),
@@ -2361,6 +2415,7 @@ impl std::fmt::Debug for AppBuilder {
         f.debug_struct("AppBuilder")
             .field("config", &self.config)
             .field("routes", &self.routes.len())
+            .field("dependencies", &self.dependencies.len())
             .field("middleware", &self.middleware.len())
             .field("state", &self.state)
             .field("exception_handlers", &self.exception_handlers)
@@ -2378,6 +2433,8 @@ pub struct App {
     config: AppConfig,
     routes: Vec<RouteEntry>,
     ws_routes: Vec<WebSocketRouteEntry>,
+    /// Global guards retained for admission of WebSocket sessions.
+    dependencies: Vec<crate::api_router::RouterDependency>,
     router: Router,
     ws_router: Router,
     url_registry: Arc<crate::routing::UrlRegistry>,
@@ -2698,9 +2755,11 @@ impl App {
             |route| self.ws_routes.iter().find(|entry| entry.path == route.path),
         );
         let handler = match selected.store_params(req) {
-            AppRouteTarget::Matched(Some(entry)) => {
-                RouteHandler::WebSocketUpgrade { entry, accept }
-            }
+            AppRouteTarget::Matched(Some(entry)) => RouteHandler::WebSocketUpgrade {
+                entry,
+                accept,
+                dependencies: &self.dependencies,
+            },
             AppRouteTarget::Matched(None) => RouteHandler::RoutingResponse {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 allow: None,
@@ -2948,6 +3007,7 @@ enum RouteHandler<'a> {
     WebSocketUpgrade {
         entry: &'a WebSocketRouteEntry,
         accept: &'a str,
+        dependencies: &'a [crate::api_router::RouterDependency],
     },
     RoutingResponse {
         status: StatusCode,
@@ -2989,14 +3049,22 @@ impl<'a> Handler for RouteHandler<'a> {
                 let response = resolve_exception_or_into_response(ctx, req, error);
                 Box::pin(std::future::ready(response))
             }
-            Self::WebSocketUpgrade { entry, accept } => {
+            Self::WebSocketUpgrade {
+                entry,
+                accept,
+                dependencies,
+            } => Box::pin(async move {
+                for dependency in *dependencies {
+                    if let Err(response) = dependency.execute(ctx, req).await {
+                        return response;
+                    }
+                }
                 req.insert_extension(AdmittedWebSocketRoute((*entry).clone()));
-                let response = Response::with_status(StatusCode::SWITCHING_PROTOCOLS)
+                Response::with_status(StatusCode::SWITCHING_PROTOCOLS)
                     .header("upgrade", b"websocket".to_vec())
                     .header("connection", b"Upgrade".to_vec())
-                    .header("sec-websocket-accept", accept.as_bytes().to_vec());
-                Box::pin(std::future::ready(response))
-            }
+                    .header("sec-websocket-accept", accept.as_bytes().to_vec())
+            }),
             Self::RoutingResponse { status, allow } => {
                 let mut response = Response::with_status(*status);
                 if let Some(allow) = allow {

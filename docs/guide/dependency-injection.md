@@ -67,6 +67,56 @@ async fn handler(_cx: &Cx, _dep: Depends<CounterDep, NoCache>) -> StatusCode {
 ```
 
 
+## Application and router dependencies
+
+Use `App::builder().dependency(...)` for authentication, tenant selection, or
+shared setup that every registered endpoint requires. For a `CurrentUser` type
+implementing `FromDependency`, the same provider can protect every route and
+provide the resolved user to handlers that request `Depends<CurrentUser>`:
+
+```rust
+let app = App::builder()
+    .dependency(RouterDependency::from_extractor::<Depends<CurrentUser>>())
+    .route_entry(list_users_route())
+    .include_router(admin_router)
+    .build();
+```
+
+`RouterDependency::from_extractor::<T>()` runs any `FromRequest` extractor and
+discards its returned value. `Depends<T>`, `DependsCleanup<T>`, and
+`Security<T, Scopes>` retain their ordinary caching, overrides, required scopes,
+and cleanup behavior. The dependency and handler share one request context, so
+a cached provider used by both resolves once. Typed failures use the application's
+exception handler for the exact rejection type, just as handler extractors do.
+The constructor also carries the extractor's authentication requirements and
+default validation-response metadata into every affected OpenAPI operation.
+It does not inspect provider implementations to infer their query or body inputs.
+A body-consuming extractor still consumes the body; share its value through a
+cached provider when later handler extraction needs it.
+
+The same `RouterDependency` values work with `APIRouter::dependency` and
+`IncludeConfig::dependency`. Custom asynchronous guards can use
+`RouterDependency::new_boxed` to borrow the request across awaits and return
+`Err(Response)` to reject a request. Custom callbacks have no inferred schema.
+
+Execution order is middleware `before`, application dependencies, inclusion/router
+dependencies, route dependencies, handler extraction and execution, then middleware
+`after`. A dependency rejection skips later dependencies and the handler while
+still running the applicable middleware `after` hooks and request finalization.
+Global dependencies apply regardless of where `.dependency(...)` appears in the
+builder chain. `.dependencies(vec![...])` replaces the current global list;
+`.dependency(...)` appends one guard.
+
+Explicit routes, including routes hidden from OpenAPI and static-file routes, run
+global dependencies. WebSocket routes run them during handshake admission before
+the 101 response; accepted sessions reuse their context without repeating the
+guards. Resources retain their configured lifetimes through session execution.
+Generated OpenAPI, Swagger UI, ReDoc, and OAuth2 redirect endpoints remain public.
+Routing responses such as 404, 405, slash redirects, and automatic OPTIONS do not
+run dependencies. Use middleware when those endpoints also need protection;
+explicit HEAD and OPTIONS routes and GET handlers selected for HEAD still run
+their dependencies.
+
 ## Dependencies with teardown
 
 Implement `FromDependencyWithCleanup` and extract `DependsCleanup<T>` when a
