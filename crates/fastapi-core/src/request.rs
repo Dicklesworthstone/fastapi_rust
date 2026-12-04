@@ -46,6 +46,47 @@ impl std::error::Error for RequestBodyStreamError {}
 pub type RequestBodyStream =
     Pin<Box<dyn Stream<Item = Result<Vec<u8>, RequestBodyStreamError>> + Send>>;
 
+/// A mounted application's limit also applies to direct request-stream consumers.
+struct LimitedRequestBodyStream {
+    stream: Option<RequestBodyStream>,
+    received: usize,
+    max: usize,
+}
+
+impl Stream for LimitedRequestBodyStream {
+    type Item = Result<Vec<u8>, RequestBodyStreamError>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        task: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        let this = self.get_mut();
+        let Some(stream) = this.stream.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match stream.as_mut().poll_next(task) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                this.received = this.received.saturating_add(chunk.len());
+                if this.received > this.max {
+                    this.stream = None;
+                    Poll::Ready(Some(Err(RequestBodyStreamError::TooLarge {
+                        received: this.received,
+                        max: this.max,
+                    })))
+                } else {
+                    Poll::Ready(Some(Ok(chunk)))
+                }
+            }
+            Poll::Ready(terminal) => {
+                this.stream = None;
+                Poll::Ready(terminal)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 /// HTTP protocol version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HttpVersion {
@@ -657,6 +698,8 @@ pub struct Request {
     method: Method,
     version: HttpVersion,
     path: String,
+    /// Trusted public prefix while dispatching an independently mounted app.
+    root_path_override: Option<String>,
     query: Option<String>,
     raw_target: Option<String>,
     admitted_authority: Option<RequestAuthority>,
@@ -679,6 +722,7 @@ impl Request {
             method,
             version: HttpVersion::Http11,
             path: path.into(),
+            root_path_override: None,
             query: None,
             raw_target: None,
             admitted_authority: None,
@@ -762,8 +806,26 @@ impl Request {
     /// configuration, never from untrusted forwarding headers.
     #[must_use]
     pub fn root_path(&self) -> &str {
-        self.get_extension::<std::sync::Arc<crate::routing::UrlRegistry>>()
-            .map_or("", |registry| registry.root_path())
+        self.root_path_override.as_deref().unwrap_or_else(|| {
+            self.get_extension::<std::sync::Arc<crate::routing::UrlRegistry>>()
+                .map_or("", |registry| registry.root_path())
+        })
+    }
+
+    pub(crate) fn root_path_override(&self) -> Option<&str> {
+        self.root_path_override.as_deref()
+    }
+
+    /// Change only routing scope; encoded target, query, headers and body stay intact.
+    pub(crate) fn replace_route_scope(
+        &mut self,
+        path: String,
+        root_path: Option<String>,
+    ) -> (String, Option<String>) {
+        (
+            std::mem::replace(&mut self.path, path),
+            std::mem::replace(&mut self.root_path_override, root_path),
+        )
     }
 
     /// Generate an external URL path for a registered operation in this app.
@@ -779,7 +841,7 @@ impl Request {
             .ok_or_else(|| crate::routing::UrlError::RouteNotFound {
                 name: operation_id.to_owned(),
             })?
-            .url_for(operation_id, params, query)
+            .url_for_with_root(operation_id, params, query, self.root_path())
     }
 
     /// Get the query string.
@@ -841,6 +903,27 @@ impl Request {
     /// Set the body.
     pub fn set_body(&mut self, body: Body) {
         self.body = body;
+    }
+
+    pub(crate) fn restrict_body_limit(&mut self, max: usize) {
+        self.body = match self.take_body() {
+            Body::Stream {
+                stream,
+                content_length,
+            } => Body::Stream {
+                stream: Mutex::new(Box::pin(LimitedRequestBodyStream {
+                    stream: Some(
+                        stream
+                            .into_inner()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    ),
+                    received: 0,
+                    max,
+                })),
+                content_length,
+            },
+            body => body,
+        };
     }
 
     /// Set the query string.

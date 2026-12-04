@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 
 mod route_status_defaults {
     use super::*;
-    use fastapi_rust::core::response::{Redirect, Text};
+    use fastapi_rust::core::{Redirect, Text};
     use serde_json::{Value, json};
 
     #[derive(Serialize, Deserialize, JsonSchema, Validate)]
@@ -1219,7 +1219,7 @@ mod function_dependency_lifetimes {
         };
         let mut bytes = Vec::new();
         while let Some(chunk) = ready(std::future::poll_fn(|task| {
-            fastapi_rust::core::response::poll_body_chunk(&mut stream, task)
+            fastapi_rust::core::poll_body_chunk(&mut stream, task)
         })) {
             assert!(!events.snapshot().contains(&"cleanup inner"));
             bytes.extend(chunk.unwrap());
@@ -5186,7 +5186,7 @@ mod global_dependencies {
                 };
                 let mut bytes = Vec::new();
                 while let Some(chunk) = ready(std::future::poll_fn(|task| {
-                    fastapi_rust::core::response::poll_body_chunk(&mut stream, task)
+                    fastapi_rust::core::poll_body_chunk(&mut stream, task)
                 })) {
                     assert!(!events.snapshot().contains(&"cleanup request"));
                     bytes.extend(chunk.unwrap());
@@ -5923,5 +5923,803 @@ mod request_validation_aggregation {
         let response = client.get("/aggregate-empty").send();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(response.json::<Value>().unwrap(), json!({"detail":[]}));
+    }
+}
+
+mod mounted_applications {
+    use super::*;
+    use fastapi_rust::core::middleware::{BoxFuture, ControlFlow, Middleware};
+    use fastapi_rust::core::routing::TrailingSlashMode;
+    use fastapi_rust::extract::AppState;
+    use serde_json::{Value, json};
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    fn ready<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("expected an immediately ready test operation"),
+        }
+    }
+
+    #[derive(Clone)]
+    struct Tenant(&'static str);
+
+    #[derive(Clone, Default)]
+    struct Events(Arc<Mutex<Vec<String>>>);
+
+    impl Events {
+        fn record(&self, event: impl Into<String>) {
+            self.0.lock().unwrap().push(event.into());
+        }
+
+        fn snapshot(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    #[get("/items/{id}", operation_id = "mounted_item")]
+    async fn item(
+        Path(id): Path<String>,
+        State(tenant): State<Tenant>,
+        req: &mut Request,
+    ) -> Json<Value> {
+        Json(json!({
+            "id": id,
+            "tenant": tenant.0,
+            "path": req.path(),
+            "root": req.root_path(),
+            "query": req.query(),
+            "raw": req.raw_target(),
+            "url": req.url_for("mounted_item", &[("id", &id)], &[("selected", "x/y")]).unwrap(),
+            "parent_hidden": req.url_for("parent_operation", &[], &[]).is_err(),
+        }))
+    }
+
+    #[test]
+    fn nested_mounts_preserve_decoded_scope_and_independent_docs_at_each_public_prefix() {
+        let child = Arc::new(
+            App::builder()
+                .config(
+                    AppConfig::new()
+                        .root_path("/standalone")
+                        .trailing_slash_mode(TrailingSlashMode::Redirect),
+                )
+                .state(Tenant("child"))
+                .route_entry(item_route())
+                .get("/", |_, _| async { "child root" })
+                .enable_docs(fastapi_rust::core::docs::DocsConfig::default())
+                .build(),
+        );
+        let standalone = child.openapi_spec().unwrap().to_owned();
+        let middle = App::builder()
+            .mount("/café 50%", Arc::clone(&child))
+            .build();
+        let parent = App::builder()
+            .config(AppConfig::new().root_path("/proxy"))
+            .mount("/api", middle)
+            .mount("/other", Arc::clone(&child))
+            .route_entry(fastapi_rust::core::RouteEntry::from_route(
+                fastapi_rust::Route::new(Method::Get, "/parent").operation_id("parent_operation"),
+                |_, _| Box::pin(async { Response::ok().body_text("parent") }),
+            ))
+            .enable_docs(fastapi_rust::core::docs::DocsConfig::default())
+            .build();
+        let client = TestClient::new(parent);
+        let target = "/api/caf%C3%A9%2050%25/items/a%20b?tag=x%2Fy&tag=z";
+        let value = client.get(target).send().json::<Value>().unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "id": "a b", "tenant": "child", "path": "/items/a b",
+                "root": "/proxy/api/caf%C3%A9%2050%25", "query": "tag=x%2Fy&tag=z", "raw": target,
+                "url": "/proxy/api/caf%C3%A9%2050%25/items/a%20b?selected=x%2Fy", "parent_hidden": true,
+            })
+        );
+        for local in ["/api/caf%C3%A9%2050%25", "/other"] {
+            let public = format!("/proxy{local}");
+            assert_eq!(client.get(local).send().text(), "child root");
+            assert_eq!(client.get(&format!("{local}/")).send().text(), "child root");
+            let document = client
+                .get(&format!("{local}/openapi.json"))
+                .send()
+                .json::<Value>()
+                .unwrap();
+            assert!(document["paths"].get("/items/{id}").is_some());
+            assert!(document["paths"].get("/parent").is_none());
+            assert_eq!(document["servers"][0]["url"], public);
+            let docs = client.get(&format!("{local}/docs")).send();
+            assert!(docs.text().contains(&format!("{public}/openapi.json")));
+            assert!(
+                docs.text()
+                    .contains(&format!("{public}/docs/oauth2-redirect"))
+            );
+            assert!(
+                client
+                    .get(&format!("{local}/redoc"))
+                    .send()
+                    .text()
+                    .contains(&format!("{public}/openapi.json"))
+            );
+            let redirect = client
+                .get(&format!("{local}/items/42/?tag=a%2Fb&tag=c"))
+                .send();
+            assert_eq!(redirect.status(), StatusCode::PERMANENT_REDIRECT);
+            assert_eq!(
+                redirect.header_str("location"),
+                Some(format!("{public}/items/42?tag=a%2Fb&tag=c").as_str())
+            );
+        }
+        let parent_doc = client.get("/openapi.json").send().json::<Value>().unwrap();
+        assert!(parent_doc["paths"].get("/parent").is_some());
+        assert!(parent_doc["paths"].get("/items/{id}").is_none());
+        assert!(parent_doc["paths"].get("/api").is_none());
+        assert_eq!(child.openapi_spec().unwrap(), standalone);
+        assert_eq!(
+            child.url_for("mounted_item", &[("id", "42")], &[]).unwrap(),
+            "/standalone/items/42"
+        );
+    }
+
+    #[test]
+    fn mounts_use_segment_boundaries_specificity_and_explicit_parent_route_precedence() {
+        let client = TestClient::new(
+            App::builder()
+                .mount(
+                    "/api",
+                    App::builder()
+                        .get("/deep/value", |_, _| async { "broad" })
+                        .build(),
+                )
+                .mount(
+                    "/api/deep/",
+                    App::builder()
+                        .get("/value", |_, _| async { "specific" })
+                        .build(),
+                )
+                .get("/api/deep/owned", |_, _| async { "parent" })
+                .mount(
+                    "/",
+                    App::builder()
+                        .get("/fallback", |_, _| async { "fallback" })
+                        .build(),
+                )
+                .build(),
+        );
+        assert_eq!(client.get("/api/deep/value").send().text(), "specific");
+        assert_eq!(client.get("/api/deep/owned").send().text(), "parent");
+        assert_eq!(
+            client
+                .request(Method::Post, "/api/deep/owned")
+                .send()
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            client.get("/apix/deep/value").send().status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(client.get("/fallback").send().text(), "fallback");
+        for invalid in [
+            "relative",
+            "//host",
+            "/a/../b",
+            "/a?b",
+            "/{tenant}",
+            "/a\\b",
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| {
+                    App::builder()
+                        .mount(invalid, App::builder().build())
+                        .build()
+                })
+                .is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(
+            std::panic::catch_unwind(|| {
+                App::builder()
+                    .mount("/same", App::builder().build())
+                    .mount("/same/", App::builder().build())
+                    .build()
+            })
+            .is_err()
+        );
+    }
+
+    #[derive(Clone)]
+    struct Service(&'static str);
+
+    impl FromDependency for Service {
+        type Error = HttpError;
+
+        async fn from_dependency(
+            ctx: &RequestContext,
+            req: &mut Request,
+        ) -> Result<Self, Self::Error> {
+            let State(tenant) = State::<Tenant>::from_request(ctx, req).await.unwrap();
+            let State(events) = State::<Events>::from_request(ctx, req).await.unwrap();
+            events.record(format!("{}:provider", tenant.0));
+            Ok(Self(tenant.0))
+        }
+    }
+
+    struct Observe;
+
+    impl Middleware for Observe {
+        fn before<'a>(
+            &'a self,
+            ctx: &'a RequestContext,
+            req: &'a mut Request,
+        ) -> BoxFuture<'a, ControlFlow> {
+            Box::pin(async move {
+                let State(tenant) = State::<Tenant>::from_request(ctx, req).await.unwrap();
+                let State(events) = State::<Events>::from_request(ctx, req).await.unwrap();
+                let service = Depends::<Service>::from_request(ctx, req).await.unwrap();
+                events.record(format!(
+                    "{}:before:{}:{}",
+                    tenant.0,
+                    req.path(),
+                    service.0.0
+                ));
+                ctx.response()
+                    .set_header(format!("x-staged-{}", tenant.0), b"once".to_vec());
+                ControlFlow::Continue
+            })
+        }
+
+        fn after<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            req: &'a Request,
+            response: Response,
+        ) -> BoxFuture<'a, Response> {
+            let state = req.get_extension::<AppState>().unwrap();
+            let tenant = state.get::<Tenant>().unwrap();
+            let events = state.get::<Events>().unwrap();
+            events.record(format!(
+                "{}:after:{}:{}",
+                tenant.0,
+                req.path(),
+                req.root_path()
+            ));
+            Box::pin(std::future::ready(
+                response.header(format!("x-after-{}", tenant.0), b"yes".to_vec()),
+            ))
+        }
+    }
+
+    #[get("/service")]
+    async fn service(service: Depends<Service>, response: ResponseContext) -> Json<&'static str> {
+        response.set_status(StatusCode::CREATED);
+        response.set_cookie(fastapi_rust::core::SetCookie::new("child", "yes"));
+        Json(service.0.0)
+    }
+
+    #[get("/failure")]
+    async fn failure() -> Result<Json<()>, HttpError> {
+        Err(HttpError::bad_request())
+    }
+
+    #[test]
+    fn child_state_overrides_errors_and_response_metadata_are_independent_inside_parent_middleware()
+    {
+        let events = Events::default();
+        let child = Arc::new(
+            App::builder()
+                .state(Tenant("child"))
+                .state(events.clone())
+                .middleware(Observe)
+                .dependency(RouterDependency::from_extractor::<Depends<Service>>())
+                .exception_handler(|_, _: HttpError| {
+                    Response::with_status(StatusCode::BAD_REQUEST)
+                        .header("x-error-app", b"child".to_vec())
+                })
+                .route_entry(service_route())
+                .route_entry(failure_route())
+                .build(),
+        );
+        let parent = Arc::new(
+            App::builder()
+                .config(AppConfig::new().root_path("/proxy"))
+                .state(Tenant("parent"))
+                .state(events.clone())
+                .middleware(Observe)
+                .dependency(RouterDependency::new("parent-only", |_, _| async {
+                    Err(Response::with_status(StatusCode::FORBIDDEN))
+                }))
+                .exception_handler(|_, _: HttpError| {
+                    Response::with_status(StatusCode::FORBIDDEN)
+                        .header("x-error-app", b"parent".to_vec())
+                })
+                .get("/owned", |_, _| async { "owned" })
+                .mount("/child", Arc::clone(&child))
+                .build(),
+        );
+        parent.override_dependency_value(Service("parent override"));
+        let client = TestClient::new(Arc::clone(&parent));
+        let response = client.get("/child/service").send();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.json::<String>().unwrap(), "child");
+        assert_eq!(response.header_str("x-staged-child"), Some("once"));
+        assert_eq!(response.header_str("x-staged-parent"), None);
+        assert_eq!(
+            response
+                .headers()
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events.snapshot(),
+            [
+                "parent:before:/child/service:parent override",
+                "child:provider",
+                "child:before:/service:child",
+                "child:after:/service:/proxy/child",
+                "parent:after:/child/service:/proxy",
+            ]
+        );
+        assert_eq!(client.get("/owned").send().status(), StatusCode::FORBIDDEN);
+        let rejected = client.get("/child/failure").send();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(rejected.header_str("x-error-app"), Some("child"));
+        assert_eq!(rejected.header_str("x-staged-child"), None);
+        child.override_dependency_value(Service("child override"));
+        assert_eq!(
+            client
+                .get("/child/service")
+                .send()
+                .json::<String>()
+                .unwrap(),
+            "child override"
+        );
+    }
+
+    #[post("/body")]
+    async fn body(Json(value): Json<Value>) -> Json<Value> {
+        Json(value)
+    }
+
+    #[test]
+    fn mounted_body_limits_reject_buffered_and_streamed_input_including_direct_stream_reads() {
+        use fastapi_rust::core::{Body, RequestBodyStreamError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for (parent_limit, child_limit, context_limit) in
+            [(64, 8, None), (5, 64, None), (64, 64, Some(5))]
+        {
+            let context = || match context_limit {
+                Some(limit) => RequestContext::with_body_limit(Cx::for_testing(), 1, limit),
+                None => RequestContext::new(Cx::for_testing(), 1),
+            };
+            let effective_limit = parent_limit
+                .min(child_limit)
+                .min(context_limit.unwrap_or(usize::MAX));
+            let child = App::builder()
+                .config(AppConfig::new().max_body_size(child_limit))
+                .route_entry(body_route())
+                .post("/unread", |_, _| async { StatusCode::OK })
+                .route_entry(fastapi_rust::core::RouteEntry::new_boxed(
+                    Method::Post,
+                    "/raw",
+                    |_, req| {
+                        Box::pin(async move {
+                            let Body::Stream { stream, .. } = req.take_body() else {
+                                panic!("expected streaming input")
+                            };
+                            let mut stream = stream.into_inner().unwrap();
+                            let first =
+                                std::future::poll_fn(|task| stream.as_mut().poll_next(task))
+                                    .await
+                                    .unwrap();
+                            let RequestBodyStreamError::TooLarge { received, max } =
+                                first.unwrap_err()
+                            else {
+                                panic!("wrong body rejection")
+                            };
+                            assert!(
+                                std::future::poll_fn(|task| stream.as_mut().poll_next(task))
+                                    .await
+                                    .is_none()
+                            );
+                            Response::with_status(StatusCode::PAYLOAD_TOO_LARGE)
+                                .body_json(&json!({"received": received, "max": max}))
+                        })
+                    },
+                ))
+                .build();
+            let app = App::builder()
+                .config(AppConfig::new().max_body_size(parent_limit))
+                .mount("/child", child)
+                .build();
+            let payload = br#"{"n":12345}"#.to_vec();
+            let ctx = context();
+            let mut req = Request::new(Method::Post, "/child/unread");
+            req.set_body(Body::Bytes(payload.clone()));
+            assert_eq!(
+                ready(app.handle(&ctx, &mut req)).status(),
+                StatusCode::PAYLOAD_TOO_LARGE
+            );
+            ready(ctx.run_request_cleanups());
+            for streamed in [false, true] {
+                let ctx = context();
+                let mut req = Request::new(Method::Post, "/child/body");
+                req.headers_mut()
+                    .insert("content-type", b"application/json".to_vec());
+                req.set_body(if streamed {
+                    Body::streaming(asupersync::stream::iter([Ok(payload.clone())]))
+                } else {
+                    Body::Bytes(payload.clone())
+                });
+                assert_eq!(
+                    ready(app.handle(&ctx, &mut req)).status(),
+                    StatusCode::PAYLOAD_TOO_LARGE
+                );
+                ready(ctx.run_request_cleanups());
+            }
+            let polls = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&polls);
+            let chunks = [payload.clone(), b"must not be read".to_vec()]
+                .into_iter()
+                .map(move |chunk| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    Ok(chunk)
+                });
+            let ctx = context();
+            let mut req = Request::new(Method::Post, "/child/raw");
+            req.set_body(Body::streaming(asupersync::stream::iter(chunks)));
+            let response = ready(app.handle(&ctx, &mut req));
+            let ResponseBody::Bytes(bytes) = response.body_ref() else {
+                panic!("expected error detail")
+            };
+            assert_eq!(
+                serde_json::from_slice::<Value>(bytes).unwrap(),
+                json!({"received": payload.len(), "max": effective_limit})
+            );
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
+            ready(ctx.run_request_cleanups());
+        }
+        let client = TestClient::new(
+            App::builder()
+                .mount(
+                    "/child",
+                    App::builder()
+                        .config(AppConfig::new().max_body_size(8))
+                        .route_entry(body_route())
+                        .build(),
+                )
+                .build(),
+        );
+        assert_eq!(
+            client
+                .post("/child/body")
+                .header("content-type", "application/json")
+                .body(br#"{"n":1}"#.to_vec())
+                .send()
+                .json::<Value>()
+                .unwrap(),
+            json!({"n": 1})
+        );
+    }
+
+    #[derive(Clone)]
+    struct Resource<const FUNCTION: bool>(Events, &'static str);
+
+    impl<const FUNCTION: bool> FromDependencyWithCleanup for Resource<FUNCTION> {
+        type Value = Self;
+        type Error = HttpError;
+
+        async fn setup(
+            ctx: &RequestContext,
+            req: &mut Request,
+        ) -> Result<(Self, Option<CleanupFn>), Self::Error> {
+            let State(events) = State::<Events>::from_request(ctx, req).await.unwrap();
+            let State(tenant) = State::<Tenant>::from_request(ctx, req).await.unwrap();
+            let scope = if FUNCTION { "function" } else { "request" };
+            events.record(format!("{}:setup:{scope}", tenant.0));
+            let cleanup_events = events.clone();
+            let cleanup: CleanupFn = Box::new(move || {
+                Box::pin(async move {
+                    if !FUNCTION {
+                        assert!(
+                            cleanup_events
+                                .snapshot()
+                                .contains(&"producer dropped".to_owned())
+                        );
+                    }
+                    cleanup_events.record(format!("{}:cleanup:{scope}", tenant.0));
+                })
+            });
+            Ok((Self(events, tenant.0), Some(cleanup)))
+        }
+    }
+
+    struct Resources;
+
+    struct Producer {
+        body: fastapi_rust::http::streaming::ChunkedBytes,
+        events: Events,
+    }
+
+    impl asupersync::stream::Stream for Producer {
+        type Item = Vec<u8>;
+
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            task: &mut Context<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            let this = self.get_mut();
+            assert!(
+                this.events
+                    .snapshot()
+                    .contains(&"child:cleanup:function".to_owned())
+            );
+            std::pin::Pin::new(&mut this.body).poll_next(task)
+        }
+    }
+
+    impl Drop for Producer {
+        fn drop(&mut self) {
+            self.events.record("producer dropped");
+        }
+    }
+
+    impl Middleware for Resources {
+        fn before<'a>(
+            &'a self,
+            ctx: &'a RequestContext,
+            req: &'a mut Request,
+        ) -> BoxFuture<'a, ControlFlow> {
+            Box::pin(async move {
+                let _ = DependsCleanup::<Resource<true>, FunctionScope>::from_request(ctx, req)
+                    .await
+                    .unwrap();
+                let _ = DependsCleanup::<Resource<false>>::from_request(ctx, req)
+                    .await
+                    .unwrap();
+                ControlFlow::Continue
+            })
+        }
+
+        fn after<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            req: &'a Request,
+            response: Response,
+        ) -> BoxFuture<'a, Response> {
+            let state = req.get_extension::<AppState>().unwrap();
+            let events = state.get::<Events>().unwrap();
+            let tenant = state.get::<Tenant>().unwrap();
+            assert!(
+                !events
+                    .snapshot()
+                    .iter()
+                    .any(|event| event.contains(":cleanup:"))
+            );
+            events.record(format!("{}:after", tenant.0));
+            Box::pin(std::future::ready(response))
+        }
+    }
+
+    #[get("/stream")]
+    async fn stream(
+        function: DependsCleanup<Resource<true>, FunctionScope>,
+        request: DependsCleanup<Resource<false>>,
+        req: &mut Request,
+    ) -> Response {
+        assert_eq!(function.0.1, "child");
+        assert_eq!(request.0.1, "child");
+        function.0.0.record("handler");
+        let events = function.0.0.clone();
+        req.background_tasks().add(move || {
+            assert!(
+                request
+                    .0
+                    .0
+                    .snapshot()
+                    .contains(&"child:cleanup:function".to_owned())
+            );
+            assert!(
+                !request
+                    .0
+                    .0
+                    .snapshot()
+                    .contains(&"child:cleanup:request".to_owned())
+            );
+            request.0.0.record("background");
+        });
+        Response::ok().body(ResponseBody::stream(Producer {
+            body: fastapi_rust::http::streaming::ChunkedBytes::new(b"mounted stream".to_vec(), 4),
+            events,
+        }))
+    }
+
+    #[test]
+    fn mounted_function_cleanup_waits_for_parent_middleware_and_request_cleanup_waits_for_streams()
+    {
+        let events = Events::default();
+        let child = App::builder()
+            .state(Tenant("child"))
+            .state(events.clone())
+            .middleware(Resources)
+            .route_entry(stream_route())
+            .build();
+        let app = App::builder()
+            .state(Tenant("parent"))
+            .state(events.clone())
+            .middleware(Resources)
+            .mount("/child", child)
+            .build();
+        let ctx = RequestContext::new(Cx::for_testing(), 1);
+        let mut req = Request::new(Method::Get, "/child/stream");
+        let response = ready(app.handle(&ctx, &mut req));
+        assert_eq!(
+            events.snapshot(),
+            [
+                "parent:setup:function",
+                "parent:setup:request",
+                "child:setup:function",
+                "child:setup:request",
+                "handler",
+                "child:after",
+                "parent:after",
+                "child:cleanup:function",
+                "parent:cleanup:function",
+            ]
+        );
+        assert_eq!(req.path(), "/child/stream");
+        assert_eq!(
+            req.get_extension::<AppState>()
+                .unwrap()
+                .get::<Tenant>()
+                .unwrap()
+                .0,
+            "parent"
+        );
+        let (_, _, body) = response.into_parts();
+        let ResponseBody::Stream(mut body) = body else {
+            panic!("response should remain streamed")
+        };
+        let mut bytes = Vec::new();
+        while let Some(chunk) = ready(std::future::poll_fn(|task| {
+            fastapi_rust::core::poll_body_chunk(&mut body, task)
+        })) {
+            assert!(
+                !events
+                    .snapshot()
+                    .contains(&"child:cleanup:request".to_owned())
+            );
+            bytes.extend(chunk.unwrap());
+        }
+        assert_eq!(bytes, b"mounted stream");
+        drop(body);
+        ready(App::take_background_tasks(&mut req).unwrap().execute_all());
+        ready(ctx.run_request_cleanups());
+        assert_eq!(
+            &events.snapshot()[9..],
+            [
+                "producer dropped",
+                "background",
+                "child:cleanup:request",
+                "parent:cleanup:request"
+            ]
+        );
+        assert_eq!(ready(ctx.run_request_cleanups()), 0);
+    }
+
+    struct DropProbe(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn interrupted_child<'a>(
+        ctx: &'a RequestContext,
+        req: &'a mut Request,
+    ) -> BoxFuture<'a, Response> {
+        Box::pin(async move {
+            let State(counter) =
+                State::<Arc<std::sync::atomic::AtomicUsize>>::from_request(ctx, req)
+                    .await
+                    .unwrap();
+            let State(tenant) = State::<Tenant>::from_request(ctx, req).await.unwrap();
+            assert_eq!(tenant.0, "child");
+            assert!(req.path().starts_with("/wait/"));
+            assert_eq!(req.root_path(), "/proxy/outer/inner");
+            let retained = ctx.clone();
+            let probe = DropProbe(counter);
+            ctx.cleanup_stack().push(Box::new(move || {
+                Box::pin(async move {
+                    std::future::pending::<()>().await;
+                    drop((retained, probe));
+                })
+            }));
+            if req.path().ends_with("/panic") {
+                panic!("mounted handler panic probe");
+            }
+            std::future::pending().await
+        })
+    }
+
+    #[test]
+    fn cancelled_and_panicking_nested_mounts_restore_parent_scope_and_discard_child_cycles() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for panic_handler in [false, true] {
+            for start_cleanup in [false, true] {
+                let dropped = Arc::new(AtomicUsize::new(0));
+                let child = App::builder()
+                    .state(Tenant("child"))
+                    .state(Arc::clone(&dropped))
+                    .route_entry(fastapi_rust::core::RouteEntry::new_boxed(
+                        Method::Get,
+                        "/wait/{kind}",
+                        interrupted_child,
+                    ))
+                    .build();
+                let app = App::builder()
+                    .config(AppConfig::new().root_path("/proxy"))
+                    .state(Tenant("parent"))
+                    .mount("/outer", App::builder().mount("/inner", child).build())
+                    .build();
+                let ctx = RequestContext::new(Cx::for_testing(), 1);
+                let target = format!(
+                    "/outer/inner/wait/{}?keep=a%2Fb",
+                    if panic_handler { "panic" } else { "pending" }
+                );
+                let mut req = Request::from_target(Method::Get, target.clone()).unwrap();
+                {
+                    let mut dispatch = Box::pin(app.handle(&ctx, &mut req));
+                    let poll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        dispatch
+                            .as_mut()
+                            .poll(&mut Context::from_waker(Waker::noop()))
+                    }));
+                    if panic_handler {
+                        assert!(poll.is_err());
+                    } else {
+                        assert!(poll.unwrap().is_pending());
+                    }
+                }
+                assert_eq!(req.path(), target.split_once('?').unwrap().0);
+                assert_eq!(req.root_path(), "/proxy");
+                assert_eq!(req.raw_target(), Some(target.as_str()));
+                assert_eq!(req.query(), Some("keep=a%2Fb"));
+                assert_eq!(
+                    req.get_extension::<AppState>()
+                        .unwrap()
+                        .get::<Tenant>()
+                        .unwrap()
+                        .0,
+                    "parent"
+                );
+                assert!(req.get_extension::<PathParams>().is_none());
+                if start_cleanup {
+                    let mut cleanup = Box::pin(ctx.run_request_cleanups());
+                    assert!(
+                        cleanup
+                            .as_mut()
+                            .poll(&mut Context::from_waker(Waker::noop()))
+                            .is_pending()
+                    );
+                }
+                assert_eq!(dropped.load(Ordering::SeqCst), 0);
+                ctx.discard_cleanups();
+                assert_eq!(
+                    dropped.load(Ordering::SeqCst),
+                    1,
+                    "nested retained callback cycle must be broken"
+                );
+            }
+        }
     }
 }

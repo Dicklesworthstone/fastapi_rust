@@ -2386,3 +2386,219 @@ Sec-WebSocket-Key: {key}\r\n\
     drop(TcpStream::connect(addr));
     server_thread.join().expect("server thread join");
 }
+
+mod mounted_websocket_applications {
+    use super::*;
+    use fastapi_core::{
+        AppConfig, CleanupFn, DependsCleanup, FromDependencyWithCleanup, FunctionScope, HttpError,
+        Path, RouterDependency, State,
+    };
+    use std::sync::atomic::AtomicU64;
+    use std::task::{Context, Poll, Waker};
+
+    #[derive(Clone)]
+    struct MountedState {
+        name: &'static str,
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        request_id: Arc<AtomicU64>,
+        finalized: mpsc::Sender<()>,
+    }
+
+    #[derive(Clone)]
+    struct RequestResource;
+
+    impl FromDependencyWithCleanup for RequestResource {
+        type Value = Self;
+        type Error = HttpError;
+
+        async fn setup(
+            ctx: &RequestContext,
+            req: &mut Request,
+        ) -> Result<(Self, Option<CleanupFn>), Self::Error> {
+            let State(state) = State::<MountedState>::from_request(ctx, req).await.unwrap();
+            assert_eq!(state.name, "child");
+            assert!(
+                ctx.deadline().is_some(),
+                "admission is bounded by the transport"
+            );
+            state.request_id.store(ctx.request_id(), Ordering::SeqCst);
+            state.events.lock().unwrap().push("request setup");
+            let cleanup: CleanupFn = Box::new(move || {
+                Box::pin(async move {
+                    state.events.lock().unwrap().push("request cleanup");
+                    state.finalized.send(()).unwrap();
+                })
+            });
+            Ok((Self, Some(cleanup)))
+        }
+    }
+
+    #[derive(Clone)]
+    struct SessionResource(MountedState);
+
+    impl FromDependencyWithCleanup for SessionResource {
+        type Value = Self;
+        type Error = HttpError;
+
+        async fn setup(
+            ctx: &RequestContext,
+            req: &mut Request,
+        ) -> Result<(Self, Option<CleanupFn>), Self::Error> {
+            let State(state) = State::<MountedState>::from_request(ctx, req).await.unwrap();
+            assert_eq!(state.name, "child");
+            assert!(
+                ctx.deadline().is_none(),
+                "a mounted session must lose its child handshake deadline"
+            );
+            assert_eq!(ctx.request_id(), state.request_id.load(Ordering::SeqCst));
+            state.events.lock().unwrap().push("function setup");
+            let events = Arc::clone(&state.events);
+            let cleanup: CleanupFn = Box::new(move || {
+                Box::pin(async move {
+                    events.lock().unwrap().push("function cleanup");
+                })
+            });
+            Ok((Self(state), Some(cleanup)))
+        }
+    }
+
+    fn ready<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("the test provider only reads already-installed state"),
+        }
+    }
+
+    #[test]
+    fn mounted_websocket_retains_child_admission_and_finalizes_session_function_scope_before_background()
+     {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (finalized_tx, finalized_rx) = mpsc::channel();
+        let state = MountedState {
+            name: "child",
+            events: Arc::clone(&events),
+            request_id: Arc::new(AtomicU64::new(0)),
+            finalized: finalized_tx,
+        };
+        let child = App::builder()
+            .state(state.clone())
+            .dependency(RouterDependency::new_boxed(
+                "mounted authentication",
+                |ctx, req| {
+                    Box::pin(async move {
+                        let State(state) =
+                            State::<MountedState>::from_request(ctx, req).await.unwrap();
+                        assert_eq!(state.name, "child");
+                        let Path(id) = Path::<String>::from_request(ctx, req).await.unwrap();
+                        assert_eq!(id, "42");
+                        if req.headers().get("x-mount-auth") != Some(b"yes".as_slice()) {
+                            return Err(Response::with_status(StatusCode::UNAUTHORIZED));
+                        }
+                        let _ = DependsCleanup::<RequestResource>::from_request(ctx, req)
+                            .await
+                            .unwrap();
+                        state.events.lock().unwrap().push("guard");
+                        Ok(())
+                    })
+                },
+            ))
+            .websocket(
+                "/ws/{id}",
+                |ctx: &RequestContext, req: &mut Request, mut ws: WebSocket| {
+                    // This acquisition happens only when the admitted session starts,
+                    // after the server has drained handshake function cleanups.
+                    let resource = ready(
+                        DependsCleanup::<SessionResource, FunctionScope>::from_request(ctx, req),
+                    )
+                    .unwrap();
+                    assert_eq!(req.path(), "/ws/42");
+                    assert_eq!(req.root_path(), "/proxy/api/v1");
+                    assert_eq!(req.raw_target(), Some("/api/v1/ws/42?trace=one%2Ftwo"));
+                    assert_eq!(req.query(), Some("trace=one%2Ftwo"));
+                    let events = Arc::clone(&resource.0.0.events);
+                    req.background_tasks().add(move || {
+                        let mut events = events.lock().unwrap();
+                        assert!(events.contains(&"function cleanup"));
+                        assert!(!events.contains(&"request cleanup"));
+                        events.push("background");
+                    });
+                    async move {
+                        let text = ws.read_text().await?;
+                        resource.0.0.events.lock().unwrap().push("session");
+                        ws.send_text(&format!("{}:{text}", resource.0.0.name)).await
+                    }
+                },
+            )
+            .build();
+        let parent = App::builder()
+            .config(AppConfig::new().root_path("/proxy"))
+            .state(MountedState {
+                name: "parent",
+                ..state
+            })
+            .mount("/api", App::builder().mount("/v1", child).build())
+            .build();
+        assert_eq!(parent.websocket_route_count(), 1);
+        assert!(parent.has_websocket_route("/api/v1/ws/42"));
+        assert!(!parent.has_websocket_route("/api/v10/ws/42"));
+        let fixture = spawn_draining_app(parent, Duration::from_secs(1), None);
+        let handshake = |authorized: bool| {
+            let mut stream = TcpStream::connect(fixture.addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let auth = if authorized {
+                "X-Mount-Auth: yes\r\n"
+            } else {
+                ""
+            };
+            write!(stream,
+                "GET /api/v1/ws/42?trace=one%2Ftwo HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{auth}\r\n", fixture.addr,
+            ).unwrap();
+            let response = read_until_double_crlf(&mut stream, 16384);
+            (stream, response)
+        };
+        let (denied, response) = handshake(false);
+        assert!(response.starts_with(b"HTTP/1.1 401"));
+        drop(denied);
+        assert!(events.lock().unwrap().is_empty());
+        let (mut socket, response) = handshake(true);
+        assert!(response.starts_with(b"HTTP/1.1 101"));
+        socket
+            .write_all(&ws_masked_frame(0x1, b"echo", [1, 2, 3, 4]))
+            .unwrap();
+        assert_eq!(
+            ws_read_unmasked_frame(&mut socket),
+            (0x1, b"child:echo".to_vec())
+        );
+        finalized_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("mounted finalization");
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                "request setup",
+                "guard",
+                "function setup",
+                "session",
+                "function cleanup",
+                "background",
+                "request cleanup",
+            ]
+        );
+        assert!(
+            finalized_rx.try_recv().is_err(),
+            "request cleanup must run once"
+        );
+        drop(socket);
+        fixture.server.shutdown();
+        fixture.join();
+    }
+}

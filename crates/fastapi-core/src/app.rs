@@ -1034,7 +1034,192 @@ pub struct WebSocketRouteEntry {
 /// The exact route that reached the terminal handshake handler through middleware.
 /// Keep it on the original request so middleware path edits cannot reroute an
 /// already-authorized upgrade, and a short-circuit cannot admit a session.
-struct AdmittedWebSocketRoute(WebSocketRouteEntry);
+struct AdmittedWebSocketRoute {
+    entry: WebSocketRouteEntry,
+    context: RequestContext,
+    request_state: ApplicationRequestState,
+}
+
+/// Framework-owned request data that changes at an independent application boundary.
+/// User extensions, body ownership, background tasks, and the encoded target are shared.
+struct ApplicationRequestState {
+    path: String,
+    root_path: Option<String>,
+    state: Option<crate::extract::AppState>,
+    exception_handlers: Option<Arc<ExceptionHandlers>>,
+    url_registry: Option<Arc<crate::routing::UrlRegistry>>,
+    path_params: Option<crate::extract::PathParams>,
+}
+
+impl ApplicationRequestState {
+    fn capture(req: &Request) -> Self {
+        Self {
+            path: req.path().to_owned(),
+            root_path: req.root_path_override().map(str::to_owned),
+            state: req.get_extension::<crate::extract::AppState>().cloned(),
+            exception_handlers: req.get_extension::<Arc<ExceptionHandlers>>().cloned(),
+            url_registry: req
+                .get_extension::<Arc<crate::routing::UrlRegistry>>()
+                .cloned(),
+            path_params: req.get_extension::<crate::extract::PathParams>().cloned(),
+        }
+    }
+
+    fn for_mount(path: String, root_path: String) -> Self {
+        Self {
+            path,
+            root_path: Some(root_path),
+            state: None,
+            exception_handlers: None,
+            url_registry: None,
+            path_params: None,
+        }
+    }
+
+    fn swap(self, req: &mut Request) -> Self {
+        fn exchange<T: Any + Send + Sync>(req: &mut Request, value: Option<T>) -> Option<T> {
+            let previous = req.take_extension::<T>();
+            if let Some(value) = value {
+                req.insert_extension(value);
+            }
+            previous
+        }
+        let (path, root_path) = req.replace_route_scope(self.path, self.root_path);
+        Self {
+            path,
+            root_path,
+            state: exchange(req, self.state),
+            exception_handlers: exchange(req, self.exception_handlers),
+            url_registry: exchange(req, self.url_registry),
+            path_params: exchange(req, self.path_params),
+        }
+    }
+}
+
+/// Restore the parent even if a child dispatch/session panics or is cancelled.
+struct ApplicationRequestScope<'a> {
+    request: &'a mut Request,
+    previous: Option<ApplicationRequestState>,
+}
+
+impl<'a> ApplicationRequestScope<'a> {
+    fn enter(request: &'a mut Request, state: ApplicationRequestState) -> Self {
+        let previous = Some(state.swap(request));
+        Self { request, previous }
+    }
+
+    fn request(&mut self) -> &mut Request {
+        self.request
+    }
+}
+
+impl Drop for ApplicationRequestScope<'_> {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            // All parent fields are installed before child state is dropped.
+            drop(previous.swap(self.request));
+        }
+    }
+}
+
+/// Propagate final abandonment through child callback/context reference cycles.
+/// Function teardown deliberately does not own this guard: request resources
+/// must survive until the outer owner finishes the response and background work.
+struct MountedRequestFinalizer(RequestContext);
+
+impl MountedRequestFinalizer {
+    async fn finish(self) {
+        self.0.run_request_cleanups().await;
+    }
+}
+
+impl Drop for MountedRequestFinalizer {
+    fn drop(&mut self) {
+        self.0.discard_cleanups();
+    }
+}
+
+#[derive(Debug)]
+struct MountedApp {
+    /// Decoded literal path used for matching.
+    prefix: String,
+    /// Encoded public path used for links and redirects.
+    public_prefix: String,
+    app: Arc<App>,
+}
+
+impl MountedApp {
+    fn new(prefix: String, app: Arc<App>) -> Self {
+        assert!(
+            prefix.starts_with('/') && !prefix.starts_with("//"),
+            "mount prefix must start with a single '/'"
+        );
+        assert!(
+            !prefix
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '?' | '#' | '\\' | '{' | '}'))
+                && !prefix
+                    .split('/')
+                    .any(|segment| matches!(segment, "." | "..")),
+            "mount prefix must be a literal path without query, fragment, parameters or dot segments"
+        );
+        let prefix = prefix.trim_end_matches('/').to_owned();
+        let public_prefix = crate::routing::url_encode_path_segment(&prefix);
+        Self {
+            prefix,
+            public_prefix,
+            app,
+        }
+    }
+
+    fn local_path<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let local = path.strip_prefix(&self.prefix)?;
+        if local.is_empty() {
+            Some("/")
+        } else if local.starts_with('/') {
+            Some(local)
+        } else {
+            None
+        }
+    }
+
+    async fn call(
+        &self,
+        ctx: &RequestContext,
+        req: &mut Request,
+        path: String,
+        root_path: String,
+        parent_body_limit: usize,
+        websocket_accept: Option<&str>,
+    ) -> Response {
+        let child = ctx.for_application(
+            Arc::clone(&self.app.dependency_overrides),
+            self.app.config.max_body_size.min(parent_body_limit),
+        );
+        let function = child.clone();
+        ctx.function_cleanup_stack().push(Box::new(move || {
+            Box::pin(async move {
+                function.run_function_cleanups().await;
+            })
+        }));
+        let finalizer = MountedRequestFinalizer(child.clone());
+        ctx.cleanup_stack()
+            .push(Box::new(move || Box::pin(finalizer.finish())));
+
+        req.restrict_body_limit(child.max_body_size());
+        let mut scope = ApplicationRequestScope::enter(
+            req,
+            ApplicationRequestState::for_mount(path, root_path),
+        );
+        if let Some(accept) = websocket_accept {
+            self.app
+                .dispatch_websocket_upgrade(&child, scope.request(), accept)
+                .await
+        } else {
+            self.app.dispatch_http(&child, scope.request()).await
+        }
+    }
+}
 
 impl WebSocketRouteEntry {
     /// Create a new websocket route entry.
@@ -1662,6 +1847,7 @@ pub struct AppBuilder {
     config: AppConfig,
     routes: Vec<RouteEntry>,
     ws_routes: Vec<WebSocketRouteEntry>,
+    mounts: Vec<MountedApp>,
     dependencies: Vec<crate::api_router::RouterDependency>,
     middleware: Vec<Arc<dyn Middleware>>,
     state: StateContainer,
@@ -1683,6 +1869,7 @@ impl Default for AppBuilder {
             config: AppConfig::default(),
             routes: Vec::new(),
             ws_routes: Vec::new(),
+            mounts: Vec::new(),
             dependencies: Vec::new(),
             middleware: Vec::new(),
             state: StateContainer::default(),
@@ -1912,6 +2099,44 @@ impl AppBuilder {
         self.include_router(
             crate::api_router::APIRouter::new().include_router_with_config(router, config),
         )
+    }
+
+    /// Mount an independent application at a literal path prefix.
+    ///
+    /// The child receives the remaining path and keeps its own state, dependency
+    /// overrides, middleware, exception handlers, and OpenAPI document. Parent
+    /// middleware wraps child middleware. Explicit parent routes take precedence;
+    /// otherwise the longest matching prefix wins at a path-segment boundary.
+    /// The exact prefix and prefix followed by '/' both reach the child's root.
+    /// Mounts may be nested, and the same `Arc<App>` may be mounted more than once.
+    ///
+    /// HTTP and WebSocket requests retain the original encoded target and query.
+    /// Public URLs, docs and slash redirects include all mount prefixes and the
+    /// outer application's root path. The child's standalone root path is replaced
+    /// by that composed prefix while mounted. The outer transport still owns the
+    /// request deadline; body limits can only become stricter in a child.
+    ///
+    /// Mounting does not run child startup/shutdown hooks automatically. Retain an
+    /// `Arc<App>` and integrate those hooks explicitly when required. Use
+    /// [`Self::include_router`] when routes should share one application/OpenAPI.
+    ///
+    /// # Panics
+    ///
+    /// Panics for duplicate prefixes, relative prefixes, parameter patterns,
+    /// query/fragment delimiters, control characters, or dot segments.
+    #[must_use]
+    pub fn mount(mut self, prefix: impl Into<String>, app: impl Into<Arc<App>>) -> Self {
+        let mount = MountedApp::new(prefix.into(), app.into());
+        assert!(
+            !self
+                .mounts
+                .iter()
+                .any(|existing| existing.prefix == mount.prefix),
+            "duplicate application mount prefix {}",
+            mount.prefix
+        );
+        self.mounts.push(mount);
+        self
     }
 
     /// Adds a websocket route to the application.
@@ -2198,6 +2423,8 @@ impl AppBuilder {
     pub fn build(mut self) -> App {
         // AppConfig fields are public, so validate direct construction as well as setters.
         self.config.root_path = crate::routing::normalize_root_path(&self.config.root_path);
+        self.mounts
+            .sort_by_key(|mount| std::cmp::Reverse(mount.prefix.len()));
         // Builder-level API metadata (`title`/`version`/`description`) is
         // authoritative regardless of call order: it wins over both a later
         // `.config(AppConfig)` and the OpenApiConfig's own fields.
@@ -2258,17 +2485,25 @@ impl AppBuilder {
         // Add OpenAPI endpoint if spec was generated
         if let (Some(spec), Some(path)) = (&openapi_spec, &openapi_path) {
             let spec_clone = Arc::clone(spec);
+            let configured_root = Arc::new(self.config.root_path.clone());
+            let configured_servers = Arc::new(openapi_config.servers.clone());
+            let include_root = self.config.root_path_in_servers;
             self.routes.push(RouteEntry::new(
                 Method::Get,
                 path.clone(),
-                move |_ctx: &RequestContext, _req: &mut Request| {
+                move |_ctx: &RequestContext, req: &mut Request| {
                     let spec = Arc::clone(&spec_clone);
+                    let configured_root = Arc::clone(&configured_root);
+                    let configured_servers = Arc::clone(&configured_servers);
+                    let root_path = req.root_path().to_owned();
                     async move {
-                        Response::ok()
-                            .header("content-type", b"application/json".to_vec())
-                            .body(crate::response::ResponseBody::Bytes(
-                                spec.as_bytes().to_vec(),
-                            ))
+                        Self::openapi_response(
+                            &spec,
+                            &root_path,
+                            &configured_root,
+                            include_root,
+                            &configured_servers,
+                        )
                     }
                 },
             ));
@@ -2277,16 +2512,12 @@ impl AppBuilder {
         // Add interactive docs endpoints (Swagger UI / ReDoc) if configured and OpenAPI is enabled.
         //
         // These are appended after OpenAPI generation so they do not appear in the OpenAPI spec.
-        if let (Some(openapi_url), Some(mut docs_config)) = (openapi_path.clone(), self.docs_config)
-        {
+        if let (Some(openapi_url), Some(docs_config)) = (openapi_path.clone(), self.docs_config) {
             let docs_path = docs_config.docs_path.clone();
             let redoc_path = docs_config.redoc_path.clone();
-            // Render public URLs while keeping the routes local to this application.
-            docs_config.docs_path = docs_path
-                .as_ref()
-                .map(|path| format!("{}{path}", self.config.root_path));
+            // Render public URLs using the current mount, while keeping routes local.
             let docs_config = Arc::new(docs_config);
-            let openapi_url = Arc::new(format!("{}{openapi_url}", self.config.root_path));
+            let openapi_url = Arc::new(openapi_url);
 
             if let Some(docs_path) = docs_path {
                 let cfg = Arc::clone(&docs_config);
@@ -2294,9 +2525,13 @@ impl AppBuilder {
                 self.routes.push(RouteEntry::new(
                     Method::Get,
                     docs_path.clone(),
-                    move |_ctx: &RequestContext, _req: &mut Request| {
-                        let cfg = Arc::clone(&cfg);
-                        let url = Arc::clone(&url);
+                    move |_ctx: &RequestContext, req: &mut Request| {
+                        let mut cfg = (*cfg).clone();
+                        cfg.docs_path = cfg
+                            .docs_path
+                            .as_ref()
+                            .map(|path| format!("{}{path}", req.root_path()));
+                        let url = format!("{}{url}", req.root_path());
                         async move { crate::docs::swagger_ui_response(&cfg, &url) }
                     },
                 ));
@@ -2323,9 +2558,9 @@ impl AppBuilder {
                 self.routes.push(RouteEntry::new(
                     Method::Get,
                     redoc_path,
-                    move |_ctx: &RequestContext, _req: &mut Request| {
+                    move |_ctx: &RequestContext, req: &mut Request| {
                         let cfg = Arc::clone(&cfg);
-                        let url = Arc::clone(&url);
+                        let url = format!("{}{url}", req.root_path());
                         async move { crate::docs::redoc_response(&cfg, &url) }
                     },
                 ));
@@ -2368,6 +2603,7 @@ impl AppBuilder {
             config: self.config,
             routes: self.routes,
             ws_routes: self.ws_routes,
+            mounts: self.mounts,
             dependencies: self.dependencies,
             router,
             ws_router,
@@ -2382,6 +2618,47 @@ impl AppBuilder {
             openapi_route_count,
             openapi_spec,
         }
+    }
+
+    /// Rebase only the implicit server URL for the current mount. Explicitly
+    /// configured servers and the child's standalone document remain untouched.
+    fn openapi_response(
+        spec: &str,
+        root_path: &str,
+        configured_root: &str,
+        include_root: bool,
+        configured_servers: &[(String, Option<String>)],
+    ) -> Response {
+        if root_path == configured_root {
+            return Response::ok()
+                .header("content-type", b"application/json".to_vec())
+                .body(crate::response::ResponseBody::Bytes(
+                    spec.as_bytes().to_vec(),
+                ));
+        }
+        let Ok(serde_json::Value::Object(mut document)) = serde_json::from_str(spec) else {
+            return Response::internal_error();
+        };
+        let mut servers = Vec::new();
+        if include_root
+            && !root_path.is_empty()
+            && !configured_servers.iter().any(|(url, _)| url == root_path)
+        {
+            servers.push(serde_json::json!({"url": root_path}));
+        }
+        for (url, description) in configured_servers {
+            let mut server = serde_json::json!({"url": url});
+            if let Some(description) = description {
+                server["description"] = serde_json::Value::String(description.clone());
+            }
+            servers.push(server);
+        }
+        if servers.is_empty() {
+            document.remove("servers");
+        } else {
+            document.insert("servers".to_owned(), serde_json::Value::Array(servers));
+        }
+        Response::ok().body_json(&document)
     }
 
     /// Populate the shared OpenAPI builder without final security validation.
@@ -2500,6 +2777,7 @@ pub struct App {
     config: AppConfig,
     routes: Vec<RouteEntry>,
     ws_routes: Vec<WebSocketRouteEntry>,
+    mounts: Vec<MountedApp>,
     /// Global guards retained for admission of WebSocket sessions.
     dependencies: Vec<crate::api_router::RouterDependency>,
     router: Router,
@@ -2581,16 +2859,30 @@ impl App {
         self.routes.len()
     }
 
-    /// Returns the number of registered websocket routes.
+    /// Returns the number of registered websocket routes, including mounted apps.
     #[must_use]
     pub fn websocket_route_count(&self) -> usize {
-        self.ws_routes.len()
+        self.mounts
+            .iter()
+            .fold(self.ws_routes.len(), |count, mount| {
+                count.saturating_add(mount.app.websocket_route_count())
+            })
     }
 
     /// Returns true if a WebSocket path can match or redirect under the
     /// configured trailing-slash mode. Admission applies the same resolution.
     #[must_use]
     pub fn has_websocket_route(&self, path: &str) -> bool {
+        if matches!(
+            self.ws_router.lookup(path, Method::Get),
+            RouteLookup::NotFound
+        ) && let Some((mount, local)) = self
+            .mounts
+            .iter()
+            .find_map(|mount| mount.local_path(path).map(|local| (mount, local)))
+        {
+            return mount.app.has_websocket_route(local);
+        }
         matches!(
             resolve_app_route(
                 &self.ws_router,
@@ -2729,70 +3021,114 @@ impl App {
     /// automatically. Request-scoped resources remain available to streamed
     /// bodies and background tasks.
     pub async fn handle(&self, ctx: &RequestContext, req: &mut Request) -> Response {
-        self.prepare_request(req);
-        let selected = resolve_app_route(
-            &self.router,
-            req.path(),
-            req.method(),
-            self.config.trailing_slash_mode,
-            |route| {
-                self.routes
-                    .iter()
-                    .find(|entry| entry.method == route.method && entry.path == route.path)
-            },
-        );
-        let handler = match selected.store_params(req) {
-            AppRouteTarget::Matched(Some(entry)) => RouteHandler::Matched(entry),
-            // This should never happen if router and routes are in sync.
-            AppRouteTarget::Matched(None) => RouteHandler::RoutingResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                allow: None,
-            },
-            AppRouteTarget::MethodNotAllowed(allowed) => {
-                // Auto-handle `OPTIONS` by returning 204 with an `Allow` header.
-                // For other methods, return 405 with the `Allow` header.
-                if req.method() == Method::Options {
-                    let mut methods = allowed.methods().to_vec();
-                    if !methods.contains(&Method::Options) {
-                        methods.push(Method::Options);
-                    }
-                    let allow = fastapi_router::AllowedMethods::new(methods);
-                    RouteHandler::RoutingResponse {
-                        status: StatusCode::NO_CONTENT,
-                        allow: Some(allow.header_value()),
-                    }
-                } else {
-                    RouteHandler::RoutingResponse {
-                        status: StatusCode::METHOD_NOT_ALLOWED,
-                        allow: Some(allowed.header_value()),
-                    }
-                }
-            }
-            AppRouteTarget::Redirect(path) => RouteHandler::slash_redirect(req, &path),
-            AppRouteTarget::NotFound => RouteHandler::RoutingResponse {
-                status: StatusCode::NOT_FOUND,
-                allow: None,
-            },
-        };
-
-        // The transport normally enforces this before constructing the request.
-        // Apply it here too for TestClient and embedders, including routes that
-        // never extract a body. Preserve routing metadata and middleware hooks.
-        let body_size = match req.body() {
-            crate::request::Body::Empty => Some(0),
-            crate::request::Body::Bytes(bytes) => Some(bytes.len()),
-            crate::request::Body::Stream { content_length, .. } => *content_length,
-        };
-        let handler = match body_size {
-            Some(size) if size > self.config.max_body_size => RouteHandler::PayloadTooLarge {
-                size,
-                limit: self.config.max_body_size,
-            },
-            _ => handler,
-        };
-        let response = self.middleware.execute(&handler, ctx, req).await;
+        let response = self.dispatch_http(ctx, req).await;
         ctx.run_function_cleanups().await;
         response
+    }
+
+    fn mounted_handler<'a>(
+        &'a self,
+        req: &Request,
+        websocket_accept: Option<&'a str>,
+    ) -> Option<RouteHandler<'a>> {
+        self.mounts.iter().find_map(|mount| {
+            let path = mount.local_path(req.path())?.to_owned();
+            Some(RouteHandler::Mounted {
+                mount,
+                path,
+                root_path: format!("{}{}", req.root_path(), mount.public_prefix),
+                parent_body_limit: self.config.max_body_size,
+                websocket_accept,
+            })
+        })
+    }
+
+    /// Child dispatch does not finalize function dependencies before parent middleware.
+    /// Boxing also bounds the future type for arbitrarily nested mounts.
+    fn dispatch_http<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        req: &'a mut Request,
+    ) -> BoxFuture<'a, Response> {
+        Box::pin(async move {
+            self.prepare_request(req);
+            let mounted = if !self.mounts.is_empty()
+                && matches!(
+                    self.router.lookup(req.path(), req.method()),
+                    RouteLookup::NotFound
+                ) {
+                self.mounted_handler(req, None)
+            } else {
+                None
+            };
+            let handler = if let Some(handler) = mounted {
+                let _ = req.take_extension::<crate::extract::PathParams>();
+                handler
+            } else {
+                let selected = resolve_app_route(
+                    &self.router,
+                    req.path(),
+                    req.method(),
+                    self.config.trailing_slash_mode,
+                    |route| {
+                        self.routes
+                            .iter()
+                            .find(|entry| entry.method == route.method && entry.path == route.path)
+                    },
+                );
+                match selected.store_params(req) {
+                    AppRouteTarget::Matched(Some(entry)) => RouteHandler::Matched(entry),
+                    // This should never happen if router and routes are in sync.
+                    AppRouteTarget::Matched(None) => RouteHandler::RoutingResponse {
+                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                        allow: None,
+                    },
+                    AppRouteTarget::MethodNotAllowed(allowed) => {
+                        // Auto-handle `OPTIONS` by returning 204 with an `Allow` header.
+                        // For other methods, return 405 with the `Allow` header.
+                        if req.method() == Method::Options {
+                            let mut methods = allowed.methods().to_vec();
+                            if !methods.contains(&Method::Options) {
+                                methods.push(Method::Options);
+                            }
+                            let allow = fastapi_router::AllowedMethods::new(methods);
+                            RouteHandler::RoutingResponse {
+                                status: StatusCode::NO_CONTENT,
+                                allow: Some(allow.header_value()),
+                            }
+                        } else {
+                            RouteHandler::RoutingResponse {
+                                status: StatusCode::METHOD_NOT_ALLOWED,
+                                allow: Some(allowed.header_value()),
+                            }
+                        }
+                    }
+                    AppRouteTarget::Redirect(path) => RouteHandler::slash_redirect(req, &path),
+                    AppRouteTarget::NotFound => RouteHandler::RoutingResponse {
+                        status: StatusCode::NOT_FOUND,
+                        allow: None,
+                    },
+                }
+            };
+
+            // The transport normally enforces this before constructing the request.
+            // Apply it here too for TestClient and embedders, including routes that
+            // never extract a body. Preserve routing metadata and middleware hooks.
+            let body_size = match req.body() {
+                crate::request::Body::Empty => Some(0),
+                crate::request::Body::Bytes(bytes) => Some(bytes.len()),
+                crate::request::Body::Stream { content_length, .. } => *content_length,
+            };
+            let body_limit = self.config.max_body_size.min(ctx.max_body_size());
+            let handler = match body_size {
+                Some(size) if size > body_limit => RouteHandler::PayloadTooLarge {
+                    size,
+                    limit: body_limit,
+                },
+                _ => handler,
+            };
+            self.middleware.execute(&handler, ctx, req).await
+        })
     }
 
     /// Runs application middleware before accepting a WebSocket handshake.
@@ -2812,44 +3148,69 @@ impl App {
         req: &mut Request,
         accept: &str,
     ) -> Response {
-        self.prepare_request(req);
-        let _ = req.take_extension::<AdmittedWebSocketRoute>();
-        let selected = resolve_app_route(
-            &self.ws_router,
-            req.path(),
-            req.method(),
-            self.config.trailing_slash_mode,
-            |route| self.ws_routes.iter().find(|entry| entry.path == route.path),
-        );
-        let handler = match selected.store_params(req) {
-            AppRouteTarget::Matched(Some(entry)) => RouteHandler::WebSocketUpgrade {
-                entry,
-                accept,
-                dependencies: &self.dependencies,
-            },
-            AppRouteTarget::Matched(None) => RouteHandler::RoutingResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                allow: None,
-            },
-            AppRouteTarget::MethodNotAllowed(allowed) => RouteHandler::RoutingResponse {
-                status: StatusCode::METHOD_NOT_ALLOWED,
-                allow: Some(allowed.header_value()),
-            },
-            AppRouteTarget::Redirect(path) => RouteHandler::slash_redirect(req, &path),
-            AppRouteTarget::NotFound => RouteHandler::RoutingResponse {
-                status: StatusCode::NOT_FOUND,
-                allow: None,
-            },
-        };
-        let response = self.middleware.execute(&handler, ctx, req).await;
-        if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        self.dispatch_websocket_upgrade(ctx, req, accept).await
+    }
+
+    fn dispatch_websocket_upgrade<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        req: &'a mut Request,
+        accept: &'a str,
+    ) -> BoxFuture<'a, Response> {
+        Box::pin(async move {
+            self.prepare_request(req);
             let _ = req.take_extension::<AdmittedWebSocketRoute>();
-        } else if req.get_extension::<AdmittedWebSocketRoute>().is_none() {
-            // A middleware-generated 101 must not bypass the remaining admission
-            // chain or cause the transport to upgrade without a selected handler.
-            return Response::with_status(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-        response
+            let mounted = if !self.mounts.is_empty()
+                && matches!(
+                    self.ws_router.lookup(req.path(), req.method()),
+                    RouteLookup::NotFound
+                ) {
+                self.mounted_handler(req, Some(accept))
+            } else {
+                None
+            };
+            let handler = if let Some(handler) = mounted {
+                let _ = req.take_extension::<crate::extract::PathParams>();
+                handler
+            } else {
+                let selected = resolve_app_route(
+                    &self.ws_router,
+                    req.path(),
+                    req.method(),
+                    self.config.trailing_slash_mode,
+                    |route| self.ws_routes.iter().find(|entry| entry.path == route.path),
+                );
+                match selected.store_params(req) {
+                    AppRouteTarget::Matched(Some(entry)) => RouteHandler::WebSocketUpgrade {
+                        entry,
+                        accept,
+                        dependencies: &self.dependencies,
+                    },
+                    AppRouteTarget::Matched(None) => RouteHandler::RoutingResponse {
+                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                        allow: None,
+                    },
+                    AppRouteTarget::MethodNotAllowed(allowed) => RouteHandler::RoutingResponse {
+                        status: StatusCode::METHOD_NOT_ALLOWED,
+                        allow: Some(allowed.header_value()),
+                    },
+                    AppRouteTarget::Redirect(path) => RouteHandler::slash_redirect(req, &path),
+                    AppRouteTarget::NotFound => RouteHandler::RoutingResponse {
+                        status: StatusCode::NOT_FOUND,
+                        allow: None,
+                    },
+                }
+            };
+            let response = self.middleware.execute(&handler, ctx, req).await;
+            if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+                let _ = req.take_extension::<AdmittedWebSocketRoute>();
+            } else if req.get_extension::<AdmittedWebSocketRoute>().is_none() {
+                // A middleware-generated 101 must not bypass the remaining admission
+                // chain or cause the transport to upgrade without a selected handler.
+                return Response::with_status(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            response
+        })
     }
 
     /// Runs the WebSocket route admitted by [`Self::handle_websocket_upgrade`].
@@ -2864,7 +3225,28 @@ impl App {
         ws: crate::websocket::WebSocket,
     ) -> Result<(), crate::websocket::WebSocketError> {
         let result = match req.take_extension::<AdmittedWebSocketRoute>() {
-            Some(AdmittedWebSocketRoute(entry)) => entry.call(ctx, req, ws).await,
+            Some(admitted) => {
+                // The accepted session retains the child's providers and services,
+                // but its handshake deadline must not expire an established socket.
+                let context = admitted.context.without_deadline();
+                if !std::ptr::eq(
+                    ctx.function_cleanup_stack(),
+                    context.function_cleanup_stack(),
+                ) {
+                    // The transport may have drained handshake function resources.
+                    // Session acquisitions need their own cancellation fallback.
+                    let function = context.clone();
+                    ctx.function_cleanup_stack().push(Box::new(move || {
+                        Box::pin(async move {
+                            function.run_function_cleanups().await;
+                        })
+                    }));
+                }
+                let mut scope = ApplicationRequestScope::enter(req, admitted.request_state);
+                let result = admitted.entry.call(&context, scope.request(), ws).await;
+                context.run_function_cleanups().await;
+                result
+            }
             None => Err(crate::websocket::WebSocketError::Protocol(
                 "websocket handshake was not admitted",
             )),
@@ -3066,6 +3448,13 @@ fn resolve_app_route<'a, T>(
 /// Terminal dispatch so middleware can wrap both routes and routing responses.
 enum RouteHandler<'a> {
     Matched(&'a RouteEntry),
+    Mounted {
+        mount: &'a MountedApp,
+        path: String,
+        root_path: String,
+        parent_body_limit: usize,
+        websocket_accept: Option<&'a str>,
+    },
     Redirect(String),
     PayloadTooLarge {
         size: usize,
@@ -3105,6 +3494,20 @@ impl<'a> Handler for RouteHandler<'a> {
                 let handler = entry.handler.clone();
                 Box::pin(async move { handler(ctx, req).await })
             }
+            Self::Mounted {
+                mount,
+                path,
+                root_path,
+                parent_body_limit,
+                websocket_accept,
+            } => Box::pin(mount.call(
+                ctx,
+                req,
+                path.clone(),
+                root_path.clone(),
+                *parent_body_limit,
+                *websocket_accept,
+            )),
             Self::Redirect(location) => Box::pin(std::future::ready(
                 Response::with_status(StatusCode::PERMANENT_REDIRECT)
                     .header("location", location.as_bytes().to_vec()),
@@ -3126,7 +3529,12 @@ impl<'a> Handler for RouteHandler<'a> {
                         return response;
                     }
                 }
-                req.insert_extension(AdmittedWebSocketRoute((*entry).clone()));
+                let admitted = AdmittedWebSocketRoute {
+                    entry: (*entry).clone(),
+                    context: ctx.clone(),
+                    request_state: ApplicationRequestState::capture(req),
+                };
+                req.insert_extension(admitted);
                 Response::with_status(StatusCode::SWITCHING_PROTOCOLS)
                     .header("upgrade", b"websocket".to_vec())
                     .header("connection", b"Upgrade".to_vec())

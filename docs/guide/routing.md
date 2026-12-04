@@ -207,6 +207,91 @@ let app = App::builder()
     .build();
 ```
 
+## Independent mounted applications
+
+Use `AppBuilder::mount` when a group of endpoints needs its own application state,
+authentication dependencies, middleware, exception handlers, and OpenAPI document:
+
+```rust
+use fastapi_rust::{App, AppConfig, DocsConfig};
+use std::sync::Arc;
+
+let service = Arc::new(
+    App::builder()
+        .get("/status", |_, _| async { "service ready" })
+        .enable_docs(DocsConfig::default())
+        .build(),
+);
+
+let app = App::builder()
+    .config(AppConfig::new().root_path("/gateway"))
+    .mount("/v1", Arc::clone(&service))
+    .mount("/preview", Arc::clone(&service))
+    .build();
+```
+
+A request routed to `/v1/status` reaches the child with `Request::path()` equal
+to `/status` and `Request::root_path()` equal to `/gateway/v1`. Query strings,
+the original encoded `raw_target()`, headers, request body ownership, user
+extensions, and background tasks are preserved. Child path parameters and
+application services replace the parent's only while the child runs. The parent
+is restored before its middleware `after` hooks, including when child dispatch
+is cancelled or panics.
+
+Mounts can contain other mounts. Prefixes are literal decoded paths, matched at
+segment boundaries: `/api` matches `/api/items`, but not `/apiary`. Public links
+encode prefixes safely, so a prefix such as `/café 50%` uses
+`/caf%C3%A9%2050%25` in URLs. Relative prefixes, parameter patterns, query or
+fragment delimiters, backslashes, control characters, and dot segments are rejected.
+Trailing slashes on a configured prefix are normalized; duplicate prefixes are
+rejected. The exact prefix and the prefix followed by `/` both reach the child's
+root route. A mount at `/` can serve paths not handled by the parent.
+
+Explicit parent routes take precedence, including their 405 and automatic OPTIONS
+responses. Otherwise the most specific matching mount owns the request. A child
+404 stays within that child; it does not fall through to a broader mount. Each
+child applies its own trailing-slash mode to the remaining path.
+
+Parent middleware wraps child middleware. Parent application dependencies apply
+to the parent's routes; child application dependencies apply to the child's
+routes. Use parent middleware for policies that must cover every mounted app.
+Children have independent dependency caches and overrides, even when a parent
+middleware and child handler resolve the same Rust provider type. A child also
+has its own `ResponseContext`: staged success metadata in one application cannot
+override another application's typed result. The child's typed result is converted
+once; middleware can modify the resulting concrete response in `after`.
+
+The child's OpenAPI paths remain local, and its operations do not appear in the
+parent document. In the example, child docs are available at `/v1/docs` and
+`/preview/docs`, each referring to the corresponding OpenAPI endpoint and public
+prefix. `Request::url_for` and slash redirects use that same composed prefix.
+An explicit child `AppConfig::root_path` applies when it is served independently;
+mounting replaces it with the parent's public prefix plus the mount paths.
+Explicit OpenAPI servers are retained, and `root_path_in_servers` still controls
+the implicit server entry. `service.openapi_spec()` and `service.url_for(...)`
+continue to describe the standalone child, so reusing an `Arc<App>` at multiple
+prefixes does not mutate it. Use `include_router` for one combined OpenAPI document.
+
+The outer transport owns request cancellation, deadlines, and protocol settings.
+Mounting does not start a second server or apply the child's server timeout.
+The effective request-body limit is the smallest of the context and every
+application traversed; this also bounds direct reads of a streamed child body.
+Function cleanup waits for the surrounding middleware, while request cleanup
+waits for response consumption and background work. Cancellation retains cleanup
+for the outer owner to finish. Its final `discard_cleanups()` propagates to nested
+children, including callbacks that retain a clone of their own context.
+
+WebSocket mounts use the same routing and middleware boundaries. The admitted
+session retains the child's state, dependency context, local path, and public
+root without rerunning admission dependencies. The handshake deadline is removed
+for the session, and function-scoped resources acquired during the session are
+released before background tasks and request cleanup.
+
+Mounting does not automatically run a child's startup or shutdown hooks. Retain
+the child `Arc<App>` and invoke its lifecycle hooks explicitly through your
+application's lifecycle when needed; each app retains its existing once-only
+hook behavior.
+
 ## Common Patterns
 
 ### RESTful Resource

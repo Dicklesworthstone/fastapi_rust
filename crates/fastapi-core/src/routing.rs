@@ -854,6 +854,17 @@ impl UrlRegistry {
         params: &[(&str, &str)],
         query: &[(&str, &str)],
     ) -> Result<String, UrlError> {
+        self.url_for_with_root(name, params, query, &self.root_path)
+    }
+
+    /// Generate a URL in the current mount without changing the shared registry.
+    pub(crate) fn url_for_with_root(
+        &self,
+        name: &str,
+        params: &[(&str, &str)],
+        query: &[(&str, &str)],
+        root_path: &str,
+    ) -> Result<String, UrlError> {
         if self.ambiguous_names.contains(name) {
             return Err(UrlError::AmbiguousRoute {
                 name: name.to_owned(),
@@ -871,8 +882,8 @@ impl UrlRegistry {
 
         // Build the path by substituting parameters
         let mut path = String::new();
-        if !self.root_path.is_empty() {
-            path.push_str(&self.root_path);
+        if !root_path.is_empty() {
+            path.push_str(root_path);
         }
 
         // Track whether we have any segments
@@ -929,7 +940,7 @@ impl UrlRegistry {
             // declared terminal segments without emitting a network-path URL.
             path.push('/');
             for _ in 1..terminal_slashes {
-                if self.root_path.is_empty() {
+                if root_path.is_empty() {
                     path.push_str("%2F");
                 } else {
                     path.push('/');

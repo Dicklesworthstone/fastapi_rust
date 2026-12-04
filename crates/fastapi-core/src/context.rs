@@ -205,6 +205,23 @@ impl RequestContext {
         }
     }
 
+    /// Isolate an independently mounted application's providers and response metadata.
+    /// The transport still owns cancellation, the request identity, and its deadline.
+    pub(crate) fn for_application(
+        &self,
+        overrides: Arc<DependencyOverrides>,
+        max_body_size: usize,
+    ) -> Self {
+        let mut child = Self::with_overrides_and_body_limit(
+            self.cx.clone(),
+            self.request_id,
+            overrides,
+            self.max_body_size().min(max_body_size),
+        );
+        child.deadline = self.deadline;
+        child
+    }
+
     /// Sets the absolute server deadline for this request.
     ///
     /// The deadline is on the runtime clock (the same clock as
