@@ -33,7 +33,7 @@
 //! ```
 
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -404,7 +404,7 @@ impl RouteOpenApi {
         if self
             .validation_error_types
             .iter()
-            .any(|error| !handlers.handlers.contains_key(error))
+            .any(|error| !handlers.has_custom_handler(*error))
             && !["422", "4XX", "default"]
                 .iter()
                 .any(|key| operation.responses.contains_key(*key))
@@ -1167,6 +1167,9 @@ type BoxAnyExceptionHandler = Box<dyn Fn(&RequestContext, Box<dyn Any>) -> Respo
 #[derive(Default)]
 pub struct ExceptionHandlers {
     handlers: HashMap<TypeId, BoxAnyExceptionHandler>,
+    // Built-in pass-through handlers preserve the ordinary validation path.
+    // Custom registrations remain terminal even if they also return status 422.
+    default_handlers: HashSet<TypeId>,
 }
 
 impl ExceptionHandlers {
@@ -1175,6 +1178,7 @@ impl ExceptionHandlers {
     pub fn new() -> Self {
         Self {
             handlers: HashMap::new(),
+            default_handlers: HashSet::new(),
         }
     }
 
@@ -1194,6 +1198,10 @@ impl ExceptionHandlers {
             use crate::IntoResponse;
             err.into_response()
         });
+
+        handlers
+            .default_handlers
+            .extend(handlers.handlers.keys().copied());
 
         handlers
     }
@@ -1218,6 +1226,7 @@ impl ExceptionHandlers {
                 }
             }
         });
+        self.default_handlers.remove(&TypeId::of::<E>());
         self.handlers.insert(TypeId::of::<E>(), boxed_handler);
     }
 
@@ -1275,6 +1284,10 @@ impl ExceptionHandlers {
         self.handlers.contains_key(&TypeId::of::<E>())
     }
 
+    fn has_custom_handler(&self, type_id: TypeId) -> bool {
+        self.handlers.contains_key(&type_id) && !self.default_handlers.contains(&type_id)
+    }
+
     /// Returns the number of registered handlers.
     pub fn len(&self) -> usize {
         self.handlers.len()
@@ -1289,6 +1302,10 @@ impl ExceptionHandlers {
     ///
     /// Handlers from `other` will override handlers in `self` for the same error types.
     pub fn merge(&mut self, other: ExceptionHandlers) {
+        for type_id in other.handlers.keys() {
+            self.default_handlers.remove(type_id);
+        }
+        self.default_handlers.extend(other.default_handlers);
         self.handlers.extend(other.handlers);
     }
 }
@@ -1325,6 +1342,35 @@ where
     } else {
         err.into_response()
     }
+}
+
+/// Classify an extractor rejection after consulting its exact custom handler.
+///
+/// Generated routes merge the returned validation errors and continue checking
+/// independent parameters. Registered custom handlers and all other failures
+/// terminate extraction. Built-in pass-through defaults do not prevent merging.
+/// Normalized inner errors are never redispatched to a different handler type.
+#[doc(hidden)]
+pub fn resolve_extraction_error<E>(
+    ctx: &RequestContext,
+    req: &Request,
+    err: E,
+) -> Result<crate::ValidationErrors, Response>
+where
+    E: crate::IntoResponse + 'static,
+{
+    let err = if let Some(handlers) = req.get_extension::<Arc<ExceptionHandlers>>()
+        && handlers.has_custom_handler(TypeId::of::<E>())
+    {
+        match handlers.try_handle_any(ctx, err) {
+            Ok(response) => return Err(response),
+            Err(err) => err,
+        }
+    } else {
+        err
+    };
+    err.into_validation_errors()
+        .map_err(crate::IntoResponse::into_response)
 }
 
 /// Application configuration.
@@ -3497,6 +3543,78 @@ mod tests {
         assert!(handlers.has_handler::<crate::HttpError>());
         assert!(handlers.has_handler::<crate::ValidationErrors>());
         assert_eq!(handlers.len(), 2);
+    }
+
+    #[test]
+    fn validation_defaults_aggregate_until_replaced_by_a_custom_handler() {
+        let classify = |handlers: ExceptionHandlers| {
+            let mut request = Request::new(Method::Get, "/");
+            request.insert_extension(Arc::new(handlers));
+            resolve_extraction_error(
+                &test_context(),
+                &request,
+                crate::ValidationErrors::single(crate::ValidationError::missing(
+                    crate::error::loc::query("q"),
+                )),
+            )
+        };
+        let errors = classify(ExceptionHandlers::with_defaults()).unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors.errors[0].loc, crate::error::loc::query("q"));
+
+        let mut custom = ExceptionHandlers::with_defaults();
+        custom.register::<crate::ValidationErrors>(|_, _| {
+            // Status alone must never make a custom rejection aggregatable.
+            Response::with_status(StatusCode::UNPROCESSABLE_ENTITY)
+                .header("x-custom-validation", b"yes".to_vec())
+        });
+        let response = classify(custom).unwrap_err();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            response
+                .headers()
+                .iter()
+                .any(|(name, value)| { name == "x-custom-validation" && value == b"yes" })
+        );
+    }
+
+    #[test]
+    fn merged_validation_defaults_preserve_the_winning_registration_semantics() {
+        for custom_wins in [false, true] {
+            let mut custom = ExceptionHandlers::new();
+            custom.register::<crate::ValidationErrors>(|_, _| {
+                Response::with_status(StatusCode::CONFLICT)
+            });
+            let mut defaults = ExceptionHandlers::with_defaults();
+            let handlers = if custom_wins {
+                defaults.merge(custom);
+                defaults
+            } else {
+                custom.merge(defaults);
+                custom
+            };
+            let mut request = Request::new(Method::Get, "/");
+            request.insert_extension(Arc::new(handlers));
+            let result =
+                resolve_extraction_error(&test_context(), &request, crate::ValidationErrors::new());
+            if custom_wins {
+                assert_eq!(result.unwrap_err().status(), StatusCode::CONFLICT);
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+
+        let mut defaults = ExceptionHandlers::with_defaults();
+        defaults.merge(
+            ExceptionHandlers::new()
+                .handler::<TestError>(|_, _| Response::with_status(StatusCode::BAD_REQUEST)),
+        );
+        let mut request = Request::new(Method::Get, "/");
+        request.insert_extension(Arc::new(defaults));
+        assert!(
+            resolve_extraction_error(&test_context(), &request, crate::ValidationErrors::new())
+                .is_ok()
+        );
     }
 
     #[test]

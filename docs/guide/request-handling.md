@@ -81,6 +81,36 @@ for the selected scheme still reject the request. Custom extractors propagate
 errors by default; implement `FromRequest::is_missing` for typed absence errors
 or `from_request_optional` when presence must be checked before parsing.
 
+## Combined request validation errors
+
+Generated routes collect validation failures from independent parameters into one
+422 response. Errors follow handler parameter order and keep their original
+`loc`, `input`, and constraint context. For example, an invalid path identifier,
+query limit, required header and validated JSON model can all appear in the same
+`detail` array. The handler runs only when every extraction succeeds; an absent
+optional input still counts as successful extraction.
+
+Named JSON parameters share one body read. Their individual field errors can be
+combined; a malformed shared JSON document contributes one body error without
+inventing missing-field errors for its parameters. Multipart text and named
+upload parameters likewise share one parse and can report their independent
+field errors together. Serde can still stop at the first deserialization error
+inside an individual model; `Validate` contributes every error it reports.
+
+Authentication, unsupported media types, body limits, transport failures,
+cancellation and deadlines terminate extraction immediately. A custom exception
+handler registered for the actual outer rejection type also terminates
+extraction, even if it returns status 422. Built-in pass-through handlers from
+`with_default_exception_handlers()` preserve aggregation. Normalizing errors does
+not dispatch them again to an inner `ValidationErrors` handler.
+
+Custom rejection types remain terminal by default. They can opt into collection
+through `IntoResponse::into_validation_errors`, returning their structured
+`ValidationErrors` or the original rejection when it must remain terminal. This
+hook applies to request extraction, not errors returned by a handler. Extraction
+remains sequential, and dependencies acquired before an aggregate rejection use
+the ordinary request cleanup lifecycle.
+
 ## Numeric validation
 
 `#[validate(range(ge = ..., gt = ..., le = ..., lt = ...))]` supports inclusive

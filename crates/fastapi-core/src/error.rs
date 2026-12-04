@@ -1222,6 +1222,10 @@ impl fastapi_openapi::JsonSchema for ValidationErrors {
 }
 
 impl IntoResponse for ValidationErrors {
+    fn into_validation_errors(self) -> Result<Self, Self> {
+        Ok(self)
+    }
+
     fn into_response(self) -> Response {
         // Conditionally include debug info based on global debug mode flag
         let body = if is_debug_mode_enabled() {

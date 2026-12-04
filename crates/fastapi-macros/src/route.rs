@@ -1066,6 +1066,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     // Generate extraction + invocation wrapper for runtime routing.
     let mut arg_extracts: Vec<proc_macro2::TokenStream> = Vec::new();
     let mut call_args: Vec<proc_macro2::TokenStream> = Vec::new();
+    let mut extracted_args = Vec::new();
 
     for (i, arg) in fn_inputs.iter().enumerate() {
         let Some(ty) = extract_param_type(arg) else {
@@ -1097,12 +1098,14 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         }
 
         let ident = syn::Ident::new(&format!("__fastapi_arg_{i}"), Span::call_site());
+        extracted_args.push(ident.clone());
         if first_json_field == Some(i) {
             arg_extracts.push(quote! {
-                let mut __json_fields = match __extract_or_response(
+                let mut __json_fields = match __extract_or_collect(
                     fastapi_core::extract::JsonBodyFields::from_request(ctx, req, #json_body_required).await,
                     ctx,
                     req,
+                    &mut __validation_errors,
                 ) {
                     Ok(fields) => fields,
                     Err(response) => return response,
@@ -1112,13 +1115,19 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         if let Some(field) = json_fields.iter().find(|field| field.index == i) {
             let name = &field.name;
             arg_extracts.push(quote! {
-                let #ident: #ty = match __extract_or_response(
-                    __json_fields.take::<#ty>(#name),
-                    ctx,
-                    req,
-                ) {
-                    Ok(value) => value,
-                    Err(response) => return response,
+                let #ident: ::core::option::Option<#ty> = match __json_fields.as_mut() {
+                    Some(fields) => match __extract_or_collect(
+                        fields.take::<#ty>(#name),
+                        ctx,
+                        req,
+                        &mut __validation_errors,
+                    ) {
+                        Ok(value) => value,
+                        Err(response) => return response,
+                    },
+                    // A failed shared parse has already contributed one body
+                    // error. Its fields must not invent additional missing errors.
+                    None => None,
                 };
             });
             call_args.push(quote! { #ident });
@@ -1142,11 +1151,11 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         if multipart_text.is_some_and(|(index, _)| index == i) {
             let file_names = upload_fields.iter().map(|file| &file.name);
             arg_extracts.push(quote! {
-                let #ident: #ty = match __extract_or_response(
+                let #ident: ::core::option::Option<#ty> = match __extract_or_collect(
                     <#ty as fastapi_core::extract::MultipartTextFields>::from_multipart(
                         &__multipart, &[#(#file_names),*]
                     ),
-                    ctx, req,
+                    ctx, req, &mut __validation_errors,
                 ) {
                     Ok(fields) => fields,
                     Err(response) => return response,
@@ -1164,10 +1173,11 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
                 quote! { optional }
             };
             arg_extracts.push(quote! {
-                let #ident: #ty = match __extract_or_response(
+                let #ident: ::core::option::Option<#ty> = match __extract_or_collect(
                     <#present_ty as fastapi_core::multipart::MultipartFileField>::#select(&mut __multipart, #name),
                     ctx,
                     req,
+                    &mut __validation_errors,
                 ) {
                     Ok(file) => file,
                     Err(response) => return response,
@@ -1180,10 +1190,11 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             // Normalize errors through a generic function before matching. Matching
             // Infallible directly would make the response conversion an unreachable
             // call for optional extractors and emit warnings in consumer crates.
-            let #ident: #ty = match __extract_or_response(
+            let #ident: ::core::option::Option<#ty> = match __extract_or_collect(
                 <#ty as fastapi_core::FromRequest>::from_request(ctx, req).await,
                 ctx,
                 req,
+                &mut __validation_errors,
             ) {
                 Ok(v) => v,
                 Err(response) => return response,
@@ -1191,6 +1202,21 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         });
         call_args.push(quote! { #ident });
     }
+
+    let extract_arguments = if extracted_args.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            let mut __validation_errors = fastapi_core::ValidationErrors::new();
+            #(#arg_extracts)*
+            // Slots distinguish successful optional absence from failed extraction.
+            // Match the slots rather than checking the error count: even a custom
+            // validator returning an empty error list must not invoke the handler.
+            let (#(Some(#extracted_args),)*) = (#(#extracted_args,)*) else {
+                return fastapi_core::IntoResponse::into_response(__validation_errors);
+            };
+        }
+    };
 
     let call_handler = if fn_asyncness.is_some() {
         quote! { #fn_name(#(#call_args),*).await }
@@ -1267,10 +1293,27 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
                 })
             }
 
+            #[allow(dead_code)]
+            fn __extract_or_collect<T, E: fastapi_core::IntoResponse + 'static>(
+                result: Result<T, E>,
+                ctx: &fastapi_core::RequestContext,
+                req: &fastapi_core::Request,
+                errors: &mut fastapi_core::ValidationErrors,
+            ) -> Result<Option<T>, fastapi_core::Response> {
+                match result {
+                    Ok(value) => Ok(Some(value)),
+                    Err(error) => {
+                        let validation = fastapi_core::app::resolve_extraction_error(ctx, req, error)?;
+                        errors.merge(validation);
+                        Ok(None)
+                    }
+                }
+            }
+
             let __route = #route_fn_name();
             let __entry = fastapi_core::RouteEntry::from_route(__route, |ctx, req| {
                 Box::pin(async move {
-                    #(#arg_extracts)*
+                    #extract_arguments
                     let out = #call_handler;
                     __into_response_with_context(ctx, req, out)
                 }) as fastapi_core::BoxFuture<'_, fastapi_core::Response>

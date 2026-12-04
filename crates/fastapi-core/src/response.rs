@@ -1379,6 +1379,20 @@ pub trait IntoResponse {
     /// Convert into a response.
     fn into_response(self) -> Response;
 
+    /// Classify a request extraction failure that can join other parameter errors.
+    ///
+    /// The default preserves the original value. Only typed request validation
+    /// errors should opt in; authentication, transport, cancellation and custom
+    /// responses remain terminal even when their HTTP status is 422. Generated
+    /// routes consult exact-type custom exception handlers before this hook.
+    /// Handler return values do not use this classification.
+    fn into_validation_errors(self) -> Result<crate::ValidationErrors, Self>
+    where
+        Self: Sized,
+    {
+        Err(self)
+    }
+
     /// Convert into a response with access to the active request context and
     /// request extensions (such as the current [`crate::App`]'s
     /// [`crate::ExceptionHandlers`] registry).

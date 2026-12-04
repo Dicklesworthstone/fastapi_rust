@@ -910,7 +910,7 @@ impl IntoResponse for MultipartExtractError {
 }
 
 impl IntoResponse for multipart::FileFieldError {
-    fn into_response(self) -> crate::Response {
+    fn into_validation_errors(self) -> Result<ValidationErrors, Self> {
         let error = match self {
             Self::Missing(name) => ValidationError::missing(crate::error::loc::body_field(&name)),
             Self::ExpectedFile { name, index } => {
@@ -920,9 +920,16 @@ impl IntoResponse for multipart::FileFieldError {
                 }
                 ValidationError::type_error(loc, "uploaded file")
             }
-            Self::Storage => return HttpError::internal().into_response(),
+            Self::Storage => return Err(self),
         };
-        ValidationErrors::single(error).into_response()
+        Ok(ValidationErrors::single(error))
+    }
+
+    fn into_response(self) -> crate::Response {
+        match self.into_validation_errors() {
+            Ok(errors) => errors.into_response(),
+            Err(_) => HttpError::internal().into_response(),
+        }
     }
 }
 
@@ -1382,6 +1389,24 @@ impl std::fmt::Display for JsonExtractError {
 
 impl std::error::Error for JsonExtractError {}
 
+impl JsonExtractError {
+    fn deserialization_errors(
+        message: String,
+        line: Option<usize>,
+        column: Option<usize>,
+    ) -> ValidationErrors {
+        let msg = if let (Some(l), Some(c)) = (line, column) {
+            format!("JSON parse error at line {l}, column {c}: {message}")
+        } else {
+            format!("JSON parse error: {message}")
+        };
+        ValidationErrors::single(ValidationError::json_invalid(
+            crate::error::loc::body(),
+            msg,
+        ))
+    }
+}
+
 impl From<BodyReadError> for JsonExtractError {
     fn from(error: BodyReadError) -> Self {
         match error {
@@ -1401,6 +1426,17 @@ impl From<BodyReadError> for JsonExtractError {
 }
 
 impl IntoResponse for JsonExtractError {
+    fn into_validation_errors(self) -> Result<ValidationErrors, Self> {
+        match self {
+            Self::DeserializeError {
+                message,
+                line,
+                column,
+            } => Ok(Self::deserialization_errors(message, line, column)),
+            other => Err(other),
+        }
+    }
+
     fn into_response(self) -> crate::response::Response {
         match self {
             Self::UnsupportedMediaType { .. } => HttpError::unsupported_media_type()
@@ -1422,19 +1458,7 @@ impl IntoResponse for JsonExtractError {
                 message,
                 line,
                 column,
-            } => {
-                // Return a 422 with validation error format
-                let msg = if let (Some(l), Some(c)) = (line, column) {
-                    format!("JSON parse error at line {l}, column {c}: {message}")
-                } else {
-                    format!("JSON parse error: {message}")
-                };
-                ValidationErrors::single(ValidationError::json_invalid(
-                    crate::error::loc::body(),
-                    msg,
-                ))
-                .into_response()
-            }
+            } => Self::deserialization_errors(message, line, column).into_response(),
         }
     }
 }
@@ -2194,19 +2218,13 @@ impl fmt::Display for PathExtractError {
 impl std::error::Error for PathExtractError {}
 
 impl IntoResponse for PathExtractError {
-    fn into_response(self) -> crate::response::Response {
-        match self {
-            Self::MissingPathParams => {
-                // Server bug - path params should always be set by router
-                HttpError::internal()
-                    .with_detail("Path parameters not available")
-                    .into_response()
-            }
+    fn into_validation_errors(self) -> Result<ValidationErrors, Self> {
+        Ok(match self {
+            Self::MissingPathParams => return Err(self),
             Self::MissingParam { name } => ValidationErrors::single(
                 ValidationError::missing(crate::error::loc::path(&name))
                     .with_msg("Path parameter is required"),
-            )
-            .into_response(),
+            ),
             Self::InvalidValue {
                 name,
                 value,
@@ -2216,16 +2234,24 @@ impl IntoResponse for PathExtractError {
                 ValidationError::type_error(crate::error::loc::path(&name), &expected)
                     .with_msg(format!("Expected {expected}: {message}"))
                     .with_input(serde_json::Value::String(value)),
-            )
-            .into_response(),
+            ),
             Self::DeserializeError { message } => ValidationErrors::single(
                 ValidationError::new(
                     crate::error::error_types::VALUE_ERROR,
                     vec![crate::error::LocItem::field("path")],
                 )
                 .with_msg(message),
-            )
-            .into_response(),
+            ),
+        })
+    }
+
+    fn into_response(self) -> crate::response::Response {
+        match self.into_validation_errors() {
+            Ok(errors) => errors.into_response(),
+            // Server bug - path params should always be set by router.
+            Err(_) => HttpError::internal()
+                .with_detail("Path parameters not available")
+                .into_response(),
         }
     }
 }
@@ -3330,6 +3356,10 @@ impl QueryExtractError {
 }
 
 impl IntoResponse for QueryExtractError {
+    fn into_validation_errors(self) -> Result<ValidationErrors, Self> {
+        Ok(self.into_validation_errors("query"))
+    }
+
     fn into_response(self) -> crate::response::Response {
         self.into_validation_errors("query").into_response()
     }
@@ -5564,8 +5594,8 @@ impl std::fmt::Display for HeaderExtractError {
 
 impl std::error::Error for HeaderExtractError {}
 
-impl IntoResponse for HeaderExtractError {
-    fn into_response(self) -> crate::response::Response {
+impl HeaderExtractError {
+    fn validation_errors(self) -> ValidationErrors {
         // Missing or invalid headers produce a 422 validation response.
         let error = match &self {
             HeaderExtractError::MissingHeader { name } => {
@@ -5585,7 +5615,17 @@ impl IntoResponse for HeaderExtractError {
                 .with_msg(format!("Failed to parse as {expected}: {message}"))
                 .with_input(serde_json::Value::String(value.clone())),
         };
-        ValidationErrors::single(error).into_response()
+        ValidationErrors::single(error)
+    }
+}
+
+impl IntoResponse for HeaderExtractError {
+    fn into_validation_errors(self) -> Result<ValidationErrors, Self> {
+        Ok(self.validation_errors())
+    }
+
+    fn into_response(self) -> crate::response::Response {
+        self.validation_errors().into_response()
     }
 }
 
@@ -7616,20 +7656,21 @@ impl fmt::Display for CookieExtractError {
 }
 
 impl IntoResponse for CookieExtractError {
+    fn into_validation_errors(self) -> Result<ValidationErrors, Self> {
+        Ok(self.validation_errors())
+    }
+
     fn into_response(self) -> crate::response::Response {
-        use crate::response::{Response, ResponseBody, StatusCode};
+        self.validation_errors().into_response()
+    }
+}
 
-        let body = serde_json::json!({
-            "detail": [{
-                "type": "missing",
-                "loc": ["cookie", &self.name],
-                "msg": format!("Cookie '{}' is required", self.name),
-            }]
-        });
-
-        Response::with_status(StatusCode::UNPROCESSABLE_ENTITY)
-            .header("content-type", b"application/json".to_vec())
-            .body(ResponseBody::Bytes(body.to_string().into_bytes()))
+impl CookieExtractError {
+    fn validation_errors(self) -> ValidationErrors {
+        ValidationErrors::single(
+            ValidationError::missing(crate::error::loc::cookie(&self.name))
+                .with_msg(format!("Cookie '{}' is required", self.name)),
+        )
     }
 }
 
@@ -7900,6 +7941,13 @@ impl fmt::Display for FormExtractError {
 }
 
 impl IntoResponse for FormExtractError {
+    fn into_validation_errors(self) -> Result<ValidationErrors, Self> {
+        match self.kind {
+            FormExtractErrorKind::Validation(errors) => Ok(*errors),
+            _ => Err(self),
+        }
+    }
+
     fn into_response(self) -> crate::response::Response {
         use crate::response::{Response, ResponseBody, StatusCode};
 
@@ -8214,6 +8262,13 @@ impl<E: std::error::Error + 'static> std::error::Error for ValidExtractError<E> 
 }
 
 impl<E: IntoResponse> IntoResponse for ValidExtractError<E> {
+    fn into_validation_errors(self) -> Result<ValidationErrors, Self> {
+        match self {
+            Self::Extract(error) => error.into_validation_errors().map_err(Self::Extract),
+            Self::Validation(errors) => Ok(*errors),
+        }
+    }
+
     fn into_response(self) -> crate::response::Response {
         match self {
             Self::Extract(e) => e.into_response(),

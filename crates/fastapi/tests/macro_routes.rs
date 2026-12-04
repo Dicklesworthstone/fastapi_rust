@@ -5446,3 +5446,482 @@ mod global_dependencies {
         );
     }
 }
+
+mod request_validation_aggregation {
+    use super::*;
+    use fastapi_rust::core::{
+        Body, Cookie, CookieName, FromDependency, HeaderName, JsonExtractError, NamedHeader,
+        Request, RequestBodyStreamError, RequestContext, ValidationErrors,
+    };
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Calls {
+        endpoint: AtomicUsize,
+        dependency: AtomicUsize,
+        cleanup: AtomicUsize,
+    }
+
+    struct Revision;
+    impl HeaderName for Revision {
+        const NAME: &'static str = "x-revision";
+    }
+
+    struct Session;
+    impl CookieName for Session {
+        const NAME: &'static str = "session";
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    struct Filter {
+        limit: u32,
+    }
+
+    #[derive(Deserialize, JsonSchema, Validate)]
+    struct Input {
+        #[validate(range(min = 1))]
+        quantity: u32,
+        #[validate(length(min = 3))]
+        label: String,
+    }
+
+    #[derive(Clone)]
+    struct Between;
+
+    impl FromDependency for Between {
+        type Error = HttpError;
+
+        async fn from_dependency(
+            ctx: &RequestContext,
+            req: &mut Request,
+        ) -> Result<Self, Self::Error> {
+            let calls = State::<Arc<Calls>>::from_request(ctx, req)
+                .await
+                .map_err(|_| HttpError::internal())?
+                .0;
+            calls.dependency.fetch_add(1, Ordering::SeqCst);
+            ctx.cleanup_stack().push(Box::new(move || {
+                Box::pin(async move {
+                    calls.cleanup.fetch_add(1, Ordering::SeqCst);
+                })
+            }));
+            Ok(Self)
+        }
+    }
+
+    #[post("/aggregate/{id}")]
+    async fn across_sources(
+        _id: Path<u32>,
+        filter: Query<Filter>,
+        _revision: NamedHeader<u32, Revision>,
+        _session: Cookie<u32, Session>,
+        _body: Valid<Json<Input>>,
+        calls: State<Arc<Calls>>,
+    ) -> Json<u32> {
+        calls.endpoint.fetch_add(1, Ordering::SeqCst);
+        Json(filter.limit)
+    }
+
+    fn locations(body: &Value) -> Vec<Value> {
+        body["detail"]
+            .as_array()
+            .expect("structured validation errors")
+            .iter()
+            .map(|error| error["loc"].clone())
+            .collect()
+    }
+
+    #[test]
+    fn combines_request_sources_and_all_model_validators_in_declaration_order() {
+        let calls = Arc::new(Calls::default());
+        let client = TestClient::new(
+            App::builder()
+                .state(Arc::clone(&calls))
+                // The outer rejection types are Path/Query/Header/Cookie/Valid.
+                // Normalizing them must not redispatch to this inner error type.
+                .exception_handler::<ValidationErrors, _>(|_, _| {
+                    panic!("normalized errors reached an unrelated exact-type handler")
+                })
+                .route_entry(across_sources_route())
+                .build(),
+        );
+        let rejected = client
+            .post("/aggregate/bad?limit=invalid")
+            .header_str("x-revision", "bad")
+            .json(&json!({"quantity":0,"label":"x"}))
+            .send();
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = rejected.json().unwrap();
+        assert_eq!(
+            locations(&body),
+            vec![
+                json!(["path", "id"]),
+                json!(["query", "limit"]),
+                json!(["header", "x-revision"]),
+                json!(["cookie", "session"]),
+                json!(["body", "quantity"]),
+                json!(["body", "label"]),
+            ]
+        );
+        assert_eq!(body["detail"][0]["input"], "bad");
+        assert_eq!(body["detail"][1]["input"], "invalid");
+        assert_eq!(body["detail"][5]["ctx"]["min_length"], 3);
+        assert_eq!(calls.endpoint.load(Ordering::SeqCst), 0);
+
+        let accepted = client
+            .post("/aggregate/4?limit=5")
+            .header_str("x-revision", "6")
+            .header_str("cookie", "session=7")
+            .json(&json!({"quantity":1,"label":"valid"}))
+            .send();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert_eq!(accepted.json::<u32>().unwrap(), 5);
+        assert_eq!(calls.endpoint.load(Ordering::SeqCst), 1);
+    }
+
+    #[post("/aggregate-shared")]
+    async fn shared(
+        first: Json<u32>,
+        _between: Depends<Between>,
+        optional: Option<Json<u32>>,
+        last: Valid<Json<Input>>,
+        filter: Query<Filter>,
+        calls: State<Arc<Calls>>,
+    ) -> Json<u32> {
+        calls.endpoint.fetch_add(1, Ordering::SeqCst);
+        Json(first.0 + optional.map_or(0, |value| value.0) + last.quantity + filter.limit)
+    }
+
+    #[test]
+    fn shared_json_collects_fields_with_default_handlers_and_finalizes_dependencies() {
+        for defaults in [false, true] {
+            let calls = Arc::new(Calls::default());
+            let mut builder = App::builder()
+                .state(Arc::clone(&calls))
+                .openapi(fastapi_rust::OpenApiConfig::new())
+                .route_entry(shared_route());
+            if defaults {
+                builder = builder.with_default_exception_handlers();
+            }
+            let client = TestClient::new(builder.build());
+            let response = client
+                .post("/aggregate-shared?limit=no")
+                .json(&json!({"optional":"bad","last":{"quantity":0,"label":"x"}}))
+                .send();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                locations(&response.json::<Value>().unwrap()),
+                vec![
+                    json!(["body", "first"]),
+                    json!(["body", "optional"]),
+                    json!(["body", "last", "quantity"]),
+                    json!(["body", "last", "label"]),
+                    json!(["query", "limit"]),
+                ]
+            );
+            assert_eq!(calls.endpoint.load(Ordering::SeqCst), 0);
+            assert_eq!(calls.dependency.load(Ordering::SeqCst), 1);
+            assert_eq!(calls.cleanup.load(Ordering::SeqCst), 1);
+            let spec: Value = client.get("/openapi.json").send().json().unwrap();
+            assert!(
+                spec["paths"]["/aggregate-shared"]["post"]["responses"]
+                    .get("422")
+                    .is_some()
+            );
+
+            let accepted = client
+                .post("/aggregate-shared?limit=2")
+                .json(&json!({"first":3,"last":{"quantity":1,"label":"valid"}}))
+                .send();
+            assert_eq!(accepted.status(), StatusCode::OK);
+            assert_eq!(accepted.json::<u32>().unwrap(), 6);
+            assert_eq!(calls.endpoint.load(Ordering::SeqCst), 1);
+            assert_eq!(calls.cleanup.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[test]
+    fn malformed_shared_json_is_read_once_and_reports_one_body_error() {
+        let calls = Arc::new(Calls::default());
+        let app = App::builder()
+            .state(Arc::clone(&calls))
+            .route_entry(shared_route())
+            .build();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&reads);
+        let chunks = [Ok(b"{\"first\":".to_vec()), Ok(b"broken}".to_vec())]
+            .into_iter()
+            .inspect(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+            });
+        let mut request = Request::new(Method::Post, "/aggregate-shared?limit=bad");
+        request
+            .headers_mut()
+            .insert("content-type", b"application/json".to_vec());
+        request.set_body(Body::streaming(asupersync::stream::iter(chunks)));
+        let ctx = RequestContext::new(Cx::for_testing(), 1);
+        let response = futures_executor::block_on(async {
+            let response = app.handle(&ctx, &mut request).await;
+            ctx.run_request_cleanups().await;
+            response
+        });
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let ResponseBody::Bytes(bytes) = response.body_ref() else {
+            panic!("expected JSON error bytes");
+        };
+        let body: Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(
+            locations(&body),
+            vec![json!(["body"]), json!(["query", "limit"])]
+        );
+        assert_eq!(body["detail"][0]["type"], "json_invalid");
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.endpoint.load(Ordering::SeqCst), 0);
+        assert_eq!(calls.dependency.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.cleanup.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn custom_exact_validation_handler_stops_before_later_dependencies() {
+        let calls = Arc::new(Calls::default());
+        let handled = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&handled);
+        let client = TestClient::new(
+            App::builder()
+                .state(Arc::clone(&calls))
+                .with_default_exception_handlers()
+                .exception_handler::<ValidationErrors, _>(move |_, errors| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(
+                        errors.errors[0].loc,
+                        fastapi_rust::core::error::loc::body_field("first")
+                    );
+                    Response::with_status(StatusCode::UNPROCESSABLE_ENTITY)
+                        .body_text("custom first")
+                })
+                .route_entry(shared_route())
+                .build(),
+        );
+        let response = client
+            .post("/aggregate-shared?limit=bad")
+            .json(&json!({}))
+            .send();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response.text(), "custom first");
+        assert_eq!(handled.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.dependency.load(Ordering::SeqCst), 0);
+        assert_eq!(calls.endpoint.load(Ordering::SeqCst), 0);
+    }
+
+    #[post("/aggregate-optional")]
+    async fn optional(
+        _filter: Option<Query<Filter>>,
+        _body: Option<Json<u32>>,
+        calls: State<Arc<Calls>>,
+    ) -> &'static str {
+        calls.endpoint.fetch_add(1, Ordering::SeqCst);
+        "accepted"
+    }
+
+    #[test]
+    fn optional_absence_succeeds_and_invalid_present_values_aggregate() {
+        let calls = Arc::new(Calls::default());
+        let client = TestClient::new(
+            App::builder()
+                .state(Arc::clone(&calls))
+                .route_entry(optional_route())
+                .build(),
+        );
+        assert_eq!(
+            client.post("/aggregate-optional").send().status(),
+            StatusCode::OK
+        );
+        let invalid = client
+            .post("/aggregate-optional?limit=no")
+            .json(&"bad")
+            .send();
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            locations(&invalid.json::<Value>().unwrap()),
+            vec![json!(["query", "limit"]), json!(["body"])]
+        );
+        assert_eq!(calls.endpoint.load(Ordering::SeqCst), 1);
+    }
+
+    #[get("/aggregate-auth")]
+    async fn authenticated(
+        _filter: Query<Filter>,
+        _token: BearerToken,
+        _after: Depends<Between>,
+    ) -> &'static str {
+        panic!("rejected authentication invoked the handler")
+    }
+
+    struct OpaqueRejection;
+
+    impl FromRequest for OpaqueRejection {
+        type Error = Response;
+
+        async fn from_request(_: &RequestContext, _: &mut Request) -> Result<Self, Self::Error> {
+            Err(Response::with_status(StatusCode::UNPROCESSABLE_ENTITY).body_text("opaque 422"))
+        }
+    }
+
+    #[get("/aggregate-opaque")]
+    async fn opaque(
+        _filter: Query<Filter>,
+        _opaque: OpaqueRejection,
+        _after: Depends<Between>,
+    ) -> &'static str {
+        panic!("opaque rejection invoked the handler")
+    }
+
+    #[test]
+    fn authentication_and_opaque_responses_override_collected_validation() {
+        let calls = Arc::new(Calls::default());
+        let client = TestClient::new(
+            App::builder()
+                .state(Arc::clone(&calls))
+                .route_entry(authenticated_route())
+                .route_entry(opaque_route())
+                .build(),
+        );
+        let auth = client.get("/aggregate-auth?limit=bad").send();
+        assert_eq!(auth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(auth.header_str("www-authenticate"), Some("Bearer"));
+        let opaque = client.get("/aggregate-opaque?limit=bad").send();
+        assert_eq!(opaque.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(opaque.text(), "opaque 422");
+        assert_eq!(calls.dependency.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn body_control_failures_keep_their_typed_handler_after_a_query_error() {
+        let calls = Arc::new(Calls::default());
+        let app = App::builder()
+            .state(Arc::clone(&calls))
+            .state(fastapi_rust::JsonConfig::new().limit(2))
+            .exception_handler::<JsonExtractError, _>(|_, error| {
+                assert!(!matches!(error, JsonExtractError::DeserializeError { .. }));
+                error
+                    .into_response()
+                    .header("x-typed-body-error", b"yes".to_vec())
+            })
+            .route_entry(optional_route())
+            .build();
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            StatusCode::CLIENT_CLOSED_REQUEST,
+            StatusCode::GATEWAY_TIMEOUT,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ] {
+            let mut ctx = RequestContext::new(Cx::for_testing(), 1);
+            if status == StatusCode::CLIENT_CLOSED_REQUEST {
+                ctx.cx().cancel_fast(asupersync::types::CancelKind::User);
+            } else if status == StatusCode::GATEWAY_TIMEOUT {
+                ctx = ctx.with_deadline(asupersync::Time::ZERO);
+            }
+            let body = if status == StatusCode::BAD_REQUEST {
+                Body::streaming(asupersync::stream::iter([Err(RequestBodyStreamError::Io(
+                    "broken".into(),
+                ))]))
+            } else if status == StatusCode::PAYLOAD_TOO_LARGE {
+                Body::Bytes(b"123".to_vec())
+            } else {
+                Body::Bytes(b"1".to_vec())
+            };
+            let mut request = Request::new(Method::Post, "/aggregate-optional?limit=bad");
+            let content_type = if status == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+                "text/plain"
+            } else {
+                "application/json"
+            };
+            request
+                .headers_mut()
+                .insert("content-type", content_type.as_bytes().to_vec());
+            request.set_body(body);
+            let response = futures_executor::block_on(async {
+                let response = app.handle(&ctx, &mut request).await;
+                ctx.run_request_cleanups().await;
+                response
+            });
+            assert_eq!(response.status(), status);
+            assert!(
+                response
+                    .headers()
+                    .iter()
+                    .any(|(name, value)| name == "x-typed-body-error" && value == b"yes")
+            );
+        }
+        assert_eq!(calls.endpoint.load(Ordering::SeqCst), 0);
+    }
+
+    #[post("/aggregate-files")]
+    async fn files(
+        _text: Form<Filter>,
+        document: UploadFile,
+        images: Vec<UploadFile>,
+        _after: Depends<Between>,
+    ) -> &'static str {
+        drop((document, images));
+        panic!("invalid multipart fields invoked the handler")
+    }
+
+    #[test]
+    fn multipart_text_and_named_files_share_one_validation_response() {
+        let calls = Arc::new(Calls::default());
+        let client = TestClient::new(
+            App::builder()
+                .state(Arc::clone(&calls))
+                .state(fastapi_rust::MultipartConfig::new().spool_threshold(1))
+                .route_entry(files_route())
+                .build(),
+        );
+        let body = concat!(
+            "--b\r\nContent-Disposition: form-data; name=\"limit\"\r\n\r\nbad\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"images\"; filename=\"a\"\r\n\r\nabc\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"images\"\r\n\r\ntext\r\n--b--\r\n"
+        );
+        let response = client
+            .post("/aggregate-files")
+            .header_str("content-type", "multipart/form-data; boundary=b")
+            .body_str(body)
+            .send();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            locations(&response.json::<Value>().unwrap()),
+            vec![
+                json!(["body", "limit"]),
+                json!(["body", "document"]),
+                json!(["body", "images", 1])
+            ]
+        );
+        assert_eq!(calls.dependency.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.cleanup.load(Ordering::SeqCst), 1);
+    }
+
+    struct EmptyValidation;
+
+    impl FromRequest for EmptyValidation {
+        type Error = ValidationErrors;
+
+        async fn from_request(_: &RequestContext, _: &mut Request) -> Result<Self, Self::Error> {
+            Err(ValidationErrors::new())
+        }
+    }
+
+    #[get("/aggregate-empty")]
+    async fn empty_error(_error: EmptyValidation) -> &'static str {
+        panic!("a failed extractor invoked the handler with an empty error collection")
+    }
+
+    #[test]
+    fn an_empty_error_collection_still_prevents_handler_invocation() {
+        let client = TestClient::new(App::builder().route_entry(empty_error_route()).build());
+        let response = client.get("/aggregate-empty").send();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response.json::<Value>().unwrap(), json!({"detail":[]}));
+    }
+}
