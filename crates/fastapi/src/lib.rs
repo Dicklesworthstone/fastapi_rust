@@ -295,14 +295,15 @@ pub use fastapi_core::{
     APIRouter, App, AppBuilder, AppConfig, CleanupFn, Cors, CorsConfig, Cx, DefaultConfig,
     DefaultDependencyConfig, DependencyOverrides, DependencyScope, Depends, DependsCleanup,
     DependsConfig, FileResponse, FileStream, FromDependency, FromDependencyWithCleanup,
-    FromRequest, FunctionScope, HttpError, IncludeConfig, IntoResponse, Method, NoCache,
-    OpenApiConfig, Request, RequestAuthority, RequestId, RequestIdConfig, RequestIdMiddleware,
-    Response, ResponseBody, ResponseContext, ResponseDef, ResponseFieldSelection, ResponseModel,
-    ResponseModelConfig, ResponseValidationError, RouterDependency, RouterRoute, Security,
-    SecurityScopeConfig, SecurityScopes, SseConfig, SseEvent, SseResponse, SseStream,
-    StateContainer, StaticFiles, StaticFilesConfig, StatusCode, StreamConfig, StreamError,
-    ValidatedResponse, ValidationError, ValidationErrors, WebSocket, WebSocketError,
-    WebSocketFrame, WebSocketHandshakeError, WebSocketMessage, WebSocketOpCode, sse_response,
+    FromRequest, FunctionScope, HttpError, IncludeConfig, IntoResponse, IntoSseEvent, Method,
+    NoCache, OpenApiConfig, Request, RequestAuthority, RequestId, RequestIdConfig,
+    RequestIdMiddleware, Response, ResponseBody, ResponseContext, ResponseDef,
+    ResponseFieldSelection, ResponseModel, ResponseModelConfig, ResponseValidationError,
+    RouterDependency, RouterRoute, Security, SecurityScopeConfig, SecurityScopes, SseConfig,
+    SseEvent, SseEventError, SseResponse, SseStream, StateContainer, StaticFiles,
+    StaticFilesConfig, StatusCode, StreamConfig, StreamError, ValidatedResponse, ValidationError,
+    ValidationErrors, WebSocket, WebSocketError, WebSocketFrame, WebSocketHandshakeError,
+    WebSocketMessage, WebSocketOpCode, sse_response,
 };
 
 // Re-export extractors

@@ -127,7 +127,9 @@ pub use response::{
     exclude_fields, include_fields, mime_type_for_extension,
 };
 pub use security::{Security, SecurityScopeConfig, SecurityScopes};
-pub use sse::{SseConfig, SseEvent, SseResponse, SseStream, sse_response};
+pub use sse::{
+    IntoSseEvent, SseConfig, SseEvent, SseEventError, SseResponse, SseStream, sse_response,
+};
 pub use static_files::{StaticFiles, StaticFilesConfig};
 pub use websocket::{
     Frame as WebSocketFrame, Message as WebSocketMessage, OpCode as WebSocketOpCode, WS_GUID,

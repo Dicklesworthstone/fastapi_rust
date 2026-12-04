@@ -332,6 +332,94 @@ The canonical file stream and configuration live in `fastapi_core` and are also
 re-exported by `fastapi_http::streaming`. Range parsing and validation are shared
 through `fastapi_core::range` and `fastapi_http::range`.
 
+## Server-Sent Events
+
+Return `SseResponse` from a typed route to stream events to an `EventSource`
+client. It sends `text/event-stream`, disables intermediary caching and nginx
+buffering, and advertises that content type in OpenAPI. The transport handles
+HTTP/1 chunking and HTTP/2 frames.
+
+```rust
+use fastapi_rust::prelude::*;
+
+#[get("/events")]
+async fn events() -> SseResponse {
+    SseResponse::from_events([
+        SseEvent::comment("connected"),
+        SseEvent::new(r#"{"phase":"running"}"#)
+            .event_type("progress")
+            .id("42")
+            .retry_ms(3_000),
+        SseEvent::new("finished"),
+    ])
+}
+```
+
+`SseResponse::new(stream)` accepts an asupersync `Stream<Item = SseEvent>` or
+`Stream<Item = Result<SseEvent, E>>`, where `E` converts to `StreamError`.
+`std::io::Error` is supported directly. Sources need `Send + 'static` but do not
+need `Unpin`. `from_events` adapts an ordinary iterator and consumes it on demand;
+it does not collect all events first.
+
+`Result<SseResponse, HttpError>` retains the event-stream success schema and
+normal error handling. An opaque `impl IntoResponse` return type needs explicit
+response documentation because its concrete success type is not available to
+the route macro.
+
+By default, an idle stream sends `: keep-alive` comments every 30 seconds. Use
+`SseResponse::with_config(stream, config)` or `.config(config)` to customize it:
+
+```rust
+use fastapi_rust::SseConfig;
+
+let config = SseConfig::new()
+    .keep_alive_secs(15)
+    .keep_alive_comment("heartbeat");
+// Use config.disable_keep_alive() when the producer supplies its own heartbeats.
+```
+
+The timer starts on the first body poll, using the serving request's asupersync
+context and clock. A real event
+resets the idle interval and takes priority over a due heartbeat. A slow client
+does not cause missed heartbeats to accumulate or the producer to run ahead:
+the body is polled only as the transport can consume it. Keep-alives stop at
+producer EOF and never extend a completed finite stream. Pending streams with
+keep-alives enabled require an authorized runtime timer driver; absence of one
+is a body error. Disabling keep-alives removes the timer requirement.
+
+Returning `SseResponse` directly lets the typed route adapter supply its request
+context. When constructing a plain `Response` yourself, bind that context before
+conversion with `SseResponse::new(stream).with_context(ctx.cx()).into_response()`.
+`SseStream` offers the same binding for composition with
+`ResponseBody::try_stream`. Without an explicit binding, construction or the
+first poll captures the current asupersync context. No helper runtime or task
+is created. The existing generic `SseStream<S>` and `.with_cx(cx)` binding remain
+available for direct stream composition.
+
+Data and comments accept CR, LF, and CRLF line endings, normalized to LF.
+Empty lines and trailing newlines are preserved in the delivered data. The
+existing `SseEvent::to_bytes()` and normal stream encoder remove CR/LF from event
+names and IDs and omit an ID containing NUL, keeping every field within its
+frame. Use the additive `try_to_bytes()` method when invalid names or IDs should
+return a typed `SseEventError` instead of being normalized. An empty ID resets the
+browser's stored `Last-Event-ID`; the application decides how to resume from that
+header and retain events for replay. Retry durations saturate rather than wrap.
+
+Producer failures and request cancellation propagate through the ordinary
+fallible body contract. Pending streams wake on cancellation even with
+keep-alives disabled. The source and timer are dropped on cancellation, EOF,
+error, or response drop. Dependency cleanup runs afterward, and successful
+response background work is skipped on failure. Use `TestClient::try_send()`
+for finite streams and body-error assertions; test unbounded event feeds with
+a live client. Transport I/O detects disconnects; periodic heartbeats help a
+quiet HTTP/1 stream detect failed writes. A peer that closes only its send
+direction may still receive events.
+
+SSE is an explicit response with status 200. Declared route status defaults and
+staged `ResponseContext` metadata do not override its status or headers.
+Middleware can add headers and cookies, or they can be added to the converted
+`Response`. A HEAD request drops the event source without polling it.
+
 ## Mounting Static Files
 
 Mount a directory through the ordinary application router:
@@ -393,74 +481,6 @@ replacing directories or symlinks concurrently.
 For a custom handler, `StaticFiles::serve_request(ctx, request)` honors the actual
 request method, headers, and cancellation context. `serve(path)` is a GET-only
 convenience method for direct use.
-
-## Server-Sent Events
-
-Return the nameable `SseResponse` type from a typed route to send an event stream
-and document `text/event-stream` in OpenAPI:
-
-```rust
-use fastapi_rust::prelude::*;
-
-#[get("/events")]
-async fn events() -> SseResponse {
-    let source = asupersync::stream::iter(vec![
-        SseEvent::new("connected").event_type("status").id("1"),
-        SseEvent::new("first line\nsecond line\n"),
-    ]);
-    SseResponse::with_config(
-        source,
-        SseConfig::new()
-            .keep_alive_secs(15)
-            .keep_alive_comment("heartbeat"),
-    )
-}
-
-let app = App::builder().route_entry(events_route()).build();
-```
-
-The example source is finite. A long-lived source may wait asynchronously for
-application events; it must implement `asupersync::stream::Stream<Item = SseEvent>`
-and be `Send + 'static`. The response pins and boxes its source, so `!Unpin`
-streams and async stream adapters work without exposing their concrete type in
-the handler signature. `Result<SseResponse, HttpError>` also preserves the SSE
-success contract and normal error handling. As with other return types, an
-opaque `impl IntoResponse` signature cannot supply inferred OpenAPI metadata.
-
-Idle sources send comment heartbeats every 30 seconds by default. Configuration
-changes that interval and comment; `disable_keep_alive()` or
-`keep_alive_secs(0)` disables heartbeats. The owned timer starts on the first
-body poll, and each event or heartbeat starts a fresh interval. Ready events and
-source completion take priority over a due heartbeat. Delayed polling emits at
-most one heartbeat at a time. Comments do not dispatch browser message events
-or change the last event ID.
-
-SSE uses an explicit HTTP 200 response with `Content-Type: text/event-stream`,
-`Cache-Control: no-cache`, and `X-Accel-Buffering: no`. Keep the route's normal
-200 status for an EventSource endpoint. Like file and explicit responses, SSE
-preserves its own status and headers instead of applying staged
-`ResponseContext` metadata. For custom response headers, convert with
-`IntoResponse::into_response_with_context` and then use the ordinary `Response`
-header methods; explicit route documentation is available for a `Response`
-return type. Connection framing belongs to the HTTP transport, so the same SSE
-response works over HTTP/1 and HTTP/2 without a connection-specific header.
-
-The encoder prefixes every data/comment line, normalizes CR/LF/CRLF line endings,
-and preserves trailing data newlines. Event types and IDs have CR/LF removed to
-keep them within a single field; IDs containing NUL are omitted, and an empty
-ID clears the client's saved ID. `retry_ms` sets the client's reconnect delay.
-An ID does not retain events on the server: applications implement their own
-replay policy using the client's `Last-Event-ID` request header.
-
-Typed SSE responses observe request cancellation even with heartbeats disabled.
-Cancellation ends the body with an error, and dropping the body releases the
-source, heartbeat timer, and cancellation observer. A closed connection is
-detected by transport I/O; periodic heartbeats let a quiet HTTP/1 stream notice
-failed writes. A peer closing only its send direction may still receive events.
-Dependency cleanup follows the normal response lifecycle, and interrupted
-streams do not run successful-response background work. `TestClient` collects
-finite SSE bodies; use a live connection to exercise unbounded streams,
-heartbeats, and client disconnects.
 
 ## Next Steps
 
