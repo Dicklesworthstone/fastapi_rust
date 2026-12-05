@@ -134,33 +134,21 @@ impl ExpectHandler {
 
     /// What the request's Expect header asks for, whatever its HTTP version.
     fn expectation(request: &Request) -> ExpectResult {
-        match request.headers().get("expect") {
-            None => ExpectResult::NoExpectation,
-            Some(value) => {
-                let value_str = match std::str::from_utf8(value) {
-                    Ok(s) => s.trim().to_ascii_lowercase(),
-                    Err(_) => return ExpectResult::UnknownExpectation(String::new()),
-                };
-
-                let mut saw_continue = false;
-                for token in value_str.split(',').map(str::trim) {
-                    if token.is_empty() {
-                        return ExpectResult::UnknownExpectation(value_str);
-                    }
-                    if token == EXPECT_100_CONTINUE {
-                        saw_continue = true;
-                    } else {
-                        return ExpectResult::UnknownExpectation(value_str);
-                    }
-                }
-
-                if saw_continue {
-                    ExpectResult::ExpectsContinue
-                } else {
-                    ExpectResult::UnknownExpectation(value_str)
-                }
+        let mut result = ExpectResult::NoExpectation;
+        for field in request.headers().get_all("expect") {
+            let Ok(value) = std::str::from_utf8(field) else {
+                return ExpectResult::UnknownExpectation(String::new());
+            };
+            if !value.split(',').all(|token| {
+                token
+                    .trim_matches([' ', '\t'])
+                    .eq_ignore_ascii_case(EXPECT_100_CONTINUE)
+            }) {
+                return ExpectResult::UnknownExpectation(value.trim().to_ascii_lowercase());
             }
+            result = ExpectResult::ExpectsContinue;
         }
+        result
     }
 
     /// Check if the request expects 100-continue.
@@ -461,6 +449,30 @@ mod tests {
             ExpectHandler::check_expect(&req),
             ExpectResult::ExpectsContinue
         ));
+    }
+
+    #[test]
+    fn check_expect_requires_every_occurrence_to_be_supported() {
+        for version in [HttpVersion::Http10, HttpVersion::Http11, HttpVersion::Http2] {
+            let mut req = request_with_expect("100-Continue, 100-CONTINUE");
+            req.set_version(version);
+            req.headers_mut()
+                .append_from_slice("EXPECT", b"100-continue");
+            assert_eq!(
+                ExpectHandler::expects_continue(&req),
+                version != HttpVersion::Http10
+            );
+
+            for value in [b"other".as_slice(), b"", &[0xff]] {
+                req.headers_mut().insert_from_slice("Expect", value);
+                req.headers_mut()
+                    .append_from_slice("Expect", b"100-continue");
+                assert!(matches!(
+                    ExpectHandler::check_expect(&req),
+                    ExpectResult::UnknownExpectation(_)
+                ));
+            }
+        }
     }
 
     #[test]

@@ -70,14 +70,15 @@ impl ConnectionInfo {
     /// case-insensitive and whitespace around commas is ignored.
     #[must_use]
     pub fn parse(value: &[u8]) -> Self {
+        Self::parse_fields(std::iter::once(value))
+    }
+
+    fn parse_fields<'a>(values: impl Iterator<Item = &'a [u8]>) -> Self {
         let mut info = Self::new();
-
-        let value_str = match std::str::from_utf8(value) {
-            Ok(s) => s,
-            Err(_) => return info,
-        };
-
-        for part in value_str.split(',') {
+        for part in values
+            .filter_map(|v| std::str::from_utf8(v).ok())
+            .flat_map(|field| field.split(','))
+        {
             let part = part.trim();
             if part.is_empty() {
                 continue;
@@ -166,8 +167,7 @@ pub fn parse_connection_header(value: Option<&[u8]>) -> ConnectionInfo {
 /// - `Connection: keep-alive` always keeps the connection open
 #[must_use]
 pub fn should_keep_alive(request: &Request) -> bool {
-    let connection = request.headers().get("connection");
-    let info = parse_connection_header(connection);
+    let info = ConnectionInfo::parse_fields(request.headers().get_all("connection"));
     info.should_keep_alive(request.version())
 }
 
@@ -183,8 +183,7 @@ pub fn should_keep_alive(request: &Request) -> bool {
 /// This is typically used when forwarding requests through a proxy or gateway.
 pub fn strip_hop_by_hop_headers(request: &mut Request) {
     // Parse Connection header to find custom hop-by-hop headers
-    let connection = request.headers().get("connection").map(<[u8]>::to_vec);
-    let info = parse_connection_header(connection.as_deref());
+    let info = ConnectionInfo::parse_fields(request.headers().get_all("connection"));
 
     // Remove standard hop-by-hop headers
     for header in STANDARD_HOP_BY_HOP_HEADERS {
@@ -324,6 +323,24 @@ mod tests {
         let info = ConnectionInfo::parse(b"keep-alive, close");
         assert!(!info.should_keep_alive(HttpVersion::Http11));
         assert!(!info.should_keep_alive(HttpVersion::Http10));
+    }
+
+    #[test]
+    fn repeated_connection_fields_control_reuse_and_list_all_hop_by_hop_fields() {
+        for version in [HttpVersion::Http10, HttpVersion::Http11] {
+            let mut req = Request::with_version(Method::Get, "/", version);
+            let headers = req.headers_mut();
+            headers.append_from_slice("Connection", b"x-first, Close");
+            headers.append_from_slice("cOnNeCtIoN", b"Keep-Alive, X-Last");
+            for name in ["x-first", "x-last", "x-end-to-end"] {
+                headers.insert_from_slice(name, b"value");
+            }
+            assert!(!should_keep_alive(&req));
+            strip_hop_by_hop_headers(&mut req);
+            assert!(!req.headers().contains("x-first"));
+            assert!(!req.headers().contains("x-last"));
+            assert!(req.headers().contains("x-end-to-end"));
+        }
     }
 
     #[test]

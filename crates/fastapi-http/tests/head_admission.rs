@@ -1028,7 +1028,7 @@ fn expect_continue_is_answered_before_the_body() {
         stream
             .write_all(
                 b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\
-                  Expect: 100-continue\r\nConnection: close\r\n\r\n",
+                  Expect: 100-Continue\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
             )
             .expect("head");
         let interim = read_until(&mut stream, head_complete);
@@ -1108,6 +1108,11 @@ fn other_head_refusals_do_not_wait_for_the_body() {
                 "417 Expectation Failed",
             ),
             (
+                "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\
+                 Expect: 102-processing\r\nExpect: 100-continue\r\n\r\n",
+                "417 Expectation Failed",
+            ),
+            (
                 "POST /upload HTTP/1.1\r\nHost: elsewhere.example\r\nContent-Length: 5\r\n\r\n",
                 "400 Bad Request",
             ),
@@ -1121,6 +1126,31 @@ fn other_head_refusals_do_not_wait_for_the_body() {
             );
         }
         assert_eq!(running.calls(), 0, "{mode:?}");
+        running.stop();
+    }
+}
+
+#[test]
+fn repeated_connection_close_stops_dispatch_at_the_first_request() {
+    for mode in MODES {
+        let running = spawn(mode, config());
+        let mut client = connect(running.addr);
+        client.write_all(
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+              Connection: keep-alive\r\nContent-Length: 0\r\n\r\n\
+              POST /upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ).unwrap();
+        let response = read_to_end(&mut client);
+        assert!(
+            response.starts_with("HTTP/1.1 200 "),
+            "{mode:?}: {response}"
+        );
+        assert!(
+            response
+                .to_ascii_lowercase()
+                .contains("connection: close\r\n")
+        );
+        assert_eq!(running.calls(), 1, "{mode:?}: {response}");
         running.stop();
     }
 }

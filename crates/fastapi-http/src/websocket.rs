@@ -415,6 +415,29 @@ pub fn accept_key(client_key: &str) -> String {
     base64_encode(&sha1(input.as_bytes()))
 }
 
+/// Connection and Upgrade use list syntax, including across field lines.
+pub(crate) fn contains_header_token<'a>(
+    mut fields: impl Iterator<Item = &'a [u8]>,
+    token: &[u8],
+) -> bool {
+    fields.any(|field| {
+        field
+            .split(|&byte| byte == b',')
+            .any(|part| part.trim_ascii().eq_ignore_ascii_case(token))
+    })
+}
+
+/// RFC 6455 permits exactly one key and one version in an opening request.
+pub(crate) fn single_handshake_field<'a>(
+    mut fields: impl Iterator<Item = &'a [u8]>,
+) -> Option<&'a str> {
+    let value = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    std::str::from_utf8(value.trim_ascii()).ok()
+}
+
 /// Validate that an HTTP request is a valid WebSocket upgrade request.
 ///
 /// Checks (RFC 6455 §4.2.1):
@@ -436,42 +459,31 @@ pub fn validate_upgrade_request(
         ));
     }
 
-    let find_header = |name: &str| -> Option<String> {
+    let fields = |name: &'static str| {
         headers
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .and_then(|(_, v)| String::from_utf8(v.clone()).ok())
+            .filter(move |(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_slice())
     };
 
     // Check Upgrade header
-    let upgrade = find_header("upgrade")
-        .ok_or_else(|| WebSocketError::HandshakeFailed("missing Upgrade header".into()))?;
-    if !upgrade
-        .split(',')
-        .any(|v| v.trim().eq_ignore_ascii_case("websocket"))
-    {
+    if !contains_header_token(fields("upgrade"), b"websocket") {
         return Err(WebSocketError::HandshakeFailed(
             "Upgrade header must contain 'websocket'".into(),
         ));
     }
 
     // Check Connection header
-    let connection = find_header("connection")
-        .ok_or_else(|| WebSocketError::HandshakeFailed("missing Connection header".into()))?;
-    if !connection
-        .split(',')
-        .any(|v| v.trim().eq_ignore_ascii_case("upgrade"))
-    {
+    if !contains_header_token(fields("connection"), b"upgrade") {
         return Err(WebSocketError::HandshakeFailed(
             "Connection header must contain 'upgrade'".into(),
         ));
     }
 
     // Check Sec-WebSocket-Key
-    let key = find_header("sec-websocket-key").ok_or_else(|| {
-        WebSocketError::HandshakeFailed("missing Sec-WebSocket-Key header".into())
+    let key = single_handshake_field(fields("sec-websocket-key")).ok_or_else(|| {
+        WebSocketError::HandshakeFailed("expected a single Sec-WebSocket-Key header".into())
     })?;
-    let key = key.trim();
     if key.is_empty() {
         return Err(WebSocketError::HandshakeFailed(
             "Sec-WebSocket-Key must not be empty".into(),
@@ -484,10 +496,10 @@ pub fn validate_upgrade_request(
     }
 
     // Check Sec-WebSocket-Version
-    let version = find_header("sec-websocket-version").ok_or_else(|| {
-        WebSocketError::HandshakeFailed("missing Sec-WebSocket-Version header".into())
+    let version = single_handshake_field(fields("sec-websocket-version")).ok_or_else(|| {
+        WebSocketError::HandshakeFailed("expected a single Sec-WebSocket-Version header".into())
     })?;
-    if version.trim() != "13" {
+    if version != "13" {
         return Err(WebSocketError::HandshakeFailed(format!(
             "unsupported WebSocket version: {version} (expected 13)"
         )));
@@ -1278,6 +1290,27 @@ mod tests {
         let result = validate_upgrade_request("GET", &headers);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), "dGhlIHNhbXBsZSBub25jZQ==");
+    }
+
+    #[test]
+    fn upgrade_combines_token_lists_and_rejects_repeated_singletons() {
+        let mut headers = vec![
+            ("Upgrade".into(), b"h2c".to_vec()),
+            ("Upgrade".into(), b"websocket".to_vec()),
+            ("Connection".into(), b"Keep-Alive".to_vec()),
+            ("connection".into(), b"Upgrade".to_vec()),
+            (
+                "Sec-WebSocket-Key".into(),
+                b"dGhlIHNhbXBsZSBub25jZQ==".to_vec(),
+            ),
+            ("Sec-WebSocket-Version".into(), b"13".to_vec()),
+        ];
+        assert!(validate_upgrade_request("GET", &headers).is_ok());
+        for index in [4, 5] {
+            headers.push(headers[index].clone());
+            assert!(validate_upgrade_request("GET", &headers).is_err());
+            headers.pop();
+        }
     }
 
     #[test]

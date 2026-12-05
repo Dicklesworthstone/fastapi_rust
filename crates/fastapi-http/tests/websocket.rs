@@ -2196,12 +2196,14 @@ fn websocket_upgrade_with_token_list_headers_and_echo_text() {
     let key = "dGhlIHNhbXBsZSBub25jZQ==";
     let accept_expected = fastapi_core::websocket_accept_from_key(key).expect("accept compute");
 
-    // Upgrade/Connection are intentionally comma-separated token lists.
+    // Tokens span multiple field lines. The final lines alone do not upgrade.
     let req = format!(
         "GET /ws HTTP/1.1\r\n\
 Host: {addr}\r\n\
 Upgrade: h2c, websocket\r\n\
+Upgrade: h2c\r\n\
 Connection: keep-alive, Upgrade\r\n\
+Connection: keep-alive\r\n\
 Sec-WebSocket-Version: 13\r\n\
 Sec-WebSocket-Key: {key}\r\n\
 \r\n"

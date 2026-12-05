@@ -1543,27 +1543,10 @@ fn header_str<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
-fn header_has_token(req: &Request, name: &str, token: &str) -> bool {
-    let Some(v) = header_str(req, name) else {
-        return false;
-    };
-    v.split(',')
-        .map(str::trim)
-        .any(|t| t.eq_ignore_ascii_case(token))
-}
-
-fn connection_has_token(req: &Request, token: &str) -> bool {
-    header_has_token(req, "connection", token)
-}
-
 fn is_websocket_upgrade_request(req: &Request) -> bool {
-    if req.method() != Method::Get {
-        return false;
-    }
-    if !header_has_token(req, "upgrade", "websocket") {
-        return false;
-    }
-    connection_has_token(req, "upgrade")
+    req.method() == Method::Get
+        && crate::websocket::contains_header_token(req.headers().get_all("upgrade"), b"websocket")
+        && crate::websocket::contains_header_token(req.headers().get_all("connection"), b"upgrade")
 }
 
 fn has_request_body_headers(req: &Request) -> bool {
@@ -6451,11 +6434,13 @@ impl TcpServer {
                     return Ok(());
                 }
 
-                let Some(key) = header_str(&request, "sec-websocket-key") else {
+                let Some(key) = crate::websocket::single_handshake_field(
+                    request.headers().get_all("sec-websocket-key"),
+                ) else {
                     let response = Response::with_status(StatusCode::BAD_REQUEST)
                         .header("connection", b"close".to_vec())
                         .body(fastapi_core::ResponseBody::Bytes(
-                            b"Bad Request: missing Sec-WebSocket-Key".to_vec(),
+                            b"Bad Request: expected a single Sec-WebSocket-Key".to_vec(),
                         ));
                     let response_write = response_writer.write_for_method(request_method, response);
                     write_response_with_timeout(
@@ -6486,7 +6471,10 @@ impl TcpServer {
                     }
                 };
 
-                if header_str(&request, "sec-websocket-version") != Some("13") {
+                if crate::websocket::single_handshake_field(
+                    request.headers().get_all("sec-websocket-version"),
+                ) != Some("13")
+                {
                     let response = Response::with_status(StatusCode::BAD_REQUEST)
                         .header("sec-websocket-version", b"13".to_vec())
                         .header("connection", b"close".to_vec())
