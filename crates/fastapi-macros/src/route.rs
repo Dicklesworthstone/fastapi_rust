@@ -961,6 +961,10 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             } else if let Some(types) = generic_types(extractor, "Query") {
                 let model = types.first()?;
                 Some(quote! { .query_schema::<#model>(#required) })
+            } else if let Some(types) = generic_types(extractor, "QueryParam") {
+                let value = types.first()?;
+                let name = types.get(1)?;
+                Some(quote! { .query_param_schema::<#value, #name>(#required) })
             } else if let Some(types) = generic_types(extractor, "NamedHeader") {
                 let value = types.first()?;
                 let name = types.get(1)?;

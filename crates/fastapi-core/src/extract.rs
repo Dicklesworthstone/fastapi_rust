@@ -3270,6 +3270,84 @@ impl<T> DerefMut for Query<T> {
     }
 }
 
+/// The decoded, case-sensitive key selected by a [`QueryParam`].
+pub trait QueryName {
+    /// Name used both for extraction and in the route's OpenAPI operation.
+    const NAME: &'static str;
+}
+
+/// Extract a single named query parameter. Scalars read its first value and
+/// sequences read all its values in arrival order. Wrap the extractor in
+/// `Option` to allow an absent parameter.
+#[derive(Debug, Clone)]
+pub struct QueryParam<T, N> {
+    /// The deserialized value.
+    pub value: T,
+    marker: std::marker::PhantomData<N>,
+}
+
+impl<T, N> QueryParam<T, N> {
+    /// Unwrap the extracted value.
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.value
+    }
+}
+
+impl<T, N> Deref for QueryParam<T, N> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T: DeserializeOwned, N: QueryName> FromRequest for QueryParam<T, N> {
+    type Error = QueryExtractError;
+    const HAS_VALIDATION_RESPONSE: bool = true;
+
+    fn validation_location() -> Vec<crate::error::LocItem> {
+        crate::error::loc::query(N::NAME)
+    }
+
+    async fn from_request_optional(
+        _ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<Option<Self>, Self::Error> {
+        let params = QueryParams::for_request(req);
+        let values = params.get_all(N::NAME);
+        let Some(&first) = values.first() else {
+            return Ok(None);
+        };
+        let value =
+            T::deserialize(QueryFieldDeserializer::new(N::NAME, values)).map_err(|error| {
+                match error {
+                    QueryExtractError::DeserializeError { message } => {
+                        QueryExtractError::InvalidValue {
+                            name: N::NAME.to_owned(),
+                            value: first.to_owned(),
+                            expected: std::any::type_name::<T>(),
+                            message,
+                        }
+                    }
+                    other => other,
+                }
+            })?;
+        Ok(Some(Self {
+            value,
+            marker: std::marker::PhantomData,
+        }))
+    }
+
+    async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
+        Self::from_request_optional(ctx, req).await?.ok_or_else(|| {
+            QueryExtractError::MissingParam {
+                name: N::NAME.to_owned(),
+            }
+        })
+    }
+}
+
 /// Error type for query string extraction failures.
 #[derive(Debug)]
 pub enum QueryExtractError {
@@ -4202,6 +4280,17 @@ impl<'de> SeqAccess<'de> for QuerySeqAccess<'de> {
 
         seed.deserialize(QueryValueDeserializer::new(value, self.name))
             .map(Some)
+            .map_err(|error| match (self.name, error) {
+                (Some(name), QueryExtractError::DeserializeError { message }) => {
+                    QueryExtractError::InvalidValue {
+                        name: name.to_owned(),
+                        value: value.to_owned(),
+                        expected: std::any::type_name::<T::Value>(),
+                        message,
+                    }
+                }
+                (_, error) => error,
+            })
     }
 
     fn size_hint(&self) -> Option<usize> {

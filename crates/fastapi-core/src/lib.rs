@@ -99,8 +99,9 @@ pub use extract::{
     OAuth2BearerErrorKind, OAuth2PasswordBearer, OAuth2PasswordBearerConfig,
     OAuth2PasswordRequestForm, OAuth2PasswordRequestFormStrict, OpenIdConnect, OpenIdConnectConfig,
     OpenIdConnectError, Page, Pagination, PaginationConfig, Path, PathExtractError, PathParams,
-    Query, QueryExtractError, QueryParams, SessionId, State, StateExtractError, UserAgent, Valid,
-    ValidExtractError, Validate, XRequestId, snake_to_header_case,
+    Query, QueryExtractError, QueryName, QueryParam, QueryParams, SessionId, State,
+    StateExtractError, UserAgent, Valid, ValidExtractError, Validate, XRequestId,
+    snake_to_header_case,
 };
 pub use middleware::{
     AddResponseHeader, BoxFuture, ControlFlow, Cors, CorsConfig, Handler, Layer, Layered,

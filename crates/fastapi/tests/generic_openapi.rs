@@ -1794,6 +1794,88 @@ mod directional_models {
     }
 }
 
+mod named_query_parameters {
+    use super::*;
+
+    struct Limit;
+    impl QueryName for Limit {
+        const NAME: &'static str = "page-size";
+    }
+
+    struct Ids;
+    impl QueryName for Ids {
+        const NAME: &'static str = "item_id";
+    }
+
+    #[get("/named-query")]
+    async fn named(
+        limit: QueryParam<u16, Limit>,
+        ids: Option<QueryParam<Vec<u128>, Ids>>,
+    ) -> Json<Value> {
+        Json(json!({"limit": *limit, "ids": ids.map(QueryParam::into_inner)}))
+    }
+
+    fn client() -> TestClient<App> {
+        TestClient::new(
+            App::builder()
+                .openapi(fastapi_rust::OpenApiConfig::new())
+                .route_entry(named_route())
+                .build(),
+        )
+    }
+
+    #[test]
+    fn binds_only_named_keys_and_describes_them_in_openapi() {
+        let client = client();
+        let response = client
+            .get(&format!(
+                "/named-query?unrelated=bad&item_id=1&page%2Dsize=2&item_id={}&page-size=7",
+                u128::MAX
+            ))
+            .send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!({"limit": 2, "ids": [1, u128::MAX]})
+        );
+        let absent = client.get("/named-query?page-size=3&extra=8").send();
+        assert_eq!(
+            absent.json::<Value>().unwrap(),
+            json!({"limit": 3, "ids": null})
+        );
+
+        let document: Value = client.get("/openapi.json").send().json().unwrap();
+        let operation = &document["paths"]["/named-query"]["get"];
+        let parameters = operation["parameters"].as_array().unwrap();
+        assert_eq!(parameters.len(), 2);
+        for (name, kind, required) in [("page-size", "integer", true), ("item_id", "array", false)]
+        {
+            let parameter = parameters.iter().find(|p| p["name"] == name).unwrap();
+            assert_eq!(parameter["in"], "query");
+            assert_eq!(parameter["required"], required);
+            assert_eq!(parameter["schema"]["type"], kind);
+            if kind == "array" {
+                assert_eq!(parameter["schema"]["items"]["type"], "integer");
+            }
+        }
+        assert!(operation["responses"]["422"].is_object());
+    }
+
+    #[test]
+    fn aggregates_missing_required_and_invalid_present_optional_named_values() {
+        let response = client()
+            .get("/named-query?other=1&item_id=2&item_id=bad")
+            .send();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = response.json::<Value>().unwrap();
+        let detail = body["detail"].as_array().unwrap();
+        assert_eq!(detail.len(), 2);
+        assert_eq!(detail[0]["loc"], json!(["query", "page-size"]));
+        assert_eq!(detail[1]["loc"], json!(["query", "item_id"]));
+        assert_eq!(detail[1]["input"], "bad");
+    }
+}
+
 mod repeated_headers {
     use super::*;
     use fastapi_rust::core::{CookieName, HeaderName};

@@ -964,6 +964,27 @@ impl RouteEntry {
         self
     }
 
+    /// Describe a scalar or repeated query parameter selected by name.
+    #[must_use]
+    pub fn query_param_schema<T: fastapi_openapi::JsonSchema, N: crate::extract::QueryName>(
+        mut self,
+        required: bool,
+    ) -> Self {
+        let schema = RouteOpenApi::parameter_schema(self.openapi.schema::<T>());
+        self.openapi.parameters.push(fastapi_openapi::Parameter {
+            name: N::NAME.to_string(),
+            location: fastapi_openapi::ParameterLocation::Query,
+            required,
+            schema: Some(schema),
+            title: None,
+            description: None,
+            deprecated: false,
+            example: None,
+            examples: HashMap::new(),
+        });
+        self
+    }
+
     /// Describe a named header using its actual HeaderName marker constant.
     #[must_use]
     pub fn header_schema<T: fastapi_openapi::JsonSchema, N: crate::extract::HeaderName>(

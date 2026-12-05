@@ -103,6 +103,31 @@ async fn get_user(_cx: &Cx, id: Path<i64>, q: Query<Pagination>) -> StatusCode {
 }
 ```
 
+## Named query parameters
+
+Use `QueryParam<T, N>` to bind an individual query key in a route signature.
+The marker supplies the case-sensitive name used by extraction and OpenAPI.
+For example, `?tag=rust&sort=name&tag=web` gives the following handler
+`Some(vec!["rust", "web"])` after unwrapping the extractor.
+
+```rust
+use fastapi_rust::prelude::*;
+
+struct Tag;
+impl QueryName for Tag {
+    const NAME: &'static str = "tag";
+}
+
+#[get("/search")]
+async fn search(tags: Option<QueryParam<Vec<String>, Tag>>) -> Json<Vec<String>> {
+    Json(tags.map(QueryParam::into_inner).unwrap_or_default())
+}
+```
+
+`QueryParam<String, Tag>` takes the first supplied value. A missing required
+key or an invalid supplied value produces a 422 with the query key in its
+location. Wrap the extractor in `Option` for an optional key.
+
 ## Optional extractors
 
 `Option<T>` makes input optional while preserving errors for supplied input.
