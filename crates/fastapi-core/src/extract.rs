@@ -3386,6 +3386,13 @@ pub struct QueryParams {
 }
 
 impl QueryParams {
+    fn for_request(req: &Request) -> std::borrow::Cow<'_, Self> {
+        req.get_extension::<Self>().map_or_else(
+            || std::borrow::Cow::Owned(Self::parse(req.query().unwrap_or_default())),
+            std::borrow::Cow::Borrowed,
+        )
+    }
+
     /// Create empty query params.
     pub fn new() -> Self {
         Self { params: Vec::new() }
@@ -3530,10 +3537,7 @@ impl<T: DeserializeOwned> FromRequest for Query<T> {
         _ctx: &RequestContext,
         req: &mut Request,
     ) -> Result<Option<Self>, Self::Error> {
-        let params = req
-            .get_extension::<QueryParams>()
-            .cloned()
-            .unwrap_or_else(|| QueryParams::parse(req.query().unwrap_or_default()));
+        let params = QueryParams::for_request(req);
         Option::<T>::deserialize(QueryDeserializer::new(&params)).map(|value| value.map(Query))
     }
 
@@ -3542,17 +3546,7 @@ impl<T: DeserializeOwned> FromRequest for Query<T> {
     }
 
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
-        // Get or parse query params
-        let params = match req.get_extension::<QueryParams>() {
-            Some(p) => p.clone(),
-            None => {
-                // Parse from request query string
-                let query_str = req.query().unwrap_or("");
-                QueryParams::parse(query_str)
-            }
-        };
-
-        // Deserialize using our custom deserializer
+        let params = QueryParams::for_request(req);
         let value = T::deserialize(QueryDeserializer::new(&params))?;
 
         Ok(Query(value))
@@ -3755,6 +3749,14 @@ impl<'de> QueryDeserializer<'de> {
 
 impl<'de> Deserializer<'de> for QueryDeserializer<'de> {
     type Error = QueryExtractError;
+
+    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        QueryValueDeserializer::new(self.get_single_value()?, None).deserialize_i128(visitor)
+    }
+
+    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        QueryValueDeserializer::new(self.get_single_value()?, None).deserialize_u128(visitor)
+    }
 
     fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
@@ -4086,7 +4088,18 @@ impl<'de> Deserializer<'de> for QueryDeserializer<'de> {
     where
         V: Visitor<'de>,
     {
-        visitor.visit_map(QueryMapAccess::new(self.params))
+        // Group once in wire order. Looking up every key by scanning the
+        // original pairs makes deserializing a wide query quadratic.
+        let mut indices = std::collections::HashMap::new();
+        let mut fields: Vec<(&str, QueryFieldDeserializer<'de>)> = Vec::new();
+        for (key, value) in self.params.pairs() {
+            let index = *indices.entry(key.as_str()).or_insert_with(|| {
+                fields.push((key, QueryFieldDeserializer::new(key, Vec::new())));
+                fields.len() - 1
+            });
+            fields[index].1.values.push(value);
+        }
+        visitor.visit_map(de::value::MapDeserializer::new(fields.into_iter()))
     }
 
     fn deserialize_struct<V>(
@@ -4196,53 +4209,6 @@ impl<'de> SeqAccess<'de> for QuerySeqAccess<'de> {
     }
 }
 
-/// Map access for deserializing structs from query params.
-struct QueryMapAccess<'de> {
-    params: &'de QueryParams,
-    keys: Vec<&'de str>,
-    index: usize,
-}
-
-impl<'de> QueryMapAccess<'de> {
-    fn new(params: &'de QueryParams) -> Self {
-        let keys: Vec<&str> = params.keys().collect();
-        Self {
-            params,
-            keys,
-            index: 0,
-        }
-    }
-}
-
-impl<'de> MapAccess<'de> for QueryMapAccess<'de> {
-    type Error = QueryExtractError;
-
-    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
-    where
-        K: de::DeserializeSeed<'de>,
-    {
-        if self.index >= self.keys.len() {
-            return Ok(None);
-        }
-
-        let key = self.keys[self.index];
-        seed.deserialize(key.into_deserializer()).map(Some)
-    }
-
-    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
-    where
-        V: de::DeserializeSeed<'de>,
-    {
-        let key = self.keys[self.index];
-        self.index += 1;
-
-        // Get all values for this key to support Vec<T>
-        let values = self.params.get_all(key);
-
-        seed.deserialize(QueryFieldDeserializer::new(key, values))
-    }
-}
-
 /// Deserializer for a single query parameter value.
 struct QueryValueDeserializer<'de> {
     value: &'de str,
@@ -4261,6 +4227,32 @@ impl<'de> QueryValueDeserializer<'de> {
 
 impl<'de> Deserializer<'de> for QueryValueDeserializer<'de> {
     type Error = QueryExtractError;
+
+    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let value =
+            self.value
+                .parse::<i128>()
+                .map_err(|error| QueryExtractError::InvalidValue {
+                    name: self.field_name(),
+                    value: self.value.to_owned(),
+                    expected: "i128",
+                    message: error.to_string(),
+                })?;
+        visitor.visit_i128(value)
+    }
+
+    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let value =
+            self.value
+                .parse::<u128>()
+                .map_err(|error| QueryExtractError::InvalidValue {
+                    name: self.field_name(),
+                    value: self.value.to_owned(),
+                    expected: "u128",
+                    message: error.to_string(),
+                })?;
+        visitor.visit_u128(value)
+    }
 
     fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
@@ -4634,6 +4626,15 @@ impl<'de> QueryFieldDeserializer<'de> {
             self.values.first()
         }
     }
+
+    fn scalar_deserializer(&self) -> Result<QueryValueDeserializer<'de>, QueryExtractError> {
+        let value = self
+            .scalar()
+            .ok_or_else(|| QueryExtractError::MissingParam {
+                name: self.name.to_owned(),
+            })?;
+        Ok(QueryValueDeserializer::new(value, Some(self.name)))
+    }
 }
 
 impl<'de> IntoDeserializer<'de, QueryExtractError> for QueryFieldDeserializer<'de> {
@@ -4646,6 +4647,14 @@ impl<'de> IntoDeserializer<'de, QueryExtractError> for QueryFieldDeserializer<'d
 
 impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
     type Error = QueryExtractError;
+
+    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.scalar_deserializer()?.deserialize_i128(visitor)
+    }
+
+    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.scalar_deserializer()?.deserialize_u128(visitor)
+    }
 
     fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
@@ -7475,12 +7484,7 @@ impl FromRequest for ApiKey {
                 ),
                 None => None,
             },
-            ApiKeyLocation::Query => match req.get_extension::<QueryParams>() {
-                Some(params) => params.get(name).map(str::to_owned),
-                None => QueryParams::parse(req.query().unwrap_or_default())
-                    .get(name)
-                    .map(str::to_owned),
-            },
+            ApiKeyLocation::Query => QueryParams::for_request(req).get(name).map(str::to_owned),
             ApiKeyLocation::Cookie => match req.headers().get("cookie") {
                 Some(value) => {
                     let header = std::str::from_utf8(value)
@@ -9804,6 +9808,79 @@ mod query_tests {
         let result = futures_executor::block_on(Query::<Params>::from_request(&ctx, &mut req));
         let Query(params) = result.unwrap();
         assert_eq!(params.tags, vec!["rust", "web", "api"]);
+    }
+
+    #[test]
+    fn query_and_form_extract_full_width_integer_models() {
+        #[derive(Deserialize)]
+        struct Model {
+            id: u128,
+            delta: Option<i128>,
+            history: Vec<u128>,
+        }
+
+        let ctx = test_context();
+        let fields = format!(
+            "history=7&id={}&delta={}&history={}&id=4",
+            u128::MAX,
+            i128::MIN,
+            u128::MAX
+        );
+        let mut query = request_with_query(&fields);
+        let model = futures_executor::block_on(Query::<Model>::from_request(&ctx, &mut query))
+            .unwrap()
+            .0;
+        assert_eq!(model.id, u128::MAX);
+        assert_eq!(model.delta, Some(i128::MIN));
+        assert_eq!(model.history, [7, u128::MAX]);
+
+        let mut form = Request::new(Method::Post, "/test");
+        form.headers_mut().insert(
+            "content-type",
+            b"application/x-www-form-urlencoded".to_vec(),
+        );
+        form.set_body(Body::Bytes(fields.into_bytes()));
+        let model = futures_executor::block_on(Form::<Model>::from_request(&ctx, &mut form))
+            .unwrap()
+            .0;
+        assert_eq!(model.id, 4);
+        assert_eq!(model.delta, Some(i128::MIN));
+        assert_eq!(model.history, [7, u128::MAX]);
+    }
+
+    #[test]
+    fn query_wide_scalars_and_sequences_keep_precision_and_typed_errors() {
+        let ctx = test_context();
+        let mut query = request_with_query(&format!("id={}", u128::MAX));
+        let id = futures_executor::block_on(Query::<u128>::from_request(&ctx, &mut query)).unwrap();
+        assert_eq!(id.0, u128::MAX);
+
+        query.insert_extension(QueryParams::parse(&format!(
+            "a={}&b={}",
+            i128::MIN,
+            i128::MAX
+        )));
+        let delta =
+            futures_executor::block_on(Query::<i128>::from_request(&ctx, &mut query)).unwrap();
+        assert_eq!(delta.0, i128::MIN);
+        let list =
+            futures_executor::block_on(Query::<Vec<i128>>::from_request(&ctx, &mut query)).unwrap();
+        assert_eq!(list.0, [i128::MIN, i128::MAX]);
+
+        #[derive(Debug, Deserialize)]
+        struct Batch {
+            #[serde(rename = "id")]
+            _ids: Vec<u128>,
+        }
+        let overflow = format!("{}0", u128::MAX);
+        let mut query = request_with_query(&format!("id=0&id={overflow}"));
+        let err =
+            futures_executor::block_on(Query::<Batch>::from_request_optional(&ctx, &mut query))
+                .unwrap_err();
+        assert!(
+            matches!(err, QueryExtractError::InvalidValue { name, value, expected: "u128", .. }
+            if name == "id" && value == overflow)
+        );
     }
 
     #[test]
