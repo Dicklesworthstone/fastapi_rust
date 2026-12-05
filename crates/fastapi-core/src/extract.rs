@@ -4130,7 +4130,7 @@ impl<'de> Deserializer<'de> for QueryDeserializer<'de> {
         visitor.visit_seq(QuerySeqAccess::new(values))
     }
 
-    fn deserialize_tuple<V>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error>
+    fn deserialize_tuple<V>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
@@ -4141,25 +4141,19 @@ impl<'de> Deserializer<'de> for QueryDeserializer<'de> {
             .iter()
             .map(|(_, v)| v.as_str())
             .collect();
-        visitor.visit_seq(QuerySeqAccess::new(values))
+        QuerySeqAccess::new(values).visit_tuple(len, visitor)
     }
 
     fn deserialize_tuple_struct<V>(
         self,
         _name: &'static str,
-        _len: usize,
+        len: usize,
         visitor: V,
     ) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        let values: Vec<&str> = self
-            .params
-            .pairs()
-            .iter()
-            .map(|(_, v)| v.as_str())
-            .collect();
-        visitor.visit_seq(QuerySeqAccess::new(values))
+        self.deserialize_tuple(len, visitor)
     }
 
     fn deserialize_map<V>(self, visitor: V) -> Result<V::Value, Self::Error>
@@ -4261,6 +4255,24 @@ impl<'de> QuerySeqAccess<'de> {
             index: 0,
             name,
         }
+    }
+
+    fn visit_tuple<V: Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, QueryExtractError> {
+        // Serde's array and tuple visitors consume exactly len elements. Check
+        // for a surplus here so that the first unexpected value cannot disappear.
+        if let Some(extra) = self.values.get(len) {
+            return Err(QueryExtractError::InvalidValue {
+                name: self.name.unwrap_or("value").to_owned(),
+                value: (*extra).to_owned(),
+                expected: "fixed-length sequence",
+                message: format!("expected {len} values, received {}", self.values.len()),
+            });
+        }
+        visitor.visit_seq(self)
     }
 }
 
@@ -4615,23 +4627,23 @@ impl<'de> Deserializer<'de> for QueryValueDeserializer<'de> {
         visitor.visit_seq(QuerySeqAccess::with_name(vec![self.value], self.name))
     }
 
-    fn deserialize_tuple<V>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error>
+    fn deserialize_tuple<V>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        visitor.visit_seq(QuerySeqAccess::with_name(vec![self.value], self.name))
+        QuerySeqAccess::with_name(vec![self.value], self.name).visit_tuple(len, visitor)
     }
 
     fn deserialize_tuple_struct<V>(
         self,
         _name: &'static str,
-        _len: usize,
+        len: usize,
         visitor: V,
     ) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        visitor.visit_seq(QuerySeqAccess::with_name(vec![self.value], self.name))
+        self.deserialize_tuple(len, visitor)
     }
 
     fn deserialize_map<V>(self, _visitor: V) -> Result<V::Value, Self::Error>
@@ -5094,23 +5106,23 @@ impl<'de> Deserializer<'de> for QueryFieldDeserializer<'de> {
         visitor.visit_seq(QuerySeqAccess::with_name(self.values, Some(self.name)))
     }
 
-    fn deserialize_tuple<V>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error>
+    fn deserialize_tuple<V>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        visitor.visit_seq(QuerySeqAccess::with_name(self.values, Some(self.name)))
+        QuerySeqAccess::with_name(self.values, Some(self.name)).visit_tuple(len, visitor)
     }
 
     fn deserialize_tuple_struct<V>(
         self,
         _name: &'static str,
-        _len: usize,
+        len: usize,
         visitor: V,
     ) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        visitor.visit_seq(QuerySeqAccess::with_name(self.values, Some(self.name)))
+        self.deserialize_tuple(len, visitor)
     }
 
     fn deserialize_map<V>(self, _visitor: V) -> Result<V::Value, Self::Error>
@@ -9897,6 +9909,29 @@ mod query_tests {
         let result = futures_executor::block_on(Query::<Params>::from_request(&ctx, &mut req));
         let Query(params) = result.unwrap();
         assert_eq!(params.tags, vec!["rust", "web", "api"]);
+    }
+
+    #[test]
+    fn fixed_form_fields_and_root_query_tuples_reject_extra_values() {
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct Pair(u8, u8);
+        #[derive(Debug, Deserialize)]
+        struct Model {
+            coordinates: Pair,
+        }
+
+        let good = deserialize_form::<Model>("coordinates=4&coordinates=9").unwrap();
+        assert_eq!(good.coordinates, Pair(4, 9));
+        for field in ["coordinates=4", "coordinates=4&coordinates=9&coordinates=2"] {
+            assert!(deserialize_form::<Model>(field).is_err());
+        }
+        let params = QueryParams::parse("a=4&b=9&c=2");
+        assert!(Pair::deserialize(QueryDeserializer::new(&params)).is_err());
+        assert!(<[u8; 2]>::deserialize(QueryDeserializer::new(&params)).is_err());
+        assert_eq!(
+            Vec::<u8>::deserialize(QueryDeserializer::new(&params)).unwrap(),
+            [4, 9, 2]
+        );
     }
 
     #[test]

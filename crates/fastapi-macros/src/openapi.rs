@@ -87,7 +87,7 @@ pub(crate) struct SerdeSchemaAttrs {
     pub(crate) skip: bool,
     skip_serializing_if: bool,
     pub(crate) flatten: bool,
-    transparent: bool,
+    pub(crate) transparent: bool,
     custom_deserializer: bool,
     conversion_type: Option<Type>,
     infallible_from: bool,

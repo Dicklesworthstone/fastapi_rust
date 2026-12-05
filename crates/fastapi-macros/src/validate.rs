@@ -432,10 +432,17 @@ fn expand_validate(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
 
     let validations = match &input.data {
-        Data::Struct(data) => generate_struct_validations(
-            &data.fields,
-            serde_input_name(&input.attrs, "rename_all").as_deref(),
-        )?,
+        Data::Struct(data) => {
+            let serde = crate::openapi::SerdeSchemaAttrs::from_attributes(
+                &input.attrs,
+                crate::openapi::SchemaDirection::Input,
+            )?;
+            generate_struct_validations(
+                &data.fields,
+                serde.rename_all.as_deref(),
+                serde.transparent,
+            )?
+        }
         Data::Enum(data) => generate_enum_validations(data, &input.attrs)?,
         Data::Union(_) => unreachable!("unions were rejected before collecting fields"),
     };
@@ -516,6 +523,7 @@ fn serde_input_name(attrs: &[Attribute], key: &str) -> Option<String> {
 fn generate_struct_validations(
     fields: &Fields,
     rename_all: Option<&str>,
+    transparent: bool,
 ) -> Result<TokenStream2, syn::Error> {
     let mut validations = Vec::new();
 
@@ -536,11 +544,13 @@ fn generate_struct_validations(
                 let validation = parse_validation_attrs(&field.attrs)?;
                 let member = Member::Named(field_name.clone());
                 let value = quote! { self.#member };
-                let loc = quote! { vec![LocItem::field("body"), LocItem::field(#field_name_str)] };
-                let prefix =
-                    quote! { vec![LocItem::field("body"), LocItem::field(#field_name_str)] };
+                let loc = if transparent {
+                    quote! { vec![LocItem::field("body")] }
+                } else {
+                    quote! { vec![LocItem::field("body"), LocItem::field(#field_name_str)] }
+                };
                 let field_validations =
-                    generate_field_validation(&value, &loc, &prefix, field_type, &validation);
+                    generate_field_validation(&value, &loc, &loc, field_type, &validation);
 
                 if !field_validations.is_empty() {
                     validations.push(field_validations);
@@ -560,10 +570,13 @@ fn generate_struct_validations(
                 let field_type = &field.ty;
 
                 let validation = parse_validation_attrs(&field.attrs)?;
-                let loc = quote! { vec![LocItem::field("body"), LocItem::index(#idx)] };
-                let prefix = quote! { vec![LocItem::field("body"), LocItem::index(#idx)] };
+                let loc = if transparent || unnamed.unnamed.len() == 1 {
+                    quote! { vec![LocItem::field("body")] }
+                } else {
+                    quote! { vec![LocItem::field("body"), LocItem::index(#idx)] }
+                };
                 let field_validations =
-                    generate_field_validation(&value, &loc, &prefix, field_type, &validation);
+                    generate_field_validation(&value, &loc, &loc, field_type, &validation);
 
                 if !field_validations.is_empty() {
                     validations.push(field_validations);

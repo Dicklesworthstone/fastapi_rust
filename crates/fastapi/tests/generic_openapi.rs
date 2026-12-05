@@ -1815,11 +1815,34 @@ mod named_query_parameters {
         Json(json!({"limit": *limit, "ids": ids.map(QueryParam::into_inner)}))
     }
 
+    #[derive(Deserialize, JsonSchema, Validate)]
+    struct PositiveLimit(#[validate(range(ge = 1))] u16);
+
+    #[derive(Deserialize, JsonSchema, Validate)]
+    #[serde(transparent)]
+    struct PositiveId {
+        #[validate(range(ge = 1))]
+        value: u16,
+    }
+
+    #[get("/fixed-query")]
+    async fn fixed(
+        limit: Option<Valid<QueryParam<PositiveLimit, Limit>>>,
+        ids: Valid<QueryParam<[PositiveId; 2], Ids>>,
+    ) -> Json<Vec<u16>> {
+        let mut result: Vec<_> = ids.iter().map(|id| id.value).collect();
+        if let Some(limit) = limit {
+            result.push(limit.0.into_inner().0);
+        }
+        Json(result)
+    }
+
     fn client() -> TestClient<App> {
         TestClient::new(
             App::builder()
                 .openapi(fastapi_rust::OpenApiConfig::new())
                 .route_entry(named_route())
+                .route_entry(fixed_route())
                 .build(),
         )
     }
@@ -1873,6 +1896,39 @@ mod named_query_parameters {
         assert_eq!(detail[0]["loc"], json!(["query", "page-size"]));
         assert_eq!(detail[1]["loc"], json!(["query", "item_id"]));
         assert_eq!(detail[1]["input"], "bad");
+    }
+
+    #[test]
+    fn fixed_arrays_and_validated_scalars_follow_their_query_schemas() {
+        let client = client();
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        let params = spec["paths"]["/fixed-query"]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+        let array = &params.iter().find(|p| p["name"] == "item_id").unwrap()["schema"];
+        assert_eq!(array["minItems"], 2);
+        assert_eq!(array["maxItems"], 2);
+
+        let ok = client.get("/fixed-query?item_id=3&item_id=5").send();
+        assert_eq!(ok.json::<Value>().unwrap(), json!([3, 5]));
+        for path in [
+            "/fixed-query?item_id=1",
+            "/fixed-query?item_id=1&item_id=2&item_id=3",
+        ] {
+            let failed = client.get(path).send();
+            assert_eq!(failed.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                failed.json::<Value>().unwrap()["detail"][0]["loc"],
+                json!(["query", "item_id"])
+            );
+        }
+        let invalid = client
+            .get("/fixed-query?page-size=0&item_id=1&item_id=0")
+            .send();
+        let detail = invalid.json::<Value>().unwrap();
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(detail["detail"][0]["loc"], json!(["query", "page-size"]));
+        assert_eq!(detail["detail"][1]["loc"], json!(["query", "item_id", 1]));
     }
 }
 
