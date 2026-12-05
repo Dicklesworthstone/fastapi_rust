@@ -6,7 +6,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 
 // Re-export Method from fastapi-types
 pub use fastapi_types::Method;
@@ -593,14 +593,23 @@ impl Body {
     }
 }
 
-/// Request-scoped background tasks to execute after the response is sent.
-///
-/// This is inspired by FastAPI's `BackgroundTasks`. Handlers can enqueue work
-/// that is executed by the server after the main response completes.
-pub type BackgroundTasksInner = Mutex<Vec<Pin<Box<dyn Future<Output = ()> + Send>>>>;
+type TaskList = Vec<Pin<Box<dyn Future<Output = ()> + Send>>>;
 
+/// Storage for a list of pending background tasks.
+pub type BackgroundTasksInner = Mutex<TaskList>;
+
+enum BackgroundQueue {
+    Owner(Arc<Mutex<Option<TaskList>>>),
+    Sender(Weak<Mutex<Option<TaskList>>>),
+}
+
+/// Request-scoped work executed in registration order after response delivery.
+///
+/// A handler can accept this type as an extractor. Dependencies and handlers
+/// enqueue on the same queue. Only its owner can finish the queue, and keeping
+/// an extracted handle never extends the lifetime of the request's work.
 pub struct BackgroundTasks {
-    tasks: BackgroundTasksInner,
+    queue: BackgroundQueue,
 }
 
 impl fmt::Debug for BackgroundTasks {
@@ -614,7 +623,28 @@ impl BackgroundTasks {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            tasks: Mutex::new(Vec::new()),
+            queue: BackgroundQueue::Owner(Arc::new(Mutex::new(Some(Vec::new())))),
+        }
+    }
+
+    fn sender(&self) -> Self {
+        let sender = match &self.queue {
+            BackgroundQueue::Owner(queue) => Arc::downgrade(queue),
+            BackgroundQueue::Sender(queue) => queue.clone(),
+        };
+        Self {
+            queue: BackgroundQueue::Sender(sender),
+        }
+    }
+
+    fn finish(self) -> TaskList {
+        match self.queue {
+            BackgroundQueue::Owner(queue) => queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .unwrap_or_default(),
+            BackgroundQueue::Sender(_) => Vec::new(),
         }
     }
 
@@ -630,15 +660,24 @@ impl BackgroundTasks {
     }
 
     /// Add an async task (future) to run after the response is written.
+    /// Work submitted after the request queue closes is dropped immediately.
     pub fn add_async<Fut>(&self, fut: Fut)
     where
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let mut guard = self
-            .tasks
+        let queue = match &self.queue {
+            BackgroundQueue::Owner(queue) => Arc::clone(queue),
+            BackgroundQueue::Sender(weak) => {
+                let Some(queue) = weak.upgrade() else { return };
+                queue
+            }
+        };
+        let mut guard = queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.push(Box::pin(fut));
+        if let Some(tasks) = guard.as_mut() {
+            tasks.push(Box::pin(fut));
+        }
     }
 
     /// Discard queued work without polling it after an unsuccessful response.
@@ -647,14 +686,11 @@ impl BackgroundTasks {
     /// skip later task drops or request dependency cleanup. Call this before
     /// releasing the resources captured by these tasks. Aborting panics are not
     /// caught, and the normal panic hook still reports unwinding failures.
+    /// Consuming an injected sender leaves finalization to the request owner.
     pub fn discard_all(self) {
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
-        let tasks = self
-            .tasks
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for task in tasks {
+        for task in self.finish() {
             let _ = catch_unwind(AssertUnwindSafe(|| drop(task)));
         }
     }
@@ -664,15 +700,12 @@ impl BackgroundTasks {
     /// An unwinding panic in one task does not prevent subsequent tasks or
     /// request cleanup from running. The normal panic hook still reports the
     /// failure. Aborting panics and cancellation of this executor are not caught.
+    /// Consuming an injected sender leaves execution to the request owner.
     pub async fn execute_all(self) {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         use std::task::Poll;
 
-        let tasks = self
-            .tasks
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for mut task in tasks {
+        for mut task in self.finish() {
             std::future::poll_fn(|cx| {
                 match catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(cx))) {
                     Ok(result) => result,
@@ -689,6 +722,17 @@ impl BackgroundTasks {
 impl Default for BackgroundTasks {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl crate::FromRequest for BackgroundTasks {
+    type Error = std::convert::Infallible;
+
+    async fn from_request(
+        _ctx: &crate::RequestContext,
+        req: &mut Request,
+    ) -> Result<Self, Self::Error> {
+        Ok(req.background_tasks().sender())
     }
 }
 
@@ -1161,6 +1205,28 @@ mod background_task_tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
+
+    #[test]
+    fn extracted_senders_cannot_keep_abandoned_or_finished_work_alive() {
+        for discard in [true, false] {
+            let tasks = BackgroundTasks::new();
+            let sender = tasks.sender();
+            let captured = tasks.sender();
+            let value = Arc::new(());
+            let weak = Arc::downgrade(&value);
+            sender.add(move || drop((value, captured)));
+            if discard {
+                tasks.discard_all();
+            } else {
+                drop(tasks);
+            }
+            assert!(weak.upgrade().is_none());
+            let value = Arc::new(());
+            let weak = Arc::downgrade(&value);
+            sender.add(move || drop(value));
+            assert!(weak.upgrade().is_none());
+        }
+    }
 
     #[test]
     fn discard_isolates_every_destructor_and_never_polls_work() {

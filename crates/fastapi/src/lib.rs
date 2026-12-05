@@ -166,16 +166,13 @@
 //!
 //! ## Background Tasks
 //!
-//! ```ignore
+//! ```
 //! use fastapi_rust::prelude::*;
 //!
-//! #[post("/send-email")]
-//! async fn send_email(cx: &Cx, body: Json<EmailRequest>, tasks: BackgroundTasks) -> StatusCode {
-//!     tasks.add(move || {
-//!         // Runs after response is sent
-//!         email_service::send(&body.to, &body.subject, &body.body);
-//!     });
-//!     StatusCode::ACCEPTED
+//! #[post("/jobs", status_code = 202)]
+//! async fn submit(Json(job): Json<String>, tasks: BackgroundTasks) -> Json<&'static str> {
+//!     tasks.add(move || println!("Accepted job {job}"));
+//!     Json("accepted")
 //! }
 //! ```
 //!
@@ -422,6 +419,7 @@ pub mod prelude {
         App,
         AppBuilder,
         AppConfig,
+        BackgroundTasks,
         BasicAuth,
         BearerToken,
         CleanupFn,
