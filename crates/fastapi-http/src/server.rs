@@ -688,7 +688,7 @@ async fn admit_request_head(
     let Some(response) = refusal else {
         return Ok(HeadAdmission::Admitted);
     };
-    let response = response.header("connection", b"close".to_vec());
+    let (response, _) = crate::connection::with_response_persistence(response, false);
     write_response_with_timeout(
         stream,
         response_writer.write_for_method(head.method(), response),
@@ -2045,14 +2045,9 @@ impl<'a> Http1RequestIo<'a> {
         }
         let mut sent = false;
         let written = if let Some(response) = response {
-            let response = response.header(
-                "connection",
-                if keep_alive {
-                    b"keep-alive".to_vec()
-                } else {
-                    b"close".to_vec()
-                },
-            );
+            let (response, reusable) =
+                crate::connection::with_response_persistence(response, keep_alive);
+            keep_alive = reusable;
             let write = writer.write_for_method(request.method(), response);
             if let ResponseWrite::Full(bytes) = &write
                 && let Some(metrics) = &self.metrics
@@ -2352,7 +2347,7 @@ where
 
         // Run header-only validators before honoring Expect: 100-continue or reading any body bytes.
         if !streamed && let Err(response) = config.pre_body_validators.validate_all(&request) {
-            let response = response.header("connection", b"close".to_vec());
+            let (response, _) = crate::connection::with_response_persistence(response, false);
             let response_write = response_writer.write_for_method(request_method, response);
             write_response_with_timeout(&mut stream, response_write, config.response_write_timeout)
                 .await?;
@@ -6395,7 +6390,7 @@ impl TcpServer {
             if !streamed
                 && let Err(response) = self.config.pre_body_validators.validate_all(&request)
             {
-                let response = response.header("connection", b"close".to_vec());
+                let (response, _) = crate::connection::with_response_persistence(response, false);
                 let response_write = response_writer.write_for_method(request_method, response);
                 write_response_with_timeout(
                     &mut stream,
@@ -6880,7 +6875,7 @@ impl TcpServer {
             if !streamed
                 && let Err(response) = self.config.pre_body_validators.validate_all(&request)
             {
-                let response = response.header("connection", b"close".to_vec());
+                let (response, _) = crate::connection::with_response_persistence(response, false);
                 let response_write = response_writer.write_for_method(request_method, response);
                 write_response_with_timeout(
                     &mut stream,

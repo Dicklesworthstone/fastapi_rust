@@ -24,7 +24,7 @@
 //! assert!(info.hop_by_hop_headers.contains(&"x-custom-header".to_string()));
 //! ```
 
-use fastapi_core::{HttpVersion, Request};
+use fastapi_core::{HttpVersion, Request, Response};
 
 /// Standard hop-by-hop headers that should always be stripped when forwarding.
 ///
@@ -169,6 +169,36 @@ pub fn parse_connection_header(value: Option<&[u8]>) -> ConnectionInfo {
 pub fn should_keep_alive(request: &Request) -> bool {
     let info = ConnectionInfo::parse_fields(request.headers().get_all("connection"));
     info.should_keep_alive(request.version())
+}
+
+/// Reconcile application connection options with the transport's decision.
+/// Either side may require closure. Preserve unrelated options so a peer
+/// still knows which extension fields apply to this hop.
+pub(crate) fn with_response_persistence(
+    response: Response,
+    mut keep_alive: bool,
+) -> (Response, bool) {
+    let mut options = Vec::new();
+    for (name, field) in response.headers() {
+        if !name.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        for token in field.split(|&b| b == b',').map(<[u8]>::trim_ascii) {
+            if token.eq_ignore_ascii_case(b"close") {
+                keep_alive = false;
+            } else if !token.is_empty() && !token.eq_ignore_ascii_case(b"keep-alive") {
+                options.extend_from_slice(token);
+                options.extend_from_slice(b", ");
+            }
+        }
+    }
+    options.extend_from_slice(if keep_alive { b"keep-alive" } else { b"close" });
+    (
+        response
+            .remove_header("connection")
+            .header("connection", options),
+        keep_alive,
+    )
 }
 
 /// Strip hop-by-hop headers from a request.
@@ -340,6 +370,29 @@ mod tests {
             assert!(!req.headers().contains("x-first"));
             assert!(!req.headers().contains("x-last"));
             assert!(req.headers().contains("x-end-to-end"));
+        }
+    }
+
+    #[test]
+    fn transport_and_application_can_each_close_a_response() {
+        for (transport, directive, expected, reusable) in [
+            (true, "CLOSE", "x-first, X-Second, close", false),
+            (false, "Keep-Alive", "x-first, X-Second, close", false),
+            (true, "Keep-Alive", "x-first, X-Second, keep-alive", true),
+        ] {
+            let response = Response::ok()
+                .header("Connection", format!("x-first, {directive}").into_bytes())
+                .header("CONNECTION", b"Keep-Alive, X-Second".to_vec())
+                .header("x-first", b"metadata".to_vec());
+            let (response, keep_alive) = with_response_persistence(response, transport);
+            assert_eq!(keep_alive, reusable);
+            assert_eq!(
+                response.headers(),
+                &[
+                    ("x-first".to_owned(), b"metadata".to_vec()),
+                    ("connection".to_owned(), expected.as_bytes().to_vec()),
+                ]
+            );
         }
     }
 

@@ -706,8 +706,16 @@ fn config() -> ServerConfig {
         .with_pre_body_validator(FnValidator::new("declared-cap", declared_cap))
 }
 
-fn ok_response() -> Response {
-    Response::ok().body(ResponseBody::Bytes(b"handled".to_vec()))
+fn ok_response(request: &Request) -> Response {
+    let response = Response::ok().body(ResponseBody::Bytes(b"handled".to_vec()));
+    if request.headers().contains("x-finish-connection") {
+        response
+            .header("connection", b"x-hop, Close".to_vec())
+            .header("Connection", b"keep-alive".to_vec())
+            .header("x-hop", b"preserved".to_vec())
+    } else {
+        response
+    }
 }
 
 fn spawn(mode: Mode, config: ServerConfig) -> Running {
@@ -742,10 +750,13 @@ fn spawn_with_body_limit(mode: Mode, config: ServerConfig, body_limit: usize) ->
                         ctx.max_body_size().to_string().into_bytes(),
                     )))
                 })
-                .post("/upload", move |_: &RequestContext, _: &mut Request| {
-                    app_calls.fetch_add(1, Ordering::SeqCst);
-                    std::future::ready(ok_response())
-                })
+                .post(
+                    "/upload",
+                    move |_: &RequestContext, request: &mut Request| {
+                        app_calls.fetch_add(1, Ordering::SeqCst);
+                        std::future::ready(ok_response(request))
+                    },
+                )
                 .build();
             let _ = match mode {
                 Mode::App => {
@@ -764,9 +775,9 @@ fn spawn_with_body_limit(mode: Mode, config: ServerConfig, body_limit: usize) ->
                 }
                 Mode::Closure => {
                     thread_server
-                        .serve_on(&cx, listener, move |_ctx, _req| {
+                        .serve_on(&cx, listener, move |_ctx, request| {
                             thread_calls.fetch_add(1, Ordering::SeqCst);
-                            std::future::ready(ok_response())
+                            std::future::ready(ok_response(request))
                         })
                         .await
                 }
@@ -1150,6 +1161,32 @@ fn repeated_connection_close_stops_dispatch_at_the_first_request() {
                 .to_ascii_lowercase()
                 .contains("connection: close\r\n")
         );
+        assert_eq!(running.calls(), 1, "{mode:?}: {response}");
+        running.stop();
+    }
+}
+
+#[test]
+fn application_close_retires_the_socket_before_pipelined_dispatch() {
+    for mode in MODES {
+        let running = spawn(mode, config());
+        let mut client = connect(running.addr);
+        client.write_all(
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nX-Finish-Connection: yes\r\nContent-Length: 0\r\n\r\n\
+              POST /upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ).unwrap();
+        let mut response = String::new();
+        if let Err(error) = client.read_to_string(&mut response) {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+        let response = response.to_ascii_lowercase();
+        assert!(
+            response.starts_with("http/1.1 200 "),
+            "{mode:?}: {response}"
+        );
+        assert!(response.contains("connection: x-hop, close\r\n"));
+        assert!(response.contains("x-hop: preserved\r\n"));
+        assert_eq!(response.matches("\r\nconnection:").count(), 1);
         assert_eq!(running.calls(), 1, "{mode:?}: {response}");
         running.stop();
     }
