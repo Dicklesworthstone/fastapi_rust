@@ -17,6 +17,9 @@ pub struct OpenApi {
     /// Path items.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub paths: HashMap<String, PathItem>,
+    /// Incoming request contracts implemented by webhook consumers, keyed by event name.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub webhooks: HashMap<String, PathItem>,
     /// Reusable components.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub components: Option<Components>,
@@ -104,6 +107,25 @@ pub struct PathItem {
     /// HEAD operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<Operation>,
+    /// TRACE operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<Operation>,
+}
+
+impl PathItem {
+    fn operation_slot(&mut self, method: fastapi_types::Method) -> &mut Option<Operation> {
+        use fastapi_types::Method;
+        match method {
+            Method::Get => &mut self.get,
+            Method::Post => &mut self.post,
+            Method::Put => &mut self.put,
+            Method::Patch => &mut self.patch,
+            Method::Delete => &mut self.delete,
+            Method::Head => &mut self.head,
+            Method::Options => &mut self.options,
+            Method::Trace => &mut self.trace,
+        }
+    }
 }
 
 /// API operation.
@@ -1507,6 +1529,67 @@ mod serialization_tests {
         builder.add_route(&route).expect("GET operation");
         let _document = builder.build();
     }
+
+    #[test]
+    fn webhook_operations_share_components_and_round_trip_by_event_name() {
+        use fastapi_router::Route;
+        use fastapi_types::Method;
+        let mut builder = OpenApiBuilder::new("Events", "1")
+            .schema("Notification", Schema::string())
+            .security_scheme("Signature", SecurityScheme::bearer());
+        let route = Route::new(Method::Post, "/notifications")
+            .request_body("Notification", "application/json", true)
+            .security_scheme("Signature");
+        builder.add_route(&route);
+        builder.add_webhook("account.changed", &route);
+        builder.add_webhook(
+            "account.changed",
+            &Route::new(Method::Put, "/ignore").operation_id("replace"),
+        );
+        let wire = serde_json::to_value(builder.build()).unwrap();
+        let hook = &wire["webhooks"]["account.changed"];
+        assert_eq!(hook["post"]["operationId"], "webhook_post_account.changed");
+        assert_eq!(hook["put"]["operationId"], "replace");
+        assert_eq!(
+            hook["post"]["requestBody"],
+            wire["paths"]["/notifications"]["post"]["requestBody"]
+        );
+        assert_eq!(
+            hook["post"]["security"],
+            serde_json::json!([{"Signature": []}])
+        );
+        assert!(wire["paths"].get("account.changed").is_none());
+        let decoded: OpenApi = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+
+        let empty = serde_json::to_value(OpenApiBuilder::new("Legacy", "1").build()).unwrap();
+        assert!(empty.get("webhooks").is_none());
+        assert!(
+            serde_json::from_value::<OpenApi>(empty)
+                .unwrap()
+                .webhooks
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate POST webhook")]
+    fn duplicate_webhook_method_is_rejected() {
+        let mut builder = OpenApiBuilder::new("Events", "1");
+        let route = fastapi_router::Route::new(fastapi_types::Method::Post, "/");
+        builder.add_webhook("changed", &route);
+        builder.add_webhook("changed", &route);
+    }
+
+    #[test]
+    #[should_panic(expected = "has no registered security scheme")]
+    fn webhook_requirements_use_document_security_checks() {
+        let mut builder = OpenApiBuilder::new("Events", "1");
+        let route =
+            fastapi_router::Route::new(fastapi_types::Method::Post, "/").security_scheme("Unknown");
+        builder.add_webhook("changed", &route);
+        let _document = builder.build();
+    }
 }
 
 /// OpenAPI document builder.
@@ -1514,6 +1597,7 @@ pub struct OpenApiBuilder {
     info: Info,
     servers: Vec<Server>,
     paths: HashMap<String, PathItem>,
+    webhooks: HashMap<String, PathItem>,
     components: Components,
     tags: Vec<Tag>,
 }
@@ -1533,6 +1617,7 @@ impl OpenApiBuilder {
             },
             servers: Vec::new(),
             paths: HashMap::new(),
+            webhooks: HashMap::new(),
             components: Components::default(),
             tags: Vec::new(),
         }
@@ -1607,8 +1692,63 @@ impl OpenApiBuilder {
     /// Add a metadata-rich route (from `fastapi-router`) as an OpenAPI operation.
     ///
     /// This is a convenience bridge used by integration tests and by higher-level crates.
-    #[allow(clippy::too_many_lines)]
     pub fn add_route(&mut self, route: &fastapi_router::Route) -> Option<&mut Operation> {
+        // Converter suffixes belong to the router, not OpenAPI path templates.
+        let mut path = route.path.clone();
+        for parameter in &route.path_params {
+            path = path.replace(
+                &format!("{{*{}}}", parameter.name),
+                &format!("{{{}}}", parameter.name),
+            );
+            if let Some(start) = path.find(&format!("{{{}:", parameter.name))
+                && let Some(end) = path[start..].find('}')
+            {
+                path.replace_range(start..=start + end, &format!("{{{}}}", parameter.name));
+            }
+        }
+        let slot = self
+            .paths
+            .entry(path)
+            .or_default()
+            .operation_slot(route.method);
+        Some(slot.insert(Self::route_operation(route)))
+    }
+
+    /// Describe a request the API can send to a consumer's chosen webhook URL.
+    /// The name is an event identifier in the top-level OpenAPI 3.1 `webhooks` map.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a blank name, a route with URL path parameters, or a duplicate
+    /// event name and method.
+    pub fn add_webhook(&mut self, name: &str, route: &fastapi_router::Route) -> &mut Operation {
+        assert!(!name.trim().is_empty(), "webhook name must not be blank");
+        assert!(
+            route.path_params.is_empty(),
+            "webhooks cannot declare URL path parameters"
+        );
+        let slot = self
+            .webhooks
+            .entry(name.to_owned())
+            .or_default()
+            .operation_slot(route.method);
+        assert!(
+            slot.is_none(),
+            "duplicate {} webhook '{name}'",
+            route.method
+        );
+        let mut operation = Self::route_operation(route);
+        if route.operation_id == fastapi_router::Route::new(route.method, &route.path).operation_id
+        {
+            operation.operation_id = Some(format!(
+                "webhook_{}_{name}",
+                route.method.as_str().to_ascii_lowercase()
+            ));
+        }
+        slot.insert(operation)
+    }
+
+    fn route_operation(route: &fastapi_router::Route) -> Operation {
         use fastapi_router::Converter as RouteConverter;
 
         fn param_schema(conv: RouteConverter) -> Schema {
@@ -1714,31 +1854,7 @@ impl OpenApiBuilder {
         }
         op.responses = responses;
 
-        // Converter suffixes belong to the router, not OpenAPI path templates.
-        let mut path = route.path.clone();
-        for parameter in &route.path_params {
-            path = path.replace(
-                &format!("{{*{}}}", parameter.name),
-                &format!("{{{}}}", parameter.name),
-            );
-            if let Some(start) = path.find(&format!("{{{}:", parameter.name))
-                && let Some(end) = path[start..].find('}')
-            {
-                path.replace_range(start..=start + end, &format!("{{{}}}", parameter.name));
-            }
-        }
-        let path_item = self.paths.entry(path).or_default();
-        let slot = match route.method.as_str() {
-            "GET" => &mut path_item.get,
-            "POST" => &mut path_item.post,
-            "PUT" => &mut path_item.put,
-            "DELETE" => &mut path_item.delete,
-            "PATCH" => &mut path_item.patch,
-            "OPTIONS" => &mut path_item.options,
-            "HEAD" => &mut path_item.head,
-            _ => return None,
-        };
-        Some(slot.insert(op))
+        op
     }
 
     /// Add multiple routes.
@@ -1781,15 +1897,10 @@ impl OpenApiBuilder {
         let path = path.into();
         let path_item = self.paths.entry(path).or_default();
 
-        match method.to_uppercase().as_str() {
-            "GET" => path_item.get = Some(operation),
-            "POST" => path_item.post = Some(operation),
-            "PUT" => path_item.put = Some(operation),
-            "DELETE" => path_item.delete = Some(operation),
-            "PATCH" => path_item.patch = Some(operation),
-            "OPTIONS" => path_item.options = Some(operation),
-            "HEAD" => path_item.head = Some(operation),
-            _ => {} // Ignore unknown methods
+        if let Some(method) =
+            fastapi_types::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+        {
+            *path_item.operation_slot(method) = Some(operation);
         }
 
         self
@@ -1897,7 +2008,7 @@ impl OpenApiBuilder {
     /// Panics if an operation references an unregistered security scheme.
     #[must_use]
     pub fn build(self) -> OpenApi {
-        for item in self.paths.values() {
+        for item in self.paths.values().chain(self.webhooks.values()) {
             for operation in [
                 &item.get,
                 &item.post,
@@ -1906,6 +2017,7 @@ impl OpenApiBuilder {
                 &item.patch,
                 &item.options,
                 &item.head,
+                &item.trace,
             ]
             .into_iter()
             .flatten()
@@ -1926,6 +2038,7 @@ impl OpenApiBuilder {
             info: self.info,
             servers: self.servers,
             paths: self.paths,
+            webhooks: self.webhooks,
             components: if self.components.schemas.is_empty()
                 && self.components.security_schemes.is_empty()
             {
