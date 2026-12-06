@@ -510,34 +510,84 @@ fn json_body_binding(pattern: &syn::Pat) -> Option<String> {
     }
 }
 
-/// Multiple known body extractors must share one supported encoding. A single
-/// extractor retains its existing whole-body behavior and may use any pattern.
+/// A body attribute opts a JSON parameter into an object envelope, optionally
+/// selecting a wire name independent of its binding pattern.
+fn json_body_alias(attribute: &syn::Attribute) -> syn::Result<Option<String>> {
+    let mut embed = false;
+    let mut alias = None;
+    attribute.parse_nested_meta(|meta| {
+        if meta.path.is_ident("embed") && !embed {
+            embed = true;
+        } else if meta.path.is_ident("alias") && alias.is_none() {
+            alias = Some(meta.value()?.parse::<LitStr>()?.value());
+        } else {
+            return Err(meta.error("expected embed or alias = \"field\", each at most once"));
+        }
+        Ok(())
+    })?;
+    if !embed && alias.is_none() {
+        return Err(syn::Error::new_spanned(
+            attribute,
+            "use #[body(embed)] or #[body(alias = \"field\")]",
+        ));
+    }
+    Ok(alias)
+}
+
+/// Multiple JSON parameters share an object. With one JSON parameter the
+/// envelope is opt-in, preserving whole-body extraction by default.
 fn json_body_parameters(
     inputs: &Punctuated<FnArg, Token![,]>,
 ) -> syn::Result<Vec<JsonBodyParameter>> {
-    let bodies: Vec<_> = inputs
-        .iter()
-        .enumerate()
-        .filter_map(|(index, arg)| {
-            let FnArg::Typed(parameter) = arg else {
-                return None;
-            };
-            extract_body_info(&parameter.ty).map(|info| (index, parameter, info))
-        })
-        .collect();
-    if bodies.len() < 2 {
+    let mut bodies = Vec::new();
+    let mut embedded = false;
+    for (index, arg) in inputs.iter().enumerate() {
+        let FnArg::Typed(parameter) = arg else {
+            continue;
+        };
+        let mut attributes = parameter
+            .attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident("body"));
+        let info = extract_body_info(&parameter.ty);
+        let alias = if let Some(attribute) = attributes.next() {
+            if let Some(duplicate) = attributes.next() {
+                return Err(syn::Error::new_spanned(
+                    duplicate,
+                    "use one #[body(...)] attribute per JSON parameter",
+                ));
+            }
+            if info
+                .as_ref()
+                .is_none_or(|info| info.content_type != "application/json")
+            {
+                return Err(syn::Error::new_spanned(
+                    attribute,
+                    "#[body(...)] requires a Json<T> extractor",
+                ));
+            }
+            embedded = true;
+            json_body_alias(attribute)?
+        } else {
+            None
+        };
+        if let Some(info) = info {
+            bodies.push((index, parameter, info, alias));
+        }
+    }
+    if bodies.len() < 2 && !embedded {
         return Ok(Vec::new());
     }
 
     let mut fields = Vec::<JsonBodyParameter>::with_capacity(bodies.len());
-    for (index, parameter, info) in bodies {
+    for (index, parameter, info, alias) in bodies {
         if info.content_type != "application/json" {
             return Err(syn::Error::new_spanned(
                 &parameter.ty,
                 "multiple body parameters must all use Json<T>; a request has one body encoding, so use one Form model for form fields",
             ));
         }
-        let name = json_body_binding(&parameter.pat).ok_or_else(|| {
+        let name = alias.or_else(|| json_body_binding(&parameter.pat)).ok_or_else(|| {
             syn::Error::new_spanned(
                 &parameter.pat,
                 "give each JSON body parameter a field name, such as item: Json<Item> or Json(item): Json<Item>",
@@ -581,7 +631,18 @@ fn get_return_type(output: &ReturnType) -> Option<proc_macro2::TokenStream> {
 #[allow(clippy::too_many_lines)]
 pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenStream {
     let attrs = parse_macro_input!(attr as RouteAttrs);
-    let input_fn = parse_macro_input!(item as ItemFn);
+    let mut input_fn = parse_macro_input!(item as ItemFn);
+    let json_fields = match json_body_parameters(&input_fn.sig.inputs) {
+        Ok(fields) => fields,
+        Err(error) => return error.to_compile_error().into(),
+    };
+    // The helper attribute belongs to this route macro. Keep all ordinary
+    // parameter attributes on the emitted Rust function.
+    for arg in &mut input_fn.sig.inputs {
+        if let FnArg::Typed(parameter) = arg {
+            parameter.attrs.retain(|attr| !attr.path().is_ident("body"));
+        }
+    }
 
     let fn_name = &input_fn.sig.ident;
     let fn_vis = &input_fn.vis;
@@ -708,11 +769,6 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     // =========================================================================
     // COMPILE-TIME TRAIT BOUND ASSERTIONS
     // =========================================================================
-
-    let json_fields = match json_body_parameters(fn_inputs) {
-        Ok(fields) => fields,
-        Err(error) => return error.to_compile_error().into(),
-    };
 
     // Collect types that need FromRequest validation
     let extractable_types = get_extractable_types(fn_inputs);
@@ -1425,6 +1481,74 @@ mod tests {
         assert_eq!(fields[1].info.type_name, "Actor");
         assert_eq!(fields[2].info.type_name, "String");
         assert_eq!(fields[3].info.type_name, "u64");
+    }
+
+    #[test]
+    fn embedded_json_uses_the_wire_name_for_single_or_shared_fields() {
+        let single = syn::parse_quote! { #[body(embed)] r#type: Option<Json<i64>> };
+        let fields = json_body_parameters(&single).unwrap();
+        assert_eq!(fields[0].name, "type");
+        assert!(!fields[0].info.required);
+
+        let mixed = syn::parse_quote! {
+            #[body(embed, alias = "pair-values")] Json((a, b)): Json<(u8, u8)>,
+            #[body(alias = "ITEM")] item: Valid<Json<Item>>,
+            note: Json<String>
+        };
+        let fields = json_body_parameters(&mixed).unwrap();
+        assert_eq!(
+            fields
+                .iter()
+                .map(|field| field.name.as_str())
+                .collect::<Vec<_>>(),
+            ["pair-values", "ITEM", "note"]
+        );
+    }
+
+    #[test]
+    fn invalid_json_envelopes_have_compile_time_diagnostics() {
+        for (inputs, diagnostic) in [
+            (
+                syn::parse_quote! { #[body(embed)] q: Query<Fields> },
+                "requires a Json<T>",
+            ),
+            (
+                syn::parse_quote! { #[body(embed)] f: Form<Fields> },
+                "requires a Json<T>",
+            ),
+            (
+                syn::parse_quote! { #[body(alias = "value")] a: Json<u8>, value: Json<u8> },
+                "declared more than once",
+            ),
+            (
+                syn::parse_quote! { #[body(embed)] _: Json<u8> },
+                "give each JSON body parameter a field name",
+            ),
+            (
+                syn::parse_quote! { #[body()] a: Json<u8> },
+                "use #[body(embed)]",
+            ),
+            (
+                syn::parse_quote! { #[body(embed, embed)] a: Json<u8> },
+                "each at most once",
+            ),
+            (
+                syn::parse_quote! { #[body(alias = "a", alias = "b")] a: Json<u8> },
+                "each at most once",
+            ),
+            (
+                syn::parse_quote! { #[body(embed)] #[body(alias = "a")] a: Json<u8> },
+                "use one #[body",
+            ),
+        ] {
+            assert!(
+                json_body_parameters(&inputs)
+                    .err()
+                    .expect("invalid body parameter")
+                    .to_string()
+                    .contains(diagnostic)
+            );
+        }
     }
 
     #[test]

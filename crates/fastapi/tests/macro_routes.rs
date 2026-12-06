@@ -284,6 +284,26 @@ mod multiple_json_body_parameters {
         Json(item.units)
     }
 
+    #[post("/embedded-item")]
+    async fn embedded_item(
+        #[body(alias = "line-item")] Valid(Json(item)): Valid<Json<CompoundItem>>,
+    ) -> Json<u32> {
+        Json(item.units)
+    }
+
+    #[post("/embedded-note")]
+    async fn embedded_note(#[body(embed)] note: Option<Json<String>>) -> Json<Option<String>> {
+        Json(note.map(|note| note.0))
+    }
+
+    #[post("/aliased-pair")]
+    async fn aliased_pair(
+        #[body(alias = "x-y")] Json((x, y)): Json<(u8, u8)>,
+        scale: Json<u8>,
+    ) -> Json<u32> {
+        Json((u32::from(x) + u32::from(y)) * u32::from(scale.0))
+    }
+
     #[derive(Deserialize, JsonSchema)]
     struct WideNested {
         unsigned: u128,
@@ -314,8 +334,82 @@ mod multiple_json_body_parameters {
             .route_entry(optional_compound_route())
             .route_entry(nullable_compound_route())
             .route_entry(single_body_route())
+            .route_entry(embedded_item_route())
+            .route_entry(embedded_note_route())
+            .route_entry(aliased_pair_route())
             .route_entry(wide_compound_route())
             .build()
+    }
+
+    #[test]
+    fn single_json_envelope_validates_aliased_field_and_serves_matching_schema() {
+        let client = TestClient::new(app());
+        let send = |payload: Value| client.post("/embedded-item").json(&payload).send();
+        assert_eq!(
+            send(json!({"line-item":{"unitCount":3}}))
+                .json::<Value>()
+                .unwrap(),
+            json!(3)
+        );
+        for (payload, loc) in [
+            (json!({"unitCount":3}), json!(["body", "line-item"])),
+            (
+                json!({"item":{"unitCount":3}}),
+                json!(["body", "line-item"]),
+            ),
+            (
+                json!({"line-item":{"unitCount":0}}),
+                json!(["body", "line-item", "unitCount"]),
+            ),
+        ] {
+            let bad = send(payload);
+            assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(bad.json::<Value>().unwrap()["detail"][0]["loc"], loc);
+        }
+        let spec = client.get("/openapi.json").send().json::<Value>().unwrap();
+        let body = &spec["paths"]["/embedded-item"]["post"]["requestBody"];
+        assert_eq!(body["required"], true);
+        let schema = &body["content"]["application/json"]["schema"];
+        assert_eq!(schema["required"], json!(["line-item"]));
+        assert_eq!(
+            schema["properties"]["line-item"]["$ref"],
+            "#/components/schemas/CompoundItem"
+        );
+        assert!(schema["properties"].get("item").is_none());
+
+        let response = client
+            .post("/aliased-pair")
+            .json(&json!({"x-y":[2,4],"scale":3}))
+            .send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().unwrap(), json!(18));
+    }
+
+    #[test]
+    fn optional_embedded_json_accepts_absence_and_requires_an_object_when_supplied() {
+        let client = TestClient::new(app());
+        let absent = client.post("/embedded-note").send();
+        assert_eq!(absent.json::<Value>().unwrap(), Value::Null);
+        for (payload, result) in [
+            (json!({}), Value::Null),
+            (json!({"note":null}), Value::Null),
+            (json!({"note":"hello"}), json!("hello")),
+        ] {
+            let response = client.post("/embedded-note").json(&payload).send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<Value>().unwrap(), result);
+        }
+        for payload in [json!("hello"), json!({"note":10})] {
+            let response = client.post("/embedded-note").json(&payload).send();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let spec = client.get("/openapi.json").send().json::<Value>().unwrap();
+        let body = &spec["paths"]["/embedded-note"]["post"]["requestBody"];
+        assert_eq!(body["required"], false);
+        assert_eq!(
+            body["content"]["application/json"]["schema"]["properties"]["note"]["nullable"],
+            true
+        );
     }
 
     #[test]

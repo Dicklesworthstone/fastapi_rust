@@ -251,11 +251,18 @@ constraints are never silently discarded. Ordinary unvalidated skipped fields
 and variants are allowed. Variant-wide constraints likewise require an explicit
 implementation; derive attributes belong on fields.
 
-## Multiple JSON body parameters
+## Embedded and multiple JSON body parameters
 
-A single `Json<T>` parameter reads the entire JSON body. With two or more JSON
-body parameters, the route reads one object whose property names match the Rust
-parameter bindings:
+A single `Json<T>` parameter reads the entire JSON body by default. Add
+`#[body(embed)]` to read it from an object property named after the handler
+parameter. For example, `#[body(embed)] item: Json<Item>` accepts
+`{"item":{"quantity":2}}`. Use `#[body(alias = "line-item")]` to select the
+property `"line-item"` instead. An alias requests embedding on its own and
+works with `Option` and `Valid` wrappers. The same property name appears in
+OpenAPI and in validation error locations.
+
+With two or more JSON parameters, the route reads one object. Unaliased
+properties take their names from the Rust parameter bindings.
 
 ```rust
 use fastapi_rust::prelude::*;
@@ -281,8 +288,8 @@ async fn create_order(
 The request is `{"item":{"quantity":2},"customer":"Ada","note":"Gift"}`.
 Identifier bindings (`item: Json<Item>`) and the usual `Json(item)` or
 `Valid(Json(item))` destructuring select the same field name. Raw Rust identifiers
-such as `r#type` select `"type"`. Other destructuring must be moved into the
-handler so that every body property has an unambiguous name.
+such as `r#type` select `"type"`. Use an explicit alias for other patterns,
+such as `#[body(alias = "point")] Json((x, y)): Json<(i32, i32)>`.
 
 Grouping recognizes explicit `Json<T>` extractor types, including qualified
 paths and `Option`/`Valid` wrappers. Type aliases for the inner model work
