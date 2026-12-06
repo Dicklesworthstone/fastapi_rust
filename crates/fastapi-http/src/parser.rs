@@ -24,9 +24,7 @@
 //! assert_eq!(request_line.version(), "HTTP/1.1");
 //! ```
 
-use crate::body::{
-    BodyConfig, BodyError, parse_body_with_consumed, parse_body_with_consumed_and_limits,
-};
+use crate::body::{BodyConfig, BodyError, parse_body_with_consumed_and_limits};
 use fastapi_core::{Body, HttpVersion, Method, Request};
 
 /// HTTP parsing error.
@@ -721,58 +719,114 @@ impl Parser {
         self
     }
 
-    /// Parse an HTTP request from bytes.
+    /// Parse the first complete HTTP request, leaving subsequent requests out of its body.
     ///
     /// # Errors
     ///
     /// Returns an error if the request is malformed.
     pub fn parse(&self, buffer: &[u8]) -> Result<Request, ParseError> {
-        if buffer.len() > self.limits.max_request_size {
-            return Err(ParseError::TooLarge);
+        self.parse_with_consumed(buffer).map(|(request, _)| request)
+    }
+
+    /// Return the decoded request and its end offset in `buffer`. The offset
+    /// includes any ignored leading CRLFs and, for chunked bodies, the final
+    /// chunk and trailer section. Use `&buffer[consumed..]` for the next request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParseError::Incomplete`] until the entire framed request is
+    /// available, or a syntax or size error if the request cannot be accepted.
+    pub fn parse_with_consumed(&self, buffer: &[u8]) -> Result<(Request, usize), ParseError> {
+        let mut limits = self.limits.clone();
+        let skipped = skip_empty_lines(buffer, &mut limits.max_request_size)?;
+        let input = &buffer[skipped..];
+        let (mut request, header_start) = parse_bounded_request_line(input, &limits)?;
+        let (length, body_start) =
+            parse_bounded_headers(&mut request, input, header_start, &limits)?;
+        let max_wire = limits.max_request_size - body_start;
+        let config = BodyConfig::new().with_max_size(max_wire);
+        check_body_budget(length, &config, max_wire)?;
+        let consumed = read_buffered_body(
+            &mut request,
+            &input[body_start..],
+            length,
+            &config,
+            max_wire,
+            &limits,
+        )?;
+        Ok((request, skipped + body_start + consumed))
+    }
+}
+
+fn parse_bounded_headers(
+    request: &mut Request,
+    input: &[u8],
+    header_start: usize,
+    limits: &ParseLimits,
+) -> Result<(BodyLength, usize), ParseError> {
+    let fields = &input[header_start..];
+    let max_wire = limits
+        .max_request_size
+        .checked_sub(header_start)
+        .ok_or(ParseError::TooLarge)?;
+    let bound = limits.max_headers_size.min(max_wire);
+    let search = &fields[..fields.len().min(bound)];
+    let header_len = if search.starts_with(b"\r\n") {
+        2
+    } else if let Some(end) = find_header_end(search) {
+        end + 4
+    } else if fields.len() <= bound {
+        return Err(ParseError::Incomplete);
+    } else if bound == max_wire {
+        return Err(ParseError::TooLarge);
+    } else {
+        return Err(ParseError::HeadersTooLarge);
+    };
+    let headers = HeadersParser::parse_with_limits(&fields[..header_len], limits)?;
+    for field in headers.iter() {
+        let field = field?;
+        request
+            .headers_mut()
+            .append_from_slice(field.name(), field.value());
+    }
+    Ok((headers.body_length(), header_start + header_len))
+}
+
+fn check_body_budget(
+    length: BodyLength,
+    config: &BodyConfig,
+    max_wire: usize,
+) -> Result<(), ParseError> {
+    match length {
+        BodyLength::ContentLength(len) if len > config.max_size() || len > max_wire => {
+            Err(ParseError::TooLarge)
         }
+        // Even an empty chunked body needs the terminal chunk and empty trailer section.
+        BodyLength::Chunked if max_wire < 5 => Err(ParseError::TooLarge),
+        _ => Ok(()),
+    }
+}
 
-        // Find end of headers
-        let header_end = find_header_end(buffer).ok_or(ParseError::Incomplete)?;
-
-        let body_bytes = &buffer[header_end + 4..]; // Skip \r\n\r\n
-
-        // Parse request line. With no headers its CRLF is the first half of
-        // the CRLF CRLF found above, so the search includes it.
-        let first_line_end = buffer[..header_end + 2]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or(ParseError::InvalidRequestLine)?;
-        if first_line_end > self.limits.max_request_line_len {
-            return Err(ParseError::RequestLineTooLong);
+fn read_buffered_body(
+    request: &mut Request,
+    bytes: &[u8],
+    length: BodyLength,
+    config: &BodyConfig,
+    max_wire: usize,
+    limits: &ParseLimits,
+) -> Result<usize, ParseError> {
+    let bytes = &bytes[..bytes.len().min(max_wire)];
+    match parse_body_with_consumed_and_limits(bytes, length, config, max_wire, limits) {
+        Ok((body, consumed)) => {
+            if let Some(body) = body {
+                request.set_body(Body::Bytes(body));
+            }
+            Ok(consumed)
         }
-
-        let request_line = &buffer[..first_line_end];
-        let mut request = parse_request_line(request_line)?;
-
-        let header_start = first_line_end + 2;
-        let header_block_len = header_end + 4 - header_start;
-        if header_block_len > self.limits.max_headers_size {
-            return Err(ParseError::HeadersTooLarge);
-        }
-
-        // Parse headers
-        let headers =
-            HeadersParser::parse_with_limits(&buffer[header_start..header_end + 4], &self.limits)?;
-
-        // Retain each raw field occurrence after framing and syntax validation.
-        for header in headers.iter() {
-            let header = header?;
-            request
-                .headers_mut()
-                .append_from_slice(header.name(), header.value());
-        }
-
-        // Set body
-        if !body_bytes.is_empty() {
-            request.set_body(Body::Bytes(body_bytes.to_vec()));
-        }
-
-        Ok(request)
+        Err(error) => match map_body_error(error) {
+            ParseError::Incomplete if bytes.len() >= max_wire => Err(ParseError::TooLarge),
+            error => Err(error),
+        },
     }
 }
 
@@ -835,6 +889,7 @@ pub(crate) struct StreamingRequestHead {
 pub struct StatefulParser {
     limits: ParseLimits,
     body_config: BodyConfig,
+    discarded_prefix: usize,
     buffer: Vec<u8>,
     state: ParseState,
 }
@@ -846,6 +901,7 @@ impl StatefulParser {
         Self {
             limits: ParseLimits::default(),
             body_config: BodyConfig::default(),
+            discarded_prefix: 0,
             buffer: Vec::new(),
             state: ParseState::RequestLine,
         }
@@ -916,7 +972,11 @@ impl StatefulParser {
             request,
             body_length,
             max_body_size: self.body_config.max_size(),
-            max_wire_size: self.limits.max_request_size - body_start,
+            max_wire_size: self
+                .limits
+                .max_request_size
+                .saturating_sub(std::mem::take(&mut self.discarded_prefix))
+                .saturating_sub(body_start),
             buffered,
         })
     }
@@ -932,6 +992,7 @@ impl StatefulParser {
 
     /// Clear buffered data and reset state.
     pub fn clear(&mut self) {
+        self.discarded_prefix = 0;
         self.buffer.clear();
         self.state = ParseState::RequestLine;
     }
@@ -965,6 +1026,11 @@ impl StatefulParser {
             self.buffer.extend_from_slice(bytes);
         }
 
+        let mut limits = self.limits.clone();
+        limits.max_request_size = limits
+            .max_request_size
+            .checked_sub(self.discarded_prefix)
+            .ok_or(ParseError::TooLarge)?;
         // A read may contain several pipelined requests. Charge the current
         // request's head and exact body framing, never the whole read buffer.
         loop {
@@ -977,31 +1043,19 @@ impl StatefulParser {
                     // they do not build up in the buffer, and `consumed`
                     // does not count them. (The server still counts them
                     // against the request read deadline.)
-                    let empty_lines = leading_empty_lines_len(&self.buffer);
+                    let empty_lines = skip_empty_lines(&self.buffer, &mut limits.max_request_size)?;
+                    self.discarded_prefix += empty_lines;
                     if empty_lines > 0 {
                         self.buffer.drain(..empty_lines);
                     }
-                    match parse_request_line_with_len_limit(
-                        &self.buffer,
-                        self.limits.max_request_line_len,
-                    ) {
+                    match parse_bounded_request_line(&self.buffer, &limits) {
                         Ok((request, header_start)) => {
-                            if header_start > self.limits.max_request_size {
-                                return Err(ParseError::TooLarge);
-                            }
                             self.state = ParseState::Headers {
                                 request,
                                 header_start,
                             };
                         }
                         Err(ParseError::Incomplete) => {
-                            if self.buffer.len() > self.limits.max_request_size {
-                                return Err(ParseError::TooLarge);
-                            }
-                            if self.buffer.len() > self.limits.max_request_line_len {
-                                self.state = ParseState::RequestLine;
-                                return Err(ParseError::RequestLineTooLong);
-                            }
                             self.state = ParseState::RequestLine;
                             return Ok(ParseStatus::Incomplete);
                         }
@@ -1012,52 +1066,22 @@ impl StatefulParser {
                     mut request,
                     header_start,
                 } => {
-                    // A request with no headers ends with the CRLF right after
-                    // the request line. A search for CRLF CRLF that starts
-                    // here, past the request line's own CRLF, never finds it.
-                    let body_start = if self.buffer[header_start..].starts_with(b"\r\n") {
-                        header_start + 2
-                    } else if let Some(pos) = find_header_end_from(&self.buffer, header_start) {
-                        pos + 4
-                    } else {
-                        if self.buffer.len() > self.limits.max_request_size {
-                            return Err(ParseError::TooLarge);
-                        }
-                        if self.buffer.len().saturating_sub(header_start)
-                            > self.limits.max_headers_size
-                        {
+                    let (body_length, body_start) = match parse_bounded_headers(
+                        &mut request,
+                        &self.buffer,
+                        header_start,
+                        &limits,
+                    ) {
+                        Ok(head) => head,
+                        Err(ParseError::Incomplete) => {
                             self.state = ParseState::Headers {
                                 request,
                                 header_start,
                             };
-                            return Err(ParseError::HeadersTooLarge);
+                            return Ok(ParseStatus::Incomplete);
                         }
-                        self.state = ParseState::Headers {
-                            request,
-                            header_start,
-                        };
-                        return Ok(ParseStatus::Incomplete);
+                        Err(error) => return Err(error),
                     };
-
-                    if body_start > self.limits.max_request_size {
-                        return Err(ParseError::TooLarge);
-                    }
-                    let header_block_len = body_start - header_start;
-                    if header_block_len > self.limits.max_headers_size {
-                        return Err(ParseError::HeadersTooLarge);
-                    }
-                    let header_slice = &self.buffer[header_start..body_start];
-                    let headers = HeadersParser::parse_with_limits(header_slice, &self.limits)?;
-
-                    // Preserve repeated fields without changing scalar lookup.
-                    for header in headers.iter() {
-                        let header = header?;
-                        request
-                            .headers_mut()
-                            .append_from_slice(header.name(), header.value());
-                    }
-
-                    let body_length = headers.body_length();
                     if matches!(body_length, BodyLength::None) {
                         let consumed = body_start;
                         self.consume(consumed);
@@ -1078,20 +1102,11 @@ impl StatefulParser {
                     // The head was bounded before entering this state. Keep
                     // the decoded cap separate from the wire budget, which also
                     // charges chunk sizes, delimiters, extensions and trailers.
-                    let max_wire_size = self.limits.max_request_size - body_start;
-                    match body_length {
-                        BodyLength::ContentLength(length)
-                            if length > self.body_config.max_size() || length > max_wire_size =>
-                        {
-                            return Err(ParseError::TooLarge);
-                        }
-                        // Even an empty chunked body needs its terminal chunk
-                        // and empty trailer section before it can be complete.
-                        BodyLength::Chunked if max_wire_size < 5 => {
-                            return Err(ParseError::TooLarge);
-                        }
-                        _ => {}
-                    }
+                    let max_wire_size = limits
+                        .max_request_size
+                        .checked_sub(body_start)
+                        .ok_or(ParseError::TooLarge)?;
+                    check_body_budget(body_length, &self.body_config, max_wire_size)?;
                     let stream = streaming_threshold.is_some_and(|threshold| {
                         threshold != usize::MAX
                             && match body_length {
@@ -1109,39 +1124,31 @@ impl StatefulParser {
                         return Ok(ParseStatus::Incomplete);
                     }
                     let body_slice = &self.buffer[body_start..];
-                    match parse_body_with_consumed_and_limits(
+                    match read_buffered_body(
+                        &mut request,
                         body_slice,
                         body_length,
                         &self.body_config,
                         max_wire_size,
-                        &self.limits,
+                        &limits,
                     ) {
-                        Ok((body, body_consumed)) => {
-                            if let Some(body) = body {
-                                request.set_body(Body::Bytes(body));
-                            }
+                        Ok(body_consumed) => {
                             let consumed = body_start
                                 .checked_add(body_consumed)
-                                .filter(|&total| total <= self.limits.max_request_size)
+                                .filter(|&total| total <= limits.max_request_size)
                                 .ok_or(ParseError::TooLarge)?;
                             self.consume(consumed);
                             return Ok(ParseStatus::Complete { request, consumed });
                         }
-                        Err(err) => {
-                            let mapped = map_body_error(err);
-                            if matches!(mapped, ParseError::Incomplete) {
-                                if body_slice.len() >= max_wire_size {
-                                    return Err(ParseError::TooLarge);
-                                }
-                                self.state = ParseState::Body {
-                                    request,
-                                    body_length,
-                                    body_start,
-                                };
-                                return Ok(ParseStatus::Incomplete);
-                            }
-                            return Err(mapped);
+                        Err(ParseError::Incomplete) => {
+                            self.state = ParseState::Body {
+                                request,
+                                body_length,
+                                body_start,
+                            };
+                            return Ok(ParseStatus::Incomplete);
                         }
+                        Err(error) => return Err(error),
                     }
                 }
                 state @ ParseState::Streaming { .. } => {
@@ -1153,6 +1160,7 @@ impl StatefulParser {
     }
 
     fn consume(&mut self, consumed: usize) {
+        self.discarded_prefix = 0;
         if consumed >= self.buffer.len() {
             self.buffer.clear();
         } else {
@@ -1172,30 +1180,37 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn find_header_end_from(buffer: &[u8], start: usize) -> Option<usize> {
-    find_header_end(&buffer[start..]).map(|pos| start + pos)
-}
-
-/// The length of the empty lines (CRLF pairs) at the start of `buffer`.
-fn leading_empty_lines_len(buffer: &[u8]) -> usize {
+/// Charge ignored leading CRLFs to this request, even when they arrive separately.
+fn skip_empty_lines(buffer: &[u8], remaining: &mut usize) -> Result<usize, ParseError> {
     let mut len = 0;
     while buffer[len..].starts_with(b"\r\n") {
+        *remaining = remaining.checked_sub(2).ok_or(ParseError::TooLarge)?;
         len += 2;
     }
-    len
+    Ok(len)
 }
 
-fn parse_request_line_with_len_limit(
+fn parse_bounded_request_line(
     buffer: &[u8],
-    max_len: usize,
+    limits: &ParseLimits,
 ) -> Result<(Request, usize), ParseError> {
-    let line_end = buffer
-        .windows(2)
-        .position(|w| w == b"\r\n")
-        .ok_or(ParseError::Incomplete)?;
-    if line_end > max_len {
-        return Err(ParseError::RequestLineTooLong);
-    }
+    let bound = limits
+        .max_request_size
+        .min(limits.max_request_line_len.saturating_add(2));
+    let search = &buffer[..buffer.len().min(bound)];
+    let Some(line_end) = search.windows(2).position(|w| w == b"\r\n") else {
+        return Err(
+            if buffer.len() > limits.max_request_size && bound == limits.max_request_size {
+                ParseError::TooLarge
+            } else if buffer.strip_suffix(b"\r").unwrap_or(buffer).len()
+                > limits.max_request_line_len
+            {
+                ParseError::RequestLineTooLong
+            } else {
+                ParseError::Incomplete
+            },
+        );
+    };
     let request = parse_request_line(&buffer[..line_end])?;
     Ok((request, line_end + 2))
 }
@@ -2610,6 +2625,155 @@ mod tests {
             Body::Bytes(bytes) => assert_eq!(bytes, b"{\"id\": \"123\"}"),
             _ => panic!("expected bytes body"),
         }
+    }
+
+    #[test]
+    fn complete_request_offsets_preserve_the_pipeline_for_each_body_framing() {
+        let next = b"GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        for (first, expected) in [
+            (b"GET /one HTTP/1.0\r\n\r\n".as_slice(), None),
+            (b"POST /one HTTP/1.1\r\nContent-Length: 0\r\n\r\n", Some(b"".as_slice())),
+            (b"POST /one HTTP/1.1\r\nContent-Length: 4\r\n\r\ntest", Some(b"test")),
+            (
+                b"POST /one HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2;part=one\r\nte\r\n2\r\nst\r\n0\r\nX-End: yes\r\n\r\n",
+                Some(b"test"),
+            ),
+        ] {
+            let prefix = b"\r\n\r\n".as_slice();
+            let wire = [prefix, first, next.as_slice()].concat();
+            let limit = first.len() + prefix.len();
+            let parser = Parser::new().with_max_size(limit);
+            let (direct, consumed) = parser.parse_with_consumed(&wire).unwrap();
+            let ParseStatus::Complete { request: incremental, consumed: increment } =
+                StatefulParser::new().with_max_size(limit).feed(&wire).unwrap()
+            else {
+                panic!("expected a complete first request");
+            };
+            assert_eq!(consumed, prefix.len() + increment);
+            assert_eq!(consumed, prefix.len() + first.len());
+            for req in [direct, incremental, parser.parse(&wire).unwrap()] {
+                assert_eq!(req.path(), "/one");
+                match req.body() {
+                    Body::Empty => assert!(expected.is_none()),
+                    Body::Bytes(bytes) => assert_eq!(Some(bytes.as_slice()), expected),
+                    Body::Stream { .. } => panic!("expected a buffered body"),
+                }
+            }
+            assert_eq!(Parser::new().parse(&wire[consumed..]).unwrap().path(), "/next");
+        }
+    }
+
+    #[test]
+    fn complete_requests_wait_for_fixed_bodies_and_the_final_trailer_delimiter() {
+        for wire in [
+            b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\ndata".as_slice(),
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\nX-Done: yes\r\n\r\n",
+        ] {
+            for end in 0..wire.len() {
+                assert!(matches!(Parser::new().parse(&wire[..end]), Err(ParseError::Incomplete)), "{end}");
+            }
+            let (request, consumed) = Parser::new().parse_with_consumed(wire).unwrap();
+            assert!(matches!(request.body(), Body::Bytes(bytes) if bytes == b"data"));
+            assert_eq!(consumed, wire.len());
+        }
+    }
+
+    #[test]
+    fn complete_requests_apply_wire_limits_and_validate_chunk_metadata() {
+        let head = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice();
+        let framed = [head, b"1\r\nx\r\n0\r\nX-End: yes\r\n\r\n"].concat();
+        assert!(matches!(
+            Parser::new().with_max_size(framed.len() - 1).parse(&framed),
+            Err(ParseError::TooLarge)
+        ));
+        assert!(matches!(
+            Parser::new().with_max_size(head.len() + 4).parse(head),
+            Err(ParseError::TooLarge)
+        ));
+        assert!(matches!(
+            Parser::new()
+                .with_max_size(70)
+                .parse(b"POST / HTTP/1.1\r\nContent-Length: 128\r\n\r\n"),
+            Err(ParseError::TooLarge)
+        ));
+        for body in [
+            b"z\r\n".as_slice(),
+            b"1\r\nxZZ",
+            b"0\r\ninvalid-trailer\r\n\r\n",
+        ] {
+            assert!(matches!(
+                Parser::new().parse(&[head, body].concat()),
+                Err(ParseError::InvalidHeader)
+            ));
+        }
+    }
+
+    #[test]
+    fn ignored_crlfs_consume_the_same_wire_budget_across_reads_and_handoffs() {
+        let head = b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\n".as_slice();
+        let wire = [b"\r\n".as_slice(), head, b"data"].concat();
+        let too_small = wire.len() - 1;
+        assert!(matches!(
+            Parser::new().with_max_size(too_small).parse(&wire),
+            Err(ParseError::TooLarge)
+        ));
+        let mut incremental = StatefulParser::new().with_max_size(too_small);
+        assert!(matches!(
+            incremental.feed(b"\r\n"),
+            Ok(ParseStatus::Incomplete)
+        ));
+        assert!(matches!(incremental.feed(head), Err(ParseError::TooLarge)));
+
+        let mut streaming = StatefulParser::new().with_max_size(wire.len());
+        assert!(matches!(
+            streaming.feed_for_streaming(b"\r\n", 0),
+            Ok(ParseStatus::Incomplete)
+        ));
+        assert!(matches!(
+            streaming.feed_for_streaming(head, 0),
+            Ok(ParseStatus::Incomplete)
+        ));
+        assert_eq!(streaming.take_streaming_head().unwrap().max_wire_size, 4);
+        assert!(matches!(
+            streaming.feed(&wire),
+            Ok(ParseStatus::Complete { .. })
+        ));
+        assert!(matches!(
+            streaming.feed(&wire),
+            Ok(ParseStatus::Complete { .. })
+        ));
+
+        let mut only_prefix = StatefulParser::new().with_max_size(3);
+        assert!(matches!(
+            only_prefix.feed(b"\r\n\r"),
+            Ok(ParseStatus::Incomplete)
+        ));
+        assert!(matches!(only_prefix.feed(b"\n"), Err(ParseError::TooLarge)));
+        assert!(matches!(
+            Parser::new().with_max_size(3).parse(b"\r\n\r\n"),
+            Err(ParseError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn a_request_line_at_its_limit_can_split_the_terminating_crlf() {
+        let line = b"GET / HTTP/1.0";
+        let limits = ParseLimits {
+            max_request_line_len: line.len(),
+            ..ParseLimits::default()
+        };
+        let prefix = [line.as_slice(), b"\r"].concat();
+        let parser = Parser::new().with_limits(limits.clone());
+        assert!(matches!(parser.parse(&prefix), Err(ParseError::Incomplete)));
+        let mut incremental = StatefulParser::new().with_limits(limits);
+        assert!(matches!(
+            incremental.feed(&prefix),
+            Ok(ParseStatus::Incomplete)
+        ));
+        assert!(matches!(
+            incremental.feed(b"\n\r\n"),
+            Ok(ParseStatus::Complete { .. })
+        ));
     }
 
     #[test]

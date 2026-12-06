@@ -8192,6 +8192,18 @@ impl Server {
         self.parser.parse(bytes)
     }
 
+    /// Parse one complete request and return the offset of the next message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an incomplete, malformed or oversized request.
+    pub fn parse_request_with_consumed(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(Request, usize), ParseError> {
+        self.parser.parse_with_consumed(bytes)
+    }
+
     /// Write a response to bytes.
     #[must_use]
     pub fn write_response(&self, response: Response) -> ResponseWrite {
