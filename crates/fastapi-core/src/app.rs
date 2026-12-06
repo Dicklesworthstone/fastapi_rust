@@ -1888,6 +1888,7 @@ impl OpenApiConfig {
 pub struct AppBuilder {
     config: AppConfig,
     routes: Vec<RouteEntry>,
+    webhooks: Vec<(String, RouteEntry)>,
     ws_routes: Vec<WebSocketRouteEntry>,
     mounts: Vec<MountedApp>,
     dependencies: Vec<crate::api_router::RouterDependency>,
@@ -1910,6 +1911,7 @@ impl Default for AppBuilder {
         Self {
             config: AppConfig::default(),
             routes: Vec::new(),
+            webhooks: Vec::new(),
             ws_routes: Vec::new(),
             mounts: Vec::new(),
             dependencies: Vec::new(),
@@ -1928,6 +1930,16 @@ impl Default for AppBuilder {
 }
 
 impl AppBuilder {
+    /// Register the typed contract for a request this application sends to a
+    /// webhook consumer. The event name is the OpenAPI 3.1 webhook key. The
+    /// route describes the consumer's method, parameters, body and responses.
+    /// Its handler is never mounted on the application's HTTP router.
+    #[must_use]
+    pub fn webhook(mut self, name: impl Into<String>, entry: RouteEntry) -> Self {
+        self.webhooks.push((name.into(), entry));
+        self
+    }
+
     /// Creates a new application builder.
     #[must_use]
     pub fn new() -> Self {
@@ -2511,6 +2523,7 @@ impl AppBuilder {
             let spec = Self::generate_openapi_builder(
                 &self.config,
                 &self.routes,
+                &self.webhooks,
                 &self.state,
                 &self.exception_handlers,
                 &openapi_config,
@@ -2646,6 +2659,7 @@ impl AppBuilder {
         App {
             config: self.config,
             routes: self.routes,
+            webhooks: self.webhooks,
             ws_routes: self.ws_routes,
             mounts: self.mounts,
             dependencies: self.dependencies,
@@ -2709,6 +2723,7 @@ impl AppBuilder {
     fn generate_openapi_builder(
         app_config: &AppConfig,
         routes: &[RouteEntry],
+        webhooks: &[(String, RouteEntry)],
         state: &StateContainer,
         exception_handlers: &ExceptionHandlers,
         config: &OpenApiConfig,
@@ -2744,8 +2759,13 @@ impl AppBuilder {
         // Merge definitions before publishing any ambiguous component aliases.
         let mut schemas = HashMap::new();
 
-        // Add operations for each registered route
-        for entry in routes {
+        // Both contracts use the same schemas, response metadata and security registry.
+        let entries = routes.iter().map(|entry| (None, entry)).chain(
+            webhooks
+                .iter()
+                .map(|(name, entry)| (Some(name.as_str()), entry)),
+        );
+        for (webhook, entry) in entries {
             if !entry.include_in_schema {
                 continue;
             }
@@ -2773,9 +2793,16 @@ impl AppBuilder {
                 .route_meta()
                 .is_none()
                 .then(|| Route::new(entry.method, &entry.path));
-            if let Some(route) = entry.route_meta().or(fallback.as_ref())
-                && let Some(operation) = builder.add_route(route)
-            {
+            if let Some(route) = entry.route_meta().or(fallback.as_ref()) {
+                let operation = match webhook {
+                    Some(name) => builder.add_webhook(name, route),
+                    None => {
+                        let Some(operation) = builder.add_route(route) else {
+                            continue;
+                        };
+                        operation
+                    }
+                };
                 if let Some((status, response)) = &entry.openapi.success_response {
                     // add_route supplies a placeholder 200 when there are no declarations.
                     if route.responses.is_empty() {
@@ -2820,6 +2847,7 @@ impl std::fmt::Debug for AppBuilder {
 pub struct App {
     config: AppConfig,
     routes: Vec<RouteEntry>,
+    webhooks: Vec<(String, RouteEntry)>,
     ws_routes: Vec<WebSocketRouteEntry>,
     mounts: Vec<MountedApp>,
     /// Global guards retained for admission of WebSocket sessions.
@@ -2979,6 +3007,7 @@ impl App {
         AppBuilder::generate_openapi_builder(
             &self.config,
             &self.routes[..self.openapi_route_count],
+            &self.webhooks,
             &self.state,
             &self.exception_handlers,
             &self.openapi_config,

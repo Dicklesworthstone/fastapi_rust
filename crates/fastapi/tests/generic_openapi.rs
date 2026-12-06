@@ -5,6 +5,71 @@ use fastapi_rust::prelude::*;
 use fastapi_rust::testing::TestClient;
 use serde_json::{Value, json};
 
+mod webhook_contracts {
+    use super::*;
+
+    #[derive(JsonSchema, Serialize, Deserialize)]
+    struct Delivery {
+        invoice: String,
+    }
+
+    #[post("/consumer", status_code = 202, summary = "Invoice paid")]
+    async fn receive(_delivery: Json<Delivery>, _token: BearerToken) -> Json<String> {
+        panic!("a webhook declaration must never be dispatched locally")
+    }
+
+    fn builder() -> AppBuilder {
+        App::builder()
+            .webhook("invoice.paid", receive_route())
+            .webhook("internal", receive_route().include_in_schema(false))
+    }
+
+    #[test]
+    fn typed_webhooks_are_present_in_served_and_offline_documents_only() {
+        let offline = builder().build();
+        assert_eq!(offline.route_count(), 0);
+        let contract = serde_json::to_value(offline.openapi_builder().build()).unwrap();
+        let client = TestClient::new(
+            builder()
+                .openapi(fastapi_rust::OpenApiConfig::new())
+                .build(),
+        );
+        let served: Value = client.get("/openapi.json").send().json().unwrap();
+        assert_eq!(served["webhooks"], contract["webhooks"]);
+        let hooks = served["webhooks"].as_object().unwrap();
+        assert_eq!(hooks.len(), 1);
+        let operation = &hooks["invoice.paid"]["post"];
+        assert_eq!(operation["summary"], "Invoice paid");
+        assert_eq!(
+            operation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/Delivery"
+        );
+        assert_eq!(
+            served["components"]["schemas"]["Delivery"]["properties"]["invoice"]["type"],
+            "string"
+        );
+        assert_eq!(
+            operation["responses"]["202"]["content"]["application/json"]["schema"]["type"],
+            "string"
+        );
+        assert!(operation["responses"]["422"].is_object());
+        let scheme = operation["security"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap();
+        assert_eq!(
+            served["components"]["securitySchemes"][scheme]["scheme"],
+            "bearer"
+        );
+        assert!(served["paths"].get("/consumer").is_none());
+        for url in ["/consumer", "/invoice.paid"] {
+            assert_eq!(client.post(url).send().status(), StatusCode::NOT_FOUND);
+        }
+    }
+}
+
 #[derive(JsonSchema, Serialize, Deserialize, Validate)]
 struct ExactRangePayload {
     #[validate(range(ge = 9007199254740993, le = 9007199254740995))]

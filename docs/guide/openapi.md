@@ -542,6 +542,36 @@ struct User {
 - Request/response schema coverage and examples
 - Automatic security metadata for arbitrary providers or middleware policies
 
+## Documenting webhook events
+
+Use `AppBuilder::webhook` to describe an HTTP request that a subscriber will
+receive. Register one typed route entry per event and method. The event name
+becomes the key in the OpenAPI 3.1 `webhooks` object. The route signature
+describes the request body, credentials and expected response at the receiver.
+
+```rust
+use fastapi_rust::prelude::*;
+use fastapi_rust::OpenApiConfig;
+
+#[derive(Deserialize, JsonSchema)]
+struct InvoicePaid {
+    invoice_id: String,
+}
+
+#[post("/subscriber", status_code = 202)]
+async fn invoice_paid(_event: Json<InvoicePaid>) {}
+
+let app = App::builder()
+    .openapi(OpenApiConfig::new())
+    .webhook("invoice.paid", invoice_paid_route())
+    .build();
+```
+
+The served document and `app.openapi_builder()` include the same webhook
+contract and shared component definitions. The subscriber chooses the actual
+delivery URL. Registering the declaration neither installs an inbound
+`/subscriber` endpoint nor sends a request.
+
 ## Current Workarounds
 
 Manually define OpenAPI spec and serve it:
