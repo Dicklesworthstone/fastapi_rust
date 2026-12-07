@@ -45,6 +45,8 @@ struct RouteAttrs {
     deprecated: bool,
     /// Default status for successfully converted handler values.
     status_code: Option<u16>,
+    /// Public JSON model used to project and validate the successful result.
+    response_model: Option<Type>,
     /// Declared response types for compile-time checking and OpenAPI.
     responses: Vec<ResponseDecl>,
 }
@@ -62,6 +64,7 @@ impl Parse for RouteAttrs {
             tags: Vec::new(),
             deprecated: false,
             status_code: None,
+            response_model: None,
             responses: Vec::new(),
         };
 
@@ -81,6 +84,12 @@ impl Parse for RouteAttrs {
                 "deprecated" => {
                     // `deprecated` is a flag, no value needed
                     attrs.deprecated = true;
+                }
+                "response_model" => {
+                    input.parse::<Token![=]>()?;
+                    if attrs.response_model.replace(input.parse()?).is_some() {
+                        return Err(syn::Error::new(ident.span(), "duplicate response_model"));
+                    }
                 }
                 "status_code" => {
                     input.parse::<Token![=]>()?;
@@ -161,7 +170,7 @@ impl Parse for RouteAttrs {
                         ident.span(),
                         format!(
                             "unknown route attribute `{ident_str}`.\n\
-                             Valid attributes: summary, description, operation_id, tags, deprecated, status_code, response"
+                             Valid attributes: summary, description, operation_id, tags, deprecated, status_code, response_model, response"
                         ),
                     ));
                 }
@@ -817,7 +826,11 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         .collect();
 
     // Generate compile-time assertion for IntoResponse
-    let into_response_check = if let Some(return_ty) = get_return_type(fn_output) {
+    // After model projection only the converted result must implement IntoResponse.
+    let response_model = attrs.response_model.as_ref();
+    let into_response_check = if let Some(return_ty) = get_return_type(fn_output)
+        && response_model.is_none()
+    {
         let check_fn_name = syn::Ident::new(
             &format!("__assert_into_response_{fn_name}"),
             Span::call_site(),
@@ -961,7 +974,9 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         })
     };
 
-    let return_ty = get_return_type(fn_output);
+    let return_ty = response_model
+        .map(|model| quote! { fastapi_core::ValidatedResponse<#model> })
+        .or_else(|| get_return_type(fn_output));
     let return_type_call = return_ty
         .as_ref()
         .map(|ty| quote! { .return_type::<#ty>() });
@@ -979,7 +994,13 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             quote! { .response_schema::<#ty>(#status, #description) }
         })
         .collect();
-    if return_ty.is_some()
+    if let Some(model) = response_model {
+        if !attrs.responses.iter().any(|r| r.status == success_status) {
+            typed_response_calls.push(
+                quote! { .response_schema::<#model>(#success_status, "Successful response") },
+            );
+        }
+    } else if return_ty.is_some()
         && !attrs
             .responses
             .iter()
@@ -1074,53 +1095,53 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
 
     // Generate response type verification (compile-time check that return matches declared)
     // This uses a marker trait to verify the handler's return type can produce the declared schema
-    let response_type_checks: Vec<proc_macro2::TokenStream> =
-        if let Some(return_ty) = get_return_type(fn_output) {
-            // The declared default schema describes the successful branch, while
-            // errors retain their own status and response conversion.
-            let return_ty = match fn_output {
-                ReturnType::Type(_, ty) => {
-                    let success_ty = generic_types(ty, "Result")
-                        .and_then(|types| types.first().copied())
-                        .unwrap_or(ty);
-                    quote! { #success_ty }
-                }
-                ReturnType::Default => return_ty,
-            };
-            attrs
-                .responses
-                .iter()
-                .filter(|r| r.status == success_status)
-                .map(|resp| {
-                    let check_fn_name = syn::Ident::new(
-                        &format!("__assert_response_type_{fn_name}"),
-                        Span::call_site(),
-                    );
-                    let resp_ty = &resp.type_path;
-                    quote! {
-                        #[doc(hidden)]
-                        #[allow(dead_code)]
-                        const _: () = {
-                            // Verify the handler can produce the declared response type.
-                            // This checks that ReturnType: ResponseProduces<DeclaredType>
-                            fn #check_fn_name<R, T>()
-                            where
-                                R: fastapi_core::ResponseProduces<T>,
-                            {}
-
-                            fn __trigger_check() {
-                                #check_fn_name::<#return_ty, #resp_ty>();
-                            }
-                        };
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
+    let response_type_checks: Vec<proc_macro2::TokenStream> = if let Some(return_ty) = return_ty {
+        // The declared default schema describes the successful branch, while
+        // errors retain their own status and response conversion.
+        let return_ty = match (response_model, fn_output) {
+            (Some(model), _) => quote! { #model },
+            (_, ReturnType::Type(_, ty)) => {
+                let success_ty = generic_types(ty, "Result")
+                    .and_then(|types| types.first().copied())
+                    .unwrap_or(ty);
+                quote! { #success_ty }
+            }
+            (_, ReturnType::Default) => return_ty,
         };
+        attrs
+            .responses
+            .iter()
+            .filter(|r| r.status == success_status)
+            .map(|resp| {
+                let check_fn_name = syn::Ident::new(
+                    &format!("__assert_response_type_{fn_name}"),
+                    Span::call_site(),
+                );
+                let resp_ty = &resp.type_path;
+                quote! {
+                    #[doc(hidden)]
+                    #[allow(dead_code)]
+                    const _: () = {
+                        // Verify the handler can produce the declared response type.
+                        // This checks that ReturnType: ResponseProduces<DeclaredType>
+                        fn #check_fn_name<R, T>()
+                        where
+                            R: fastapi_core::ResponseProduces<T>,
+                        {}
+
+                        fn __trigger_check() {
+                            #check_fn_name::<#return_ty, #resp_ty>();
+                        }
+                    };
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // Generate response metadata builder calls
-    let response_calls: Vec<proc_macro2::TokenStream> = attrs
+    let mut response_calls: Vec<proc_macro2::TokenStream> = attrs
         .responses
         .iter()
         .map(|resp| {
@@ -1130,6 +1151,13 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             quote! { .response(#status, #type_name, #description) }
         })
         .collect();
+
+    if let Some(model) = response_model
+        && !attrs.responses.iter().any(|r| r.status == success_status)
+    {
+        let name = extract_type_name(model);
+        response_calls.push(quote! { .response(#success_status, #name, "Successful response") });
+    }
 
     // Generate extraction + invocation wrapper for runtime routing.
     let mut arg_extracts: Vec<proc_macro2::TokenStream> = Vec::new();
@@ -1291,6 +1319,11 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     } else {
         quote! { #fn_name(#(#call_args),*) }
     };
+    let project_model = response_model.map(|model| {
+        quote! {
+            let out = fastapi_core::response::IntoModelResponse::<#model>::into_model_response(out);
+        }
+    });
     let convert_handler_response = attrs.status_code.map_or_else(
         || quote! { v.into_response_with_context(ctx, req) },
         |status| {
@@ -1383,6 +1416,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
                 Box::pin(async move {
                     #extract_arguments
                     let out = #call_handler;
+                    #project_model
                     __into_response_with_context(ctx, req, out)
                 }) as fastapi_core::BoxFuture<'_, fastapi_core::Response>
             });

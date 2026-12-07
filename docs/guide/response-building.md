@@ -189,6 +189,35 @@ The core response type includes built-in helpers (examples):
 - `Response::json(&value)` to create a JSON response (sets `Content-Type`)
 - `ResponseFactory::*` helpers in testing/fixtures for common statuses
 
+## Declaring a public response model
+
+Use `response_model` when the source includes fields outside the public contract.
+The route can return `Json<Source>`, a `serde_json::Value`, or either inside
+`Result`. Only the declared model needs a schema and response validation.
+
+```rust
+#[derive(Serialize, Deserialize, Validate, JsonSchema)]
+struct PublicUser { name: String }
+
+#[get("/me", response_model = PublicUser)]
+async fn me() -> serde_json::Value {
+    serde_json::json!({"name": "Sam", "internal_id": 123})
+}
+```
+
+The response is `{"name":"Sam"}`. Serde deserializes the source into the public
+model, applies its defaults and unknown-field policy, and serializes that model
+with its output names. The source must supply the model's **input** names,
+including any deserialization aliases. Serde flatten maps retain the extra keys
+the model explicitly captures. OpenAPI documents the model's **output** schema.
+For a collection, declare `response_model = Vec<PublicUser>`.
+
+A missing required field, incompatible value, serialization error or failed
+`Validate` constraint reaches the application's `ResponseValidationError`
+handler (500 by default). Handler errors and explicit `Response` values retain
+their own behavior. For manual projection use
+`ValidatedResponse::<PublicUser>::project_from(&source)`.
+
 ## Validated Models and Response Projection
 
 `ValidatedResponse<T>` validates the complete model before serializing or filtering

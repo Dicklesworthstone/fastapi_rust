@@ -3419,6 +3419,69 @@ impl<T: ResponseModel> ValidatedResponse<T> {
     }
 }
 
+impl<M: ResponseModel + serde::de::DeserializeOwned> ValidatedResponse<M> {
+    /// Build a public response model from another serializable representation.
+    ///
+    /// Serde first serializes the source, then reads the declared model using
+    /// its deserialization names, defaults and unknown-field policy. Only the
+    /// resulting model is validated and written to the HTTP response.
+    #[allow(clippy::result_large_err)]
+    pub fn project_from(source: &impl Serialize) -> Result<Self, crate::ResponseValidationError> {
+        let bytes = serde_json::to_vec(source)
+            .map_err(|err| crate::ResponseValidationError::serialization_failed(err.to_string()))?;
+        serde_json::from_slice(&bytes)
+            .map(Self::new)
+            .map_err(|err| crate::ResponseValidationError::model_validation_failed(err.to_string()))
+    }
+}
+
+/// Converts a route result to its explicitly declared response model.
+/// The handler error and explicit response branches retain their normal dispatch.
+#[doc(hidden)]
+pub trait IntoModelResponse<M> {
+    type Output: IntoResponse;
+
+    fn into_model_response(self) -> Self::Output;
+}
+
+impl<S, M> IntoModelResponse<M> for crate::Json<S>
+where
+    S: Serialize,
+    M: ResponseModel + serde::de::DeserializeOwned,
+{
+    type Output = Result<ValidatedResponse<M>, crate::ResponseValidationError>;
+
+    fn into_model_response(self) -> Self::Output {
+        ValidatedResponse::project_from(&self.0)
+    }
+}
+
+impl<M: ResponseModel + serde::de::DeserializeOwned> IntoModelResponse<M> for serde_json::Value {
+    type Output = Result<ValidatedResponse<M>, crate::ResponseValidationError>;
+
+    fn into_model_response(self) -> Self::Output {
+        serde_json::from_value(self)
+            .map(ValidatedResponse::new)
+            .map_err(|err| crate::ResponseValidationError::model_validation_failed(err.to_string()))
+    }
+}
+
+impl<M> IntoModelResponse<M> for Response {
+    type Output = Self;
+
+    fn into_model_response(self) -> Self::Output {
+        self
+    }
+}
+
+impl<M, T: IntoModelResponse<M>, E: IntoResponse + 'static> IntoModelResponse<M> for Result<T, E> {
+    type Output = Result<T::Output, E>;
+
+    fn into_model_response(self) -> Self::Output {
+        self.map(T::into_model_response)
+    }
+}
+
 impl<T: ResponseModel> IntoResponse for ValidatedResponse<T> {
     fn openapi_success_response() -> Option<(StatusCode, fastapi_openapi::Response)> {
         Some(documented_body("application/json", None))
