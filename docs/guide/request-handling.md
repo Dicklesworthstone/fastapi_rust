@@ -103,6 +103,33 @@ async fn get_user(_cx: &Cx, id: Path<i64>, q: Query<Pagination>) -> StatusCode {
 }
 ```
 
+## Named inputs on route arguments
+
+Use `#[query]`, `#[header]`, or `#[cookie]` on a handler argument to select its
+source directly. The binding supplies the wire name. For headers, underscores
+become hyphens. An explicit `alias` supplies the exact name for extraction,
+validation errors, and OpenAPI.
+
+```rust
+use fastapi_rust::prelude::*;
+
+#[get("/search")]
+async fn search(
+    #[query(alias = "tag")] tags: Vec<String>,
+    #[header] x_request_id: String,
+    #[cookie(alias = "session-id")] session: Option<u64>,
+) -> Json<String> {
+    Json(format!("{x_request_id}: {tags:?} {session:?}"))
+}
+```
+
+Here, `?tag=rust&tag=web` supplies both tags, and `x-request-id` is required.
+`#[header] Vec<T>` reads each field occurrence in order. `Option<T>` accepts an
+absent input while preserving errors for malformed supplied values. These
+arguments use the same typed extraction and error handling as `QueryParam`,
+`NamedHeader`, `HeaderValues`, and `Cookie`. Direct Rust callers pass the declared
+argument types.
+
 ## Named query parameters
 
 Use `QueryParam<T, N>` to bind an individual query key in a route signature.

@@ -718,26 +718,140 @@ fn get_return_type(output: &ReturnType) -> Option<proc_macro2::TokenStream> {
     }
 }
 
+fn is_named_input(attr: &syn::Attribute) -> bool {
+    ["query", "header", "cookie"]
+        .iter()
+        .any(|name| attr.path().is_ident(*name))
+}
+
+/// Lower a named argument to an ordinary extractor for route analysis. The
+/// handler keeps its declared type, so direct Rust calls need no wrappers.
+fn lower_named_parameter(
+    arg: &mut FnArg,
+    handler: &syn::Ident,
+    index: usize,
+) -> syn::Result<Option<proc_macro2::TokenStream>> {
+    let FnArg::Typed(parameter) = arg else {
+        return Ok(None);
+    };
+    let mut sources = parameter.attrs.iter().filter(|attr| is_named_input(attr));
+    let Some(source) = sources.next() else {
+        return Ok(None);
+    };
+    if let Some(other) = sources.next() {
+        return Err(syn::Error::new_spanned(
+            other,
+            "choose one parameter source",
+        ));
+    }
+    if parameter
+        .attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("body"))
+    {
+        return Err(syn::Error::new_spanned(
+            source,
+            "a body parameter cannot also have a named input source",
+        ));
+    }
+    let header = source.path().is_ident("header");
+    let mut alias = None;
+    if !matches!(source.meta, syn::Meta::Path(_)) {
+        source.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("alias") || alias.is_some() {
+                return Err(meta.error("expected one alias = \"name\""));
+            }
+            let literal = meta.value()?.parse::<LitStr>()?;
+            if literal.value().is_empty() {
+                return Err(syn::Error::new_spanned(
+                    literal,
+                    "parameter alias must not be empty",
+                ));
+            }
+            alias = Some(literal.value());
+            Ok(())
+        })?;
+    }
+    let name = if let Some(alias) = alias {
+        alias
+    } else if let syn::Pat::Ident(binding) = &*parameter.pat {
+        let name = binding.ident.unraw().to_string();
+        if header { name.replace('_', "-") } else { name }
+    } else {
+        return Err(syn::Error::new_spanned(
+            &parameter.pat,
+            "provide a binding name or a wire alias for this parameter",
+        ));
+    };
+    let key = quote::format_ident!("__FastapiParam_{}_{}", handler.unraw(), index);
+    let optional = generic_types(&parameter.ty, "Option").and_then(|args| args.first().copied());
+    let value = optional.unwrap_or(&parameter.ty);
+    let (marker, extractor) = if header {
+        let extractor = if let Some(element) =
+            generic_types(value, "Vec").and_then(|args| args.first().copied())
+        {
+            quote! { fastapi_core::extract::HeaderValues<#element, #key> }
+        } else {
+            quote! { fastapi_core::extract::NamedHeader<#value, #key> }
+        };
+        (quote! { fastapi_core::extract::HeaderName }, extractor)
+    } else if source.path().is_ident("cookie") {
+        (
+            quote! { fastapi_core::extract::CookieName },
+            quote! { fastapi_core::extract::Cookie<#value, #key> },
+        )
+    } else {
+        (
+            quote! { fastapi_core::extract::QueryName },
+            quote! { fastapi_core::extract::QueryParam<#value, #key> },
+        )
+    };
+    *parameter.ty = if optional.is_some() {
+        syn::parse_quote! { ::core::option::Option<#extractor> }
+    } else {
+        syn::parse_quote! { #extractor }
+    };
+    Ok(Some(quote! {
+        #[doc(hidden)]
+        #[allow(non_camel_case_types)]
+        struct #key;
+        impl #marker for #key {
+            const NAME: &'static str = #name;
+        }
+    }))
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenStream {
     let attrs = parse_macro_input!(attr as RouteAttrs);
     let mut input_fn = parse_macro_input!(item as ItemFn);
-    let json_fields = match json_body_parameters(&input_fn.sig.inputs) {
+    // Analyze named parameters as their canonical extractors, while preserving
+    // the user's Rust signature and ordinary attributes on the emitted handler.
+    let mut route_inputs = input_fn.sig.inputs.clone();
+    let mut parameter_keys = Vec::with_capacity(route_inputs.len());
+    for (index, parameter) in route_inputs.iter_mut().enumerate() {
+        match lower_named_parameter(parameter, &input_fn.sig.ident, index) {
+            Ok(key) => parameter_keys.push(key),
+            Err(error) => return error.to_compile_error().into(),
+        }
+    }
+    let json_fields = match json_body_parameters(&route_inputs) {
         Ok(fields) => fields,
         Err(error) => return error.to_compile_error().into(),
     };
-    // The helper attribute belongs to this route macro. Keep all ordinary
-    // parameter attributes on the emitted Rust function.
     for arg in &mut input_fn.sig.inputs {
         if let FnArg::Typed(parameter) = arg {
-            parameter.attrs.retain(|attr| !attr.path().is_ident("body"));
+            parameter
+                .attrs
+                .retain(|attr| !attr.path().is_ident("body") && !is_named_input(attr));
         }
     }
 
     let fn_name = &input_fn.sig.ident;
     let fn_vis = &input_fn.vis;
     let fn_block = &input_fn.block;
-    let fn_inputs = &input_fn.sig.inputs;
+    let handler_inputs = &input_fn.sig.inputs;
+    let fn_inputs = &route_inputs;
     let fn_output = &input_fn.sig.output;
     let fn_asyncness = &input_fn.sig.asyncness;
     let fn_attrs = &input_fn.attrs;
@@ -1432,7 +1546,14 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
                 Err(response) => return response,
             };
         });
-        call_args.push(quote! { #ident });
+        let argument = if parameter_keys[i].is_none() {
+            quote! { #ident }
+        } else if generic_types(ty, "Option").is_some() {
+            quote! { #ident.map(|parameter| parameter.into_inner()) }
+        } else {
+            quote! { #ident.into_inner() }
+        };
+        call_args.push(argument);
     }
 
     let extract_arguments = if extracted_args.is_empty() {
@@ -1475,10 +1596,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     let expanded = quote! {
         // Original function preserved for direct calling
         #(#fn_attrs)*
-        #fn_vis #fn_asyncness fn #fn_name(#fn_inputs) #fn_output #fn_block
-
-        // Compile-time assertions: all extractor parameters must implement FromRequest
-        #(#from_request_checks)*
+        #fn_vis #fn_asyncness fn #fn_name(#handler_inputs) #fn_output #fn_block
 
         // Compile-time assertion: return type must implement IntoResponse
         #into_response_check
@@ -1511,7 +1629,10 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         /// both extractor errors and handler return values into a [`fastapi_core::Response`].
         #[allow(non_snake_case)]
         pub fn #route_entry_fn_name() -> fastapi_core::RouteEntry {
+            #(#parameter_keys)*
             #(#query_keys)*
+            // Keep generated input markers and their bounds local to this factory.
+            #(#from_request_checks)*
             fn __into_response_with_context<T: fastapi_core::IntoResponse>(
                 ctx: &fastapi_core::RequestContext,
                 req: &fastapi_core::Request,
@@ -1606,6 +1727,33 @@ mod tests {
         }
         let attrs: super::RouteAttrs = syn::parse_quote! { "/items" };
         assert_eq!(attrs.status_code, None);
+    }
+
+    #[test]
+    fn named_parameters_reject_ambiguous_sources_and_aliases() {
+        let handler = syn::parse_quote!(route);
+        for (mut argument, expected) in [
+            (
+                syn::parse_quote!(#[query] #[header] key: String),
+                "choose one",
+            ),
+            (
+                syn::parse_quote!(#[body(embed)] #[query] key: Json<String>),
+                "body parameter",
+            ),
+            (
+                syn::parse_quote!(#[query(alias = "")] key: u32),
+                "must not be empty",
+            ),
+            (
+                syn::parse_quote!(#[header(alias = "a", alias = "b")] key: String),
+                "expected one alias",
+            ),
+            (syn::parse_quote!(#[cookie] _: String), "binding name"),
+        ] {
+            let error = super::lower_named_parameter(&mut argument, &handler, 0).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     #[test]
