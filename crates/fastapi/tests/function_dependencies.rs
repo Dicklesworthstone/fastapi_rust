@@ -4,6 +4,7 @@ use fastapi_rust::prelude::*;
 use fastapi_rust::testing::TestClient;
 use fastapi_rust::{OAuth2BearerError, OAuth2PasswordBearerConfig, OpenApiConfig};
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone)]
@@ -97,4 +98,65 @@ fn typed_provider_preserves_errors_and_configured_openapi_scheme() {
             .unwrap()
             .contains(&serde_json::json!({"Accounts": []}))
     );
+}
+
+#[derive(Default)]
+struct NameCalls {
+    primary: AtomicUsize,
+    replica: AtomicUsize,
+}
+
+#[depends(provider = PrimaryName)]
+fn primary_name(
+    calls: State<Arc<NameCalls>>,
+) -> Result<String, fastapi_core::extract::StateExtractError> {
+    let n = calls.primary.fetch_add(1, Ordering::Relaxed);
+    Ok(format!("primary-{n}"))
+}
+
+#[depends(provider = ReplicaName)]
+async fn replica_name(
+    calls: State<Arc<NameCalls>>,
+) -> Result<String, fastapi_core::extract::StateExtractError> {
+    let n = calls.replica.fetch_add(1, Ordering::Relaxed);
+    Ok(format!("replica-{n}"))
+}
+
+#[get("/names")]
+async fn names(
+    primary: Depends<PrimaryName>,
+    replica: Depends<ReplicaName>,
+    cached: Depends<PrimaryName>,
+    fresh: Depends<ReplicaName, NoCache>,
+) -> Json<[String; 4]> {
+    Json([
+        primary.into_inner().0,
+        replica.into_inner().0,
+        cached.into_inner().0,
+        fresh.into_inner().0,
+    ])
+}
+
+#[test]
+fn named_providers_share_a_result_type_with_independent_cache_and_overrides() {
+    let app = || {
+        App::builder()
+            .state(Arc::new(NameCalls::default()))
+            .route_entry(names_route())
+            .build()
+    };
+    let client = TestClient::new(app());
+    let first = client.get("/names").send().json::<[String; 4]>().unwrap();
+    assert_eq!(first, ["primary-0", "replica-0", "primary-0", "replica-1"]);
+    let second = client.get("/names").send().json::<[String; 4]>().unwrap();
+    assert_eq!(second, ["primary-1", "replica-2", "primary-1", "replica-3"]);
+
+    let overridden = app();
+    overridden.override_dependency_value(PrimaryName("override".to_owned()));
+    let values = TestClient::new(overridden)
+        .get("/names")
+        .send()
+        .json::<[String; 4]>()
+        .unwrap();
+    assert_eq!(values, ["override", "replica-0", "override", "replica-1"]);
 }

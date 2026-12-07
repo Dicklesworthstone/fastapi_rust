@@ -40,8 +40,10 @@ mod validate;
 /// order and their errors convert to `Error` via `From`. The provider may also
 /// borrow `&Cx`, `&RequestContext`, `&Request`, or `&mut Request`. Both sync and
 /// async functions work with the usual `Depends<Value>` cache, scopes and overrides.
-/// A value type has one provider implementation. Distinct providers for the same
-/// underlying value can use distinct newtypes.
+/// Use `provider = PrimaryPool` to generate a distinct injectable newtype for the
+/// result. Routes can then take `Depends<PrimaryPool>`. Two functions returning
+/// the same type get independent caches and overrides. Direct function calls
+/// retain the declared result type.
 ///
 /// Use `security = ExtractorType` to expose a credential extractor's OpenAPI
 /// metadata, and `is_missing = predicate` to classify absent inputs when a route

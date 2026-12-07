@@ -42,6 +42,37 @@ async fn profile(_cx: &Cx, db: Depends<Database>) -> StatusCode {
 }
 ```
 
+### Functions that return the same type
+
+Use `provider = Name` to give a function its own injectable type. This works
+with library types and primitives, and lets several functions return the same
+type. Each named provider has its own cache entry and override.
+
+```rust
+use fastapi_rust::prelude::*;
+use std::convert::Infallible;
+
+#[depends(provider = Primary)]
+fn primary() -> Result<String, Infallible> {
+    Ok("primary".to_owned())
+}
+
+#[depends(provider = Replica)]
+fn replica() -> Result<String, Infallible> {
+    Ok("replica".to_owned())
+}
+
+#[get("/destinations")]
+async fn destinations(primary: Depends<Primary>, replica: Depends<Replica>) -> Json<[String; 2]> {
+    Json([primary.into_inner().0, replica.into_inner().0])
+}
+```
+
+The generated tuple struct has the function's visibility and dereferences to its
+value. A direct call to `primary()` still returns `Result<String, Infallible>`.
+An application can replace only the primary with
+`app.override_dependency_value(Primary("test".to_owned()))`.
+
 ### Scopes and Caching
 
 Dependency caching and resource lifetime are independent. By default, a provider

@@ -10,6 +10,7 @@ use syn::{
 pub(crate) struct Options {
     security: Option<Type>,
     is_missing: Option<ExprPath>,
+    provider: Option<syn::Ident>,
 }
 
 impl Parse for Options {
@@ -22,10 +23,12 @@ impl Parse for Options {
                 options.security = Some(input.parse()?);
             } else if name == "is_missing" && options.is_missing.is_none() {
                 options.is_missing = Some(input.parse()?);
+            } else if name == "provider" && options.provider.is_none() {
+                options.provider = Some(input.parse()?);
             } else {
                 return Err(syn::Error::new(
                     name.span(),
-                    "expected one security or is_missing option",
+                    "expected at most one of each option: provider, security, is_missing",
                 ));
             }
             if !input.is_empty() {
@@ -110,7 +113,44 @@ pub(crate) fn expand(options: Options, function: ItemFn) -> syn::Result<TokenStr
 
     let name = &signature.ident;
     let await_call = signature.asyncness.map(|_| quote!(.await));
-    let (impl_generics, _, where_clause) = signature.generics.split_for_impl();
+    let (impl_generics, type_generics, where_clause) = signature.generics.split_for_impl();
+    let cfg: Vec<_> = function
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("cfg"))
+        .collect();
+    let (declaration, provider_type, resolve) = if let Some(provider) = options.provider {
+        let visibility = &function.vis;
+        let doc = format!("Dependency supplied by the `{name}` function.");
+        let declaration = quote! {
+            #(#cfg)*
+            #[doc = #doc]
+            #visibility struct #provider #impl_generics (pub #value) #where_clause;
+
+            #(#cfg)*
+            impl #impl_generics ::core::clone::Clone for #provider #type_generics #where_clause {
+                fn clone(&self) -> Self { Self(::core::clone::Clone::clone(&self.0)) }
+            }
+
+            #(#cfg)*
+            impl #impl_generics ::core::ops::Deref for #provider #type_generics #where_clause {
+                type Target = #value;
+
+                fn deref(&self) -> &Self::Target { &self.0 }
+            }
+        };
+        (
+            declaration,
+            quote! { #provider #type_generics },
+            quote! { #name(#(#arguments),*) #await_call .map(Self) },
+        )
+    } else {
+        (
+            TokenStream::new(),
+            quote! { #value },
+            quote! { #name(#(#arguments),*) #await_call },
+        )
+    };
     let missing = options.is_missing.map(|predicate| {
         quote! {
             fn is_missing(error: &Self::Error) -> bool { #predicate(error) }
@@ -124,15 +164,12 @@ pub(crate) fn expand(options: Options, function: ItemFn) -> syn::Result<TokenStr
             <#ty as fastapi_core::FromRequest>::security_metadata_with_state(state)
         }
     });
-    let cfg = function
-        .attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("cfg"));
     Ok(quote! {
         #function
+        #declaration
 
         #(#cfg)*
-        impl #impl_generics fastapi_core::FromDependency for #value #where_clause {
+        impl #impl_generics fastapi_core::FromDependency for #provider_type #where_clause {
             type Error = #error;
             #missing
             #security
@@ -141,7 +178,7 @@ pub(crate) fn expand(options: Options, function: ItemFn) -> syn::Result<TokenStr
                 __req: &mut fastapi_core::Request,
             ) -> ::core::result::Result<Self, Self::Error> {
                 #(#extraction)*
-                #name(#(#arguments),*) #await_call
+                #resolve
             }
         }
     })
