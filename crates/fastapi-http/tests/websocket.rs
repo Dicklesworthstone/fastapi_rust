@@ -13,6 +13,67 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 #[test]
+fn websocket_admission_rate_limits_the_tcp_peer_despite_spoofed_headers() {
+    use fastapi_core::middleware::{RateLimitMiddleware, RemoteAddr};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler_calls = Arc::clone(&calls);
+    let app = App::builder()
+        .middleware(
+            RateLimitMiddleware::builder()
+                .requests(1)
+                .per_hour(1)
+                .build(),
+        )
+        .websocket(
+            "/ws",
+            move |_: &RequestContext, request: &mut Request, mut ws: WebSocket| {
+                handler_calls.fetch_add(1, Ordering::SeqCst);
+                let peer = request
+                    .get_extension::<RemoteAddr>()
+                    .map_or_else(|| "missing".to_owned(), ToString::to_string);
+                async move {
+                    ws.read_text().await?;
+                    ws.send_text(&peer).await
+                }
+            },
+        )
+        .build();
+    let fixture = spawn_draining_app(app, Duration::from_secs(2), None);
+    for (index, spoofed) in ["192.0.2.10", "198.51.100.20"].into_iter().enumerate() {
+        let mut client = TcpStream::connect(fixture.addr).expect("connect WebSocket");
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("read timeout");
+        write!(client,
+            "GET /ws HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Forwarded-For: {spoofed}\r\nX-Real-IP: {spoofed}\r\n\r\n",
+            fixture.addr
+        ).expect("handshake");
+        if index == 0 {
+            assert!(read_until_double_crlf(&mut client, 16384).starts_with(b"HTTP/1.1 101"));
+            client
+                .write_all(&ws_masked_frame(0x1, b"peer?", [1, 2, 3, 4]))
+                .expect("ask for connection identity");
+            assert_eq!(
+                ws_read_unmasked_frame(&mut client),
+                (0x1, b"127.0.0.1".to_vec()),
+                "the upgraded session must retain the actual TCP peer"
+            );
+        } else {
+            let mut response = String::new();
+            client
+                .read_to_string(&mut response)
+                .expect("denied handshake");
+            assert!(response.starts_with("HTTP/1.1 429 "), "{response}");
+            assert!(!response.contains("101 Switching Protocols"));
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    fixture.server.shutdown();
+    fixture.join();
+}
+
+#[test]
 fn default_app_serves_http_while_websocket_is_open_and_runs_lifecycle_hooks() {
     // App::serve binds its own listener. Reserve an ephemeral port before
     // starting it, then retry only connection refusal until binding finishes.

@@ -7,6 +7,181 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 #[test]
+fn http2_peer_reaches_header_admission_and_every_request_stream() {
+    use fastapi_core::StatusCode;
+    use fastapi_core::middleware::RemoteAddr;
+
+    for mode in 0..3 {
+        let config = ServerConfig::new("127.0.0.1:0").with_pre_body_validator(
+            fastapi_http::FnValidator::new("actual-peer", |request: &Request| {
+                if request.get_extension::<RemoteAddr>()
+                    == Some(&RemoteAddr(std::net::Ipv4Addr::LOCALHOST.into()))
+                {
+                    Ok(())
+                } else {
+                    Err(Response::with_status(StatusCode::FORBIDDEN))
+                }
+            }),
+        );
+        let app = App::builder()
+            .post("/peer", |_: &RequestContext, request: &mut Request| {
+                let peer = request
+                    .get_extension::<RemoteAddr>()
+                    .map_or_else(|| "missing".to_owned(), ToString::to_string);
+                std::future::ready(
+                    Response::ok()
+                        .header("x-peer-addr", peer.into_bytes())
+                        .body(ResponseBody::Bytes(b"peer-ok".to_vec())),
+                )
+            })
+            .build();
+        let (server, addr, thread) = match mode {
+            0 => spawn_server_with_config(app, config),
+            1 => spawn_server_handler_with_config(
+                &(Arc::new(app) as Arc<dyn fastapi_core::Handler>),
+                config,
+            ),
+            _ => spawn_server_closure_with_config(config),
+        };
+        let mut client = TcpStream::connect(addr).expect("connect H2");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(PREFACE).unwrap();
+        write_frame(&mut client, 0x4, 0, 0, &[]);
+        read_settings_handshake(&mut client);
+        write_frame(&mut client, 0x4, 1, 0, &[]);
+        for (id, spoofed) in [(1, "192.0.2.10"), (3, "198.51.100.20")] {
+            let mut request = Vec::new();
+            for (name, value) in [
+                (":method", "POST"),
+                (":path", "/peer"),
+                (":scheme", "http"),
+                (":authority", "localhost"),
+                ("content-length", "4"),
+                ("expect", "100-continue"),
+                ("x-forwarded-for", spoofed),
+                ("x-real-ip", spoofed),
+            ] {
+                fastapi_http::http2::hpack_encode_literal_without_indexing(
+                    &mut request,
+                    name.as_bytes(),
+                    value.as_bytes(),
+                );
+            }
+            write_frame(&mut client, 0x1, 0x4, id, &request);
+            let headers = fastapi_http::http2::HpackDecoder::new()
+                .decode(&read_header_block(&mut client, id))
+                .unwrap();
+            assert!(
+                headers.contains(&(b":status".to_vec(), b"100".to_vec())),
+                "mode {mode}: peer metadata must be available before DATA: {headers:?}"
+            );
+            write_frame(&mut client, 0, 1, id, b"body");
+            let headers = fastapi_http::http2::HpackDecoder::new()
+                .decode(&read_header_block(&mut client, id))
+                .unwrap();
+            assert!(headers.contains(&(b":status".to_vec(), b"200".to_vec())));
+            assert!(
+                headers.contains(&(b"x-peer-addr".to_vec(), b"127.0.0.1".to_vec())),
+                "mode {mode}, stream {id}: {headers:?}"
+            );
+            let expected = if mode == 2 {
+                b"closure-path-ok".as_slice()
+            } else {
+                b"peer-ok".as_slice()
+            };
+            assert_eq!(read_data_body(&mut client, id), expected);
+        }
+        client.shutdown(Shutdown::Both).unwrap();
+        server.shutdown();
+        drop(TcpStream::connect(addr));
+        thread.join().expect("peer metadata server join");
+    }
+}
+
+#[test]
+fn tcp_rate_limits_share_the_real_peer_across_http1_http2_and_new_connections() {
+    use fastapi_core::middleware::RateLimitMiddleware;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for erased_handler in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let app = App::builder()
+            .middleware(
+                RateLimitMiddleware::builder()
+                    .requests(1)
+                    .per_hour(1)
+                    .build(),
+            )
+            .get("/limited", move |_: &RequestContext, _: &mut Request| {
+                handler_calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Response::ok().body(ResponseBody::Bytes(b"allowed".to_vec())))
+            })
+            .build();
+        let (server, addr, thread) = if erased_handler {
+            spawn_server_handler(&(Arc::new(app) as Arc<dyn fastapi_core::Handler>))
+        } else {
+            spawn_server(app)
+        };
+        for (spoofed, status) in [("192.0.2.10", "200"), ("198.51.100.20", "429")] {
+            let mut client = TcpStream::connect(addr).expect("connect H1");
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(client,
+                "GET /limited HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: {spoofed}\r\nX-Real-IP: {spoofed}\r\nConnection: close\r\n\r\n"
+            ).unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{response}"
+            );
+        }
+
+        let mut client = TcpStream::connect(addr).expect("connect H2");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(PREFACE).unwrap();
+        write_frame(&mut client, 0x4, 0, 0, &[]);
+        read_settings_handshake(&mut client);
+        write_frame(&mut client, 0x4, 1, 0, &[]);
+        let mut request = Vec::new();
+        for (name, value) in [
+            (":method", "GET"),
+            (":path", "/limited"),
+            (":scheme", "http"),
+            (":authority", "localhost"),
+            ("x-forwarded-for", "203.0.113.30"),
+            ("x-real-ip", "203.0.113.30"),
+        ] {
+            fastapi_http::http2::hpack_encode_literal_without_indexing(
+                &mut request,
+                name.as_bytes(),
+                value.as_bytes(),
+            );
+        }
+        write_frame(&mut client, 0x1, 0x5, 1, &request);
+        let headers = fastapi_http::http2::HpackDecoder::new()
+            .decode(&read_header_block(&mut client, 1))
+            .unwrap();
+        assert!(
+            headers.contains(&(b":status".to_vec(), b"429".to_vec())),
+            "changing protocol or forwarding headers must not create a new IP bucket: {headers:?}"
+        );
+        assert!(!read_data_body(&mut client, 1).is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        client.shutdown(Shutdown::Both).unwrap();
+        server.shutdown();
+        drop(TcpStream::connect(addr));
+        thread.join().expect("rate limit server join");
+    }
+}
+
+#[test]
 fn head_and_bodyless_statuses_end_at_headers_on_http1_and_http2() {
     use fastapi_core::StatusCode;
 
@@ -2487,8 +2662,14 @@ fn spawn_server_handler_with_config(
 }
 
 fn spawn_server_closure() -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
+    spawn_server_closure_with_config(ServerConfig::new("127.0.0.1:0"))
+}
+
+fn spawn_server_closure_with_config(
+    config: ServerConfig,
+) -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandle<()>) {
     let server = Arc::new(TcpServer::new(
-        ServerConfig::new("127.0.0.1:0").with_body_streaming_threshold(usize::MAX),
+        config.with_body_streaming_threshold(usize::MAX),
     ));
     let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
 
@@ -2505,13 +2686,17 @@ fn spawn_server_closure() -> (Arc<TcpServer>, SocketAddr, std::thread::JoinHandl
                 addr_tx.send(local_addr).expect("addr send must succeed");
 
                 let _ = server
-                    .serve_on(
-                        &cx,
-                        listener,
-                        |_ctx: RequestContext, _req: &mut Request| async move {
-                            Response::ok().body(ResponseBody::Bytes(b"closure-path-ok".to_vec()))
-                        },
-                    )
+                    .serve_on(&cx, listener, |_ctx: RequestContext, req: &mut Request| {
+                        let mut response =
+                            Response::ok().body(ResponseBody::Bytes(b"closure-path-ok".to_vec()));
+                        if let Some(peer) =
+                            req.get_extension::<fastapi_core::middleware::RemoteAddr>()
+                        {
+                            response =
+                                response.header("x-peer-addr", peer.to_string().into_bytes());
+                        }
+                        std::future::ready(response)
+                    })
                     .await;
             });
         })

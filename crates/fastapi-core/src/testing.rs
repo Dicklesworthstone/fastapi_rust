@@ -45,13 +45,14 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use asupersync::Cx;
 
 use crate::context::RequestContext;
 use crate::dependency::{DependencyOverrides, FromDependency};
-use crate::middleware::Handler;
+use crate::middleware::{Handler, RemoteAddr};
 use crate::request::{Body, Method, Request};
 use crate::response::{Response, ResponseBody, StatusCode, StreamError};
 
@@ -708,6 +709,9 @@ fn parse_http_date(input: &str) -> Option<std::time::SystemTime> {
 /// `TestClient` wraps a handler and provides an HTTP-like interface
 /// for testing without network overhead. It maintains a cookie jar
 /// for session persistence across requests.
+/// Requests carry a simulated loopback peer address, so connection-based
+/// middleware works as it does on the TCP server. Use [`Self::remote_addr`]
+/// or [`RequestBuilder::remote_addr`] to simulate distinct clients or proxies.
 ///
 /// # Thread Safety
 ///
@@ -741,6 +745,7 @@ pub struct TestClient<H> {
     cookies: Arc<Mutex<CookieJar>>,
     dependency_overrides: Arc<DependencyOverrides>,
     seed: Option<u64>,
+    remote_addr: IpAddr,
     request_id_counter: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -761,6 +766,7 @@ impl<H: Handler + 'static> TestClient<H> {
             cookies: Arc::new(Mutex::new(CookieJar::new())),
             dependency_overrides,
             seed: None,
+            remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             request_id_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         }
     }
@@ -784,6 +790,7 @@ impl<H: Handler + 'static> TestClient<H> {
             cookies: Arc::new(Mutex::new(CookieJar::new())),
             dependency_overrides,
             seed: Some(seed),
+            remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             request_id_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         }
     }
@@ -792,6 +799,17 @@ impl<H: Handler + 'static> TestClient<H> {
     #[must_use]
     pub fn seed(&self) -> Option<u64> {
         self.seed
+    }
+
+    /// Set the simulated connection IP for requests from this client.
+    ///
+    /// The default is `127.0.0.1`. This sets the trusted transport extension;
+    /// forwarding headers remain ordinary request inputs. A per-request
+    /// [`RequestBuilder::remote_addr`] overrides this value.
+    #[must_use]
+    pub fn remote_addr(mut self, address: IpAddr) -> Self {
+        self.remote_addr = address;
+        self
     }
 
     /// Returns a reference to the cookie jar.
@@ -888,6 +906,9 @@ impl<H: Handler + 'static> TestClient<H> {
     ///
     /// This is called internally by `RequestBuilder::try_send()`.
     fn execute(&self, mut request: Request) -> Result<TestResponse, StreamError> {
+        if request.get_extension::<RemoteAddr>().is_none() {
+            request.insert_extension(RemoteAddr(self.remote_addr));
+        }
         // Many features (cookies, redirects, absolute URL building) require a host.
         // In tests, default to a stable host if one wasn't provided.
         if !request.headers().contains("host") {
@@ -943,6 +964,7 @@ impl<H> Clone for TestClient<H> {
             cookies: Arc::clone(&self.cookies),
             dependency_overrides: Arc::clone(&self.dependency_overrides),
             seed: self.seed,
+            remote_addr: self.remote_addr,
             request_id_counter: Arc::clone(&self.request_id_counter),
         }
     }
@@ -969,6 +991,7 @@ pub struct RequestBuilder<'a, H> {
     query: Option<String>,
     headers: Vec<(String, Vec<u8>)>,
     body: Body,
+    remote_addr: Option<IpAddr>,
 }
 
 impl<'a, H: Handler + 'static> RequestBuilder<'a, H> {
@@ -988,6 +1011,7 @@ impl<'a, H: Handler + 'static> RequestBuilder<'a, H> {
             query,
             headers: Vec::new(),
             body: Body::Empty,
+            remote_addr: None,
         }
     }
 
@@ -1027,6 +1051,16 @@ impl<'a, H: Handler + 'static> RequestBuilder<'a, H> {
     #[must_use]
     pub fn header_str(self, name: impl Into<String>, value: &str) -> Self {
         self.header(name, value.as_bytes().to_vec())
+    }
+
+    /// Override the simulated connection IP for this request.
+    ///
+    /// This changes the transport's [`RemoteAddr`] extension without changing
+    /// `X-Forwarded-For` or the client's default address.
+    #[must_use]
+    pub fn remote_addr(mut self, address: IpAddr) -> Self {
+        self.remote_addr = Some(address);
+        self
     }
 
     /// Sets the request body as raw bytes.
@@ -1119,6 +1153,9 @@ impl<'a, H: Handler + 'static> RequestBuilder<'a, H> {
             ));
         };
         request.set_body(self.body);
+        if let Some(address) = self.remote_addr {
+            request.insert_extension(RemoteAddr(address));
+        }
 
         for (name, value) in self.headers {
             request.headers_mut().append(name, value);
@@ -2493,6 +2530,72 @@ mod tests {
 
         assert_eq!(response.status_code(), 200);
         assert_eq!(response.text(), "Method: Get, Path: /test/path");
+    }
+
+    fn peer_echo(_ctx: &RequestContext, req: &mut Request) -> std::future::Ready<Response> {
+        let address = req
+            .get_extension::<RemoteAddr>()
+            .expect("test requests carry transport metadata");
+        std::future::ready(
+            Response::ok().body(ResponseBody::Bytes(address.to_string().into_bytes())),
+        )
+    }
+
+    #[test]
+    fn test_client_remote_addr_defaults_and_overrides() {
+        let client = TestClient::new(App::builder().route("/", Method::Get, peer_echo).build());
+        assert_eq!(client.get("/").send().text(), "127.0.0.1");
+        let client = client.remote_addr("2001:db8::1".parse().unwrap());
+        assert_eq!(client.clone().get("/").send().text(), "2001:db8::1");
+        assert_eq!(
+            client
+                .get("/")
+                .remote_addr("192.0.2.1".parse().unwrap())
+                .header("x-forwarded-for", "203.0.113.99")
+                .send()
+                .text(),
+            "192.0.2.1"
+        );
+        assert_eq!(client.get("/").send().text(), "2001:db8::1");
+
+        let mut request = Request::new(Method::Get, "/");
+        request.insert_extension(RemoteAddr("192.0.2.2".parse().unwrap()));
+        assert_eq!(client.execute(request).unwrap().text(), "192.0.2.2");
+    }
+
+    #[test]
+    fn test_client_remote_addr_exercises_default_rate_limits() {
+        use crate::middleware::{RateLimitAlgorithm, RateLimitMiddleware};
+
+        let app = App::builder()
+            .middleware(
+                RateLimitMiddleware::builder()
+                    .requests(1)
+                    .per(std::time::Duration::from_secs(3600))
+                    .algorithm(RateLimitAlgorithm::FixedWindow)
+                    .build(),
+            )
+            .route("/", Method::Get, peer_echo)
+            .build();
+        let client = TestClient::with_seed(app, 7).remote_addr("198.51.100.10".parse().unwrap());
+        let first = client.get("/").send();
+        assert_eq!(first.status_code(), 200);
+        assert_eq!(first.text(), "198.51.100.10");
+        assert_eq!(first.header_str("x-ratelimit-remaining"), Some("0"));
+        assert_eq!(
+            client
+                .clone()
+                .get("/")
+                .header("x-forwarded-for", "203.0.113.100")
+                .header("x-real-ip", "203.0.113.101")
+                .send()
+                .status_code(),
+            429
+        );
+        let other = "198.51.100.11".parse().unwrap();
+        assert_eq!(client.get("/").remote_addr(other).send().status_code(), 200);
+        assert_eq!(client.get("/").remote_addr(other).send().status_code(), 429);
+        assert_eq!(client.get("/").send().status_code(), 429);
     }
 
     #[test]
@@ -4605,6 +4708,9 @@ impl TestServer {
         config: &TestServerConfig,
         request_counter: &std::sync::atomic::AtomicU64,
     ) {
+        let Ok(peer) = stream.peer_addr() else {
+            return;
+        };
         let _ = stream.set_read_timeout(Some(config.read_timeout));
 
         // Read the request data
@@ -4651,6 +4757,7 @@ impl TestServer {
             graceful_close(&stream);
             return;
         };
+        request.insert_extension(RemoteAddr(peer.ip()));
 
         // Copy headers
         for (name, value) in &parsed.headers {
@@ -8541,6 +8648,59 @@ mod test_server_tests {
             serde_json::from_str::<serde_json::Value>(body).unwrap(),
             expected
         );
+    }
+
+    #[test]
+    #[serial(testing_network)]
+    fn test_server_rate_limits_use_real_peer_and_explicit_proxy_trust() {
+        use crate::middleware::{
+            RateLimitAlgorithm, RateLimitMiddleware, TrustedProxyIpKeyExtractor,
+        };
+
+        for trust_proxy in [false, true] {
+            let mut limiter = RateLimitMiddleware::builder()
+                .requests(1)
+                .per(Duration::from_secs(3_600))
+                .algorithm(RateLimitAlgorithm::FixedWindow);
+            if trust_proxy {
+                limiter = limiter.key_extractor(TrustedProxyIpKeyExtractor::new().trust_loopback());
+            }
+            let app = App::builder()
+                .middleware(limiter.build())
+                .get("/peer", |_: &RequestContext, request: &mut Request| {
+                    let peer = request
+                        .get_extension::<RemoteAddr>()
+                        .expect("TCP request has a real peer");
+                    std::future::ready(
+                        Response::ok().body(ResponseBody::Bytes(peer.to_string().into_bytes())),
+                    )
+                })
+                .build();
+            let server = TestServer::start(app);
+
+            let first = send_request(
+                server.addr(),
+                b"GET /peer HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.1\r\nX-Forwarded-For: 203.0.113.50\r\n\r\n",
+            );
+            assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+            assert_eq!(first.split_once("\r\n\r\n").unwrap().1, "127.0.0.1");
+
+            let same_client = send_request(
+                server.addr(),
+                b"GET /peer HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.2\r\nX-Forwarded-For: ::ffff:203.0.113.50\r\nX-Real-IP: 192.0.2.1\r\n\r\n",
+            );
+            assert!(same_client.starts_with("HTTP/1.1 429"), "{same_client}");
+
+            let other_client = send_request(
+                server.addr(),
+                b"GET /peer HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.51\r\n\r\n",
+            );
+            let expected = if trust_proxy { 200 } else { 429 };
+            assert!(
+                other_client.starts_with(&format!("HTTP/1.1 {expected}")),
+                "{other_client}"
+            );
+        }
     }
 
     #[test]

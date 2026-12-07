@@ -707,7 +707,10 @@ fn config() -> ServerConfig {
 }
 
 fn ok_response(request: &Request) -> Response {
-    let response = Response::ok().body(ResponseBody::Bytes(b"handled".to_vec()));
+    let mut response = Response::ok().body(ResponseBody::Bytes(b"handled".to_vec()));
+    if let Some(remote) = request.get_extension::<fastapi_core::middleware::RemoteAddr>() {
+        response = response.header("x-peer-addr", remote.to_string().into_bytes());
+    }
     if request.headers().contains("x-finish-connection") {
         response
             .header("connection", b"x-hop, Close".to_vec())
@@ -801,6 +804,79 @@ fn connect(addr: SocketAddr) -> TcpStream {
         .set_read_timeout(Some(CLIENT_READ_TIMEOUT))
         .expect("read timeout");
     stream
+}
+
+#[test]
+fn tcp_peer_reaches_partial_heads_streamed_uploads_and_pipelined_handlers() {
+    use fastapi_core::middleware::RemoteAddr;
+
+    for mode in MODES {
+        for threshold in [usize::MAX, 0] {
+            let config = ServerConfig::new("127.0.0.1:0")
+                .with_body_streaming_threshold(threshold)
+                .with_pre_body_validator(FnValidator::new("actual-peer", |request: &Request| {
+                    if request.get_extension::<RemoteAddr>()
+                        == Some(&RemoteAddr(std::net::Ipv4Addr::LOCALHOST.into()))
+                    {
+                        Ok(())
+                    } else {
+                        Err(Response::with_status(fastapi_core::StatusCode::FORBIDDEN)
+                            .body(ResponseBody::Bytes(b"missing actual TCP peer".to_vec())))
+                    }
+                }));
+            let running = spawn(mode, config);
+            let mut client = connect(running.addr);
+            client
+                .write_all(
+                    b"POST /upload HTTP/1.1\r\nHost: localhost\r\n\
+                      Content-Length: 4\r\nExpect: 100-continue\r\n\
+                      X-Forwarded-For: 192.0.2.10\r\nX-Real-IP: 198.51.100.20\r\n\
+                      Connection: close\r\n\r\n",
+                )
+                .expect("request head without body");
+            let mut interim = [0; 25];
+            client.read_exact(&mut interim).expect("admit before body");
+            assert_eq!(interim, *b"HTTP/1.1 100 Continue\r\n\r\n", "{mode:?}");
+            client.write_all(b"body").expect("send admitted body");
+            client
+                .shutdown(std::net::Shutdown::Write)
+                .expect("finish upload");
+            let response = read_to_end(&mut client);
+            assert!(
+                response.starts_with("HTTP/1.1 200 "),
+                "{mode:?}: {response}"
+            );
+            assert!(
+                response.contains("x-peer-addr: 127.0.0.1\r\n"),
+                "{mode:?}: handler must retain the admitted peer: {response}"
+            );
+            drop(client);
+
+            // Parser reuse must annotate every request, including requests
+            // that were already buffered when the previous handler ran.
+            let mut client = connect(running.addr);
+            client
+                .write_all(
+                    b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n\
+                      POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\
+                      X-Forwarded-For: 203.0.113.30\r\nConnection: close\r\n\r\n",
+                )
+                .expect("pipelined requests");
+            let responses = read_to_end(&mut client);
+            assert_eq!(
+                responses.matches("HTTP/1.1 200 ").count(),
+                2,
+                "{mode:?}: {responses}"
+            );
+            assert_eq!(
+                responses.matches("x-peer-addr: 127.0.0.1\r\n").count(),
+                2,
+                "{mode:?}: {responses}"
+            );
+            assert_eq!(running.calls(), 3, "{mode:?}");
+            running.stop();
+        }
+    }
 }
 
 #[test]

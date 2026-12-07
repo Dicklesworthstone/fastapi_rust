@@ -952,6 +952,17 @@ impl StatefulParser {
         }
     }
 
+    /// Let the transport attach connection metadata before header admission.
+    /// The same request retains those extensions when its body completes.
+    pub(crate) fn pending_head_mut(&mut self) -> Option<&mut Request> {
+        match &mut self.state {
+            ParseState::Body { request, .. } | ParseState::Streaming { request, .. } => {
+                Some(request)
+            }
+            ParseState::RequestLine | ParseState::Headers { .. } => None,
+        }
+    }
+
     /// Transfer a streaming request head and all buffered body bytes to the
     /// connection owner. Normal buffered parsing never enters this state.
     pub(crate) fn take_streaming_head(&mut self) -> Option<StreamingRequestHead> {

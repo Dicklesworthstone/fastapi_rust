@@ -2853,9 +2853,10 @@ pub trait KeyExtractor: Send + Sync {
 
 /// The remote address (peer IP) of the TCP connection.
 ///
-/// This should be set by the HTTP server layer as a request extension to enable
+/// The bundled TCP server sets this request extension before admission and
+/// middleware. Custom transports must supply the actual peer address to enable
 /// secure IP-based rate limiting. Unlike `X-Forwarded-For` headers, this value
-/// cannot be spoofed by clients.
+/// does not come from the client's request.
 ///
 /// # Example
 ///
@@ -2879,13 +2880,14 @@ impl std::fmt::Display for RemoteAddr {
 
 /// Rate limit by the actual TCP connection IP address.
 ///
-/// This is the **secure** way to do IP-based rate limiting. It uses the
-/// `RemoteAddr` extension set by the HTTP server, which represents the actual
-/// TCP peer address and cannot be spoofed by clients.
+/// This is the default extractor for [`RateLimitMiddleware`]. It uses the
+/// [`RemoteAddr`] extension set by the HTTP server, ignoring client-supplied
+/// headers. IPv4-mapped IPv6 addresses share a key with their IPv4 equivalent.
 ///
 /// # Prerequisites
 ///
-/// Your HTTP server must set the `RemoteAddr` extension on each request:
+/// The bundled TCP server supplies this extension. A custom transport must set
+/// it on each request:
 ///
 /// ```ignore
 /// request.insert_extension(RemoteAddr(peer_addr.ip()));
@@ -2902,7 +2904,8 @@ pub struct ConnectedIpKeyExtractor;
 
 impl KeyExtractor for ConnectedIpKeyExtractor {
     fn extract_key(&self, req: &Request) -> Option<String> {
-        req.get_extension::<RemoteAddr>().map(ToString::to_string)
+        req.get_extension::<RemoteAddr>()
+            .map(|remote| remote.0.to_canonical().to_string())
     }
 }
 
@@ -2911,6 +2914,9 @@ impl KeyExtractor for ConnectedIpKeyExtractor {
 /// # Security Warning
 ///
 /// **This extractor trusts client-supplied headers, which can be spoofed!**
+///
+/// It is available only through explicit configuration with
+/// [`RateLimitBuilder::key_extractor`]; the default uses [`ConnectedIpKeyExtractor`].
 ///
 /// Only use this extractor when:
 /// 1. Your application runs behind a trusted reverse proxy (nginx, Cloudflare, etc.)
@@ -2959,17 +2965,27 @@ impl KeyExtractor for IpKeyExtractor {
 
 /// Rate limit by client IP with trusted proxy validation.
 ///
-/// This is a **secure** IP extractor that only trusts `X-Forwarded-For` headers
-/// when the immediate upstream (TCP peer) is a known trusted proxy.
+/// Only configured proxy addresses may vouch for an earlier hop. Every
+/// `X-Forwarded-For` occurrence is treated as part of one ordered chain, read
+/// from right to left starting at the actual TCP peer. The first untrusted
+/// address is the client key; values to its left cannot change that identity.
 ///
 /// # How It Works
 ///
-/// 1. If `RemoteAddr` extension is set and matches a trusted proxy CIDR:
-///    - Extract client IP from `X-Forwarded-For` (first IP in chain)
-/// 2. If `RemoteAddr` is set but NOT a trusted proxy:
-///    - Use the `RemoteAddr` directly (the client connected directly)
-/// 3. If `RemoteAddr` is not set:
-///    - Returns `None` (request is not rate-limited) - safer than guessing
+/// A trusted proxy must append its connection peer to `X-Forwarded-For` or
+/// replace the entire field with a verified chain. Configure only proxies you
+/// control. When every listed hop is trusted, the leftmost address is selected.
+/// A malformed value encountered before reaching an untrusted hop falls back
+/// to the actual peer, keeping those requests in one rate-limit bucket.
+///
+/// If `X-Forwarded-For` is absent, a trusted peer may supply one `X-Real-IP`
+/// value instead; that proxy must replace any client-supplied value. Duplicate
+/// `X-Real-IP` fields are rejected. Both headers accept IP literals with optional
+/// surrounding spaces or tabs, and normalize IPv6 and IPv4-mapped forms.
+/// Malformed `X-Forwarded-For` never falls back to `X-Real-IP`.
+///
+/// An untrusted peer always uses its connection IP. Without [`RemoteAddr`],
+/// this extractor returns `None` (the request is not rate-limited).
 ///
 /// # Example
 ///
@@ -3009,7 +3025,16 @@ impl TrustedProxyIpKeyExtractor {
     /// Panics if the CIDR string is invalid.
     #[must_use]
     pub fn trust_cidr(mut self, cidr: &str) -> Self {
-        let (ip, prefix) = parse_cidr(cidr).expect("invalid CIDR notation");
+        let (mut ip, mut prefix) = parse_cidr(cidr).expect("invalid CIDR notation");
+        // Keep mapped networks consistent with canonical client identities.
+        // A broader IPv6 network must not implicitly grant trust to IPv4 peers.
+        if let std::net::IpAddr::V6(ipv6) = ip
+            && prefix >= 96
+            && let Some(ipv4) = ipv6.to_ipv4_mapped()
+        {
+            ip = std::net::IpAddr::V4(ipv4);
+            prefix -= 96;
+        }
         self.trusted_cidrs.push((ip, prefix));
         self
     }
@@ -3030,23 +3055,47 @@ impl TrustedProxyIpKeyExtractor {
     fn is_trusted(&self, ip: std::net::IpAddr) -> bool {
         self.trusted_cidrs
             .iter()
-            .any(|(cidr_ip, prefix)| ip_in_cidr(ip, *cidr_ip, *prefix))
+            .any(|(cidr_ip, prefix)| ip_in_cidr(ip.to_canonical(), *cidr_ip, *prefix))
     }
 
-    /// Extract client IP from X-Forwarded-For header.
-    fn extract_from_header(&self, req: &Request) -> Option<String> {
-        if let Some(forwarded) = req.headers().get("x-forwarded-for")
-            && let Ok(s) = std::str::from_utf8(forwarded)
-            && let Some(ip) = s.split(',').next()
-        {
-            return Some(ip.trim().to_string());
+    fn parse_forwarded_ip(value: &[u8]) -> Option<std::net::IpAddr> {
+        std::str::from_utf8(value)
+            .ok()?
+            .trim_matches([' ', '\t'])
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(|ip| ip.to_canonical())
+    }
+
+    fn extract_from_header(
+        &self,
+        req: &Request,
+        peer: std::net::IpAddr,
+    ) -> Option<std::net::IpAddr> {
+        // Scalar lookup differs between HTTP/1 and HTTP/2. Use the original
+        // occurrences so repeated fields have identical trust boundaries.
+        let forwarded: Vec<_> = req.headers().get_all("x-forwarded-for").collect();
+        if !forwarded.is_empty() {
+            let mut client = peer;
+            for field in forwarded.into_iter().rev() {
+                for value in field.rsplit(|&byte| byte == b',') {
+                    if !self.is_trusted(client) {
+                        return Some(client);
+                    }
+                    client = Self::parse_forwarded_ip(value)?;
+                }
+            }
+            return Some(client);
         }
-        if let Some(real_ip) = req.headers().get("x-real-ip")
-            && let Ok(s) = std::str::from_utf8(real_ip)
-        {
-            return Some(s.trim().to_string());
+
+        // X-Real-IP is a single verified address, never a list or an alternate
+        // interpretation of a malformed X-Forwarded-For chain.
+        let mut real_ips = req.headers().get_all("x-real-ip");
+        let real_ip = real_ips.next()?;
+        if real_ips.next().is_some() {
+            return None;
         }
-        None
+        Self::parse_forwarded_ip(real_ip)
     }
 }
 
@@ -3058,16 +3107,13 @@ impl Default for TrustedProxyIpKeyExtractor {
 
 impl KeyExtractor for TrustedProxyIpKeyExtractor {
     fn extract_key(&self, req: &Request) -> Option<String> {
-        let remote = req.get_extension::<RemoteAddr>()?;
-
-        if self.is_trusted(remote.0) {
-            // Request came from trusted proxy - use header value
-            self.extract_from_header(req)
-                .or_else(|| Some(remote.to_string()))
+        let peer = req.get_extension::<RemoteAddr>()?.0.to_canonical();
+        let client = if self.is_trusted(peer) {
+            self.extract_from_header(req, peer).unwrap_or(peer)
         } else {
-            // Request came directly from client - use connection IP
-            Some(remote.to_string())
-        }
+            peer
+        };
+        Some(client.to_string())
     }
 }
 
@@ -3590,8 +3636,8 @@ impl Default for InMemoryRateLimitStore {
 /// use fastapi_core::middleware::{RateLimitBuilder, RateLimitAlgorithm};
 ///
 /// let rate_limit = RateLimitBuilder::new()
-///     .max_requests(1000)
-///     .window_secs(3600) // 1000 req/hour
+///     .requests(1000)
+///     .per_second(3600) // 1000 req/hour
 ///     .algorithm(RateLimitAlgorithm::SlidingWindow)
 ///     .build();
 /// ```
@@ -3632,6 +3678,9 @@ pub struct RateLimitBuilder {
 
 impl RateLimitBuilder {
     /// Create a new rate limit builder with default configuration.
+    ///
+    /// The default key is the actual connection IP via [`ConnectedIpKeyExtractor`].
+    /// Use [`TrustedProxyIpKeyExtractor`] explicitly when serving behind proxies.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -3714,7 +3763,7 @@ impl RateLimitBuilder {
     pub fn build(self) -> RateLimitMiddleware {
         let key_extractor = self
             .key_extractor
-            .unwrap_or_else(|| Box::new(IpKeyExtractor));
+            .unwrap_or_else(|| Box::new(ConnectedIpKeyExtractor));
         let store = Arc::new(InMemoryRateLimitStore::with_max_keys(self.config.max_keys));
         RateLimitMiddleware {
             config: self.config,
@@ -3744,14 +3793,13 @@ struct RateLimitInfo {
 /// # Example
 ///
 /// ```ignore
-/// use fastapi_core::middleware::{RateLimitMiddleware, RateLimitAlgorithm, IpKeyExtractor};
+/// use fastapi_core::middleware::{RateLimitMiddleware, RateLimitAlgorithm};
 /// use std::time::Duration;
 ///
 /// let rate_limiter = RateLimitMiddleware::builder()
 ///     .requests(100)
 ///     .per(Duration::from_secs(60))
 ///     .algorithm(RateLimitAlgorithm::TokenBucket)
-///     .key_extractor(IpKeyExtractor)
 ///     .build();
 ///
 /// let app = App::builder()
@@ -3765,7 +3813,9 @@ pub struct RateLimitMiddleware {
 }
 
 impl RateLimitMiddleware {
-    /// Create a new rate limiter with default settings (100 requests/minute, token bucket, IP-based).
+    /// Create a rate limiter with 100 requests/minute per connection peer IP.
+    ///
+    /// Uses a token bucket and ignores forwarded IP headers by default.
     #[must_use]
     pub fn new() -> Self {
         Self::builder().build()
@@ -12770,6 +12820,12 @@ mod rate_limit_tests {
         req
     }
 
+    fn request_with_peer(peer: &str) -> Request {
+        let mut req = Request::new(Method::Get, "/");
+        req.insert_extension(RemoteAddr(peer.parse().expect("test peer IP")));
+        req
+    }
+
     fn rate_limit_entry_keys(
         store: &InMemoryRateLimitStore,
         algorithm: RateLimitAlgorithm,
@@ -12794,12 +12850,54 @@ mod rate_limit_tests {
     #[test]
     fn rate_limit_default_allows_requests() {
         let mw = RateLimitMiddleware::new();
-        let mut req = Request::new(Method::Get, "/api/test");
-        req.headers_mut()
-            .insert("x-forwarded-for", b"192.168.1.1".to_vec());
+        let mut req = request_with_peer("192.168.1.1");
 
         let result = run_rate_limit_before(&mw, &mut req);
         assert!(result.is_continue(), "first request should be allowed");
+        assert_eq!(
+            rate_limit_entry_keys(&mw.store, mw.config.algorithm),
+            vec!["192.168.1.1".to_string()]
+        );
+    }
+
+    #[test]
+    fn rate_limit_default_uses_canonical_peer_and_ignores_spoofed_headers() {
+        let mw = RateLimitMiddleware::builder()
+            .requests(1)
+            .per(Duration::from_secs(3_600))
+            .algorithm(RateLimitAlgorithm::FixedWindow)
+            .build();
+        let mut first = request_with_peer("203.0.113.50");
+        first
+            .headers_mut()
+            .insert("x-forwarded-for", b"198.51.100.1".to_vec());
+        assert!(run_rate_limit_before(&mw, &mut first).is_continue());
+
+        for (peer, supplied) in [
+            ("203.0.113.50", "198.51.100.2"),
+            ("::ffff:203.0.113.50", "198.51.100.3"),
+            ("::ffff:cb00:7132", "198.51.100.4"),
+        ] {
+            let mut req = request_with_peer(peer);
+            req.headers_mut()
+                .insert("x-forwarded-for", supplied.as_bytes().to_vec());
+            req.headers_mut()
+                .insert("x-real-ip", supplied.as_bytes().to_vec());
+            let ControlFlow::Break(response) = run_rate_limit_before(&mw, &mut req) else {
+                panic!("changing forwarded or mapped address text must not bypass the limit");
+            };
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+
+        let mut other = request_with_peer("203.0.113.51");
+        other
+            .headers_mut()
+            .insert("x-forwarded-for", b"198.51.100.1".to_vec());
+        assert!(run_rate_limit_before(&mw, &mut other).is_continue());
+        assert_eq!(
+            rate_limit_entry_keys(&mw.store, mw.config.algorithm).len(),
+            2
+        );
     }
 
     #[test]
@@ -13213,6 +13311,148 @@ mod rate_limit_tests {
         assert_eq!(
             extractor.extract_key(&req),
             Some("203.0.113.50".to_string())
+        );
+    }
+
+    #[test]
+    fn trusted_proxy_extractor_follows_all_fields_from_right_to_left() {
+        let extractor = TrustedProxyIpKeyExtractor::new().trust_cidr("10.0.0.0/8");
+        for combine_scalar in [false, true] {
+            let mut req = request_with_peer("10.0.0.3");
+            for field in [
+                b"198.51.100.99, 203.0.113.50".as_slice(),
+                b"10.0.0.1",
+                b" \t10.0.0.2\t ",
+            ] {
+                if combine_scalar {
+                    req.headers_mut().append_with_separator(
+                        "X-Forwarded-For",
+                        field.to_vec(),
+                        b", ",
+                    );
+                } else {
+                    req.headers_mut()
+                        .append_from_slice("X-Forwarded-For", field);
+                }
+            }
+            assert_eq!(
+                extractor.extract_key(&req).as_deref(),
+                Some("203.0.113.50"),
+                "the first untrusted hop owns all earlier client-supplied values"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_proxy_extractor_never_crosses_a_malformed_trusted_suffix() {
+        let extractor = TrustedProxyIpKeyExtractor::new().trust_cidr("10.0.0.0/8");
+        for field in [
+            b"".as_slice(),
+            b" \t",
+            b"198.51.100.99,",
+            b"198.51.100.99, unknown, 10.0.0.1",
+            b"198.51.100.99, \xff, 10.0.0.1",
+            b"198.51.100.99, 203.0.113.50\r\n",
+            b"198.51.100.99, 203.0.113.50:1234",
+            b"198.51.100.99, \"203.0.113.50\"",
+            b"198.51.100.99, [2001:db8::1]",
+        ] {
+            let mut req = request_with_peer("10.0.0.2");
+            req.headers_mut()
+                .append_from_slice("x-forwarded-for", b"192.0.2.99");
+            req.headers_mut()
+                .append_from_slice("x-forwarded-for", field);
+            req.headers_mut()
+                .insert("x-real-ip", b"192.0.2.100".to_vec());
+            assert_eq!(
+                extractor.extract_key(&req).as_deref(),
+                Some("10.0.0.2"),
+                "malformed trusted suffix {field:?} must retain the peer bucket"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_proxy_extractor_ignores_prefix_beyond_the_untrusted_hop() {
+        let extractor = TrustedProxyIpKeyExtractor::new().trust_cidr("10.0.0.0/8");
+        let mut req = request_with_peer("10.0.0.2");
+        req.headers_mut()
+            .append_from_slice("x-forwarded-for", b"\xff, unknown");
+        req.headers_mut().append_from_slice(
+            "x-forwarded-for",
+            b"untrusted-prefix, 203.0.113.50, 10.0.0.1",
+        );
+        assert_eq!(extractor.extract_key(&req).as_deref(), Some("203.0.113.50"));
+    }
+
+    #[test]
+    fn trusted_proxy_extractor_normalizes_addresses_and_mapped_cidrs() {
+        let extractor = TrustedProxyIpKeyExtractor::new()
+            .trust_cidr("::ffff:10.0.0.0/104")
+            .trust_cidr("2001:db8:ffff::/48");
+        for (field, expected) in [
+            ("::ffff:203.0.113.50, ::ffff:a00:1", "203.0.113.50"),
+            (
+                "2001:0DB8:0000:0000:0000:0000:0000:0001, 2001:db8:ffff::2",
+                "2001:db8::1",
+            ),
+            ("10.0.0.1, 10.0.0.2", "10.0.0.1"),
+        ] {
+            let mut req = request_with_peer("::ffff:10.0.0.3");
+            req.headers_mut()
+                .insert("x-forwarded-for", field.as_bytes().to_vec());
+            assert_eq!(extractor.extract_key(&req).as_deref(), Some(expected));
+        }
+
+        let ipv6_only = TrustedProxyIpKeyExtractor::new().trust_cidr("::/0");
+        let mut req = request_with_peer("::ffff:203.0.113.50");
+        req.headers_mut()
+            .insert("x-forwarded-for", b"198.51.100.99".to_vec());
+        assert_eq!(ipv6_only.extract_key(&req).as_deref(), Some("203.0.113.50"));
+    }
+
+    #[test]
+    fn trusted_proxy_extractor_real_ip_requires_one_valid_value_and_no_xff() {
+        let extractor = TrustedProxyIpKeyExtractor::new().trust_cidr("10.0.0.0/8");
+        let mut req = request_with_peer("10.0.0.1");
+        assert_eq!(extractor.extract_key(&req).as_deref(), Some("10.0.0.1"));
+        req.headers_mut()
+            .insert("x-real-ip", b" \t::ffff:203.0.113.50 ".to_vec());
+        assert_eq!(extractor.extract_key(&req).as_deref(), Some("203.0.113.50"));
+
+        req.headers_mut()
+            .append_from_slice("X-Real-IP", b"203.0.113.51");
+        assert_eq!(extractor.extract_key(&req).as_deref(), Some("10.0.0.1"));
+        req.headers_mut()
+            .insert("x-real-ip", b"203.0.113.50, 203.0.113.51".to_vec());
+        assert_eq!(extractor.extract_key(&req).as_deref(), Some("10.0.0.1"));
+    }
+
+    #[test]
+    fn trusted_proxy_rate_limit_resists_prepended_and_equivalent_client_values() {
+        let mw = RateLimitMiddleware::builder()
+            .requests(1)
+            .per(Duration::from_secs(3_600))
+            .algorithm(RateLimitAlgorithm::FixedWindow)
+            .key_extractor(TrustedProxyIpKeyExtractor::new().trust_cidr("10.0.0.0/8"))
+            .build();
+        for (index, field) in [
+            "198.51.100.1, 203.0.113.50, 10.0.0.1",
+            "198.51.100.2, ::ffff:203.0.113.50, 10.0.0.1",
+            "198.51.100.3, ::ffff:cb00:7132, ::ffff:10.0.0.1",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut req = request_with_peer("10.0.0.2");
+            req.headers_mut()
+                .insert("x-forwarded-for", field.as_bytes().to_vec());
+            let result = run_rate_limit_before(&mw, &mut req);
+            assert_eq!(result.is_continue(), index == 0);
+        }
+        assert_eq!(
+            rate_limit_entry_keys(&mw.store, mw.config.algorithm),
+            vec!["203.0.113.50".to_string()]
         );
     }
 

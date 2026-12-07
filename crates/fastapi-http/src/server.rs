@@ -64,6 +64,7 @@ use asupersync::stream::Stream;
 use asupersync::time::{timeout, timeout_at};
 use asupersync::{Budget, Cx, Time};
 use fastapi_core::app::App;
+use fastapi_core::middleware::RemoteAddr;
 use fastapi_core::{
     Method, Request, RequestAuthority, RequestBodyStreamError, RequestContext, Response,
     StatusCode, StreamError,
@@ -1601,13 +1602,22 @@ fn parse_http1_request(
     parser: &mut StatefulParser,
     bytes: &[u8],
     threshold: usize,
+    remote_addr: RemoteAddr,
 ) -> Result<Option<Http1ParsedRequest>, ParseError> {
     match parser.feed_for_streaming(bytes, threshold)? {
-        ParseStatus::Complete { request, .. } => Ok(Some(Http1ParsedRequest {
-            request,
-            streaming: None,
-        })),
+        ParseStatus::Complete { mut request, .. } => {
+            request.insert_extension(remote_addr);
+            Ok(Some(Http1ParsedRequest {
+                request,
+                streaming: None,
+            }))
+        }
         ParseStatus::Incomplete => {
+            // Validators see the actual peer even when the client is waiting
+            // for 100 Continue. Buffered and streaming handoffs retain it.
+            if let Some(request) = parser.pending_head_mut() {
+                request.insert_extension(remote_addr);
+            }
             Ok(parser.take_streaming_head().map(|head| Http1ParsedRequest {
                 request: head.request,
                 streaming: Some(Http1StreamingBody {
@@ -2192,6 +2202,7 @@ where
     H: Fn(RequestContext, &mut Request) -> Fut,
     Fut: Future<Output = Response>,
 {
+    let remote_addr = RemoteAddr(stream.peer_addr()?.ip());
     let (proto, mut buffered, sniff_started) = sniff_protocol(&mut stream, config).await?;
     if proto == SniffedProtocol::Http2PriorKnowledge && config.http2_prior_knowledge {
         return process_connection_http2(
@@ -2227,6 +2238,7 @@ where
             &mut parser,
             &std::mem::take(&mut buffered),
             config.body_streaming_threshold,
+            remote_addr,
         ) {
             Ok(status) => status,
             Err(error) => {
@@ -2289,6 +2301,7 @@ where
                     &mut parser,
                     &read_buffer[..bytes_read],
                     config.body_streaming_threshold,
+                    remote_addr,
                 ) {
                     Ok(Some(parsed)) => parsed,
                     Ok(None) => continue,
@@ -2672,6 +2685,7 @@ struct H2Multiplexer<'a, D, F> {
     counter: &'a AtomicU64,
     state: Option<&'a ConnectionState>,
     framed: Option<http2::FramedH2>,
+    remote_addr: RemoteAddr,
     peer: H2PeerStreams<'a>,
     streams: Vec<H2ActiveStream<'a, F>>,
     dispatch: D,
@@ -3118,6 +3132,7 @@ where
             self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
             return Ok(());
         };
+        head.request.insert_extension(self.remote_addr);
         let rejection = if head
             .content_length
             .is_some_and(|length| length > self.body_limit)
@@ -4143,6 +4158,7 @@ where
             "HTTP/2 concurrency must be nonzero",
         )));
     }
+    let remote_addr = RemoteAddr(stream.peer_addr()?.ip());
     let mut framed = http2::FramedH2::new(stream, Vec::new());
     let mut peer = H2PeerStreams::new(config, server);
     let mut peer_max_frame_size = H2_RECV_FRAME_SIZE;
@@ -4181,6 +4197,7 @@ where
         counter,
         state,
         framed: Some(framed),
+        remote_addr,
         peer,
         streams: Vec::new(),
         dispatch,
@@ -6209,6 +6226,7 @@ impl TcpServer {
         peer_addr: SocketAddr,
         app: &App,
     ) -> Result<(), ServerError> {
+        let remote_addr = RemoteAddr(stream.peer_addr()?.ip());
         let (proto, mut buffered, sniff_started) =
             sniff_protocol(&mut stream, &self.config).await?;
         if !buffered.is_empty() {
@@ -6247,6 +6265,7 @@ impl TcpServer {
                 &mut parser,
                 &std::mem::take(&mut buffered),
                 self.config.body_streaming_threshold,
+                remote_addr,
             ) {
                 Ok(status) => status,
                 Err(error) => {
@@ -6310,6 +6329,7 @@ impl TcpServer {
                         &mut parser,
                         &read_buffer[..bytes_read],
                         self.config.body_streaming_threshold,
+                        remote_addr,
                     ) {
                         Ok(Some(parsed)) => parsed,
                         Ok(None) => continue,
@@ -6697,6 +6717,7 @@ impl TcpServer {
         _peer_addr: SocketAddr,
         handler: &dyn fastapi_core::Handler,
     ) -> Result<(), ServerError> {
+        let remote_addr = RemoteAddr(stream.peer_addr()?.ip());
         let (proto, mut buffered, sniff_started) =
             sniff_protocol(&mut stream, &self.config).await?;
         if !buffered.is_empty() {
@@ -6736,6 +6757,7 @@ impl TcpServer {
                 &mut parser,
                 &std::mem::take(&mut buffered),
                 self.config.body_streaming_threshold,
+                remote_addr,
             ) {
                 Ok(status) => status,
                 Err(error) => {
@@ -6800,6 +6822,7 @@ impl TcpServer {
                         &mut parser,
                         &read_buffer[..bytes_read],
                         self.config.body_streaming_threshold,
+                        remote_addr,
                     ) {
                         Ok(Some(parsed)) => parsed,
                         Ok(None) => continue,
@@ -8931,6 +8954,7 @@ mod tests {
             counter,
             state: None,
             framed: None,
+            remote_addr: RemoteAddr(std::net::Ipv4Addr::LOCALHOST.into()),
             peer,
             streams: vec![H2ActiveStream {
                 id: 1,

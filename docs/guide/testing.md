@@ -24,6 +24,30 @@ fn test_app() {
 
 ## Making Requests
 
+### Client IP Addresses
+
+`TestClient` supplies a simulated `127.0.0.1` connection address by default.
+Connection-based rate limits therefore run during in-process tests. Set an
+address on the client or override it for one request to exercise independent
+client buckets:
+
+```rust
+let client = TestClient::new(app)
+    .remote_addr("198.51.100.10".parse().unwrap());
+let first = client.get("/limited").send();
+let other_client = client
+    .get("/limited")
+    .remote_addr("198.51.100.11".parse().unwrap())
+    .send();
+```
+
+These methods set `middleware::RemoteAddr`, the same extension supplied by the
+TCP server. Adding `X-Forwarded-For` or `X-Real-IP` does not change that address.
+To test a trusted proxy, set its actual address with `remote_addr`, configure
+`TrustedProxyIpKeyExtractor` with that proxy's CIDR, and supply the forwarded
+chain as a header. Per-request overrides leave the client's default unchanged;
+cloned clients retain their configured address and share the application.
+
 ### GET Requests
 
 ```rust

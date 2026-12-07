@@ -100,6 +100,69 @@ let config = CorsConfig::new()
 let mw = Cors::new(config);
 ```
 
+### RateLimitMiddleware
+
+Rate limiting uses the actual TCP peer IP by default. Changing
+`X-Forwarded-For` or `X-Real-IP` cannot create another bucket for the same client:
+
+```rust
+use fastapi_rust::core::{App, middleware::RateLimitMiddleware};
+use std::time::Duration;
+
+let app = App::builder()
+    .middleware(
+        RateLimitMiddleware::builder()
+            .requests(100)
+            .per(Duration::from_secs(60))
+            .build(),
+    )
+    .build();
+```
+
+The bundled TCP server supplies `middleware::RemoteAddr` before request
+admission and middleware, including HTTP/2 and WebSocket handshakes. IPv4-mapped
+IPv6 addresses use the same bucket as their IPv4 equivalents. A custom transport
+must attach its connection peer as `RemoteAddr`; requests without that extension
+have no connected-IP key and skip this limiter.
+
+For an application behind a reverse proxy, configure only the proxy addresses
+you control:
+
+```rust
+use fastapi_rust::core::middleware::{RateLimitMiddleware, TrustedProxyIpKeyExtractor};
+use std::time::Duration;
+
+let limiter = RateLimitMiddleware::builder()
+    .requests(100)
+    .per(Duration::from_secs(60))
+    .key_extractor(
+        TrustedProxyIpKeyExtractor::new()
+            .trust_cidr("192.0.2.10/32")
+            .trust_cidr("2001:db8:ffff::10/128"),
+    )
+    .build();
+```
+
+Each trusted proxy must append its connection peer to `X-Forwarded-For` or
+replace the entire field with a verified chain. The extractor reads all field
+occurrences as one ordered list, starts at the actual peer, and walks backward
+through configured trusted proxies. It selects the nearest untrusted address;
+client-supplied prefixes cannot change that selection. If every listed hop is
+trusted, it selects the leftmost address.
+
+Forwarded values must be IP literals, with optional spaces or tabs around them.
+Malformed values encountered before the trust boundary fall back to the actual
+peer bucket. They never select a value farther left or switch to `X-Real-IP`.
+When `X-Forwarded-For` is absent, one valid `X-Real-IP` value is accepted from a
+trusted peer; that proxy must replace any value supplied by its client. Duplicate
+`X-Real-IP` fields fall back to the peer. Requests from untrusted peers ignore
+both headers.
+
+`IpKeyExtractor` remains an explicit option for deployments that independently
+guarantee their proxy replaces these headers and prevents direct access. It
+trusts raw header text and is not the default. Proxy client-IP configuration
+does not establish trust for forwarded host or scheme headers.
+
 ## Creating Custom Middleware
 
 Implement the `Middleware` trait:
