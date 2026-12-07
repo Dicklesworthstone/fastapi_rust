@@ -301,18 +301,99 @@ fn extract_param_type(arg: &FnArg) -> Option<&Type> {
 
 /// Extract types from function arguments that should implement FromRequest.
 /// Excludes context types (&Cx, &RequestContext) which are handled specially.
-fn get_extractable_types(
-    inputs: &syn::punctuated::Punctuated<FnArg, syn::token::Comma>,
-) -> Vec<&Type> {
+fn get_extractable_types<'a>(
+    inputs: &'a syn::punctuated::Punctuated<FnArg, syn::token::Comma>,
+    scalars: &[Option<ScalarParameter<'_>>],
+) -> Vec<&'a Type> {
     inputs
         .iter()
-        .filter_map(|arg| {
+        .zip(scalars)
+        .filter_map(|(arg, scalar)| {
             let ty = extract_param_type(arg)?;
             // Skip reference types (context types like &Cx, &RequestContext)
-            if is_context_type(ty) || upload_type(ty).is_some() {
+            if scalar.is_some() || is_context_type(ty) || upload_type(ty).is_some() {
                 return None;
             }
             Some(ty)
+        })
+        .collect()
+}
+
+/// A plain Rust scalar is selected by binding name. Wrappers and custom
+/// extractors continue to control their own request source.
+struct ScalarParameter<'a> {
+    ty: &'a Type,
+    name: String,
+    required: bool,
+    // Named query extraction and OpenAPI both use the same QueryName marker.
+    query_key: Option<syn::Ident>,
+}
+
+fn scalar_parameters<'a>(
+    inputs: &'a Punctuated<FnArg, Token![,]>,
+    path_names: &[String],
+) -> syn::Result<Vec<Option<ScalarParameter<'a>>>> {
+    inputs
+        .iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            let FnArg::Typed(parameter) = arg else {
+                return Ok(None);
+            };
+            let optional =
+                generic_types(&parameter.ty, "Option").and_then(|args| args.first().copied());
+            let ty = optional.unwrap_or(&parameter.ty);
+            let Type::Path(path) = ty else {
+                return Ok(None);
+            };
+            if path.qself.is_some() {
+                return Ok(None);
+            }
+            let mut segments = path.path.segments.iter();
+            let Some(last) = segments.next_back() else {
+                return Ok(None);
+            };
+            if !matches!(last.arguments, PathArguments::None) {
+                return Ok(None);
+            }
+            let prefix: Vec<_> = segments.map(|seg| seg.ident.to_string()).collect();
+            let scalar = match last.ident.to_string().as_str() {
+                "String" => {
+                    prefix.is_empty()
+                        || prefix == ["std", "string"]
+                        || prefix == ["alloc", "string"]
+                }
+                "bool" | "char" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8"
+                | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64" => {
+                    prefix.is_empty()
+                        || prefix == ["std", "primitive"]
+                        || prefix == ["core", "primitive"]
+                }
+                _ => false,
+            };
+            if !scalar {
+                return Ok(None);
+            }
+            let syn::Pat::Ident(binding) = &*parameter.pat else {
+                return Err(syn::Error::new_spanned(
+                    &parameter.pat,
+                    "give each scalar argument its path or query parameter name",
+                ));
+            };
+            let name = binding.ident.unraw().to_string();
+            let is_path = path_names.contains(&name);
+            if is_path && optional.is_some() {
+                return Err(syn::Error::new_spanned(
+                    &parameter.ty,
+                    "a path parameter is required; remove Option from the scalar type",
+                ));
+            }
+            Ok(Some(ScalarParameter {
+                name,
+                ty,
+                required: optional.is_none(),
+                query_key: (!is_path).then(|| quote::format_ident!("__FastapiQueryKey{index}")),
+            }))
         })
         .collect()
 }
@@ -707,25 +788,28 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     let path_params = extract_path_params(&path_str);
     let path_param_count = path_params.len();
     let path_extractor_count = count_path_extractors(fn_inputs);
+    let scalars = match scalar_parameters(fn_inputs, &path_params) {
+        Ok(parameters) => parameters,
+        Err(error) => return error.to_compile_error().into(),
+    };
+    if path_extractor_count != 0
+        && let Some(scalar) = scalars
+            .iter()
+            .flatten()
+            .find(|scalar| scalar.query_key.is_none())
+    {
+        return syn::Error::new_spanned(scalar.ty, "use named scalar path arguments or a grouped Path<_> extractor; both would describe the same capture")
+            .to_compile_error().into();
+    }
 
     // Validation 1: Route has parameters but no Path extractor
-    if path_param_count > 0 && path_extractor_count == 0 {
-        let param_list = path_params.join(", ");
+    if path_extractor_count == 0
+        && let Some(missing) = path_params
+            .iter()
+            .find(|name| !scalars.iter().flatten().any(|scalar| &scalar.name == *name))
+    {
         let error_msg = format!(
-            "route '{}' has {} path parameter(s) [{}] but handler '{}' has no Path<_> extractor.\n\
-             Add a Path extractor, e.g.:\n\
-             - Path<i64> for single parameter\n\
-             - Path<({})> for multiple parameters\n\
-             - Path<MyParams> for named struct",
-            path_str,
-            path_param_count,
-            param_list,
-            fn_name,
-            path_params
-                .iter()
-                .map(|_| "T".to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
+            "route '{path_str}' has an unbound path parameter '{missing}'; add a scalar argument named '{missing}' or a Path<_> extractor"
         );
         return syn::Error::new(path.span(), error_msg)
             .to_compile_error()
@@ -780,7 +864,18 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     // =========================================================================
 
     // Collect types that need FromRequest validation
-    let extractable_types = get_extractable_types(fn_inputs);
+    let extractable_types = get_extractable_types(fn_inputs, &scalars);
+
+    let query_keys = scalars.iter().flatten().filter_map(|scalar| {
+        let key = scalar.query_key.as_ref()?;
+        let name = &scalar.name;
+        Some(quote! {
+            struct #key;
+            impl fastapi_core::extract::QueryName for #key {
+                const NAME: &'static str = #name;
+            }
+        })
+    });
 
     let extractor_metadata_calls: Vec<_> = extractable_types
         .iter()
@@ -1021,8 +1116,25 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
 
     let parameter_calls: Vec<_> = fn_inputs
         .iter()
-        .filter_map(extract_param_type)
-        .filter_map(|ty| {
+        .zip(&scalars)
+        .filter_map(|(arg, scalar)| {
+            let ty = extract_param_type(arg)?;
+            if let Some(scalar) = scalar {
+                let value = scalar.ty;
+                return Some(if let Some(key) = &scalar.query_key {
+                    let required = scalar.required;
+                    quote! {
+                        .query_param_schema::<#value, #key>(#required)
+                        .validation_error_schema::<fastapi_core::extract::QueryParam<#value, #key>>()
+                    }
+                } else {
+                    let name = &scalar.name;
+                    quote! {
+                        .path_schema::<#value>(&[#name])
+                        .validation_error_schema::<fastapi_core::extract::Path<#value>>()
+                    }
+                });
+            }
             let (extractor, required) = unwrap_extractor(ty);
             if let Some(model) = path_inner_type(ty) {
                 if let Type::Tuple(tuple) = model {
@@ -1195,6 +1307,30 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
 
         let ident = syn::Ident::new(&format!("__fastapi_arg_{i}"), Span::call_site());
         extracted_args.push(ident.clone());
+        if let Some(scalar) = &scalars[i] {
+            let value = scalar.ty;
+            let extract = if let Some(key) = &scalar.query_key {
+                let extractor = quote! { fastapi_core::extract::QueryParam<#value, #key> };
+                if scalar.required {
+                    quote! { <#extractor as fastapi_core::FromRequest>::from_request(ctx, req).await.map(|p| p.into_inner()) }
+                } else {
+                    quote! { <#extractor as fastapi_core::FromRequest>::from_request_optional(ctx, req).await.map(|p| p.map(|p| p.into_inner())) }
+                }
+            } else {
+                let name = &scalar.name;
+                quote! { fastapi_core::extract::PathParams::extract_named::<#value>(req, #name) }
+            };
+            arg_extracts.push(quote! {
+                let #ident: ::core::option::Option<#ty> = match __extract_or_collect(
+                    #extract, ctx, req, &mut __validation_errors,
+                ) {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+            });
+            call_args.push(quote! { #ident });
+            continue;
+        }
         if first_json_field == Some(i) {
             arg_extracts.push(quote! {
                 let mut __json_fields = match __extract_or_collect(
@@ -1375,6 +1511,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         /// both extractor errors and handler return values into a [`fastapi_core::Response`].
         #[allow(non_snake_case)]
         pub fn #route_entry_fn_name() -> fastapi_core::RouteEntry {
+            #(#query_keys)*
             fn __into_response_with_context<T: fastapi_core::IntoResponse>(
                 ctx: &fastapi_core::RequestContext,
                 req: &fastapi_core::Request,

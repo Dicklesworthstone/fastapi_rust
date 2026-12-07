@@ -2056,6 +2056,23 @@ mod tests {
 pub struct PathParams(pub Vec<(String, String)>);
 
 impl PathParams {
+    /// Deserialize one named capture using the same conversion and error rules
+    /// as a named field in a `Path<T>` model.
+    pub fn extract_named<T: DeserializeOwned>(
+        req: &Request,
+        name: &str,
+    ) -> Result<T, PathExtractError> {
+        let params = req
+            .get_extension::<Self>()
+            .ok_or(PathExtractError::MissingPathParams)?;
+        let value = params
+            .get(name)
+            .ok_or_else(|| PathExtractError::MissingParam {
+                name: name.to_owned(),
+            })?;
+        T::deserialize(PathValueDeserializer::new(name, value))
+    }
+
     /// Create empty path parameters.
     #[must_use]
     pub fn new() -> Self {

@@ -1586,6 +1586,12 @@ fn definition_name(identity: &str, mode: SchemaMode) -> String {
 }
 
 // Implement for primitive types
+impl JsonSchema for char {
+    fn schema() -> Schema {
+        Schema::string().with_length_bounds(Some(1), Some(1))
+    }
+}
+
 impl JsonSchema for String {
     fn schema() -> Schema {
         Schema::string()

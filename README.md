@@ -390,6 +390,14 @@ async fn create(
 
 ### Available Extractors
 
+Route macros also bind named scalar arguments directly. For example,
+`#[get("/items/{id}")]` with `async fn item(id: u64, limit: Option<u8>)`
+reads `id` from the path and `limit` from the query string. Integers, floats,
+booleans, `char`, and `String` support this shorthand. Use a named scalar for
+each path capture, or use one `Path<T>` to extract the group. Query arguments
+are required unless wrapped in `Option`. Both sources contribute field-level
+validation errors and typed OpenAPI parameters.
+
 | Extractor | Description | Error Response |
 |-----------|-------------|----------------|
 | `Path<T>` | URL path parameters | 422 if missing/wrong type |

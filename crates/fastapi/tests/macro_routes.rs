@@ -2924,6 +2924,69 @@ fn path_schema_app() -> App {
         .build()
 }
 
+#[get("/widgets/{id}/{type}")]
+async fn inferred_parameters(
+    r#type: String,
+    verbose: Option<bool>,
+    limit: u8,
+    id: core::primitive::u128,
+) -> Json<serde_json::Value> {
+    Json(serde_json::json!([id.to_string(), r#type, limit, verbose]))
+}
+
+#[test]
+fn plain_scalars_bind_by_name_validate_together_and_describe_the_wire_contract() {
+    use serde_json::{Value, json};
+    let client = TestClient::new(
+        App::builder()
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .route_entry(inferred_parameters_route())
+            .build(),
+    );
+    let uri = format!("/widgets/{}/cpu?limit=4&limit=8", u128::MAX);
+    let success = client.get(&uri).send();
+    assert_eq!(success.status().as_u16(), 200);
+    assert_eq!(
+        success.json::<Value>().unwrap(),
+        json!([u128::MAX.to_string(), "cpu", 4, null])
+    );
+    let explicit = client.get(&format!("{uri}&verbose=true")).send();
+    assert_eq!(explicit.json::<Value>().unwrap()[3], true);
+    let invalid = client.get("/widgets/oops/cpu?verbose=nope").send();
+    assert_eq!(invalid.status().as_u16(), 422);
+    let body = invalid.json::<Value>().unwrap();
+    let locations: Vec<_> = body["detail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["loc"])
+        .collect();
+    assert_eq!(
+        locations,
+        vec![
+            &json!(["query", "verbose"]),
+            &json!(["query", "limit"]),
+            &json!(["path", "id"])
+        ]
+    );
+    let spec = client.get("/openapi.json").send().json::<Value>().unwrap();
+    let operation = &spec["paths"]["/widgets/{id}/{type}"]["get"];
+    assert!(operation["responses"]["422"].is_object());
+    let parameters = operation["parameters"].as_array().unwrap();
+    assert_eq!(parameters.len(), 4);
+    for (name, location, required, kind) in [
+        ("id", "path", true, "integer"),
+        ("type", "path", true, "string"),
+        ("limit", "query", true, "integer"),
+        ("verbose", "query", false, "boolean"),
+    ] {
+        let p = parameters.iter().find(|p| p["name"] == name).unwrap();
+        assert_eq!(p["in"], location);
+        assert_eq!(p["required"], required);
+        assert_eq!(p["schema"]["type"], kind);
+    }
+}
+
 fn assert_path_parameters(spec: &serde_json::Value, path: &str, expected: &[(&str, &str, &str)]) {
     let parameters = spec["paths"][path]["get"]["parameters"]
         .as_array()
