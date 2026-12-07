@@ -24,6 +24,8 @@ pub const DEFAULT_MAX_FIELDS: usize = 100;
 pub const DEFAULT_SPOOL_THRESHOLD: usize = 1024 * 1024;
 /// RFC 2046 recommends multipart boundary length <= 70 characters.
 const MAX_BOUNDARY_LEN: usize = 70;
+/// Maximum MIME delimiter line length, excluding the CRLF.
+const MAX_DELIMITER_LINE_LEN: usize = 998;
 
 /// Configuration for multipart parsing.
 ///
@@ -634,10 +636,26 @@ pub struct MultipartParser {
 #[derive(Debug, Default)]
 pub struct MultipartStreamState {
     started: bool,
+    discarded_preamble: bool,
     done: bool,
     part_count: usize,
     total_size: usize,
     current_part: Option<StreamingPartState>,
+}
+
+/// Offsets relative to the unconsumed input. The CRLF introducing a delimiter
+/// belongs to the delimiter, including when the preceding part is empty.
+#[derive(Debug)]
+struct Delimiter {
+    start: usize,
+    end: usize,
+    closing: bool,
+}
+
+enum DelimiterSearch {
+    Found(Delimiter),
+    /// All bytes before this offset can be emitted or discarded immediately.
+    NeedMore(usize),
 }
 
 #[derive(Debug)]
@@ -783,50 +801,30 @@ impl MultipartParser {
     pub fn parse(&self, body: &[u8]) -> Result<Vec<Part>, MultipartError> {
         let mut parts = Vec::new();
         let mut total_size = 0usize;
-        let mut pos = 0;
+        let DelimiterSearch::Found(mut delimiter) = self.find_delimiter(body, true, true) else {
+            return Err(MultipartError::UnexpectedEof);
+        };
+        let mut remaining = body;
 
-        // Skip preamble and find first boundary
-        pos = self.find_boundary_from(body, pos)?;
-
-        loop {
-            let boundary_end = pos + self.boundary.len();
-            if boundary_end + 2 <= body.len() && body[boundary_end..boundary_end + 2] == *b"--" {
-                break;
-            }
-
+        while !delimiter.closing {
             if parts.len() >= self.config.max_fields {
                 return Err(MultipartError::TooManyFields {
                     count: parts.len() + 1,
                     max: self.config.max_fields,
                 });
             }
-
-            pos = boundary_end;
-            if pos + 2 > body.len() {
-                return Err(MultipartError::UnexpectedEof);
-            }
-            if body[pos..pos + 2] != *b"\r\n" {
-                return Err(MultipartError::InvalidFormat {
-                    detail: "expected CRLF after boundary",
-                });
-            }
-            pos += 2;
-
-            let (headers, header_end) = self.parse_part_headers(body, pos)?;
-            pos = header_end;
-
+            let (headers, data_start) = self.parse_part_headers(remaining, delimiter.end)?;
             let content_disp = headers
                 .get("content-disposition")
                 .ok_or(MultipartError::MissingContentDisposition)?;
             let (name, filename) = parse_content_disposition(content_disp)?;
             let content_type = headers.get("content-type").cloned();
 
-            let data_end = self.find_boundary_from(body, pos)?;
-            let data = if data_end >= 2 && body[data_end - 2..data_end] == *b"\r\n" {
-                &body[pos..data_end - 2]
-            } else {
-                &body[pos..data_end]
+            remaining = &remaining[data_start..];
+            let DelimiterSearch::Found(next) = self.find_delimiter(remaining, false, true) else {
+                return Err(MultipartError::UnexpectedEof);
             };
+            let data = &remaining[..next.start];
 
             if filename.is_some() && data.len() > self.config.max_file_size {
                 return Err(MultipartError::FileTooLarge {
@@ -853,7 +851,7 @@ impl MultipartParser {
                 spooled_len: None,
             });
 
-            pos = data_end;
+            delimiter = next;
         }
 
         Ok(parts)
@@ -867,7 +865,6 @@ impl MultipartParser {
     /// - Set `eof = false` while more chunks may still arrive.
     /// - Set `eof = true` on the final call to enforce that the stream ended on
     ///   a valid multipart boundary.
-    #[allow(clippy::too_many_lines)]
     pub fn parse_incremental(
         &self,
         buffer: &mut Vec<u8>,
@@ -878,96 +875,26 @@ impl MultipartParser {
 
         loop {
             if state.done {
+                buffer.clear(); // Discard any MIME epilogue.
                 return Ok(parsed);
             }
-
-            if !state.started {
-                match self.find_boundary_from(buffer, 0) {
-                    Ok(boundary_pos) => {
-                        state.started = true;
-                        if boundary_pos > 0 {
-                            buffer.drain(..boundary_pos);
-                        }
-                    }
-                    Err(MultipartError::UnexpectedEof) => {
-                        if eof {
-                            return Err(MultipartError::UnexpectedEof);
-                        }
-                        // Keep only the suffix that could still contain a split boundary.
-                        let keep = self.boundary.len().saturating_add(4);
-                        if buffer.len() > keep {
-                            let drain_to = buffer.len() - keep;
-                            buffer.drain(..drain_to);
-                        }
-                        return Ok(parsed);
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-
-            if state.current_part.is_none() {
-                if !buffer.starts_with(&self.boundary) {
-                    match self.find_boundary_from(buffer, 0) {
-                        Ok(boundary_pos) => {
-                            if boundary_pos > 0 {
-                                buffer.drain(..boundary_pos);
-                            }
-                        }
-                        Err(MultipartError::UnexpectedEof) => {
-                            if eof {
-                                return Err(MultipartError::UnexpectedEof);
-                            }
-                            return Ok(parsed);
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-
-                let boundary_end = self.boundary.len();
-                if boundary_end + 2 > buffer.len() {
-                    if eof {
-                        return Err(MultipartError::UnexpectedEof);
-                    }
-                    return Ok(parsed);
-                }
-
-                let boundary_suffix = &buffer[boundary_end..boundary_end + 2];
-                if boundary_suffix == b"--" {
-                    state.done = true;
-
-                    // Consume through final boundary marker (+ optional CRLF).
-                    let mut consumed = boundary_end + 2;
-                    if consumed + 2 <= buffer.len() && buffer[consumed..consumed + 2] == *b"\r\n" {
-                        consumed += 2;
-                    }
-                    buffer.drain(..consumed);
-                    return Ok(parsed);
-                }
-
-                if boundary_suffix != b"\r\n" {
-                    return Err(MultipartError::InvalidFormat {
-                        detail: "expected CRLF after boundary",
+            if state.started && state.current_part.is_none() {
+                if state.part_count >= self.config.max_fields {
+                    return Err(MultipartError::TooManyFields {
+                        count: state.part_count + 1,
+                        max: self.config.max_fields,
                     });
                 }
-
-                let headers_start = boundary_end + 2;
-                let (headers, data_start) = match self.parse_part_headers(buffer, headers_start) {
-                    Ok(v) => v,
-                    Err(MultipartError::UnexpectedEof) => {
-                        if eof {
-                            return Err(MultipartError::UnexpectedEof);
-                        }
-                        return Ok(parsed);
-                    }
-                    Err(err) => return Err(err),
+                let (headers, data_start) = match self.parse_part_headers(buffer, 0) {
+                    Ok(headers) => headers,
+                    Err(MultipartError::UnexpectedEof) if !eof => return Ok(parsed),
+                    Err(error) => return Err(error),
                 };
-
                 let content_disp = headers
                     .get("content-disposition")
                     .ok_or(MultipartError::MissingContentDisposition)?;
                 let (name, filename) = parse_content_disposition(content_disp)?;
                 let content_type = headers.get("content-type").cloned();
-
                 state.current_part = Some(StreamingPartState::new(
                     name,
                     filename,
@@ -975,139 +902,88 @@ impl MultipartParser {
                     headers,
                 ));
                 buffer.drain(..data_start);
-                continue;
             }
 
-            let data_end = match self.find_boundary_in_part_data(buffer, 0) {
-                Ok(pos) => Some(pos),
-                Err(MultipartError::UnexpectedEof) => None,
-                Err(err) => return Err(err),
+            let initial = !state.started && !state.discarded_preamble;
+            match self.find_delimiter(buffer, initial, eof) {
+                DelimiterSearch::Found(delimiter) => {
+                    if let Some(mut part) = state.current_part.take() {
+                        part.append(
+                            &buffer[..delimiter.start],
+                            &self.config,
+                            &mut state.total_size,
+                        )?;
+                        parsed.push(part.into_part());
+                        state.part_count += 1;
+                    }
+                    buffer.drain(..delimiter.end);
+                    state.started = true;
+                    state.done = delimiter.closing;
+                }
+                DelimiterSearch::NeedMore(_) if eof => return Err(MultipartError::UnexpectedEof),
+                DelimiterSearch::NeedMore(safe) => {
+                    if let Some(part) = &mut state.current_part {
+                        part.append(&buffer[..safe], &self.config, &mut state.total_size)?;
+                    } else if safe > 0 {
+                        state.discarded_preamble = true;
+                    }
+                    buffer.drain(..safe);
+                    return Ok(parsed);
+                }
+            }
+        }
+    }
+
+    /// Find a complete delimiter line. A closing marker is ambiguous until the
+    /// line ends or EOF is known: e.g. "--boundary--notes" can be file data.
+    fn find_delimiter(&self, data: &[u8], initial: bool, eof: bool) -> DelimiterSearch {
+        let marker = &self.boundary;
+        for (i, candidate) in data.windows(marker.len()).enumerate() {
+            if candidate != marker.as_slice() {
+                continue;
+            }
+            let start = if i == 0 && initial {
+                0
+            } else if i >= 2 && &data[i - 2..i] == b"\r\n" {
+                i - 2
+            } else {
+                continue;
             };
-
-            if let Some(data_end) = data_end {
-                let write_end = if data_end >= 2 && buffer[data_end - 2..data_end] == *b"\r\n" {
-                    data_end - 2
-                } else {
-                    data_end
-                };
-                if write_end > 0 {
-                    let Some(part_state) = state.current_part.as_mut() else {
-                        return Err(MultipartError::InvalidFormat {
-                            detail: "missing current multipart part state",
-                        });
-                    };
-                    part_state.append(&buffer[..write_end], &self.config, &mut state.total_size)?;
-                }
-
-                state.part_count = state.part_count.saturating_add(1);
-                if state.part_count > self.config.max_fields {
-                    return Err(MultipartError::TooManyFields {
-                        count: state.part_count,
-                        max: self.config.max_fields,
-                    });
-                }
-
-                let Some(part_state) = state.current_part.take() else {
-                    return Err(MultipartError::InvalidFormat {
-                        detail: "missing current multipart part state",
-                    });
-                };
-                parsed.push(part_state.into_part());
-
-                // Keep the next boundary in-buffer for the next iteration.
-                buffer.drain(..data_end);
-                continue;
+            let mut end = i + marker.len();
+            let tail = &data[end..];
+            if tail == b"-" && !eof {
+                return DelimiterSearch::NeedMore(start);
             }
-
-            if eof {
-                return Err(MultipartError::UnexpectedEof);
+            let closing = tail.starts_with(b"--");
+            if closing {
+                end += 2;
             }
-
-            // No complete boundary yet: flush the safe prefix into the current part storage.
-            let keep = self.boundary.len().saturating_add(4);
-            if buffer.len() > keep {
-                let flush_len = buffer.len() - keep;
-                let Some(part_state) = state.current_part.as_mut() else {
-                    return Err(MultipartError::InvalidFormat {
-                        detail: "missing current multipart part state",
-                    });
-                };
-                part_state.append(&buffer[..flush_len], &self.config, &mut state.total_size)?;
-                buffer.drain(..flush_len);
+            // RFC 2046 permits transport padding on delimiter lines. Bound the
+            // lookbehind even for a stream of spaces by the MIME line length.
+            while end - i < MAX_DELIMITER_LINE_LEN && matches!(data.get(end), Some(b' ' | b'\t')) {
+                end += 1;
             }
-            return Ok(parsed);
+            let suffix = &data[end..];
+            if suffix.starts_with(b"\r\n") {
+                return DelimiterSearch::Found(Delimiter {
+                    start,
+                    end: end + 2,
+                    closing,
+                });
+            }
+            if eof && closing && suffix.is_empty() {
+                return DelimiterSearch::Found(Delimiter {
+                    start,
+                    end,
+                    closing,
+                });
+            }
+            if !eof && (suffix.is_empty() || suffix == b"\r") {
+                return DelimiterSearch::NeedMore(start);
+            }
         }
-    }
-
-    fn find_boundary_from(&self, data: &[u8], start: usize) -> Result<usize, MultipartError> {
-        let boundary = &self.boundary;
-        let boundary_len = boundary.len();
-        if data.len() < boundary_len {
-            return Err(MultipartError::UnexpectedEof);
-        }
-
-        let end = data.len() - boundary_len + 1;
-        for i in start..end {
-            if !data[i..].starts_with(boundary) {
-                continue;
-            }
-
-            // Boundaries must occur at the start of the body or at the start of a CRLF-delimited
-            // line, and must be followed by either CRLF (next part) or `--` (final boundary).
-            if i != 0 && (i < 2 || data[i - 2..i] != *b"\r\n") {
-                continue;
-            }
-
-            let boundary_end = i + boundary_len;
-            if boundary_end + 2 > data.len() {
-                return Err(MultipartError::UnexpectedEof);
-            }
-            let suffix = &data[boundary_end..boundary_end + 2];
-            if suffix != b"\r\n" && suffix != b"--" {
-                continue;
-            }
-
-            return Ok(i);
-        }
-
-        Err(MultipartError::UnexpectedEof)
-    }
-
-    fn find_boundary_in_part_data(
-        &self,
-        data: &[u8],
-        start: usize,
-    ) -> Result<usize, MultipartError> {
-        let boundary = &self.boundary;
-        let boundary_len = boundary.len();
-        if data.len() < boundary_len + 2 {
-            return Err(MultipartError::UnexpectedEof);
-        }
-
-        let end = data.len() - boundary_len + 1;
-        for i in start..end {
-            if !data[i..].starts_with(boundary) {
-                continue;
-            }
-
-            // Inside part payloads, boundaries must be preceded by CRLF.
-            if i < 2 || data[i - 2..i] != *b"\r\n" {
-                continue;
-            }
-
-            let boundary_end = i + boundary_len;
-            if boundary_end + 2 > data.len() {
-                return Err(MultipartError::UnexpectedEof);
-            }
-            let suffix = &data[boundary_end..boundary_end + 2];
-            if suffix != b"\r\n" && suffix != b"--" {
-                continue;
-            }
-
-            return Ok(i);
-        }
-
-        Err(MultipartError::UnexpectedEof)
+        // A split delimiter may still contain the leading CRLF and a partial marker.
+        DelimiterSearch::NeedMore(data.len().saturating_sub(marker.len() + 1))
     }
 
     fn parse_part_headers(
@@ -1875,6 +1751,85 @@ mod tests {
         assert_eq!(parts[1].filename.as_deref(), Some("test.txt"));
         assert_eq!(parts[1].data, b"hello-stream".to_vec());
         assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn delimiter_lines_preserve_binary_payloads_at_every_chunk_size() {
+        let body = concat!(
+            "mail preamble\r\n--b \t\r\n",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"data\"\r\n\r\n",
+            "--b\r\nleading marker\r\n--b--notes\r\nmid\r\n--b \tX\r\nend",
+            "\r\n--b\r\nContent-Disposition: form-data; name=\"empty\"\r\n\r\n",
+            "\r\n--b-- \t\r\nignored epilogue"
+        );
+        let expected: &[u8] = b"--b\r\nleading marker\r\n--b--notes\r\nmid\r\n--b \tX\r\nend";
+        let parser = MultipartParser::new("b", MultipartConfig::new().spool_threshold(4));
+        let complete = parser.parse(body.as_bytes()).unwrap();
+        assert_eq!(complete.len(), 2);
+        assert_eq!(complete[0].data, expected);
+        assert_eq!(complete[1].text(), Some(""));
+
+        for chunk_size in 1..=body.len() {
+            let mut buffer = Vec::new();
+            let mut state = MultipartStreamState::default();
+            let mut parts = Vec::new();
+            for chunk in body.as_bytes().chunks(chunk_size) {
+                buffer.extend_from_slice(chunk);
+                parts.extend(
+                    parser
+                        .parse_incremental(&mut buffer, &mut state, false)
+                        .unwrap(),
+                );
+            }
+            parts.extend(
+                parser
+                    .parse_incremental(&mut buffer, &mut state, true)
+                    .unwrap(),
+            );
+            assert!(state.is_done());
+            assert!(buffer.is_empty());
+            assert_eq!(parts.len(), 2, "chunk size {chunk_size}");
+            assert_eq!(
+                parts[0].bytes().unwrap(),
+                expected,
+                "chunk size {chunk_size}"
+            );
+            assert_eq!(parts[1].text(), Some(""));
+        }
+    }
+
+    #[test]
+    fn final_delimiter_without_line_ending_waits_for_eof() {
+        let parser = MultipartParser::new("b", MultipartConfig::new());
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nvalue\r\n--b--";
+        let mut buffer = body.to_vec();
+        let mut state = MultipartStreamState::default();
+        assert!(
+            parser
+                .parse_incremental(&mut buffer, &mut state, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!state.is_done());
+        let parts = parser
+            .parse_incremental(&mut buffer, &mut state, true)
+            .unwrap();
+        assert_eq!(parts[0].text(), Some("value"));
+        assert!(state.is_done());
+        assert!(buffer.is_empty());
+        assert_eq!(parser.parse(body).unwrap()[0].text(), Some("value"));
+    }
+
+    #[test]
+    fn incremental_field_limit_applies_before_reading_an_extra_upload() {
+        let parser = MultipartParser::new("b", MultipartConfig::new().max_fields(1));
+        let mut buffer =
+            b"--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\na\r\n--b\r\n".to_vec();
+        let mut state = MultipartStreamState::default();
+        assert!(matches!(
+            parser.parse_incremental(&mut buffer, &mut state, false),
+            Err(MultipartError::TooManyFields { count: 2, max: 1 })
+        ));
     }
 
     #[test]
