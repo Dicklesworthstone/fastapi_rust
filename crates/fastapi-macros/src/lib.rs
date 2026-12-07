@@ -45,6 +45,11 @@ mod validate;
 /// the same type get independent caches and overrides. Direct function calls
 /// retain the declared result type.
 ///
+/// With `cleanup`, return `Result<(Value, CleanupFn), Error>` or an optional
+/// callback and take `DependsCleanup<Value>` in consumers. When `provider = Name`
+/// is also present, take `DependsCleanup<Name>`. The resolver registers teardown
+/// once per acquisition at the lifetime selected by the consumer.
+///
 /// Use `security = ExtractorType` to expose a credential extractor's OpenAPI
 /// metadata, and `is_missing = predicate` to classify absent inputs when a route
 /// takes an optional dependency.

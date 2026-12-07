@@ -335,6 +335,23 @@ pub trait FromDependencyWithCleanup: Clone + Send + Sync + 'static {
     /// Error type when setup fails.
     type Error: IntoResponse + Send + Sync + 'static;
 
+    /// Whether optional extraction can treat this setup failure as an absent input.
+    fn is_missing(_error: &Self::Error) -> bool {
+        false
+    }
+
+    /// Authentication performed while acquiring the resource.
+    fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
+        None
+    }
+
+    /// Authentication metadata using the application's configured credential schemes.
+    fn security_metadata_with_state(
+        _state: &crate::app::StateContainer,
+    ) -> Option<fastapi_openapi::SecurityMetadata> {
+        Self::security_metadata()
+    }
+
     /// Set up the dependency and optionally return a cleanup function.
     ///
     /// Request owners run cleanup after response consumption and background work
@@ -389,6 +406,20 @@ where
     C: DependsConfig,
 {
     type Error = T::Error;
+
+    fn is_missing(error: &Self::Error) -> bool {
+        T::is_missing(error)
+    }
+
+    fn security_metadata() -> Option<fastapi_openapi::SecurityMetadata> {
+        T::security_metadata()
+    }
+
+    fn security_metadata_with_state(
+        state: &crate::app::StateContainer,
+    ) -> Option<fastapi_openapi::SecurityMetadata> {
+        T::security_metadata_with_state(state)
+    }
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         let provider = Depends::<CleanupProvider<T>, C>::from_request(ctx, req).await?;

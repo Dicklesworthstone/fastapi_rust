@@ -150,6 +150,27 @@ their dependencies.
 
 ## Dependencies with teardown
 
+A function provider can return a resource together with its asynchronous release
+callback. Add `cleanup` to the attribute and extract the resource with
+`DependsCleanup`. For example, a provider that opens a file can return the file
+and a callback that releases its associated lease. Return `Option<CleanupFn>`
+when only some acquisitions need teardown.
+
+```rust
+#[depends(cleanup, provider = FileLease)]
+async fn file_lease(pool: Depends<LeasePool>) -> Result<(Lease, CleanupFn), HttpError> {
+    let lease = pool.acquire().await?;
+    let release = lease.clone();
+    Ok((lease, Box::new(move || Box::pin(async move { release.close().await }))))
+}
+```
+
+`DependsCleanup<FileLease>` shares an acquisition within the request and
+releases it after the response and background work. A handler can instead use
+`DependsCleanup<FileLease, FunctionScope>` to release it before the response
+body is consumed. A test can use `DependencyOverrides::insert_with_cleanup`
+to replace acquisition and teardown together.
+
 Implement `FromDependencyWithCleanup` and extract `DependsCleanup<T>` when a
 dependency acquires a resource that must be released. Return the value and an
 optional `CleanupFn` from `setup`. These types are exported by

@@ -11,6 +11,7 @@ pub(crate) struct Options {
     security: Option<Type>,
     is_missing: Option<ExprPath>,
     provider: Option<syn::Ident>,
+    cleanup: bool,
 }
 
 impl Parse for Options {
@@ -18,18 +19,25 @@ impl Parse for Options {
         let mut options = Self::default();
         while !input.is_empty() {
             let name: syn::Ident = input.parse()?;
-            input.parse::<Token![=]>()?;
-            if name == "security" && options.security.is_none() {
-                options.security = Some(input.parse()?);
-            } else if name == "is_missing" && options.is_missing.is_none() {
-                options.is_missing = Some(input.parse()?);
-            } else if name == "provider" && options.provider.is_none() {
-                options.provider = Some(input.parse()?);
+            if name == "cleanup" {
+                if options.cleanup {
+                    return Err(syn::Error::new(name.span(), "duplicate cleanup option"));
+                }
+                options.cleanup = true;
             } else {
-                return Err(syn::Error::new(
-                    name.span(),
-                    "expected at most one of each option: provider, security, is_missing",
-                ));
+                input.parse::<Token![=]>()?;
+                if name == "security" && options.security.is_none() {
+                    options.security = Some(input.parse()?);
+                } else if name == "is_missing" && options.is_missing.is_none() {
+                    options.is_missing = Some(input.parse()?);
+                } else if name == "provider" && options.provider.is_none() {
+                    options.provider = Some(input.parse()?);
+                } else {
+                    return Err(syn::Error::new(
+                        name.span(),
+                        "unknown or repeated dependency provider option",
+                    ));
+                }
             }
             if !input.is_empty() {
                 input.parse::<Token![,]>()?;
@@ -89,6 +97,20 @@ pub(crate) fn expand(options: Options, function: ItemFn) -> syn::Result<TokenStr
         return Err(result_error());
     }
 
+    let value = if options.cleanup {
+        match value {
+            Type::Tuple(pair) if pair.elems.len() == 2 => &pair.elems[0],
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    value,
+                    "cleanup providers must return a value and a cleanup callback as a pair inside Result",
+                ));
+            }
+        }
+    } else {
+        value
+    };
+
     let mut extraction = Vec::new();
     let mut arguments = Vec::new();
     for (index, argument) in signature.inputs.iter().enumerate() {
@@ -119,7 +141,8 @@ pub(crate) fn expand(options: Options, function: ItemFn) -> syn::Result<TokenStr
         .iter()
         .filter(|attr| attr.path().is_ident("cfg"))
         .collect();
-    let (declaration, provider_type, resolve) = if let Some(provider) = options.provider {
+    let named = options.provider.is_some();
+    let (declaration, provider_type) = if let Some(provider) = options.provider {
         let visibility = &function.vis;
         let doc = format!("Dependency supplied by the `{name}` function.");
         let declaration = quote! {
@@ -139,16 +162,49 @@ pub(crate) fn expand(options: Options, function: ItemFn) -> syn::Result<TokenStr
                 fn deref(&self) -> &Self::Target { &self.0 }
             }
         };
+        (declaration, quote! { #provider #type_generics })
+    } else {
+        (TokenStream::new(), quote! { #value })
+    };
+    let call = quote! { #name(#(#arguments),*) #await_call };
+    let (provider_trait, associated, method) = if options.cleanup {
+        let wrap = if named {
+            quote! { Self(value) }
+        } else {
+            quote! { value }
+        };
         (
-            declaration,
-            quote! { #provider #type_generics },
-            quote! { #name(#(#arguments),*) #await_call .map(Self) },
+            quote! { fastapi_core::FromDependencyWithCleanup },
+            quote! { type Value = Self; },
+            quote! {
+                async fn setup(
+                    __ctx: &fastapi_core::RequestContext,
+                    __req: &mut fastapi_core::Request,
+                ) -> ::core::result::Result<(Self, ::core::option::Option<fastapi_core::CleanupFn>), Self::Error> {
+                    #(#extraction)*
+                    let (value, cleanup) = #call?;
+                    Ok((#wrap, cleanup.into()))
+                }
+            },
         )
     } else {
+        let resolve = if named {
+            quote! { #call.map(Self) }
+        } else {
+            call
+        };
         (
+            quote! { fastapi_core::FromDependency },
             TokenStream::new(),
-            quote! { #value },
-            quote! { #name(#(#arguments),*) #await_call },
+            quote! {
+                async fn from_dependency(
+                    __ctx: &fastapi_core::RequestContext,
+                    __req: &mut fastapi_core::Request,
+                ) -> ::core::result::Result<Self, Self::Error> {
+                    #(#extraction)*
+                    #resolve
+                }
+            },
         )
     };
     let missing = options.is_missing.map(|predicate| {
@@ -169,17 +225,29 @@ pub(crate) fn expand(options: Options, function: ItemFn) -> syn::Result<TokenStr
         #declaration
 
         #(#cfg)*
-        impl #impl_generics fastapi_core::FromDependency for #provider_type #where_clause {
+        impl #impl_generics #provider_trait for #provider_type #where_clause {
+            #associated
             type Error = #error;
             #missing
             #security
-            async fn from_dependency(
-                __ctx: &fastapi_core::RequestContext,
-                __req: &mut fastapi_core::Request,
-            ) -> ::core::result::Result<Self, Self::Error> {
-                #(#extraction)*
-                #resolve
-            }
+            #method
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_requires_a_value_and_a_callback() {
+        let function = syn::parse_quote! {
+            fn lease() -> Result<String, Error> { unreachable!() }
+        };
+        let error = expand(syn::parse_str("provider = Lease, cleanup").unwrap(), function)
+            .unwrap_err();
+        assert!(error.to_string().contains("as a pair inside Result"));
+        assert!(syn::parse_str::<Options>("cleanup, cleanup").is_err());
+        assert!(syn::parse_str::<Options>("provider = A, provider = B").is_err());
+    }
 }
