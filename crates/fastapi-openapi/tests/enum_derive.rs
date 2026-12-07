@@ -1639,3 +1639,124 @@ fn flattened_field_cannot_silently_replace_the_variant_tag() {
     }
     let _ = Invalid::schema();
 }
+
+#[test]
+fn defaulted_tuple_suffixes_match_actual_serde_input_and_output() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+    struct Versioned(
+        Option<String>,
+        #[serde(default = "initial_revision")] u32,
+        #[serde(default)] Vec<String>,
+    );
+
+    fn initial_revision() -> u32 {
+        7
+    }
+
+    let first: Versioned = serde_json::from_str("[null]").unwrap();
+    assert_eq!(first, Versioned(None, 7, vec![]));
+    assert_eq!(serde_json::to_value(first).unwrap(), json!([null, 7, []]));
+    let second: Versioned = serde_json::from_value(json!(["a", 2])).unwrap();
+    assert_eq!(serde_json::to_value(second).unwrap(), json!(["a", 2, []]));
+    for invalid in [json!([]), json!(["a", null]), json!(["a", 2, [], 3])] {
+        assert!(serde_json::from_value::<Versioned>(invalid).is_err());
+    }
+
+    for (schema, required) in [
+        (Versioned::input_schema(), 1),
+        (Versioned::output_schema(), 3),
+    ] {
+        let schema = serde_json::to_value(schema).unwrap();
+        assert_eq!(schema["minItems"], required);
+        assert_eq!(schema["maxItems"], 3);
+        assert_eq!(schema["prefixItems"][0]["anyOf"][1]["type"], "null");
+        assert_eq!(schema["prefixItems"][1]["type"], "integer");
+        assert_eq!(schema["prefixItems"][2]["type"], "array");
+        let recovered: fastapi_openapi::Schema = serde_json::from_value(schema.clone()).unwrap();
+        assert_eq!(serde_json::to_value(recovered).unwrap(), schema);
+    }
+}
+
+#[test]
+fn positional_defaults_count_only_deserialized_fields() {
+    #[derive(Default, Serialize, Deserialize, JsonSchema)]
+    #[serde(default)]
+    struct Snapshot(String, u32);
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    enum Change {
+        Record(
+            String,
+            #[serde(skip_deserializing)] bool,
+            #[serde(default)] u32,
+        ),
+    }
+
+    let snapshot: Snapshot = serde_json::from_value(json!([])).unwrap();
+    assert_eq!(serde_json::to_value(snapshot).unwrap(), json!(["", 0]));
+    let input = serde_json::to_value(Snapshot::input_schema()).unwrap();
+    let output = serde_json::to_value(Snapshot::output_schema()).unwrap();
+    assert_eq!(input["minItems"], 0);
+    assert_eq!(output["minItems"], 2);
+
+    let change: Change = serde_json::from_value(json!({"Record":["x"]})).unwrap();
+    assert_eq!(
+        serde_json::to_value(change).unwrap(),
+        json!({"Record":["x",false,0]})
+    );
+    assert!(serde_json::from_value::<Change>(json!({"Record":["x",false]})).is_err());
+    let input = serde_json::to_value(Change::input_schema()).unwrap();
+    let output = serde_json::to_value(Change::output_schema()).unwrap();
+    let input = &input["oneOf"][0]["properties"]["Record"];
+    let output = &output["oneOf"][0]["properties"]["Record"];
+    assert_eq!(input["minItems"], 1);
+    assert_eq!(input["maxItems"], 2);
+    assert_eq!(input["prefixItems"][1]["type"], "integer");
+    assert_eq!(output["minItems"], 3);
+    assert_eq!(output["prefixItems"][1]["type"], "boolean");
+}
+
+#[test]
+fn conditional_tuple_positions_preserve_the_types_that_follow() {
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "kind", content = "data")]
+    enum Message {
+        Sample(
+            String,
+            #[serde(skip_serializing_if = "Option::is_none")] Option<bool>,
+            u32,
+        ),
+        Tail(
+            String,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")] Vec<u32>,
+        ),
+    }
+
+    for (flag, data) in [(None, json!(["x", 2])), (Some(true), json!(["x", true, 2]))] {
+        assert_eq!(
+            serde_json::to_value(Message::Sample("x".into(), flag, 2)).unwrap(),
+            json!({"kind":"Sample","data":data})
+        );
+    }
+    let short: Message = serde_json::from_value(json!({"kind":"Tail","data":["x"]})).unwrap();
+    assert_eq!(
+        serde_json::to_value(short).unwrap(),
+        json!({"kind":"Tail","data":["x"]})
+    );
+    assert!(serde_json::from_value::<Message>(json!({"kind":"Sample","data":["x",2]})).is_err());
+    let input = serde_json::to_value(Message::input_schema()).unwrap();
+    let output = serde_json::to_value(Message::output_schema()).unwrap();
+    let at = "/oneOf/0/properties/data";
+    assert_eq!(input.pointer(at).unwrap()["minItems"], 3);
+    let alternatives = &output.pointer(at).unwrap()["oneOf"];
+    assert_eq!(alternatives[0]["minItems"], 3);
+    assert_eq!(alternatives[0]["prefixItems"][2]["type"], "integer");
+    assert_eq!(alternatives[1]["minItems"], 2);
+    assert_eq!(alternatives[1]["prefixItems"][1]["type"], "integer");
+    for spec in [input, output] {
+        let tail = &spec["oneOf"][1]["properties"]["data"];
+        assert_eq!(tail["minItems"], 1);
+        assert_eq!(tail["maxItems"], 2);
+        assert_eq!(tail["prefixItems"][1]["items"]["type"], "integer");
+    }
+}

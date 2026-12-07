@@ -676,6 +676,19 @@ impl Schema {
 
     /// Describe an ordered tuple, rejecting missing or additional elements.
     pub fn tuple(items: Vec<Schema>) -> Self {
+        let len = items.len();
+        Self::tuple_prefix(items, len)
+    }
+
+    /// Create a positional array whose trailing elements can be absent.
+    /// Every supplied element retains the schema for its position.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `required` exceeds the number of item schemas.
+    pub fn tuple_prefix(items: Vec<Schema>, required: usize) -> Self {
+        let len = items.len();
+        assert!(required <= len, "required prefix exceeds tuple length");
         // JSON Schema requires prefixItems to contain at least one schema.
         if items.is_empty() {
             return Self::Array(ArraySchema {
@@ -684,10 +697,9 @@ impl Schema {
                 max_items: Some(0),
             });
         }
-        let len = items.len();
         Schema::Tuple(TupleSchema {
             prefix_items: items,
-            min_items: len,
+            min_items: required,
             max_items: len,
         })
     }

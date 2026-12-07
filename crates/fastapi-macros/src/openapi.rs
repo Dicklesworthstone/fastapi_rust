@@ -975,6 +975,78 @@ fn enum_named_payload(
     }})
 }
 
+/// Serde reads tuple fields in wire order. A default applies only once the
+/// sequence ends; unlike an object property, an Option position still consumes
+/// an element unless it has a default.
+fn tuple_payload(
+    fields: &syn::FieldsUnnamed,
+    container_default: bool,
+    direction: SchemaDirection,
+) -> syn::Result<(TokenStream2, bool)> {
+    let newtype = fields.unnamed.len() == 1;
+    let mut schemas = Vec::new();
+    let mut required = 0;
+    let mut conditional = None;
+    for field in &fields.unnamed {
+        let attrs = SchemaAttrs::from_attributes(&field.attrs, direction, false)?;
+        let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
+        if attrs.skip || serde.skip {
+            continue;
+        }
+        serde_representation_attrs(
+            &field.attrs,
+            RepresentationSite::TupleEnumField,
+            attrs.value_type.is_some(),
+            direction,
+        )?;
+        if direction == SchemaDirection::Output && serde.skip_serializing_if {
+            if newtype || conditional.is_some() {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "a conditional newtype or multiple conditional tuple positions require an explicit JsonSchema implementation",
+                ));
+            }
+            conditional = Some(schemas.len());
+        }
+        let validation = crate::validate::parse_validation_attrs(&field.attrs)?;
+        schemas.push(generate_field_schema(&field.ty, &attrs, &validation));
+        if direction == SchemaDirection::Output || !(serde.default || container_default) {
+            required = schemas.len();
+        }
+    }
+
+    if newtype {
+        return Ok(schemas.pop().map_or_else(
+            || {
+                (
+                    quote! { <() as fastapi_openapi::JsonSchema>::schema() },
+                    true,
+                )
+            },
+            |schema| (schema, false),
+        ));
+    }
+    let len = schemas.len();
+    let items = quote! { vec![#(#schemas),*] };
+    let payload = if let Some(index) = conditional {
+        if index + 1 == len {
+            quote! { fastapi_openapi::Schema::tuple_prefix(#items, #index) }
+        } else {
+            // The subsequent items move left when the predicate omits this
+            // position. Different lengths make these two branches disjoint.
+            quote! {{
+                let mut items = #items;
+                let complete = fastapi_openapi::Schema::tuple(items.clone());
+                items.remove(#index);
+                fastapi_openapi::Schema::one_of(vec![complete, fastapi_openapi::Schema::tuple(items)])
+            }}
+        }
+    } else {
+        quote! { fastapi_openapi::Schema::tuple_prefix(#items, #required) }
+    };
+    Ok((payload, false))
+}
+
 /// The untagged payload and whether it is represented as a unit variant.
 fn enum_payload(
     fields: &Fields,
@@ -993,53 +1065,13 @@ fn enum_payload(
             false,
         )),
         Fields::Unnamed(fields) => {
-            let mut schemas = Vec::new();
-            for field in &fields.unnamed {
-                let attrs = SchemaAttrs::from_attributes(&field.attrs, direction, false)?;
-                let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
-                if !attrs.skip && !serde.skip {
-                    serde_representation_attrs(
-                        &field.attrs,
-                        RepresentationSite::TupleEnumField,
-                        attrs.value_type.is_some(),
-                        direction,
-                    )?;
-                    if serde.skip_serializing_if
-                        || (direction == SchemaDirection::Input
-                            && fields.unnamed.len() > 1
-                            && serde.default)
-                    {
-                        return Err(syn::Error::new_spanned(
-                            field,
-                            "conditional or defaulted tuple fields require an explicit JsonSchema implementation",
-                        ));
-                    }
-                    let validation = crate::validate::parse_validation_attrs(&field.attrs)?;
-                    schemas.push(generate_field_schema(&field.ty, &attrs, &validation));
-                }
+            if tag.is_some() && fields.unnamed.len() != 1 {
+                return Err(syn::Error::new_spanned(
+                    fields,
+                    "internally tagged Serde enums do not support tuple variants",
+                ));
             }
-            if fields.unnamed.len() == 1 {
-                Ok(schemas.pop().map_or_else(
-                    || {
-                        (
-                            quote! { <() as fastapi_openapi::JsonSchema>::schema() },
-                            true,
-                        )
-                    },
-                    |schema| (schema, false),
-                ))
-            } else {
-                if tag.is_some() {
-                    return Err(syn::Error::new_spanned(
-                        fields,
-                        "internally tagged Serde enums do not support tuple variants",
-                    ));
-                }
-                Ok((
-                    quote! { fastapi_openapi::Schema::tuple(vec![#(#schemas),*]) },
-                    false,
-                ))
-            }
+            tuple_payload(fields, false, direction)
         }
     }
 }
@@ -1509,10 +1541,9 @@ fn schema_body(
             }
             result
         }
-        Fields::Unnamed(_) | Fields::Unit => {
-            if let Fields::Unnamed(fields) = &data.fields
-                && fields.unnamed.len() == 1
-            {
+        Fields::Unit => return Ok(quote! { <() as fastapi_openapi::JsonSchema>::schema() }),
+        Fields::Unnamed(fields) => {
+            if fields.unnamed.len() == 1 {
                 let field = fields.unnamed.first().expect("one newtype field");
                 let serde = SerdeSchemaAttrs::from_attributes(&field.attrs, direction)?;
                 let attrs = SchemaAttrs::from_attributes(&field.attrs, direction, false)?;
@@ -1525,14 +1556,7 @@ fn schema_body(
                     ));
                 }
             }
-            if serde_attrs.default && direction == SchemaDirection::Input {
-                return Err(syn::Error::new_spanned(
-                    input,
-                    "defaulted tuple structs require an explicit JsonSchema implementation",
-                ));
-            }
-            let (payload, _) = enum_payload(&data.fields, None, false, None, direction)?;
-            return Ok(payload);
+            return Ok(tuple_payload(fields, serde_attrs.default, direction)?.0);
         }
     };
 
@@ -1856,10 +1880,10 @@ mod enum_tests {
     }
 
     #[test]
-    fn conditional_tuple_and_transparent_shapes_are_explicitly_rejected() {
+    fn ambiguous_positional_and_transparent_shapes_require_explicit_schemas() {
         for source in [
             r#"struct S(#[serde(skip_serializing_if = "Option::is_none")] Option<String>);"#,
-            r"struct S(u32, #[serde(default)] u32);",
+            r#"struct S(#[serde(skip_serializing_if = "omit")] u32, #[serde(skip_serializing_if = "omit")] u32);"#,
             r"struct S(#[serde(skip_serializing)] u32);",
             r"struct S(#[serde(skip_deserializing)] u32);",
             r#"#[serde(transparent)] struct S { #[serde(skip_serializing_if = "Option::is_none")] value: Option<String> }"#,

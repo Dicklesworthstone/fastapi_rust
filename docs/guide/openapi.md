@@ -184,8 +184,15 @@ an omitted field can declare `const ACCEPTS_MISSING: bool = true;` on their
 `JsonSchema` implementation. A field-level Serde deserializer still requires the
 field to be present unless it has a default.
 
-Some Serde compositions still require an explicit schema: conditionally omitted
-tuple fields, direction-dependent transparent-wrapper fields, optional flattened
+Tuple structs and tuple variants use positional schemas. Input permits a shorter
+array when Serde can default every missing position. An `Option<T>` position
+without a default still consumes an element. Output always includes defaulted
+positions unless a serialization attribute omits them. A single
+`skip_serializing_if` position can be anywhere in the array. If it is in the
+middle, the output schema describes both lengths and the shifted positions.
+
+Some Serde compositions still require an explicit schema: multiple independently
+conditional tuple positions, direction-dependent transparent-wrapper fields, optional flattened
 objects, composition cycles that cannot reach a concrete object shape, and custom
 codecs without a declared wire type.
 Serde aliases retain the canonical deserialization name in documentation; the
