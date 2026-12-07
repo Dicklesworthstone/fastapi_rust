@@ -604,6 +604,78 @@ impl Middleware for HandshakeTrace {
 }
 
 #[test]
+fn nested_router_websocket_dependencies_gate_and_share_the_admitted_session() {
+    use fastapi_core::{APIRouter, IncludeConfig, Path, RouterDependency};
+
+    fn guard(name: &'static str) -> RouterDependency {
+        RouterDependency::new_boxed(name, move |ctx, request| {
+            Box::pin(async move {
+                let Path(room) = Path::<String>::from_request(ctx, request).await.unwrap();
+                let mut order = request
+                    .take_extension::<Vec<&'static str>>()
+                    .unwrap_or_default();
+                order.push(name);
+                if name == "include" && room == "closed" {
+                    return Err(Response::with_status(StatusCode::FORBIDDEN)
+                        .header("x-guard-order", order.join(",").into_bytes()));
+                }
+                request.insert_extension(order);
+                Ok(())
+            })
+        })
+    }
+
+    let rooms = APIRouter::new()
+        .prefix("/rooms")
+        .dependency(guard("room"))
+        .websocket("/{room}", |_, req, mut ws| {
+            let order = req.take_extension::<Vec<&'static str>>().unwrap().join(",");
+            async move {
+                let message = ws.read_text().await?;
+                ws.send_text(&format!("{order}:{message}")).await
+            }
+        });
+    let api = APIRouter::new()
+        .prefix("/api")
+        .dependency(guard("api"))
+        .include_router_with_config(rooms, IncludeConfig::new().dependency(guard("include")));
+    let app = App::builder()
+        .dependency(guard("app"))
+        .include_router_with_config(api, IncludeConfig::new().prefix("/v1"))
+        .build();
+    let fixture = spawn_draining_app(app, Duration::from_secs(1), None);
+    for (room, allowed) in [("closed", false), ("lobby", true)] {
+        let mut client = TcpStream::connect(fixture.addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(client,
+            "GET /v1/api/rooms/{room} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            fixture.addr
+        ).unwrap();
+        let head = String::from_utf8(read_until_double_crlf(&mut client, 16384)).unwrap();
+        if allowed {
+            assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+            client
+                .write_all(&ws_masked_frame(0x1, b"hello", [1, 2, 3, 4]))
+                .unwrap();
+            assert_eq!(
+                ws_read_unmasked_frame(&mut client),
+                (1, b"app,api,include,room:hello".to_vec())
+            );
+        } else {
+            assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains("x-guard-order: app,api,include")
+            );
+        }
+    }
+    fixture.server.shutdown();
+    fixture.join();
+}
+
+#[test]
 fn websocket_handshake_middleware_gates_upgrade_and_preserves_request_resources() {
     for authorized in [false, true] {
         let (cleanup_tx, cleanup_rx) = mpsc::channel();

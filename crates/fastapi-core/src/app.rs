@@ -1050,6 +1050,7 @@ pub struct WebSocketRouteEntry {
     pub path: String,
     /// Handler function.
     handler: Arc<BoxWebSocketHandler>,
+    dependencies: Arc<[crate::api_router::RouterDependency]>,
 }
 
 /// The exact route that reached the terminal handshake handler through middleware.
@@ -1280,6 +1281,20 @@ impl WebSocketRouteEntry {
         Self {
             path: path.into(),
             handler: Arc::new(handler),
+            dependencies: Arc::default(),
+        }
+    }
+
+    pub(crate) fn prepend_dependencies(
+        &mut self,
+        dependencies: &[crate::api_router::RouterDependency],
+    ) {
+        if !dependencies.is_empty() {
+            self.dependencies = dependencies
+                .iter()
+                .chain(self.dependencies.iter())
+                .cloned()
+                .collect();
         }
     }
 
@@ -2139,7 +2154,9 @@ impl AppBuilder {
     /// Includes a group of routes, applying its prefix, dependencies and documentation.
     #[must_use]
     pub fn include_router(mut self, router: crate::api_router::APIRouter) -> Self {
-        self.routes.extend(router.into_route_entries());
+        let (routes, websocket_routes) = router.into_routes();
+        self.routes.extend(routes);
+        self.ws_routes.extend(websocket_routes);
         self
     }
 
@@ -3597,7 +3614,7 @@ impl<'a> Handler for RouteHandler<'a> {
                 accept,
                 dependencies,
             } => Box::pin(async move {
-                for dependency in *dependencies {
+                for dependency in dependencies.iter().chain(entry.dependencies.iter()) {
                     if let Err(response) = dependency.execute(ctx, req).await {
                         return response;
                     }

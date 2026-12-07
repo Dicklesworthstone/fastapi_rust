@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::app::RouteEntry;
+use crate::app::{RouteEntry, WebSocketRouteEntry};
 use crate::context::RequestContext;
 use crate::middleware::BoxFuture;
 use crate::request::{Method, Request};
@@ -419,6 +419,7 @@ pub struct APIRouter {
     include_in_schema: bool,
     /// The routes in this router.
     routes: Vec<RouterRoute>,
+    websocket_routes: Vec<WebSocketRouteEntry>,
 }
 
 impl Default for APIRouter {
@@ -439,6 +440,7 @@ impl APIRouter {
             deprecated: None,
             include_in_schema: true,
             routes: Vec::new(),
+            websocket_routes: Vec::new(),
         }
     }
 
@@ -561,6 +563,22 @@ impl APIRouter {
             responses: HashMap::new(),
             entry,
         });
+        self
+    }
+
+    /// Register a WebSocket session handler. Router and inclusion dependencies
+    /// run during HTTP upgrade, before the server accepts the session.
+    #[must_use]
+    pub fn websocket<H, Fut>(mut self, path: impl Into<String>, handler: H) -> Self
+    where
+        H: Fn(&RequestContext, &mut Request, crate::websocket::WebSocket) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: Future<Output = Result<(), crate::websocket::WebSocketError>> + Send + 'static,
+    {
+        self.websocket_routes
+            .push(WebSocketRouteEntry::new(path, handler));
         self
     }
 
@@ -708,6 +726,17 @@ impl APIRouter {
             None => other.prefix.clone(),
         };
 
+        let dependencies: Vec<_> = config
+            .dependencies
+            .into_iter()
+            .chain(other.dependencies)
+            .collect();
+        for mut entry in other.websocket_routes {
+            entry.path = combine_paths(&full_prefix, &entry.path);
+            entry.prepend_dependencies(&dependencies);
+            self.websocket_routes.push(entry);
+        }
+
         // Merge routes with combined configuration
         for mut route in other.routes {
             // Combine path: full_prefix + route.path
@@ -721,8 +750,7 @@ impl APIRouter {
             route.tags = merged_tags;
 
             // Merge dependencies: config.deps + router.deps + route.deps
-            let mut merged_deps = config.dependencies.clone();
-            merged_deps.extend(other.dependencies.clone());
+            let mut merged_deps = dependencies.clone();
             merged_deps.extend(route.dependencies);
             route.dependencies = merged_deps;
 
@@ -790,12 +818,24 @@ impl APIRouter {
         &self.routes
     }
 
-    /// Converts router routes to `RouteEntry` values for the app.
+    /// Converts HTTP routes to `RouteEntry` values for the app.
+    /// Use [`Self::into_routes`] to retain WebSocket routes as well.
     ///
     /// This applies the router's prefix, tags, and dependencies to all routes.
     /// The returned routes can be added to an `AppBuilder`.
     #[must_use]
     pub fn into_route_entries(self) -> Vec<RouteEntry> {
+        self.into_routes().0
+    }
+
+    /// Materialize both HTTP and WebSocket routes with their final prefixes and dependencies.
+    #[must_use]
+    pub fn into_routes(self) -> (Vec<RouteEntry>, Vec<WebSocketRouteEntry>) {
+        let mut websocket_routes = self.websocket_routes;
+        for entry in &mut websocket_routes {
+            entry.path = final_path(&self.prefix, &entry.path);
+            entry.prepend_dependencies(&self.dependencies);
+        }
         let prefix = self.prefix;
         let router_tags = self.tags;
         let router_deps = self.dependencies;
@@ -803,18 +843,11 @@ impl APIRouter {
         let router_include_in_schema = self.include_in_schema;
         let router_responses = self.responses;
 
-        self.routes
+        let routes = self
+            .routes
             .into_iter()
             .map(move |route| {
-                // Combine prefix with route path
-                let full_path = combine_paths(&prefix, &route.path);
-                // Intermediate router composition must preserve an empty child
-                // path; only the final application root becomes '/'.
-                let full_path = if full_path.is_empty() {
-                    "/".to_owned()
-                } else {
-                    full_path
-                };
+                let full_path = final_path(&prefix, &route.path);
 
                 // Clone dependencies for the wrapped handler
                 let deps: Vec<RouterDependency> = router_deps
@@ -839,8 +872,18 @@ impl APIRouter {
                         deps,
                     )
             })
-            .collect()
+            .collect();
+        (routes, websocket_routes)
     }
+}
+
+// Keep empty children distinct from "/" until all prefixes have been composed.
+fn final_path(prefix: &str, path: &str) -> String {
+    let mut full_path = combine_paths(prefix, path);
+    if full_path.is_empty() {
+        full_path.push('/');
+    }
+    full_path
 }
 
 /// Combines two path segments, handling slashes correctly.
@@ -912,6 +955,34 @@ mod tests {
         assert!(spec["paths"].get("/internal/status").is_none());
         assert!(spec["paths"].get("/public/hidden").is_none());
         assert!(spec["paths"].get("/public/status").is_some());
+    }
+
+    #[test]
+    fn included_websockets_keep_slash_identity_and_separate_http_namespace() {
+        let routes = APIRouter::new()
+            .websocket("", |_, _, _| std::future::ready(Ok(())))
+            .websocket("/", |_, _, _| std::future::ready(Ok(())))
+            .websocket("/ws", |_, _, _| std::future::ready(Ok(())))
+            .get("", ok_handler);
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .include_router_with_config(routes, IncludeConfig::new().prefix("/rooms"))
+            .build();
+        assert_eq!(app.websocket_route_count(), 3);
+        for path in ["/rooms", "/rooms/", "/rooms/ws"] {
+            assert!(app.has_websocket_route(path));
+        }
+        assert!(!app.has_websocket_route("/rooms/ws/"));
+        let spec = spec_for(&app);
+        assert!(spec["paths"]["/rooms"]["get"].is_object());
+        assert!(spec["paths"].get("/rooms/").is_none());
+        assert!(spec["paths"].get("/rooms/ws").is_none());
+        let ctx = RequestContext::new(asupersync::Cx::for_testing(), 1);
+        let mut http = Request::new(Method::Get, "/rooms");
+        assert_eq!(
+            futures_executor::block_on(app.handle(&ctx, &mut http)).status(),
+            StatusCode::OK
+        );
     }
 
     #[test]
