@@ -527,7 +527,12 @@ fn generate_struct_validations(
             }
         }
         Fields::Unnamed(unnamed) => {
+            let mut wire_index = 0usize;
             for (idx, field) in unnamed.unnamed.iter().enumerate() {
+                let serde = crate::openapi::SerdeSchemaAttrs::from_attributes(
+                    &field.attrs,
+                    crate::openapi::SchemaDirection::Input,
+                )?;
                 let index_u32 = u32::try_from(idx).map_err(|_| {
                     syn::Error::new(Span::call_site(), "tuple struct has too many fields")
                 })?;
@@ -539,11 +544,16 @@ fn generate_struct_validations(
                 let field_type = &field.ty;
 
                 let validation = parse_validation_attrs(&field.attrs)?;
-                let loc = if transparent || unnamed.unnamed.len() == 1 {
+                // Serde addresses the value at its input position. Rust member
+                // indices also count fields initialized locally by Serde.
+                let loc = if transparent || unnamed.unnamed.len() == 1 || serde.skip {
                     quote! { vec![LocItem::field("body")] }
                 } else {
-                    quote! { vec![LocItem::field("body"), LocItem::index(#idx)] }
+                    quote! { vec![LocItem::field("body"), LocItem::index(#wire_index)] }
                 };
+                if !serde.skip {
+                    wire_index += 1;
+                }
                 let field_validations =
                     generate_field_validation(&value, &loc, &loc, field_type, &validation);
 

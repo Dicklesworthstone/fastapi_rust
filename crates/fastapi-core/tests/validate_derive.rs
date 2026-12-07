@@ -1821,6 +1821,91 @@ fn test_tuple_struct_validation_uses_index_loc() {
 }
 
 #[test]
+fn positional_struct_errors_follow_serde_input_through_wrappers_and_defaults() {
+    use serde::Deserialize;
+    use serde_json::json;
+
+    #[derive(Deserialize, Validate)]
+    struct Contact {
+        #[serde(rename = "displayName")]
+        #[validate(length(min = 2))]
+        name: String,
+    }
+
+    #[derive(Deserialize, Validate)]
+    struct ContactValue(#[validate(nested)] Contact);
+
+    #[derive(Deserialize, Validate)]
+    #[serde(transparent)]
+    struct Visible {
+        #[serde(skip)]
+        cache: usize,
+        #[validate(nested)]
+        value: ContactValue,
+    }
+
+    fn require_positive(value: &i32) -> Result<(), &'static str> {
+        if *value > 0 {
+            Ok(())
+        } else {
+            Err("expected a positive identifier")
+        }
+    }
+
+    #[derive(Deserialize, Validate)]
+    struct Row(
+        #[serde(skip_deserializing)] String,
+        #[serde(skip_serializing)] String,
+        #[validate(custom = require_positive)] i32,
+        #[serde(skip)] bool,
+        #[validate(nested)] Visible,
+        #[serde(default)]
+        #[validate(range(ge = 1))]
+        u32,
+    );
+
+    let row: Row = serde_json::from_value(json!(["kept", -2, {"displayName":"x"}])).unwrap();
+    let errors = row.validate().unwrap_err();
+    let locations: Vec<_> = errors.errors.iter().map(|error| &error.loc).collect();
+    assert_eq!(
+        json!(locations),
+        json!([["body", 1], ["body", 2, "displayName"], ["body", 3]])
+    );
+    assert_eq!(errors.errors[0].msg, "expected a positive identifier");
+    let row: Row = serde_json::from_value(json!(["kept", 9, {"displayName":"ok"}, 7])).unwrap();
+    assert!(row.validate().is_ok());
+}
+
+#[test]
+fn skipped_tuple_fields_keep_value_validation_without_borrowing_an_input_index() {
+    use serde::Deserialize;
+    use serde_json::json;
+
+    fn reject_internal(value: &i32) -> Result<(), &'static str> {
+        if *value == 0 {
+            Err("missing internal value")
+        } else {
+            Ok(())
+        }
+    }
+
+    #[derive(Deserialize, Validate)]
+    struct Row(
+        #[serde(skip_deserializing)]
+        #[validate(custom = reject_internal)]
+        i32,
+        #[validate(length(min = 2))] String,
+    );
+
+    let row: Row = serde_json::from_value(json!(["x"])).unwrap();
+    let errors = row.validate().unwrap_err();
+    assert_eq!(errors.errors.len(), 2);
+    assert_eq!(errors.errors[0].msg, "missing internal value");
+    assert_eq!(json!(errors.errors[0].loc), json!(["body"]));
+    assert_eq!(json!(errors.errors[1].loc), json!(["body", 0]));
+}
+
+#[test]
 fn test_unit_struct_validation_always_ok() {
     let v = UnitStructTest;
     assert!(v.validate().is_ok());
