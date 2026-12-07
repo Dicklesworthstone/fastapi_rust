@@ -3301,7 +3301,17 @@ where
                 if next_total
                     .is_none_or(|total| total > self.peer.config.http2_max_buffered_request_bytes)
                 {
-                    self.reset_wire(id, h2_error_code::REFUSED_STREAM, Some(started))?;
+                    // REFUSED_STREAM promises the peer can replay even a POST.
+                    // A streamed handler or a custom head validator may already
+                    // have performed application work before these bytes arrived.
+                    let code = if self.streams[index].ctx.is_some()
+                        || !self.peer.config.pre_body_validators.is_empty()
+                    {
+                        h2_error_code::CANCEL
+                    } else {
+                        h2_error_code::REFUSED_STREAM
+                    };
+                    self.reset_wire(id, code, Some(started))?;
                     self.reset_stream(index);
                     return Ok(());
                 }

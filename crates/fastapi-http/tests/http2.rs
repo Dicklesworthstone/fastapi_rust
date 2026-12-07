@@ -7136,6 +7136,11 @@ mod multiplexed_streams {
                 );
                 assert!(!fixture.seen.contains(&(id, "background")));
             }
+            // Draining precedes the forced close of both unfinished handlers.
+            assert_eq!(
+                read_frame(&mut client),
+                (7, 0, 0, vec![0, 0, 0, 3, 0, 0, 0, 0])
+            );
             assert_connection_closed(&mut client);
         }
     }
@@ -7570,6 +7575,51 @@ mod progressive_uploads {
             }
             write_frame(&mut client, 0, 1, 1, b"tail");
             assert_response(&mut client, 1, b"65539");
+        }
+    }
+
+    #[test]
+    fn aggregate_upload_limit_only_promises_replay_before_application_processing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for mode in 0..3 {
+            for (streamed, validated, expected_reset) in
+                [(true, false, 8), (false, true, 8), (false, false, 7)]
+            {
+                let mut settings = config().with_http2_max_buffered_request_bytes(8);
+                if !streamed {
+                    settings = settings.with_body_streaming_threshold(usize::MAX);
+                }
+                let validations = Arc::new(AtomicUsize::new(0));
+                if validated {
+                    let calls = Arc::clone(&validations);
+                    settings = settings.with_pre_body_validator(fastapi_http::FnValidator::new(
+                        "observe head",
+                        move |_: &Request| {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    ));
+                }
+                let mut fixture = Fixture::spawn(mode, settings, 128);
+                let mut client = fixture.connect();
+                write_frame(&mut client, 1, 4, 1, &headers(1, "/consume", None));
+                if streamed {
+                    fixture.await_event(Event::Started(1, true, None));
+                    write_frame(&mut client, 0, 0, 1, b"seen");
+                    fixture.await_event(Event::Chunk(1, 4));
+                }
+                write_frame(&mut client, 0, 1, 1, b"123456789");
+                assert_reset(&mut client, 1, expected_reset);
+                assert_eq!(validations.load(Ordering::SeqCst), usize::from(validated));
+                if streamed {
+                    fixture.assert_cancelled(1, false);
+                } else {
+                    assert!(fixture.events.try_iter().next().is_none());
+                }
+                write_frame(&mut client, 1, 5, 3, &headers(3, "/fast", Some(0)));
+                assert_response(&mut client, 3, b"0");
+            }
         }
     }
 
