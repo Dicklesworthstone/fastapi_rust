@@ -11701,6 +11701,44 @@ pub trait AppServeExt {
         self,
         config: ServerConfig,
     ) -> impl Future<Output = Result<(), ServeError>> + Send;
+
+    /// Serve until the caller's shutdown future resolves, then drain active
+    /// connections and run the application's shutdown hooks. A signal during
+    /// startup drops the pending startup hook and skips listener binding.
+    /// Registered shutdown hooks also run after interrupted startup or bind errors.
+    ///
+    /// Await the serving future to completion so asynchronous cleanup can finish.
+    fn serve_with_shutdown(
+        self,
+        config: ServerConfig,
+        shutdown: impl Future<Output = ()> + Send,
+    ) -> impl Future<Output = Result<(), ServeError>> + Send
+    where
+        Self: Sized + Into<App>,
+    {
+        let listener = TcpListener::bind(config.bind_addr.clone());
+        serve_application(self.into(), config, listener, shutdown)
+    }
+
+    /// Serve a listener supplied by the caller, including one bound to port
+    /// zero. The listener determines the address. Other settings, application
+    /// hooks and graceful shutdown work as in [`Self::serve_with_shutdown`].
+    fn serve_on_with_shutdown(
+        self,
+        listener: TcpListener,
+        config: ServerConfig,
+        shutdown: impl Future<Output = ()> + Send,
+    ) -> impl Future<Output = Result<(), ServeError>> + Send
+    where
+        Self: Sized + Into<App>,
+    {
+        serve_application(
+            self.into(),
+            config,
+            std::future::ready(Ok(listener)),
+            shutdown,
+        )
+    }
 }
 
 /// Error returned when starting or running the server fails.
@@ -11742,54 +11780,65 @@ impl AppServeExt for App {
         self.serve_with_config(config)
     }
 
-    #[allow(clippy::manual_async_fn)] // Using impl Future for trait compatibility
     fn serve_with_config(
         self,
         config: ServerConfig,
     ) -> impl Future<Output = Result<(), ServeError>> + Send {
-        async move {
-            // Reject an invalid owner before startup hooks acquire resources.
-            let cx = Cx::current().ok_or_else(|| {
-                ServeError::Server(ServerError::Io(io::Error::other(
-                    "fastapi App::serve must run inside an asupersync runtime",
-                )))
-            })?;
-
-            // Run startup hooks
-            match self.run_startup_hooks().await {
-                fastapi_core::StartupOutcome::Success => {}
-                fastapi_core::StartupOutcome::PartialSuccess { warnings } => {
-                    // Log warnings but continue (non-fatal)
-                    eprintln!("Warning: {warnings} startup hook(s) had non-fatal errors");
-                }
-                fastapi_core::StartupOutcome::Aborted(e) => {
-                    // Earlier hooks may already have acquired application resources.
-                    // Their registered shutdown callbacks still own that cleanup.
-                    self.run_shutdown_hooks().await;
-                    return Err(ServeError::Startup(e));
-                }
-            }
-
-            // Create the TCP server
-            let server = TcpServer::new(config);
-
-            // Wrap app in Arc for sharing.
-            let app = Arc::new(self);
-
-            // Print startup banner
-            let bind_addr = &server.config().bind_addr;
-            println!("🚀 Server starting on http://{bind_addr}");
-
-            // Each connection is owned and drained by the server; a persistent
-            // HTTP or WebSocket connection must not monopolize the accept loop.
-            let result = server.serve_app_concurrent(&cx, Arc::clone(&app)).await;
-
-            // Run shutdown hooks (use the original Arc<App>)
-            app.run_shutdown_hooks().await;
-
-            result.map_err(ServeError::from)
-        }
+        self.serve_with_shutdown(config, std::future::pending())
     }
+}
+
+async fn serve_application(
+    app: App,
+    config: ServerConfig,
+    listener: impl Future<Output = io::Result<TcpListener>> + Send,
+    shutdown: impl Future<Output = ()> + Send,
+) -> Result<(), ServeError> {
+    // Validate both capabilities before startup hooks acquire any resources.
+    let cx = Cx::current()
+        .filter(|_| Runtime::current_handle().is_some())
+        .ok_or_else(|| {
+            ServeError::Server(ServerError::Io(io::Error::other(
+                "fastapi App::serve must run inside an asupersync runtime",
+            )))
+        })?;
+    let app = Arc::new(app);
+    let mut shutdown = std::pin::pin!(shutdown);
+    let result = async {
+        match until_stopped(shutdown.as_mut(), app.run_startup_hooks()).await {
+            Some(fastapi_core::StartupOutcome::Success) => {}
+            Some(fastapi_core::StartupOutcome::PartialSuccess { warnings }) => {
+                eprintln!("Warning: {warnings} startup hook(s) had non-fatal errors");
+            }
+            Some(fastapi_core::StartupOutcome::Aborted(error)) => {
+                return Err(ServeError::Startup(error));
+            }
+            None => return Ok(()),
+        }
+
+        let Some(listener) = until_stopped(shutdown.as_mut(), listener).await else {
+            return Ok(());
+        };
+        let listener = listener.map_err(ServerError::Io)?;
+        let local_addr = listener.local_addr().map_err(ServerError::Io)?;
+        println!("🚀 Server starting on http://{local_addr}");
+
+        let server = TcpServer::new(config);
+        let mut serving =
+            std::pin::pin!(server.serve_on_app_concurrent(&cx, listener, Arc::clone(&app)));
+        let result = match until_stopped(shutdown.as_mut(), serving.as_mut()).await {
+            Some(result) => result,
+            None => {
+                // Keep the accept loop alive to drain and join its connection tasks.
+                server.shutdown();
+                serving.await
+            }
+        };
+        result.map_err(ServeError::from)
+    }
+    .await;
+    app.run_shutdown_hooks().await;
+    result
 }
 
 /// Convenience function to serve an App on the given address.
@@ -11919,6 +11968,133 @@ mod app_lifecycle_tests {
             assert_eq!(
                 *events.lock().expect("events"),
                 ["acquired", "last acquired released", "released"]
+            );
+        }
+    }
+
+    #[test]
+    fn external_shutdown_drops_pending_startup_before_running_shutdown_hooks() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let stop = ShutdownController::new();
+        let mut receiver = stop.subscribe();
+        let startup = Arc::clone(&events);
+        let cleanup = Arc::clone(&events);
+
+        struct PendingStartup(Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for PendingStartup {
+            fn drop(&mut self) {
+                self.0.lock().expect("events").push("startup dropped");
+            }
+        }
+
+        let app = App::builder()
+            .on_startup_async(move || async move {
+                let _pending = PendingStartup(Arc::clone(&startup));
+                startup.lock().expect("events").push("startup");
+                stop.shutdown();
+                std::future::pending().await
+            })
+            .on_startup(|| panic!("later startup must not run"))
+            .on_shutdown_async(move || async move {
+                cleanup.lock().expect("events").push("shutdown");
+            })
+            .build();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        runtime
+            .block_on(
+                app.serve_with_shutdown(ServerConfig::new("invalid-address"), async {
+                    receiver.wait().await;
+                }),
+            )
+            .expect("interrupted startup must finish before bind");
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["startup", "startup dropped", "shutdown"]
+        );
+    }
+
+    #[test]
+    fn externally_signalled_app_drains_connections_before_shutdown_hooks() {
+        use std::io::{Read, Write};
+
+        for complete_in_grace in [true, false] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let stop = ShutdownController::new();
+            let mut receiver = stop.subscribe();
+            let release = ShutdownController::new();
+            let release_handler = release.clone();
+            let handler = Arc::clone(&events);
+            let cleanup = Arc::clone(&events);
+            let app = App::builder()
+                .get("/", move |ctx, _| {
+                    let cleanup = Arc::clone(&handler);
+                    ctx.cleanup_stack().push(Box::new(move || {
+                        Box::pin(async move {
+                            cleanup.lock().expect("events").push("request cleanup");
+                        })
+                    }));
+                    let mut released = release_handler.subscribe();
+                    let stop = stop.clone();
+                    async move {
+                        stop.shutdown();
+                        released.wait().await;
+                        Response::ok().body_text("finished")
+                    }
+                })
+                .on_shutdown(move || cleanup.lock().expect("events").push("app cleanup"))
+                .build();
+            let reactor = asupersync::runtime::reactor::create_reactor().expect("reactor");
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .with_reactor(reactor)
+                .build()
+                .expect("runtime");
+
+            runtime.block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let addr = listener.local_addr().expect("address");
+                let client = std::thread::spawn(move || {
+                    let mut client = std::net::TcpStream::connect(addr).expect("connect");
+                    client
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .expect("read timeout");
+                    client
+                        .write_all(
+                            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        )
+                        .expect("write");
+                    let mut bytes = Vec::new();
+                    match client.read_to_end(&mut bytes) {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                        Err(error) => panic!("reading response: {error}"),
+                    }
+                    bytes
+                });
+                let config = ServerConfig::new("invalid-address")
+                    .with_drain_timeout(Duration::from_millis(100));
+                let serving = app.serve_on_with_shutdown(listener, config, async {
+                    receiver.wait().await;
+                    if complete_in_grace {
+                        release.shutdown();
+                    }
+                });
+                timeout(current_time(), Duration::from_secs(4), serving)
+                    .await
+                    .expect("application must finish draining")
+                    .expect("serve");
+                let bytes = client.join().expect("client");
+                if complete_in_grace {
+                    assert!(bytes.starts_with(b"HTTP/1.1 200"));
+                    assert!(bytes.ends_with(b"finished"));
+                } else {
+                    assert!(bytes.is_empty());
+                }
+            });
+            assert_eq!(
+                *events.lock().expect("events"),
+                ["request cleanup", "app cleanup"]
             );
         }
     }

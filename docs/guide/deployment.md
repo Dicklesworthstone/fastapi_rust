@@ -47,6 +47,38 @@ let app = App::builder()
     .build();
 ```
 
+## Graceful application shutdown
+
+Supply the application's shutdown future when starting the server. A supervisor
+can use its existing signal listener or an asupersync shutdown receiver.
+
+```rust
+use asupersync::signal::ShutdownReceiver;
+use fastapi_core::App;
+use fastapi_http::{AppServeExt, ServeError, ServerConfig};
+use std::time::Duration;
+
+async fn run(app: App, mut shutdown: ShutdownReceiver) -> Result<(), ServeError> {
+    let config = ServerConfig::new("0.0.0.0:8080")
+        .with_drain_timeout(Duration::from_secs(10));
+    app.serve_with_shutdown(config, async {
+        shutdown.wait().await;
+    })
+    .await
+}
+```
+
+When the signal arrives, the server stops accepting connections. Active requests
+have the configured grace period to finish, followed by a separate cleanup
+budget for interrupted requests. The serving future joins the connection tasks
+before running application shutdown hooks. If the signal arrives during startup,
+the pending startup hook is dropped and registered shutdown hooks run.
+
+For a listener obtained from a supervisor or bound to an ephemeral port, pass
+it to `app.serve_on_with_shutdown(listener, config, shutdown)`. The listener
+supplies the address and the configuration controls the connection limits and
+timeouts.
+
 ## Build Optimization
 
 ### Release Build
