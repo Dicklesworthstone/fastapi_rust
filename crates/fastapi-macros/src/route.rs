@@ -29,6 +29,43 @@ struct ResponseDecl {
     description: Option<String>,
 }
 
+/// A flat field list uses the per-model include/exclude rules, including for
+/// root collections. A selector expression can target nested fields or indices.
+enum ModelFields {
+    Flat(Vec<LitStr>),
+    Selection(Box<syn::Expr>),
+}
+
+impl Parse for ModelFields {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        if input.peek(syn::token::Bracket) {
+            let fields;
+            syn::bracketed!(fields in input);
+            let names = Punctuated::<LitStr, Token![,]>::parse_terminated(&fields)?;
+            Ok(Self::Flat(names.into_iter().collect()))
+        } else {
+            Ok(Self::Selection(Box::new(input.parse()?)))
+        }
+    }
+}
+
+impl ModelFields {
+    fn configure(&self, option: &str) -> proc_macro2::TokenStream {
+        match self {
+            Self::Flat(names) => {
+                let method = quote::format_ident!("{option}");
+                quote! {
+                    .#method(::std::collections::HashSet::from([#(::std::string::String::from(#names)),*]))
+                }
+            }
+            Self::Selection(value) => {
+                let method = quote::format_ident!("{option}_selection");
+                quote! { .#method(#value) }
+            }
+        }
+    }
+}
+
 /// Parsed route attributes from `#[get("/path", summary = "...", ...)]`.
 struct RouteAttrs {
     /// The route path (required).
@@ -47,6 +84,9 @@ struct RouteAttrs {
     status_code: Option<u16>,
     /// Public JSON model used to project and validate the successful result.
     response_model: Option<Type>,
+    response_model_include: Option<ModelFields>,
+    response_model_exclude: Option<ModelFields>,
+    response_model_exclude_none: Option<bool>,
     /// Declared response types for compile-time checking and OpenAPI.
     responses: Vec<ResponseDecl>,
 }
@@ -65,6 +105,9 @@ impl Parse for RouteAttrs {
             deprecated: false,
             status_code: None,
             response_model: None,
+            response_model_include: None,
+            response_model_exclude: None,
+            response_model_exclude_none: None,
             responses: Vec::new(),
         };
 
@@ -89,6 +132,28 @@ impl Parse for RouteAttrs {
                     input.parse::<Token![=]>()?;
                     if attrs.response_model.replace(input.parse()?).is_some() {
                         return Err(syn::Error::new(ident.span(), "duplicate response_model"));
+                    }
+                }
+                "response_model_include" | "response_model_exclude" => {
+                    input.parse::<Token![=]>()?;
+                    let target = if ident_str == "response_model_include" {
+                        &mut attrs.response_model_include
+                    } else {
+                        &mut attrs.response_model_exclude
+                    };
+                    if target.replace(input.parse()?).is_some() {
+                        return Err(syn::Error::new(ident.span(), format!("duplicate {ident}")));
+                    }
+                }
+                "response_model_exclude_none" => {
+                    let enabled = if input.peek(Token![=]) {
+                        input.parse::<Token![=]>()?;
+                        input.parse::<syn::LitBool>()?.value
+                    } else {
+                        true
+                    };
+                    if attrs.response_model_exclude_none.replace(enabled).is_some() {
+                        return Err(syn::Error::new(ident.span(), format!("duplicate {ident}")));
                     }
                 }
                 "status_code" => {
@@ -170,13 +235,23 @@ impl Parse for RouteAttrs {
                         ident.span(),
                         format!(
                             "unknown route attribute `{ident_str}`.\n\
-                             Valid attributes: summary, description, operation_id, tags, deprecated, status_code, response_model, response"
+                             Valid attributes: summary, description, operation_id, tags, deprecated, status_code, response_model, response_model_include, response_model_exclude, response_model_exclude_none, response"
                         ),
                     ));
                 }
             }
         }
 
+        if attrs.response_model.is_none()
+            && (attrs.response_model_include.is_some()
+                || attrs.response_model_exclude.is_some()
+                || attrs.response_model_exclude_none.is_some())
+        {
+            return Err(syn::Error::new(
+                attrs.path.span(),
+                "response projection options require an explicit response_model",
+            ));
+        }
         Ok(attrs)
     }
 }
@@ -1558,8 +1633,17 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         quote! { #fn_name(#(#call_args),*) }
     };
     let project_model = response_model.map(|model| {
+        let include = attrs.response_model_include.as_ref().map(|fields| fields.configure("include"));
+        let exclude = attrs.response_model_exclude.as_ref().map(|fields| fields.configure("exclude"));
+        let exclude_none = attrs.response_model_exclude_none.map(|enabled| quote! { .exclude_none(#enabled) });
+        let configure = (include.is_some() || exclude.is_some() || exclude_none.is_some()).then(|| quote! {
+            let out = fastapi_core::response::ConfigureModelResponse::configure_model_response(out, || {
+                fastapi_core::ResponseModelConfig::new() #include #exclude #exclude_none
+            });
+        });
         quote! {
             let out = fastapi_core::response::IntoModelResponse::<#model>::into_model_response(out);
+            #configure
         }
     });
     let convert_handler_response = attrs.status_code.map_or_else(
@@ -1736,6 +1820,21 @@ mod tests {
         ] {
             let error = super::lower_named_parameter(&mut argument, &handler, 0).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn projection_options_require_a_model_and_reject_duplicates() {
+        for source in [
+            r#""/x", response_model_exclude_none"#,
+            r#""/x", response_model_exclude = ["secret"]"#,
+            r#""/x", response_model_include = []"#,
+            r#""/x", response_model = Model, response_model_include = [], response_model_include = []"#,
+            r#""/x", response_model = Model, response_model_exclude = [], response_model_exclude = []"#,
+            r#""/x", response_model = Model, response_model_exclude_none, response_model_exclude_none = false"#,
+            r#""/x", response_model = Model, response_model_include = [1]"#,
+        ] {
+            assert!(syn::parse_str::<super::RouteAttrs>(source).is_err(), "{source}");
         }
     }
 

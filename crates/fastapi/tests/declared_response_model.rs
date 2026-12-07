@@ -116,3 +116,116 @@ fn schema_describes_declared_dto_with_its_output_names() {
         "Public row"
     );
 }
+
+mod route_projection {
+    use super::*;
+    use fastapi_rust::core::ResponseFieldSelection;
+
+    #[derive(Serialize, Deserialize, JsonSchema, Validate)]
+    struct View {
+        #[serde(rename(serialize = "public-id", deserialize = "id"))]
+        id: u32,
+        #[validate(range(ge = 1))]
+        internal_score: u32,
+        note: Option<String>,
+        slots: Vec<Option<u32>>,
+    }
+
+    fn source(id: u32, score: u32) -> Value {
+        json!({"id": id, "internal_score": score, "note": null, "slots": [null, 2]})
+    }
+
+    type Nested = Result<Result<Value, HttpError>, HttpError>;
+
+    #[get(
+        "/filtered/{mode}",
+        response_model_include = ["public-id", "internal_score", "note", "slots"],
+        response_model_exclude = ["internal_score"],
+        response_model_exclude_none,
+        response_model = Vec<View>,
+        status_code = 201,
+    )]
+    async fn filtered(mode: u32) -> Nested {
+        match mode {
+            2 => Err(HttpError::forbidden()),
+            3 => Ok(Err(HttpError::not_found())),
+            _ => Ok(Ok(json!([source(8, mode), source(9, 1)]))),
+        }
+    }
+
+    #[get(
+        "/last",
+        response_model = Vec<View>,
+        response_model_include = ResponseFieldSelection::items([
+            (-1, ResponseFieldSelection::fields(["public-id"]))
+        ]),
+    )]
+    async fn last() -> Json<Vec<Value>> {
+        Json(vec![source(1, 1), source(2, 1)])
+    }
+
+    fn unexpected_selector() -> ResponseFieldSelection {
+        panic!("constructing a projection for an explicit HTTP response")
+    }
+
+    #[get(
+        "/untouched",
+        response_model = View,
+        response_model_exclude = unexpected_selector(),
+        status_code = 201,
+    )]
+    async fn untouched() -> Result<Response, HttpError> {
+        Ok(Response::with_status(StatusCode::ACCEPTED).body_text("raw"))
+    }
+
+    #[test]
+    fn flat_selection_validates_hidden_fields_and_preserves_nested_result_errors() {
+        let client = TestClient::new(
+            App::builder()
+                .route_entry(filtered_route())
+                .exception_handler::<ResponseValidationError, _>(|_, _| {
+                    Response::with_status(StatusCode::CONFLICT).body_text("invalid DTO")
+                })
+                .build(),
+        );
+        let ok = client.get("/filtered/1").send();
+        assert_eq!(ok.status(), StatusCode::CREATED);
+        assert_eq!(ok.json::<Value>().unwrap(), json!([
+            {"public-id": 8, "slots": [null, 2]},
+            {"public-id": 9, "slots": [null, 2]}
+        ]));
+        let invalid = client.get("/filtered/0").send();
+        assert_eq!(invalid.status(), StatusCode::CONFLICT);
+        assert_eq!(invalid.text(), "invalid DTO");
+        assert_eq!(client.get("/filtered/2").send().status(), StatusCode::FORBIDDEN);
+        assert_eq!(client.get("/filtered/3").send().status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn typed_index_selections_and_explicit_response_bypass() {
+        let client = TestClient::new(
+            App::builder().route_entry(last_route()).route_entry(untouched_route()).build(),
+        );
+        let selected = client.get("/last").send();
+        assert_eq!(selected.status(), StatusCode::OK);
+        assert_eq!(selected.json::<Value>().unwrap(), json!([{"public-id": 2}]));
+        let raw = client.get("/untouched").send();
+        assert_eq!(raw.status(), StatusCode::ACCEPTED);
+        assert_eq!(raw.text(), "raw");
+    }
+
+    #[test]
+    fn openapi_keeps_full_declared_model_despite_output_filtering() {
+        let client = TestClient::new(
+            App::builder()
+                .openapi(fastapi_rust::OpenApiConfig::new())
+                .route_entry(filtered_route())
+                .build(),
+        );
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        let response = &spec["paths"]["/filtered/{mode}"]["get"]["responses"]["201"];
+        let model = &response["content"]["application/json"]["schema"]["items"];
+        assert!(model["properties"]["internal_score"].is_object());
+        assert!(model["properties"]["public-id"].is_object());
+    }
+}

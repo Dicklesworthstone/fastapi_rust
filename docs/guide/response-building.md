@@ -212,6 +212,36 @@ including any deserialization aliases. Serde flatten maps retain the extra keys
 the model explicitly captures. OpenAPI documents the model's **output** schema.
 For a collection, declare `response_model = Vec<PublicUser>`.
 
+An explicit response model can also select fields on the route:
+
+```rust
+#[derive(Serialize, Deserialize, Validate, JsonSchema)]
+struct SummaryUser {
+    name: String,
+    email: Option<String>,
+    internal_id: u32,
+}
+
+#[get(
+    "/summary",
+    response_model = Vec<SummaryUser>,
+    response_model_exclude = ["internal_id"],
+    response_model_exclude_none,
+)]
+async fn summary() -> serde_json::Value {
+    serde_json::json!([{"name":"Sam","email":null,"internal_id":123}])
+}
+```
+
+Flat lists use serialized field names and apply to each model in a root array.
+Exclusions take precedence over inclusions. For nested fields and individual
+array positions, supply a `ResponseFieldSelection` expression instead of a
+list, such as `ResponseFieldSelection::items([(-1, ResponseFieldSelection::fields(["name"]))])`
+to select the final array element. `response_model_exclude_none` removes null
+object fields recursively and keeps null elements in arrays. The complete DTO
+must validate before filtering, including fields omitted from the output.
+OpenAPI continues to publish the complete declared DTO.
+
 A missing required field, incompatible value, serialization error or failed
 `Validate` constraint reaches the application's `ResponseValidationError`
 handler (500 by default). Handler errors and explicit `Response` values retain

@@ -3540,6 +3540,33 @@ impl<M, T: IntoModelResponse<M>, E: IntoResponse + 'static> IntoModelResponse<M>
     }
 }
 
+/// Attach route-level serialization options to a successfully projected model.
+/// Generated routes build the options only for a model value, preserving error
+/// dispatch and explicit responses, including those inside nested Results.
+#[doc(hidden)]
+pub trait ConfigureModelResponse: Sized {
+    #[must_use]
+    fn configure_model_response(self, config: impl FnOnce() -> ResponseModelConfig) -> Self;
+}
+
+impl<T> ConfigureModelResponse for ValidatedResponse<T> {
+    fn configure_model_response(self, config: impl FnOnce() -> ResponseModelConfig) -> Self {
+        self.with_config(config())
+    }
+}
+
+impl ConfigureModelResponse for Response {
+    fn configure_model_response(self, _config: impl FnOnce() -> ResponseModelConfig) -> Self {
+        self
+    }
+}
+
+impl<T: ConfigureModelResponse, E> ConfigureModelResponse for Result<T, E> {
+    fn configure_model_response(self, config: impl FnOnce() -> ResponseModelConfig) -> Self {
+        self.map(|value| value.configure_model_response(config))
+    }
+}
+
 impl<T: ResponseModel> IntoResponse for ValidatedResponse<T> {
     fn openapi_success_response() -> Option<(StatusCode, fastapi_openapi::Response)> {
         Some(documented_body("application/json", None))
