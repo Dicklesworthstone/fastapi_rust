@@ -255,6 +255,7 @@ pub struct UploadFile {
     /// Content-Type of the file.
     pub content_type: String,
     storage: UploadStorage,
+    spool_threshold: usize,
     cursor: u64,
     closed: bool,
 }
@@ -306,6 +307,7 @@ impl UploadFile {
             filename,
             content_type: content_type.unwrap_or_else(|| "application/octet-stream".to_string()),
             storage,
+            spool_threshold,
             cursor: 0,
             closed: false,
         })
@@ -388,6 +390,8 @@ impl UploadFile {
 
     /// Write bytes at the current cursor position.
     ///
+    /// Writes that extend past the configured spool threshold move the upload to disk.
+    /// A seek past EOF followed by a write leaves a zero-filled gap.
     /// Returns the number of bytes written.
     pub async fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.ensure_open()?;
@@ -395,34 +399,45 @@ impl UploadFile {
             return Ok(0);
         }
 
-        match &mut self.storage {
-            UploadStorage::InMemory(data) => {
-                let start = usize::try_from(self.cursor).unwrap_or(usize::MAX);
-                if start > data.len() {
-                    data.resize(start, 0);
-                }
+        let end = self.cursor.checked_add(bytes.len() as u64).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "upload write exceeds file offset range",
+            )
+        })?;
 
-                let end = start.saturating_add(bytes.len());
-                if end > data.len() {
-                    data.resize(end, 0);
-                }
-                data[start..end].copy_from_slice(bytes);
-                self.cursor = u64::try_from(end).unwrap_or(u64::MAX);
-                Ok(bytes.len())
-            }
-            UploadStorage::SpooledTempFile { path, len } => {
-                let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        match &mut self.storage {
+            UploadStorage::InMemory(data) if end > self.spool_threshold as u64 => {
+                // Keep the memory buffer and cursor intact until the entire rollover succeeds.
+                let (path, mut file) = create_spool_tempfile()?;
+                file.write_all(data)?;
                 file.seek(SeekFrom::Start(self.cursor))?;
                 file.write_all(bytes)?;
-                self.cursor = self
-                    .cursor
-                    .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-                if self.cursor > *len {
-                    *len = self.cursor;
+                let len = end.max(data.len() as u64);
+                self.storage = UploadStorage::SpooledTempFile {
+                    path: path.into_path(),
+                    len,
+                };
+            }
+            UploadStorage::InMemory(data) => {
+                // The threshold is a usize, so this branch's offsets fit in memory.
+                let end = usize::try_from(end).expect("end is within spool threshold");
+                if end > data.len() {
+                    data.try_reserve(end - data.len())
+                        .map_err(std::io::Error::other)?;
+                    data.resize(end, 0);
                 }
-                Ok(bytes.len())
+                data[end - bytes.len()..end].copy_from_slice(bytes);
+            }
+            UploadStorage::SpooledTempFile { path, len } => {
+                let mut file = OpenOptions::new().write(true).open(path)?;
+                file.seek(SeekFrom::Start(self.cursor))?;
+                file.write_all(bytes)?;
+                *len = (*len).max(end);
             }
         }
+        self.cursor = end;
+        Ok(bytes.len())
     }
 
     /// Move the current cursor.
@@ -1744,6 +1759,58 @@ mod tests {
 
         futures_executor::block_on(file.close()).expect("close upload");
         assert!(!spooled_path.exists());
+    }
+
+    #[test]
+    fn writes_roll_over_at_the_configured_threshold_and_preserve_file_semantics() {
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note\"\r\n\r\nabc\r\n--b--\r\n";
+        let parser = MultipartParser::new("b", MultipartConfig::default());
+        let part = parser.parse(body).unwrap().pop().unwrap();
+        let mut file = UploadFile::from_part_with_spool_threshold(part, 4).unwrap();
+        futures_executor::block_on(async {
+            file.seek(SeekFrom::End(0)).await.unwrap();
+            file.write(b"d").await.unwrap();
+            assert!(!file.is_spooled());
+            file.seek(SeekFrom::Start(2)).await.unwrap();
+            file.write(b"XYZ").await.unwrap();
+            assert!(file.is_spooled());
+            assert_eq!(file.size(), 5);
+            assert_eq!(file.bytes().unwrap(), b"abXYZ");
+            assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 5);
+
+            file.seek(SeekFrom::Start(9)).await.unwrap();
+            file.write(b"!").await.unwrap();
+            assert_eq!(file.bytes().unwrap(), b"abXYZ\0\0\0\0!");
+            let path = file.spooled_path().unwrap().to_owned();
+            file.close().await.unwrap();
+            assert!(!path.exists());
+        });
+    }
+
+    #[test]
+    fn sparse_write_rolls_over_without_allocating_the_gap_in_memory() {
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note\"\r\n\r\na\r\n--b--\r\n";
+        let parser = MultipartParser::new("b", MultipartConfig::default());
+        let part = parser.parse(body).unwrap().pop().unwrap();
+        let mut file = UploadFile::from_part_with_spool_threshold(part, 8).unwrap();
+        futures_executor::block_on(async {
+            file.seek(SeekFrom::Start(u64::MAX)).await.unwrap();
+            assert_eq!(
+                file.write(b"x").await.unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert_eq!(file.size(), 1);
+            assert!(!file.is_spooled());
+            file.seek(SeekFrom::Start(4096)).await.unwrap();
+            assert_eq!(file.write(b"").await.unwrap(), 0);
+            assert!(!file.is_spooled());
+            assert_eq!(file.write(b"xy").await.unwrap(), 2);
+            assert!(file.is_spooled());
+            file.seek(SeekFrom::End(-3)).await.unwrap();
+            assert_eq!(file.read(None).await.unwrap(), b"\0xy");
+            file.seek(SeekFrom::Start(0)).await.unwrap();
+            assert_eq!(file.read(Some(2)).await.unwrap(), b"a\0");
+        });
     }
 
     #[test]
