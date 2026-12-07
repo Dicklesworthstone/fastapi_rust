@@ -3612,9 +3612,10 @@ where
                     self.streams[index].flow_blocked_at = None;
                     if ends && !self.streams[index].reset {
                         if !self.streams[index].remote_closed {
-                            // Rejecting a request head may finish before its
-                            // upload. Reset that half without closing siblings.
-                            self.reset_wire(id, h2_error_code::CANCEL, None)?;
+                            // RFC 9113 §8.1: the response is complete. Ask the
+                            // client to stop its upload without invalidating
+                            // the response it just received.
+                            self.reset_wire(id, h2_error_code::NO_ERROR, None)?;
                         }
                         self.finalize(index, ResponseDelivery::Complete);
                     }
@@ -3630,6 +3631,17 @@ where
         };
         if self.pending_output.is_some() {
             return Ok(false);
+        }
+        // Admission is closed as soon as draining begins. Announce its
+        // immutable cutoff at the next frame boundary, even when an admitted
+        // stream is awaiting upload data, a handler, or response window credit.
+        if self.peer.draining && !self.goaway_queued {
+            let payload = goaway_payload(self.last_admitted, h2_error_code::NO_ERROR);
+            framed.queue_frame(http2::FrameType::Goaway, 0, 0, &payload)?;
+            self.pending_output = Some((H2WriteOwner::Control, framed.pending_write_len()));
+            self.write_progress_at = Some(current_time());
+            self.goaway_queued = true;
+            return Ok(true);
         }
         if let Some(reply) = self.peer.controls.pop_front() {
             framed.queue_frame(
@@ -3734,15 +3746,6 @@ where
             // entirely unwritten DATA frame can still expire locally.
             self.write_progress_at = Some(current_time());
             self.next_output = (index + 1) % count;
-            return Ok(true);
-        }
-        if self.peer.draining && self.streams.is_empty() && !self.goaway_queued {
-            let mut payload = [0; 8];
-            payload[..4].copy_from_slice(&self.last_admitted.to_be_bytes());
-            framed.queue_frame(http2::FrameType::Goaway, 0, 0, &payload)?;
-            self.pending_output = Some((H2WriteOwner::Control, framed.pending_write_len()));
-            self.write_progress_at = Some(current_time());
-            self.goaway_queued = true;
             return Ok(true);
         }
         Ok(false)

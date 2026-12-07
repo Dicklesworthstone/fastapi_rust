@@ -754,14 +754,14 @@ fn peer_goaway_during_flow_control_finishes_or_abandons_the_response_by_code() {
             }
             write_frame(&mut stream, 7, 0, 0, &goaway);
             if graceful {
-                write_frame(&mut stream, 6, 0, 0, b"draining");
-                assert_eq!(read_frame(&mut stream), (6, 1, 0, b"draining".to_vec()));
-                write_frame(&mut stream, 8, 0, 1, &window_update_payload(64));
-                assert_eq!(read_data_body(&mut stream, 1), b"ive h2 resource");
                 assert_eq!(
                     read_frame(&mut stream),
                     (7, 0, 0, vec![0, 0, 0, 1, 0, 0, 0, 0])
                 );
+                write_frame(&mut stream, 6, 0, 0, b"draining");
+                assert_eq!(read_frame(&mut stream), (6, 1, 0, b"draining".to_vec()));
+                write_frame(&mut stream, 8, 0, 1, &window_update_payload(64));
+                assert_eq!(read_data_body(&mut stream, 1), b"ive h2 resource");
             }
             assert_connection_closed(&mut stream);
             server.shutdown();
@@ -1925,7 +1925,7 @@ mod receive_limits {
                 .unwrap();
             assert!(fields.contains(&(b":status".to_vec(), b"417".to_vec())));
             assert!(!read_data_body(&mut stream, 1).is_empty());
-            assert_reset(&mut stream, 1, 0x8);
+            assert_reset(&mut stream, 1, 0x0);
             assert_eq!(calls.load(Ordering::SeqCst), 0, "mode {mode}");
             write_frame(&mut stream, 0x1, 0x5, 3, &headers(Some(0)));
             assert_echo(&mut stream, 3, b"ok:");
@@ -1975,7 +1975,7 @@ mod receive_limits {
                 let status = if denied_host { b"400" } else { b"403" };
                 assert!(decoded.contains(&(b":status".to_vec(), status.to_vec())));
                 assert!(!read_data_body(&mut stream, 1).is_empty());
-                assert_reset(&mut stream, 1, 0x8);
+                assert_reset(&mut stream, 1, 0x0);
                 // This policy rejects every route. A PING proves that only
                 // the refused upload closed, without bypassing that policy.
                 write_frame(&mut stream, 0x6, 0, 0, b"policy?!");
@@ -2006,14 +2006,14 @@ mod receive_limits {
             write_frame(&mut stream, 1, 4, 1, &headers(Some(4)));
             write_frame(&mut stream, 0, 0, 1, b"ab");
             write_frame(&mut stream, 7, 0, 0, &[0; 8]); // NO_ERROR, no server-initiated streams
-            write_frame(&mut stream, 6, 0, 0, b"draining");
-            assert_eq!(read_frame(&mut stream), (6, 1, 0, b"draining".to_vec()));
-            write_frame(&mut stream, 0, 1, 1, b"cd");
-            assert_echo(&mut stream, 1, b"ok:abcd");
             assert_eq!(
                 read_frame(&mut stream),
                 (7, 0, 0, vec![0, 0, 0, 1, 0, 0, 0, 0])
             );
+            write_frame(&mut stream, 6, 0, 0, b"draining");
+            assert_eq!(read_frame(&mut stream), (6, 1, 0, b"draining".to_vec()));
+            write_frame(&mut stream, 0, 1, 1, b"cd");
+            assert_echo(&mut stream, 1, b"ok:abcd");
             assert_connection_closed(&mut stream);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             stop(&server, addr, thread);
@@ -2259,7 +2259,7 @@ mod receive_limits {
                 .unwrap();
             assert!(fields.contains(&(b":status".to_vec(), b"413".to_vec())));
             assert!(!read_data_body(&mut stream, 1).is_empty());
-            assert_reset(&mut stream, 1, 0x8);
+            assert_reset(&mut stream, 1, 0x0);
             assert_eq!(calls.load(Ordering::SeqCst), 0, "mode {mode}");
             write_frame(&mut stream, 0x1, 0x5, 3, &headers(Some(0)));
             assert_echo(&mut stream, 3, b"ok:");
@@ -6660,6 +6660,41 @@ mod multiplexed_streams {
     }
 
     #[test]
+    fn drain_announces_the_admission_cutoff_before_a_pending_handler_completes() {
+        for mode in 0..3 {
+            for limit_reached in [false, true] {
+                let config = ServerConfig::new("127.0.0.1:0")
+                    .with_request_timeout_secs(10)
+                    .with_drain_timeout_secs(10)
+                    .with_max_requests_per_connection(if limit_reached { 1 } else { 0 });
+                let mut fixture = Fixture::spawn_config(mode, config);
+                let mut client = fixture.connect(65_535);
+                write_frame(&mut client, 1, 5, 1, &headers(1, "/slow"));
+                fixture.await_event((1, "started"));
+                if !limit_reached {
+                    fixture.server.start_drain();
+                }
+
+                // The admitted handler stays gated until after GOAWAY.
+                assert_eq!(
+                    read_frame(&mut client),
+                    (7, 0, 0, vec![0, 0, 0, 1, 0, 0, 0, 0])
+                );
+                // A request racing shutdown can be retried. It never dispatches.
+                write_frame(&mut client, 1, 5, 3, &headers(3, "/fast"));
+                receive_reset(&mut client, 3, 7);
+                fixture.gate.shutdown();
+                read_header_block(&mut client, 1);
+                assert_eq!(read_data_body(&mut client, 1), b"released");
+                fixture.await_event((1, "cleanup"));
+                assert_connection_closed(&mut client);
+                fixture.seen.extend(fixture.events.try_iter());
+                assert!(!fixture.seen.iter().any(|&(id, _)| id == 3));
+            }
+        }
+    }
+
+    #[test]
     fn two_pending_handlers_are_polled_before_either_completes_in_every_dispatch_mode() {
         for mode in 0..3 {
             let mut fixture = Fixture::spawn(mode, Duration::from_secs(10));
@@ -7647,10 +7682,10 @@ mod progressive_uploads {
             write_frame(&mut client, 1, 4, 1, &headers(1, "/early", None));
             fixture.await_event(Event::Started(1, true, None));
             assert_response(&mut client, 1, b"early");
-            assert_reset(&mut client, 1, 8);
+            assert_reset(&mut client, 1, 0);
             fixture.await_event(Event::Revoked(1, true));
 
-            // These frames were in flight when the client received CANCEL.
+            // These frames were in flight when the client received NO_ERROR.
             // The first request remains in its gated finalizer throughout.
             write_frame(&mut client, 0, 0, 1, b"late body");
             write_frame(&mut client, 1, 5, 1, b"\x40\x07x-proof\x08retained");
