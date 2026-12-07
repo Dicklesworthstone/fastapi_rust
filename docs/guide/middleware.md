@@ -100,6 +100,57 @@ let config = CorsConfig::new()
 let mw = Cors::new(config);
 ```
 
+### CompressionMiddleware
+
+Enable the `compression` feature on `fastapi-core` to compress buffered responses
+with gzip:
+
+```rust
+use fastapi_core::{App, middleware::{CompressionConfig, CompressionMiddleware}};
+
+let app = App::builder()
+    .middleware(CompressionMiddleware::with_config(
+        CompressionConfig::new().min_size(512).level(6),
+    ))
+    .build();
+```
+
+Negotiation reads every `Accept-Encoding` field, including repeated HTTP/1 and
+HTTP/2 fields. Explicit gzip preferences override the wildcard. Weights follow
+[HTTP's quality-value grammar](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2):
+0 through 1, with at most three fractional digits. Invalid weights exclude that
+coding. Conflicting duplicate preferences use the lowest weight, so a refusal
+cannot be overridden by another occurrence.
+
+| Accept-Encoding | Selection for an eligible response |
+| --- | --- |
+| `gzip` | gzip |
+| `gzip;q=0, *;q=1` | identity |
+| `gzip;q=0.5, *;q=0` | gzip |
+| `gzip;q=0.5, identity;q=1` | identity |
+| Missing or empty | identity |
+
+An explicit identity preference outranks a lower gzip weight. Otherwise,
+implicit identity is the fallback. Compression remains an optional optimization
+and does not introduce 406 responses.
+
+Bodies below the configured size, excluded content types, existing content
+encodings, partial responses, `Content-Range`, and response
+`Cache-Control: no-transform` bypass compression. Streaming bodies remain
+streaming. A buffered body is compressed only when doing so reduces its size.
+
+Eligible gzip and identity variants both include `Vary: Accept-Encoding`.
+Existing variance, including `Vary: *`, is preserved without duplicate encoding
+tokens. Compressed responses receive their encoded length, weak ETags, and no
+stale digests or range advertisement for the original bytes. Generate integrity
+headers after compression if they are required.
+
+A gzip-selected 304 response retains safe cache variance and weak validators,
+and omits identity representation lengths and digests, including legacy
+`Content-MD5`. `Content-Digest` still describes its unchanged empty message
+content and remains intact. Buffered HEAD responses retain the encoded GET
+length when the transport suppresses their body.
+
 ### RateLimitMiddleware
 
 Rate limiting uses the actual TCP peer IP by default. Changing

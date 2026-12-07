@@ -2609,7 +2609,14 @@ impl CompressionConfig {
 /// - Responses smaller than `min_size`
 /// - Responses with already-compressed content types
 /// - Responses that already have a `Content-Encoding` header
-/// - Clients that don't accept gzip
+/// - Partial responses and responses marked `Cache-Control: no-transform`
+/// - Clients that exclude gzip or explicitly prefer identity
+///
+/// All `Accept-Encoding` field occurrences participate in negotiation. Explicit
+/// gzip preferences override `*`; invalid weights and conflicting duplicate
+/// preferences are handled conservatively. Without this header, identity is
+/// retained. Compression is an optional optimization: this middleware does not
+/// generate a 406 response when no supported coding is acceptable.
 ///
 /// # Example
 ///
@@ -2632,8 +2639,13 @@ impl CompressionConfig {
 ///
 /// When compression is applied:
 /// - `Content-Encoding: gzip` is added
-/// - `Vary: Accept-Encoding` is added (for caching)
 /// - `Content-Length` is updated to reflect compressed size
+/// - Strong `ETag` validators become weak; existing weak validators are retained
+/// - Byte-specific digest and range metadata for the original body is removed
+///
+/// Eligible identity responses also include `Vary: Accept-Encoding`, preserving
+/// existing `Vary` fields. A negotiated 304 response preserves that variance and
+/// cannot restore a strong validator or byte metadata for the identity variant.
 #[cfg(feature = "compression")]
 #[derive(Debug, Clone)]
 pub struct CompressionMiddleware {
@@ -2663,32 +2675,85 @@ impl CompressionMiddleware {
         Self { config }
     }
 
-    /// Checks if the client accepts gzip encoding.
+    fn trim_ows(value: &[u8]) -> &[u8] {
+        let start = value
+            .iter()
+            .position(|&byte| !matches!(byte, b' ' | b'\t'))
+            .unwrap_or(value.len());
+        let end = value
+            .iter()
+            .rposition(|&byte| !matches!(byte, b' ' | b'\t'))
+            .map_or(start, |index| index + 1);
+        &value[start..end]
+    }
+
+    /// Parses RFC 9110 section 12.4.2 weights without floating-point rounding.
+    fn parse_weight(value: &[u8]) -> Option<u16> {
+        let value = Self::trim_ows(value);
+        if !value.get(..2)?.eq_ignore_ascii_case(b"q=") {
+            return None;
+        }
+        let (&whole, tail) = value[2..].split_first()?;
+        if !matches!(whole, b'0' | b'1') {
+            return None;
+        }
+        let mut quality = u16::from(whole - b'0') * 1000;
+        if tail.is_empty() {
+            return Some(quality);
+        }
+        if tail[0] != b'.' || tail.len() > 4 {
+            return None;
+        }
+        let mut scale = 100;
+        for &digit in &tail[1..] {
+            if !digit.is_ascii_digit() || (whole == b'1' && digit != b'0') {
+                return None;
+            }
+            quality += u16::from(digit - b'0') * scale;
+            scale /= 10;
+        }
+        Some(quality)
+    }
+
+    /// Selects gzip when acceptable and not outranked by explicit identity.
     fn accepts_gzip(req: &Request) -> bool {
-        if let Some(accept_encoding) = req.headers().get("accept-encoding")
-            && let Ok(value) = std::str::from_utf8(accept_encoding)
-        {
-            // Parse Accept-Encoding header
-            // Examples: "gzip", "gzip, deflate", "gzip;q=1.0, identity;q=0.5"
-            for part in value.split(',') {
-                let encoding = part.trim().split(';').next().unwrap_or("").trim();
-                if encoding.eq_ignore_ascii_case("gzip") {
-                    return true;
-                }
-                // Also accept "*" which means any encoding
-                if encoding == "*" {
-                    return true;
-                }
+        let mut gzip: Option<u16> = None;
+        let mut wildcard: Option<u16> = None;
+        let mut identity: Option<u16> = None;
+
+        // Original occurrences are preserved by both HTTP/1 and HTTP/2. Using
+        // scalar get() would otherwise make repeated fields transport-dependent.
+        for value in req.headers().get_all("accept-encoding") {
+            for part in value.split(|&byte| byte == b',') {
+                let mut parts = part.splitn(2, |&byte| byte == b';');
+                let encoding = Self::trim_ows(parts.next().unwrap_or_default());
+                let slot = if encoding.eq_ignore_ascii_case(b"gzip") {
+                    &mut gzip
+                } else if encoding == b"*" {
+                    &mut wildcard
+                } else if encoding.eq_ignore_ascii_case(b"identity") {
+                    &mut identity
+                } else {
+                    continue;
+                };
+                let quality = parts
+                    .next()
+                    .map_or(1000, |weight| Self::parse_weight(weight).unwrap_or(0));
+
+                // Ambiguous duplicates must not override an explicit refusal.
+                *slot = Some(slot.map_or(quality, |previous| previous.min(quality)));
             }
         }
-        false
+
+        let quality = gzip.or(wildcard).unwrap_or(0);
+        quality > 0 && identity.is_none_or(|identity| quality >= identity)
     }
 
     /// Gets the Content-Type from response headers.
-    fn get_content_type(headers: &[(String, Vec<u8>)]) -> Option<String> {
+    fn get_content_type(headers: &[(String, Vec<u8>)]) -> Option<&str> {
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("content-type") {
-                return std::str::from_utf8(value).ok().map(String::from);
+                return std::str::from_utf8(value).ok();
             }
         }
         None
@@ -2699,6 +2764,57 @@ impl CompressionMiddleware {
         headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+    }
+
+    fn has_no_transform(headers: &[(String, Vec<u8>)]) -> bool {
+        headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("cache-control")
+                && value.split(|&byte| byte == b',').any(|directive| {
+                    Self::trim_ows(directive).eq_ignore_ascii_case(b"no-transform")
+                })
+        })
+    }
+
+    fn vary_accept_encoding(response: Response) -> Response {
+        let already_varies = response.headers().iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("vary")
+                && value.split(|&byte| byte == b',').any(|field| {
+                    let field = Self::trim_ows(field);
+                    field == b"*" || field.eq_ignore_ascii_case(b"accept-encoding")
+                })
+        });
+        if already_varies {
+            response
+        } else {
+            response.header("Vary", b"Accept-Encoding".to_vec())
+        }
+    }
+
+    /// These fields describe the representation bytes, even in a 304 response.
+    /// Legacy Content-MD5 entity metadata can describe the selected resource;
+    /// unlike Content-Digest, it does not necessarily describe empty content.
+    fn is_identity_representation_metadata(name: &str) -> bool {
+        [
+            "content-length",
+            "accept-ranges",
+            "content-md5",
+            "digest",
+            "repr-digest",
+        ]
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+    }
+
+    fn weaken_etag(value: Vec<u8>) -> Vec<u8> {
+        let tag = Self::trim_ows(&value);
+        if tag.starts_with(b"\"") {
+            let mut weak = Vec::with_capacity(tag.len() + 2);
+            weak.extend_from_slice(b"W/");
+            weak.extend_from_slice(tag);
+            weak
+        } else {
+            value
+        }
     }
 
     /// Compresses data using gzip.
@@ -2721,50 +2837,74 @@ impl Middleware for CompressionMiddleware {
         req: &'a Request,
         response: Response,
     ) -> BoxFuture<'a, Response> {
-        let config = self.config.clone();
+        let config = &self.config;
 
         Box::pin(async move {
-            // Check if client accepts gzip
+            let status = response.status();
+            let headers = response.headers();
+            // Ranges refer to the original representation's byte offsets.
+            // A pre-encoded response belongs to the handler's own negotiation.
+            if (!status.allows_body() && status != StatusCode::NOT_MODIFIED)
+                || status == StatusCode::PARTIAL_CONTENT
+                || Self::has_content_encoding(headers)
+                || Self::has_no_transform(headers)
+                || headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("content-range"))
+                || Self::get_content_type(headers)
+                    .is_some_and(|content_type| config.should_skip_content_type(content_type))
+            {
+                return response;
+            }
+
+            // A 304 can update a cached gzip response even though it has no
+            // body to compress. Do not replace its weak ETag or encoded length
+            // with the handler's strong identity validator or identity length.
+            if status == StatusCode::NOT_MODIFIED {
+                let response = Self::vary_accept_encoding(response);
+                if !Self::accepts_gzip(req) {
+                    return response;
+                }
+                let (status, headers, body) = response.into_parts();
+                let mut result = Response::with_status(status).body(body);
+                for (name, value) in headers {
+                    if Self::is_identity_representation_metadata(&name) {
+                        continue;
+                    }
+                    let value = if name.eq_ignore_ascii_case("etag") {
+                        Self::weaken_etag(value)
+                    } else {
+                        value
+                    };
+                    result = result.header(name, value);
+                }
+                return result;
+            }
+
+            // Streaming bodies are deliberately left to streaming compression.
+            let crate::response::ResponseBody::Bytes(bytes) = response.body_ref() else {
+                return response;
+            };
+            if bytes.len() < config.min_size {
+                return response;
+            }
+
+            // Identity variants need the same cache key as compressed variants,
+            // including when Accept-Encoding is absent, empty, or excludes gzip.
+            let response = Self::vary_accept_encoding(response);
             if !Self::accepts_gzip(req) {
                 return response;
             }
 
-            // Decompose response to inspect body
             let (status, headers, body) = response.into_parts();
-
-            // Check if already compressed
-            if Self::has_content_encoding(&headers) {
-                return Response::with_status(status)
-                    .body(body)
-                    .rebuild_with_headers(headers);
-            }
-
-            // Get body bytes (only compress Bytes variant, not streaming)
             let body_bytes = match body {
                 crate::response::ResponseBody::Bytes(bytes) => bytes,
                 other => {
-                    // Can't compress Empty or Stream bodies
                     return Response::with_status(status)
                         .body(other)
                         .rebuild_with_headers(headers);
                 }
             };
-
-            // Check minimum size
-            if body_bytes.len() < config.min_size {
-                return Response::with_status(status)
-                    .body(crate::response::ResponseBody::Bytes(body_bytes))
-                    .rebuild_with_headers(headers);
-            }
-
-            // Check content type
-            if let Some(content_type) = Self::get_content_type(&headers)
-                && config.should_skip_content_type(&content_type)
-            {
-                return Response::with_status(status)
-                    .body(crate::response::ResponseBody::Bytes(body_bytes))
-                    .rebuild_with_headers(headers);
-            }
 
             // Compress the body
             match Self::compress_gzip(&body_bytes, config.level) {
@@ -2777,19 +2917,29 @@ impl Middleware for CompressionMiddleware {
                     }
 
                     // Build response with compression headers
+                    let content_length = compressed.len().to_string();
                     let mut resp = Response::with_status(status)
                         .body(crate::response::ResponseBody::Bytes(compressed));
 
-                    // Copy original headers (except content-length)
+                    // Keep semantic metadata, but invalidate byte-specific
+                    // metadata and strong validators of the identity variant.
                     for (name, value) in headers {
-                        if !name.eq_ignore_ascii_case("content-length") {
-                            resp = resp.header(name, value);
+                        if Self::is_identity_representation_metadata(&name)
+                            || name.eq_ignore_ascii_case("content-digest")
+                        {
+                            continue;
                         }
+                        let value = if name.eq_ignore_ascii_case("etag") {
+                            Self::weaken_etag(value)
+                        } else {
+                            value
+                        };
+                        resp = resp.header(name, value);
                     }
 
                     // Add compression headers
                     resp = resp.header("Content-Encoding", b"gzip".to_vec());
-                    resp = resp.header("Vary", b"Accept-Encoding".to_vec());
+                    resp = resp.header("Content-Length", content_length.into_bytes());
 
                     resp
                 }
@@ -12231,9 +12381,25 @@ mod compression_tests {
     use super::*;
     use crate::request::Method;
     use crate::response::ResponseBody;
+    use std::io::Read;
 
     fn test_context() -> RequestContext {
         RequestContext::new(asupersync::Cx::for_testing(), 1)
+    }
+
+    fn response_header<'a>(response: &'a Response, name: &str) -> Option<&'a [u8]> {
+        response
+            .headers()
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_slice())
+    }
+
+    fn buffered_body(response: &Response) -> &[u8] {
+        match response.body_ref() {
+            ResponseBody::Bytes(bytes) => bytes,
+            other => panic!("expected buffered response, got {other:?}"),
+        }
     }
 
     #[test]
@@ -12475,6 +12641,408 @@ mod compression_tests {
         // No header
         let req_no_header = Request::new(Method::Get, "/");
         assert!(!CompressionMiddleware::accepts_gzip(&req_no_header));
+    }
+
+    #[test]
+    fn compression_negotiates_quality_wildcards_and_identity() {
+        let middleware = CompressionMiddleware::with_config(CompressionConfig::new().min_size(10));
+        let ctx = test_context();
+        let body = "a compressible response ".repeat(100).into_bytes();
+        for (value, compress) in [
+            ("gzip;q=0", false),
+            ("gzip;q=0.000", false),
+            ("gzip;q=0.", false),
+            ("gzip;q=0.001", true),
+            ("gzip;q=1.000", true),
+            ("gzip;q=1.", true),
+            (" GZIP ; Q=0.5\t", true),
+            ("*;q=0", false),
+            ("*;q=0.5", true),
+            ("gzip;q=0, *;q=1", false),
+            ("*;q=1, gzip;q=0", false),
+            ("*;q=0, gzip;q=0.5", true),
+            ("gzip;q=0.5, identity;q=1", false),
+            ("gzip;q=0.5, identity;q=0.4", true),
+            ("gzip;q=0.5, identity;q=0.5", true),
+            ("gzip;q=0, identity;q=0, *;q=0", false),
+            ("", false),
+        ] {
+            let mut req = Request::new(Method::Get, "/resource");
+            req.headers_mut()
+                .insert_from_slice("accept-encoding", value.as_bytes());
+            let response = Response::ok().body(ResponseBody::Bytes(body.clone()));
+            let result = futures_executor::block_on(middleware.after(&ctx, &req, response));
+            assert_eq!(result.status(), StatusCode::OK, "{value}");
+            assert_eq!(
+                response_header(&result, "content-encoding").is_some(),
+                compress,
+                "{value}"
+            );
+            assert_eq!(
+                response_header(&result, "vary"),
+                Some(b"Accept-Encoding".as_slice()),
+                "{value}"
+            );
+            if !compress {
+                assert_eq!(buffered_body(&result), body.as_slice(), "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_gzip_weights_never_enable_compression_via_wildcard() {
+        for value in [
+            "gzip;q=-1",
+            "gzip;q=2",
+            "gzip;q=1.001",
+            "gzip;q=0.0001",
+            "gzip;q=1.0000",
+            "gzip;q=NaN",
+            "gzip;q=+1",
+            "gzip;q=.5",
+            "gzip;q=01",
+            "gzip;q=1e0",
+            "gzip;q=\"0.5\"",
+            "gzip;q =0.5",
+            "gzip;q= 0.5",
+            "gzip;q=",
+            "gzip;q=0.5;q=1",
+            "gzip;level=9",
+            "gzip;",
+        ] {
+            let mut req = Request::new(Method::Get, "/");
+            req.headers_mut()
+                .append_from_slice("accept-encoding", value.as_bytes());
+            req.headers_mut()
+                .append_from_slice("accept-encoding", b"*;q=1");
+            assert!(!CompressionMiddleware::accepts_gzip(&req), "{value}");
+        }
+        let mut req = Request::new(Method::Get, "/");
+        req.headers_mut()
+            .insert_from_slice("accept-encoding", b"gzip;q=\xff, *");
+        assert!(!CompressionMiddleware::accepts_gzip(&req));
+    }
+
+    #[test]
+    fn repeated_accept_encoding_fields_match_http1_and_http2() {
+        let middleware = CompressionMiddleware::with_config(CompressionConfig::new().min_size(10));
+        let ctx = test_context();
+        for (fields, compress) in [
+            (["gzip;q=0", "*;q=1"], false),
+            (["*;q=1", "gzip;q=0"], false),
+            (["br", "gzip;q=0.5"], true),
+            (["gzip;q=0.5", "br"], true),
+            (["gzip;q=1", "gzip;q=0"], false),
+            (["gzip;q=0", "gzip;q=1"], false),
+            (["*;q=0", "gzip;q=0.5"], true),
+            (["identity;q=1", "gzip;q=0.5"], false),
+        ] {
+            for combined_scalar in [false, true] {
+                let mut req = Request::new(Method::Get, "/");
+                for field in fields {
+                    if combined_scalar {
+                        req.headers_mut().append_with_separator(
+                            "Accept-Encoding",
+                            field.as_bytes().to_vec(),
+                            b", ",
+                        );
+                    } else {
+                        req.headers_mut()
+                            .append_from_slice("Accept-Encoding", field.as_bytes());
+                    }
+                }
+                let response =
+                    Response::ok().body(ResponseBody::Bytes(b"repeated fields ".repeat(100)));
+                let result = futures_executor::block_on(middleware.after(&ctx, &req, response));
+                assert_eq!(
+                    response_header(&result, "content-encoding").is_some(),
+                    compress,
+                    "fields={fields:?}, combined_scalar={combined_scalar}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn identity_and_gzip_variants_preserve_and_extend_vary() {
+        let middleware = CompressionMiddleware::with_config(CompressionConfig::new().min_size(10));
+        let ctx = test_context();
+        let body = b"a cacheable response ".repeat(100);
+        let variants: &[&[&str]] = &[
+            &[],
+            &["Origin"],
+            &["Origin", "aCCepT-EncODinG"],
+            &["Origin, ACCEPT-ENCODING"],
+            &["Origin", "*"],
+        ];
+        for encoding in [None, Some(""), Some("gzip;q=0"), Some("gzip")] {
+            for &vary_fields in variants {
+                let mut req = Request::new(Method::Get, "/");
+                if let Some(encoding) = encoding {
+                    req.headers_mut()
+                        .insert_from_slice("accept-encoding", encoding.as_bytes());
+                }
+                let mut response = Response::ok().body(ResponseBody::Bytes(body.clone()));
+                for &vary in vary_fields {
+                    response = response.header("Vary", vary.as_bytes().to_vec());
+                }
+                let result = futures_executor::block_on(middleware.after(&ctx, &req, response));
+                let values: Vec<_> = result
+                    .headers()
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("vary"))
+                    .map(|(_, value)| value.as_slice())
+                    .collect();
+                for &original in vary_fields {
+                    assert!(values.contains(&original.as_bytes()));
+                }
+                let encoding_mentions = values
+                    .iter()
+                    .flat_map(|value| value.split(|&byte| byte == b','))
+                    .filter(|field| field.trim_ascii().eq_ignore_ascii_case(b"accept-encoding"))
+                    .count();
+                let expected = usize::from(!vary_fields.contains(&"*"));
+                assert_eq!(encoding_mentions, expected, "{encoding:?}, {vary_fields:?}");
+                if encoding != Some("gzip") {
+                    assert_eq!(buffered_body(&result), body.as_slice());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_representation_round_trips_and_replaces_byte_metadata() {
+        let middleware = CompressionMiddleware::with_config(CompressionConfig::new().min_size(10));
+        let ctx = test_context();
+        let body = b"compress this resource faithfully ".repeat(100);
+        for (etag, expected) in [
+            ("\"resource-v1\"", "W/\"resource-v1\""),
+            ("W/\"resource-v1\"", "W/\"resource-v1\""),
+            (" \t\"resource-v1\"\t", "W/\"resource-v1\""),
+        ] {
+            let mut req = Request::new(Method::Get, "/");
+            req.headers_mut()
+                .insert_from_slice("accept-encoding", b"gzip");
+            let response = Response::ok()
+                .header("Content-Type", b"text/plain".to_vec())
+                .header("Content-Length", body.len().to_string().into_bytes())
+                .header("content-length", body.len().to_string().into_bytes())
+                .header("ETag", etag.as_bytes().to_vec())
+                .header("Accept-Ranges", b"bytes".to_vec())
+                .header("Content-MD5", b"original-content-hash".to_vec())
+                .header("Digest", b"original-representation-hash".to_vec())
+                .header("Content-Digest", b"original-content-hash".to_vec())
+                .header("Repr-Digest", b"original-representation-hash".to_vec())
+                .header("Cache-Control", b"public, max-age=60".to_vec())
+                .header("X-Resource", b"preserved".to_vec())
+                .body(ResponseBody::Bytes(body.clone()));
+            let result = futures_executor::block_on(middleware.after(&ctx, &req, response));
+            let compressed = buffered_body(&result);
+            let mut decoded = Vec::new();
+            flate2::read::GzDecoder::new(compressed)
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, body);
+            assert!(compressed.len() < body.len());
+            assert_eq!(
+                response_header(&result, "content-encoding"),
+                Some(b"gzip".as_slice())
+            );
+            assert_eq!(response_header(&result, "etag"), Some(expected.as_bytes()));
+            assert_eq!(
+                response_header(&result, "content-length"),
+                Some(compressed.len().to_string().as_bytes())
+            );
+            assert_eq!(
+                result
+                    .headers()
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .count(),
+                1
+            );
+            for name in [
+                "accept-ranges",
+                "content-md5",
+                "digest",
+                "content-digest",
+                "repr-digest",
+            ] {
+                assert!(response_header(&result, name).is_none(), "{name}");
+            }
+            assert_eq!(
+                response_header(&result, "content-type"),
+                Some(b"text/plain".as_slice())
+            );
+            assert_eq!(
+                response_header(&result, "cache-control"),
+                Some(b"public, max-age=60".as_slice())
+            );
+            assert_eq!(
+                response_header(&result, "x-resource"),
+                Some(b"preserved".as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn skipped_representations_keep_their_original_headers_and_bytes() {
+        let middleware = CompressionMiddleware::with_config(CompressionConfig::new().min_size(10));
+        let ctx = test_context();
+        let mut req = Request::new(Method::Get, "/");
+        req.headers_mut()
+            .insert_from_slice("accept-encoding", b"gzip");
+        let body = b"original response bytes ".repeat(100);
+        for response in [
+            Response::with_status(StatusCode::PARTIAL_CONTENT),
+            Response::ok().header("Content-Range", b"bytes 0-99/200".to_vec()),
+            Response::with_status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header("Content-Range", b"bytes */200".to_vec()),
+            Response::ok()
+                .header("Cache-Control", b"public, max-age=60".to_vec())
+                .header("CACHE-CONTROL", b" \tNo-Transform\t".to_vec()),
+            Response::ok().header("Content-Encoding", b"br".to_vec()),
+            Response::ok().header("Content-Type", b"image/jpeg".to_vec()),
+            Response::with_status(StatusCode::CONTINUE),
+            Response::with_status(StatusCode::SWITCHING_PROTOCOLS),
+            Response::with_status(StatusCode::NO_CONTENT),
+            Response::with_status(StatusCode::from_u16(205)),
+        ] {
+            let response = response
+                .header("Content-Length", body.len().to_string().into_bytes())
+                .header("ETag", b"\"original\"".to_vec())
+                .header("Accept-Ranges", b"bytes".to_vec())
+                .header("Content-Digest", b"original-content-hash".to_vec())
+                .header("Repr-Digest", b"original-representation-hash".to_vec())
+                .body(ResponseBody::Bytes(body.clone()));
+            let status = response.status();
+            let headers = response.headers().to_vec();
+            let result = futures_executor::block_on(middleware.after(&ctx, &req, response));
+            assert_eq!(result.status(), status);
+            assert_eq!(result.headers(), headers.as_slice());
+            assert_eq!(buffered_body(&result), body.as_slice());
+        }
+    }
+
+    #[test]
+    fn not_modified_responses_keep_content_digests_and_safe_variant_metadata() {
+        let middleware = CompressionMiddleware::new();
+        let ctx = test_context();
+        let empty_digest = b"sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:";
+        for (encoding, gzip) in [("gzip", true), ("gzip;q=0", false)] {
+            let mut req = Request::new(Method::Get, "/");
+            req.headers_mut()
+                .insert_from_slice("accept-encoding", encoding.as_bytes());
+            req.headers_mut()
+                .insert_from_slice("if-none-match", b"W/\"cached-v1\"");
+            let response = Response::with_status(StatusCode::NOT_MODIFIED)
+                .header("ETag", b"\"cached-v1\"".to_vec())
+                .header("Content-Length", b"4096".to_vec())
+                .header("Accept-Ranges", b"bytes".to_vec())
+                .header("Digest", b"original-representation-hash".to_vec())
+                .header("Repr-Digest", b"original-representation-hash".to_vec())
+                .header("Content-Digest", empty_digest.to_vec())
+                .header("Content-MD5", b"1B2M2Y8AsgTpgAmY7PhCfg==".to_vec())
+                .header("Vary", b"Origin".to_vec());
+            let result = futures_executor::block_on(middleware.after(&ctx, &req, response));
+            assert_eq!(result.status(), StatusCode::NOT_MODIFIED);
+            assert!(result.body_ref().is_empty());
+            assert!(response_header(&result, "content-encoding").is_none());
+            let expected_etag = if gzip {
+                "W/\"cached-v1\""
+            } else {
+                "\"cached-v1\""
+            };
+            assert_eq!(
+                response_header(&result, "etag"),
+                Some(expected_etag.as_bytes())
+            );
+            assert_eq!(
+                response_header(&result, "content-digest"),
+                Some(empty_digest.as_slice())
+            );
+            assert_eq!(
+                response_header(&result, "content-md5"),
+                if gzip {
+                    None
+                } else {
+                    Some(b"1B2M2Y8AsgTpgAmY7PhCfg==".as_slice())
+                }
+            );
+            for name in ["content-length", "accept-ranges", "digest", "repr-digest"] {
+                assert_eq!(
+                    response_header(&result, name).is_some(),
+                    !gzip,
+                    "{encoding}, {name}"
+                );
+            }
+            let varies: Vec<_> = result
+                .headers()
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("vary"))
+                .map(|(_, value)| value.as_slice())
+                .collect();
+            assert_eq!(
+                varies,
+                [b"Origin".as_slice(), b"Accept-Encoding".as_slice()]
+            );
+        }
+    }
+
+    #[test]
+    fn head_retains_the_compressed_get_representation_length() {
+        let middleware = CompressionMiddleware::new();
+        let ctx = test_context();
+        let mut req = Request::new(Method::Head, "/");
+        req.headers_mut()
+            .insert_from_slice("accept-encoding", b"gzip");
+        let response =
+            Response::ok().body(ResponseBody::Bytes(b"a GET representation ".repeat(100)));
+        let result = futures_executor::block_on(middleware.after(&ctx, &req, response));
+        let compressed_length = buffered_body(&result).len().to_string().into_bytes();
+        assert_eq!(
+            response_header(&result, "content-encoding"),
+            Some(b"gzip".as_slice())
+        );
+        let (_, headers, body) = result.into_parts_for_method(Method::Head);
+        assert!(body.is_none());
+        assert!(headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-length") && *value == compressed_length
+        }));
+        assert!(headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-encoding") && value == b"gzip"
+        }));
+    }
+
+    #[test]
+    fn compression_keeps_streamed_bodies_unconsumed() {
+        use asupersync::stream::StreamExt;
+
+        let middleware = CompressionMiddleware::new();
+        let ctx = test_context();
+        let mut req = Request::new(Method::Get, "/");
+        req.headers_mut()
+            .insert_from_slice("accept-encoding", b"gzip");
+        let bytes = b"streamed representation ".repeat(100);
+        let response = Response::ok()
+            .header("ETag", b"\"streamed\"".to_vec())
+            .body(ResponseBody::stream(asupersync::stream::iter([
+                bytes.clone()
+            ])));
+        let result = futures_executor::block_on(middleware.after(&ctx, &req, response));
+        assert!(response_header(&result, "content-encoding").is_none());
+        assert_eq!(
+            response_header(&result, "etag"),
+            Some(b"\"streamed\"".as_slice())
+        );
+        let (_, _, ResponseBody::Stream(mut stream)) = result.into_parts() else {
+            panic!("stream must remain streaming");
+        };
+        assert_eq!(
+            futures_executor::block_on(stream.next()).unwrap().unwrap(),
+            bytes
+        );
+        assert!(futures_executor::block_on(stream.next()).is_none());
     }
 
     #[test]
