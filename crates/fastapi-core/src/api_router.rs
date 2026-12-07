@@ -619,7 +619,7 @@ impl APIRouter {
     /// Register a WebSocket session handler. Router and inclusion dependencies
     /// run during HTTP upgrade, before the server accepts the session.
     #[must_use]
-    pub fn websocket<H, Fut>(mut self, path: impl Into<String>, handler: H) -> Self
+    pub fn websocket<H, Fut>(self, path: impl Into<String>, handler: H) -> Self
     where
         H: Fn(&RequestContext, &mut Request, crate::websocket::WebSocket) -> Fut
             + Send
@@ -627,8 +627,14 @@ impl APIRouter {
             + 'static,
         Fut: Future<Output = Result<(), crate::websocket::WebSocketError>> + Send + 'static,
     {
-        self.websocket_routes
-            .push(WebSocketRouteEntry::new(path, handler));
+        self.websocket_route_entry(WebSocketRouteEntry::new(path, handler))
+    }
+
+    /// Register a configured WebSocket route. Prefixes and admission dependencies
+    /// are applied when including this router, just like for `websocket`.
+    #[must_use]
+    pub fn websocket_route_entry(mut self, entry: WebSocketRouteEntry) -> Self {
+        self.websocket_routes.push(entry);
         self
     }
 

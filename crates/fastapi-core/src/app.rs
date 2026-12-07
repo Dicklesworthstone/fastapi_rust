@@ -1133,6 +1133,7 @@ pub struct WebSocketRouteEntry {
     pub path: String,
     /// Handler function.
     handler: Arc<BoxWebSocketHandler>,
+    subprotocols: Arc<[String]>,
     dependencies: Arc<[crate::api_router::RouterDependency]>,
 }
 
@@ -1141,6 +1142,7 @@ pub struct WebSocketRouteEntry {
 /// already-authorized upgrade, and a short-circuit cannot admit a session.
 struct AdmittedWebSocketRoute {
     entry: WebSocketRouteEntry,
+    subprotocol: Option<String>,
     context: RequestContext,
     request_state: ApplicationRequestState,
 }
@@ -1367,6 +1369,7 @@ impl WebSocketRouteEntry {
         Self {
             path: path.into(),
             handler: Arc::new(handler),
+            subprotocols: Arc::default(),
             dependencies: Arc::default(),
         }
     }
@@ -1382,6 +1385,36 @@ impl WebSocketRouteEntry {
                 .cloned()
                 .collect();
         }
+    }
+
+    /// Require one of these case-sensitive subprotocols. The first configured
+    /// protocol offered by the client wins. An unmatched handshake receives 400.
+    /// Read the agreement from [`crate::WebSocket::subprotocol`] inside the handler.
+    ///
+    /// ```
+    /// use fastapi_core::{App, WebSocketRouteEntry};
+    ///
+    /// let events = WebSocketRouteEntry::new("/events", |_, _, ws| async move {
+    ///     assert!(ws.subprotocol().is_some());
+    ///     Ok(())
+    /// }).require_subprotocols(["events.v2", "events.v1"]);
+    /// let app = App::builder().websocket_route_entry(events).build();
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics at registration if the list is empty or contains invalid tokens.
+    #[must_use]
+    pub fn require_subprotocols(
+        mut self,
+        protocols: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let protocols: Vec<String> = protocols.into_iter().map(Into::into).collect();
+        assert!(!protocols.is_empty(), "at least one WebSocket subprotocol is required");
+        assert!(protocols.iter().all(|p| crate::websocket::valid_subprotocol(p)),
+            "invalid WebSocket subprotocol token");
+        self.subprotocols = protocols.into();
+        self
     }
 
     /// Calls the websocket handler.
@@ -2335,7 +2368,7 @@ impl AppBuilder {
     /// WebSocket routes are matched only when the server receives a valid
     /// websocket upgrade request. They do not appear in OpenAPI output.
     #[must_use]
-    pub fn websocket<H, Fut>(mut self, path: impl Into<String>, handler: H) -> Self
+    pub fn websocket<H, Fut>(self, path: impl Into<String>, handler: H) -> Self
     where
         H: Fn(&RequestContext, &mut Request, crate::websocket::WebSocket) -> Fut
             + Send
@@ -2343,7 +2376,13 @@ impl AppBuilder {
             + 'static,
         Fut: Future<Output = Result<(), crate::websocket::WebSocketError>> + Send + 'static,
     {
-        self.ws_routes.push(WebSocketRouteEntry::new(path, handler));
+        self.websocket_route_entry(WebSocketRouteEntry::new(path, handler))
+    }
+
+    /// Register a WebSocket entry with route-specific handshake settings.
+    #[must_use]
+    pub fn websocket_route_entry(mut self, entry: WebSocketRouteEntry) -> Self {
+        self.ws_routes.push(entry);
         self
     }
 
@@ -3361,7 +3400,32 @@ impl App {
         req: &mut Request,
         accept: &str,
     ) -> Response {
-        self.dispatch_websocket_upgrade(ctx, req, accept).await
+        let _ = req.take_extension::<AdmittedWebSocketRoute>();
+        let Some(offers) = crate::websocket::OfferedSubprotocols::parse(
+            req.headers().get_all("sec-websocket-protocol"),
+        ) else {
+            return Response::with_status(StatusCode::BAD_REQUEST);
+        };
+        req.insert_extension(offers);
+        let response = self.dispatch_websocket_upgrade(ctx, req, accept).await;
+        let offers = req.take_extension::<crate::websocket::OfferedSubprotocols>();
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let Some((offers, admitted)) = offers.zip(req.get_extension_mut::<AdmittedWebSocketRoute>()) else {
+                let _ = req.take_extension::<AdmittedWebSocketRoute>();
+                return Response::with_status(StatusCode::INTERNAL_SERVER_ERROR);
+            };
+            let fields = response.headers().iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-protocol"))
+                .map(|(_, value)| value.as_slice());
+            match offers.selection(fields, admitted.subprotocol.as_deref()) {
+                Ok(protocol) => admitted.subprotocol = protocol,
+                Err(()) => {
+                    let _ = req.take_extension::<AdmittedWebSocketRoute>();
+                    return Response::with_status(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+            }
+        }
+        response
     }
 
     fn dispatch_websocket_upgrade<'a>(
@@ -3435,7 +3499,7 @@ impl App {
         &self,
         ctx: &RequestContext,
         req: &mut Request,
-        ws: crate::websocket::WebSocket,
+        mut ws: crate::websocket::WebSocket,
     ) -> Result<(), crate::websocket::WebSocketError> {
         let result = match req.take_extension::<AdmittedWebSocketRoute>() {
             Some(admitted) => {
@@ -3455,6 +3519,7 @@ impl App {
                         })
                     }));
                 }
+                ws.subprotocol = admitted.subprotocol;
                 let mut scope = ApplicationRequestScope::enter(req, admitted.request_state);
                 let result = admitted.entry.call(&context, scope.request(), ws).await;
                 context.run_function_cleanups().await;
@@ -3742,16 +3807,29 @@ impl<'a> Handler for RouteHandler<'a> {
                         return response;
                     }
                 }
+                let mut response = Response::with_status(StatusCode::SWITCHING_PROTOCOLS)
+                    .header("upgrade", b"websocket".to_vec())
+                    .header("connection", b"Upgrade".to_vec())
+                    .header("sec-websocket-accept", accept.as_bytes().to_vec());
+                let subprotocol = if entry.subprotocols.is_empty() {
+                    None
+                } else {
+                    let selected = req.get_extension::<crate::websocket::OfferedSubprotocols>()
+                        .and_then(|offers| offers.preferred(&entry.subprotocols));
+                    let Some(protocol) = selected else {
+                        return Response::with_status(StatusCode::BAD_REQUEST);
+                    };
+                    response = response.header("sec-websocket-protocol", protocol.as_bytes().to_vec());
+                    Some(protocol)
+                };
                 let admitted = AdmittedWebSocketRoute {
                     entry: (*entry).clone(),
+                    subprotocol,
                     context: ctx.clone(),
                     request_state: ApplicationRequestState::capture(req),
                 };
                 req.insert_extension(admitted);
-                Response::with_status(StatusCode::SWITCHING_PROTOCOLS)
-                    .header("upgrade", b"websocket".to_vec())
-                    .header("connection", b"Upgrade".to_vec())
-                    .header("sec-websocket-accept", accept.as_bytes().to_vec())
+                response
             }),
             Self::RoutingResponse { status, allow } => {
                 let mut response = Response::with_status(*status);

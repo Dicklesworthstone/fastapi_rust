@@ -173,6 +173,52 @@ impl From<std::str::Utf8Error> for WebSocketError {
     }
 }
 
+/// Subprotocols from the original opening handshake. Middleware may rewrite
+/// request headers, but the peer can only accept a protocol it offered.
+#[derive(Default)]
+pub(crate) struct OfferedSubprotocols(std::collections::BTreeSet<String>);
+
+pub(crate) fn valid_subprotocol(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_\x60|~".contains(&byte)
+    })
+}
+
+impl OfferedSubprotocols {
+    pub(crate) fn parse<'a>(fields: impl Iterator<Item = &'a [u8]>) -> Option<Self> {
+        let mut offers = Self::default();
+        for field in fields {
+            for value in std::str::from_utf8(field).ok()?.split(',') {
+                let token = value.trim_matches([' ', '\t']);
+                if !valid_subprotocol(token) || !offers.0.insert(token.to_owned()) {
+                    return None;
+                }
+            }
+        }
+        Some(offers)
+    }
+
+    pub(crate) fn preferred(&self, protocols: &[String]) -> Option<String> {
+        protocols.iter().find(|protocol| self.0.contains(*protocol)).cloned()
+    }
+
+    /// Return the negotiated token or an error if middleware produced an invalid 101.
+    pub(crate) fn selection<'a>(
+        &self,
+        mut fields: impl Iterator<Item = &'a [u8]>,
+        required: Option<&str>,
+    ) -> Result<Option<String>, ()> {
+        let selected = fields.next().map(|bytes| {
+            let token = std::str::from_utf8(bytes).map_err(|_| ())?.trim_matches([' ', '\t']);
+            self.0.get(token).cloned().ok_or(())
+        }).transpose()?;
+        if fields.next().is_some() || required.is_some_and(|token| Some(token) != selected.as_deref()) {
+            return Err(());
+        }
+        Ok(selected)
+    }
+}
+
 /// A WebSocket connection (server-side).
 ///
 /// Notes:
@@ -184,6 +230,7 @@ pub struct WebSocket {
     rx: Vec<u8>,
     tx: PendingFrame,
     incoming: IncomingMessages,
+    pub(crate) subprotocol: Option<String>,
 }
 
 impl WebSocket {
@@ -195,7 +242,14 @@ impl WebSocket {
             rx: buffered,
             tx: PendingFrame::default(),
             incoming: IncomingMessages::default(),
+            subprotocol: None,
         }
+    }
+
+    /// The subprotocol agreed with the peer during this session’s opening handshake.
+    #[must_use]
+    pub fn subprotocol(&self) -> Option<&str> {
+        self.subprotocol.as_deref()
     }
 
     /// Read the next frame, retaining incomplete bytes if this future is cancelled.
@@ -1017,6 +1071,22 @@ mod tests {
     use super::*;
     use std::future::Future;
     use std::task::Waker;
+
+    #[test]
+    fn subprotocol_offer_and_response_fields_preserve_exactly_one_negotiation() {
+        let offers = OfferedSubprotocols::parse([&b"a, b"[..], &b"\tc.v2 "[..]].into_iter()).unwrap();
+        assert_eq!(offers.preferred(&["b".into(), "a".into()]).as_deref(), Some("b"));
+        assert_eq!(offers.preferred(&["C.v2".into()]), None);
+        for value in [&b""[..], b"a,", b"a, a", b"a/b", b"a\rb", b"\xff"] {
+            assert!(OfferedSubprotocols::parse([value].into_iter()).is_none());
+        }
+        assert_eq!(offers.selection(std::iter::empty(), None), Ok(None));
+        assert!(offers.selection(std::iter::empty(), Some("a")).is_err());
+        assert!(offers.selection([&b"a"[..], b"b"].into_iter(), None).is_err());
+        assert!(offers.selection([&b"a,b"[..]].into_iter(), None).is_err());
+        assert!(offers.selection([&b"a"[..]].into_iter(), Some("b")).is_err());
+        assert_eq!(offers.selection([&b" b\t"[..]].into_iter(), Some("b")), Ok(Some("b".into())));
+    }
 
     #[derive(Default)]
     struct ShortWriter {

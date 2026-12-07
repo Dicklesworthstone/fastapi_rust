@@ -300,7 +300,7 @@ pub use fastapi_core::{
     SecurityScopes, SseConfig, SseEvent, SseEventError, SseResponse, SseStream, StateContainer,
     StaticFiles, StaticFilesConfig, StatusCode, StreamConfig, StreamError, ValidatedResponse,
     ValidationError, ValidationErrors, WebSocket, WebSocketError, WebSocketFrame,
-    WebSocketHandshakeError, WebSocketMessage, WebSocketOpCode, ndjson_iter, ndjson_response,
+    WebSocketHandshakeError, WebSocketMessage, WebSocketOpCode, WebSocketRouteEntry, ndjson_iter, ndjson_response,
     sse_response,
 };
 
@@ -520,6 +520,7 @@ pub mod prelude {
         WebSocketHandshakeError,
         WebSocketMessage,
         WebSocketOpCode,
+        WebSocketRouteEntry,
         delete,
         depends,
         get,

@@ -644,3 +644,66 @@ fn bare_mounts_and_raw_parent_misses_admit_child_websocket_routes() {
         ]
     );
 }
+
+#[test]
+fn mounted_router_negotiates_required_protocol_before_opening_a_session() {
+    let route = WebSocketRouteEntry::new("/events", |_, _, ws| async move {
+        assert_eq!(ws.subprotocol(), Some("events.v2"));
+        Ok(())
+    })
+    .require_subprotocols(["events.v2", "events.v1"]);
+    let child = App::builder()
+        .include_router(APIRouter::new().websocket_route_entry(route))
+        .build();
+    let app = App::builder().mount("/api", child).build();
+    let ctx = context(&app, 1);
+    let mut req = request("/api/events");
+    req.headers_mut().append("Sec-WebSocket-Protocol", b"events.v1, other".to_vec());
+    req.headers_mut().append("sec-websocket-protocol", b"events.v2".to_vec());
+    let response = ready(app.handle_websocket_upgrade(&ctx, &mut req, "accept"));
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let selected: Vec<_> = response.headers().iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-protocol"))
+        .map(|(_, value)| value.as_slice())
+        .collect();
+    assert_eq!(selected, vec![b"events.v2".as_slice()]);
+    let (ws, _client) = socket_pair();
+    ready(app.handle_websocket(&ctx, &mut req, ws)).unwrap();
+
+    for offers in [None, Some("EVENTS.V2"), Some("events.v1, events.v1"), Some("events.v1, bad token")] {
+        let mut req = request("/api/events");
+        if let Some(offers) = offers {
+            req.headers_mut().append("sec-websocket-protocol", offers.as_bytes().to_vec());
+        }
+        let response = ready(app.handle_websocket_upgrade(&ctx, &mut req, "accept"));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let (ws, _client) = socket_pair();
+        assert!(ready(app.handle_websocket(&ctx, &mut req, ws)).is_err());
+    }
+}
+
+#[test]
+fn middleware_cannot_upgrade_with_an_unoffered_subprotocol() {
+    struct ChangeProtocol;
+    impl Middleware for ChangeProtocol {
+        fn before<'a>(&'a self, _: &'a RequestContext, req: &'a mut Request) -> BoxFuture<'a, ControlFlow> {
+            req.headers_mut().insert("sec-websocket-protocol", b"other".to_vec());
+            Box::pin(std::future::ready(ControlFlow::Continue))
+        }
+
+        fn after<'a>(&'a self, _: &'a RequestContext, _: &'a Request, response: Response) -> BoxFuture<'a, Response> {
+            Box::pin(std::future::ready(response.header("sec-websocket-protocol", b"other".to_vec())))
+        }
+    }
+    let app = App::builder()
+        .middleware(ChangeProtocol)
+        .websocket("/ws", |_, _, _| async { Ok(()) })
+        .build();
+    let mut req = request("/ws");
+    req.headers_mut().append("sec-websocket-protocol", b"original".to_vec());
+    let ctx = context(&app, 2);
+    let response = ready(app.handle_websocket_upgrade(&ctx, &mut req, "accept"));
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let (ws, _client) = socket_pair();
+    assert!(ready(app.handle_websocket(&ctx, &mut req, ws)).is_err());
+}
