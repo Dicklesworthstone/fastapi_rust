@@ -5779,19 +5779,31 @@ impl Default for HttpsRedirectConfig {
 ///
 /// # Proxy Awareness
 ///
-/// The middleware respects the `X-Forwarded-Proto` header, so it works correctly
-/// behind reverse proxies like nginx or HAProxy. If the proxy sets this header
-/// to "https", the request is treated as secure.
-/// These scheme headers remain trusted without peer authentication; the caller
-/// must ensure that clients cannot spoof them through its proxy configuration.
-/// Forwarded **host** selection is separate: redirects use the effective
-/// authority admitted by the server, or validate ordinary `Host` for requests
-/// supplied directly. Raw forwarded-host headers never select a redirect host.
+/// By default, only server-supplied [`crate::request::ConnectionInfo`] can
+/// identify a TLS connection. Client-supplied scheme headers cannot suppress
+/// redirects. To accept a reverse proxy's original scheme, explicitly allow its
+/// connection address with [`Self::trust_proxy_cidr`] or
+/// [`Self::trust_loopback_proxy`]. The server must supply [`RemoteAddr`].
+///
+/// A trusted proxy must replace `X-Forwarded-Proto` with one verified `http` or
+/// `https` value. Exactly one field is accepted, with optional surrounding
+/// spaces or tabs. Repeated fields, comma-separated chains and malformed values
+/// cannot identify a secure request. Multiple proxies must normalize the
+/// verified original scheme at the final trusted hop; this middleware does not
+/// correlate separate `X-Forwarded-For` and `X-Forwarded-Proto` lists.
+/// `Forwarded`, `X-Forwarded-Ssl` and `Front-End-Https` are never fallbacks.
+///
+/// Existing proxy deployments must opt into their proxy addresses and configure
+/// this normalization. Actual TLS metadata remains authoritative even when a
+/// forwarded header claims otherwise. Forwarded **host** selection is separate:
+/// redirects use the effective authority admitted by the server, or validate
+/// ordinary `Host` for requests supplied directly. Raw forwarded-host headers
+/// never select a redirect host.
 ///
 /// Redirects preserve the parser's encoded origin-form target. Unsupported
 /// target forms or malformed redirect inputs return 400 without `Location`.
-/// This middleware does not implement absolute-form/CONNECT target handling,
-/// TLS, or a complete reverse-proxy trust policy.
+/// This middleware does not implement absolute-form/CONNECT target handling or
+/// TLS.
 ///
 /// # Example
 ///
@@ -5816,9 +5828,12 @@ impl Default for HttpsRedirectConfig {
 /// - `include_subdomains`: Apply HSTS to all subdomains
 /// - `preload`: Mark site for HSTS preload list
 /// - `exclude_path`: Paths that should remain accessible over HTTP
+/// - `trust_proxy_cidr`: Allow a proxy network to supply one verified scheme
+/// - `trust_loopback_proxy`: Allow loopback proxies to supply that scheme
 #[derive(Debug, Clone)]
 pub struct HttpsRedirectMiddleware {
     config: HttpsRedirectConfig,
+    trusted_proxies: TrustedProxyIpKeyExtractor,
 }
 
 impl Default for HttpsRedirectMiddleware {
@@ -5828,12 +5843,38 @@ impl Default for HttpsRedirectMiddleware {
 }
 
 impl HttpsRedirectMiddleware {
-    /// Create a new HTTPS redirect middleware with default settings.
+    /// Create a new HTTPS redirect middleware with no trusted proxies.
     #[must_use]
     pub fn new() -> Self {
         Self {
             config: HttpsRedirectConfig::default(),
+            trusted_proxies: TrustedProxyIpKeyExtractor::new(),
         }
+    }
+
+    /// Allow a proxy network to supply one verified `X-Forwarded-Proto` value.
+    ///
+    /// The actual [`RemoteAddr`] must match this CIDR. The proxy must replace
+    /// client-supplied values; repeated fields and comma-separated chains are
+    /// rejected. IPv4-mapped IPv6 peers use the same trust rules as IPv4 peers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the CIDR string is invalid.
+    #[must_use]
+    pub fn trust_proxy_cidr(mut self, cidr: &str) -> Self {
+        self.trusted_proxies = self.trusted_proxies.trust_cidr(cidr);
+        self
+    }
+
+    /// Allow loopback proxies to supply one verified `X-Forwarded-Proto` value.
+    ///
+    /// Trusts `127.0.0.0/8` and `::1/128`. The proxy must replace client-supplied
+    /// values. Only enable this when local callers may act as trusted proxies.
+    #[must_use]
+    pub fn trust_loopback_proxy(mut self) -> Self {
+        self.trusted_proxies = self.trusted_proxies.trust_loopback();
+        self
     }
 
     /// Enable or disable HTTP to HTTPS redirects.
@@ -5903,12 +5944,9 @@ impl HttpsRedirectMiddleware {
         self
     }
 
-    /// Check if the request is using HTTPS.
-    ///
-    /// This checks both the scheme and the X-Forwarded-Proto header
-    /// for proxy-aware detection.
+    /// Recognize actual TLS or one verified scheme from an explicitly trusted peer.
     fn is_secure(&self, req: &Request) -> bool {
-        fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
+        fn trim_ows(mut bytes: &[u8]) -> &[u8] {
             while matches!(bytes.first(), Some(b' ' | b'\t')) {
                 bytes = &bytes[1..];
             }
@@ -5924,42 +5962,20 @@ impl HttpsRedirectMiddleware {
             return true;
         }
 
-        // RFC 7239 Forwarded: for=...;proto=https;host=...
-        if let Some(forwarded) = req.headers().get("Forwarded")
-            && let Ok(s) = std::str::from_utf8(forwarded)
-        {
-            for entry in s.split(',') {
-                for param in entry.split(';') {
-                    let param = param.trim();
-                    if let Some((k, v)) = param.split_once('=')
-                        && k.trim().eq_ignore_ascii_case("proto")
-                    {
-                        let proto = v.trim().trim_matches('"');
-                        if proto.eq_ignore_ascii_case("https") {
-                            return true;
-                        }
-                    }
-                }
-            }
+        let Some(peer) = req.get_extension::<RemoteAddr>() else {
+            return false;
+        };
+        if !self.trusted_proxies.is_trusted(peer.0) {
+            return false;
         }
 
-        // Check X-Forwarded-Proto header first (for reverse proxy)
-        if let Some(proto) = req.headers().get("X-Forwarded-Proto") {
-            let first = proto.split(|&b| b == b',').next().unwrap_or(proto);
-            return trim_ascii(first).eq_ignore_ascii_case(b"https");
-        }
-
-        // Check X-Forwarded-Ssl header (alternative)
-        if let Some(ssl) = req.headers().get("X-Forwarded-Ssl") {
-            return ssl.eq_ignore_ascii_case(b"on");
-        }
-
-        // Check Front-End-Https header (Microsoft IIS)
-        if let Some(https) = req.headers().get("Front-End-Https") {
-            return https.eq_ignore_ascii_case(b"on");
-        }
-
-        false
+        // Read original occurrences: HTTP/1 and HTTP/2 expose different scalar
+        // views, and neither may hide a duplicate supplied by an earlier hop.
+        let mut values = req.headers().get_all("x-forwarded-proto");
+        let Some(value) = values.next() else {
+            return false;
+        };
+        values.next().is_none() && trim_ows(value).eq_ignore_ascii_case(b"https")
     }
 
     /// Check if a path should be excluded from redirects.
@@ -8826,34 +8842,187 @@ mod https_redirect_tests {
         }
     }
 
-    #[test]
-    fn https_request_not_redirected() {
-        let mw = HttpsRedirectMiddleware::new();
+    fn request_with_proxy_peer(peer: Option<&str>) -> Request {
         let mut req = Request::new(Method::Get, "/");
         req.headers_mut().insert("Host", b"example.com".to_vec());
+        req.insert_extension(crate::request::ConnectionInfo::HTTP);
+        if let Some(peer) = peer {
+            req.insert_extension(RemoteAddr(peer.parse().expect("test peer")));
+        }
+        req
+    }
+
+    fn assert_redirect_without_hsts(mw: &HttpsRedirectMiddleware, req: &mut Request) {
+        let ControlFlow::Break(response) = run_before(mw, req) else {
+            panic!("unverified scheme must not bypass HTTPS redirect");
+        };
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            find_header(response.headers(), "Location"),
+            Some(b"https://example.com/".as_slice())
+        );
+        let response = run_after(mw, req, Response::ok());
+        assert_eq!(
+            find_header(response.headers(), "Strict-Transport-Security"),
+            None
+        );
+    }
+
+    #[test]
+    fn https_request_not_redirected() {
+        let mw = HttpsRedirectMiddleware::new().trust_loopback_proxy();
+        let mut req = request_with_proxy_peer(Some("127.0.0.1"));
+        req.insert_extension(crate::request::ConnectionInfo::HTTPS);
         req.headers_mut()
-            .insert("X-Forwarded-Proto", b"https".to_vec());
+            .append("X-Forwarded-Proto", b"http".to_vec());
+        req.headers_mut()
+            .append("X-Forwarded-Proto", b"https, http".to_vec());
 
-        let result = run_before(&mw, &mut req);
+        assert!(matches!(run_before(&mw, &mut req), ControlFlow::Continue));
+        let response = run_after(&mw, &req, Response::ok());
+        assert!(find_header(response.headers(), "Strict-Transport-Security").is_some());
+    }
 
-        match result {
-            ControlFlow::Continue => {} // Expected
-            ControlFlow::Break(_) => panic!("HTTPS request should not be redirected"),
+    #[test]
+    fn scheme_headers_require_explicit_actual_peer_trust() {
+        for (mw, peer) in [
+            (HttpsRedirectMiddleware::new(), Some("10.0.0.2")),
+            (
+                HttpsRedirectMiddleware::new().trust_proxy_cidr("10.0.0.0/8"),
+                None,
+            ),
+            (
+                HttpsRedirectMiddleware::new().trust_proxy_cidr("10.0.0.0/8"),
+                Some("203.0.113.9"),
+            ),
+            (
+                HttpsRedirectMiddleware::new().trust_proxy_cidr("::/0"),
+                Some("::ffff:10.0.0.2"),
+            ),
+            (
+                HttpsRedirectMiddleware::new().trust_loopback_proxy(),
+                Some("203.0.113.9"),
+            ),
+        ] {
+            for (name, value) in [
+                ("X-Forwarded-Proto", "https"),
+                ("Forwarded", "for=203.0.113.9;proto=https"),
+                ("X-Forwarded-Ssl", "on"),
+                ("Front-End-Https", "on"),
+            ] {
+                let mut req = request_with_proxy_peer(peer);
+                req.headers_mut().insert(name, value.as_bytes().to_vec());
+                assert_redirect_without_hsts(&mw, &mut req);
+            }
         }
     }
 
     #[test]
-    fn x_forwarded_ssl_recognized() {
-        let mw = HttpsRedirectMiddleware::new();
-        let mut req = Request::new(Method::Get, "/");
-        req.headers_mut().insert("Host", b"example.com".to_vec());
-        req.headers_mut().insert("X-Forwarded-Ssl", b"on".to_vec());
+    fn trusted_proxy_scheme_supports_canonical_cidrs_and_loopback() {
+        for (mw, peer) in [
+            (
+                HttpsRedirectMiddleware::new().trust_proxy_cidr("10.0.0.0/8"),
+                "10.0.0.2",
+            ),
+            (
+                HttpsRedirectMiddleware::new().trust_proxy_cidr("10.0.0.0/8"),
+                "::ffff:10.0.0.2",
+            ),
+            (
+                HttpsRedirectMiddleware::new().trust_proxy_cidr("::ffff:10.0.0.0/104"),
+                "10.0.0.2",
+            ),
+            (
+                HttpsRedirectMiddleware::new().trust_proxy_cidr("2001:db8::/32"),
+                "2001:db8::2",
+            ),
+            (
+                HttpsRedirectMiddleware::new().trust_loopback_proxy(),
+                "127.0.0.42",
+            ),
+            (HttpsRedirectMiddleware::new().trust_loopback_proxy(), "::1"),
+            (
+                HttpsRedirectMiddleware::new().trust_loopback_proxy(),
+                "::ffff:127.0.0.42",
+            ),
+        ] {
+            for value in [b"https".as_slice(), b" \tHtTpS\t "] {
+                let mut req = request_with_proxy_peer(Some(peer));
+                req.headers_mut()
+                    .insert("X-Forwarded-Proto", value.to_vec());
+                assert!(matches!(run_before(&mw, &mut req), ControlFlow::Continue));
+                let response = run_after(&mw, &req, Response::ok());
+                assert!(find_header(response.headers(), "Strict-Transport-Security").is_some());
+            }
+        }
+    }
 
-        let result = run_before(&mw, &mut req);
+    #[test]
+    fn trusted_proxy_scheme_rejects_malformed_scalars_and_chains() {
+        let mw = HttpsRedirectMiddleware::new().trust_proxy_cidr("10.0.0.0/8");
+        for value in [
+            b"".as_slice(),
+            b" \t",
+            b"http",
+            b"ftp",
+            b"https://",
+            b"\"https\"",
+            b"https, http",
+            b"http, https",
+            b"https,https",
+            b"https\0",
+            b"https\n",
+            b"\rhttps",
+            b"\xffhttps",
+        ] {
+            let mut req = request_with_proxy_peer(Some("10.0.0.2"));
+            req.headers_mut()
+                .insert("X-Forwarded-Proto", value.to_vec());
+            assert_redirect_without_hsts(&mw, &mut req);
+        }
+    }
 
-        match result {
-            ControlFlow::Continue => {} // Expected
-            ControlFlow::Break(_) => panic!("Request with X-Forwarded-Ssl=on should not redirect"),
+    #[test]
+    fn trusted_proxy_scheme_rejects_repeated_fields_in_both_scalar_views() {
+        let mw = HttpsRedirectMiddleware::new().trust_proxy_cidr("10.0.0.0/8");
+        for combine_scalar in [false, true] {
+            for values in [
+                [b"https".as_slice(), b"http"],
+                [b"http".as_slice(), b"https"],
+                [b"https".as_slice(), b"https"],
+            ] {
+                let mut req = request_with_proxy_peer(Some("10.0.0.2"));
+                for value in values {
+                    if combine_scalar {
+                        req.headers_mut().append_with_separator(
+                            "X-Forwarded-Proto",
+                            value.to_vec(),
+                            b", ",
+                        );
+                    } else {
+                        req.headers_mut()
+                            .append_from_slice("X-Forwarded-Proto", value);
+                    }
+                }
+                assert_redirect_without_hsts(&mw, &mut req);
+            }
+        }
+    }
+
+    #[test]
+    fn trusted_proxy_scheme_never_falls_back_to_legacy_headers() {
+        let mw = HttpsRedirectMiddleware::new().trust_proxy_cidr("10.0.0.0/8");
+        for proto in [None, Some("http"), Some("https, http")] {
+            let mut req = request_with_proxy_peer(Some("10.0.0.2"));
+            req.headers_mut()
+                .insert("Forwarded", b"for=203.0.113.9;proto=https".to_vec());
+            req.headers_mut().insert("X-Forwarded-Ssl", b"on".to_vec());
+            req.headers_mut().insert("Front-End-Https", b"on".to_vec());
+            if let Some(proto) = proto {
+                req.headers_mut()
+                    .insert("X-Forwarded-Proto", proto.as_bytes().to_vec());
+            }
+            assert_redirect_without_hsts(&mw, &mut req);
         }
     }
 
@@ -8919,8 +9088,7 @@ mod https_redirect_tests {
     fn hsts_header_on_https_response() {
         let mw = HttpsRedirectMiddleware::new();
         let mut req = Request::new(Method::Get, "/");
-        req.headers_mut()
-            .insert("X-Forwarded-Proto", b"https".to_vec());
+        req.insert_extension(crate::request::ConnectionInfo::HTTPS);
 
         let response = Response::with_status(StatusCode::OK);
         let result = run_after(&mw, &req, response);
@@ -8938,7 +9106,7 @@ mod https_redirect_tests {
     fn hsts_header_not_on_http_response() {
         let mw = HttpsRedirectMiddleware::new().redirect_enabled(false);
         let req = Request::new(Method::Get, "/");
-        // No X-Forwarded-Proto, so this is HTTP
+        // No TLS metadata or trusted proxy scheme, so this is HTTP.
 
         let response = Response::with_status(StatusCode::OK);
         let result = run_after(&mw, &req, response);
@@ -8951,8 +9119,7 @@ mod https_redirect_tests {
     fn hsts_with_include_subdomains() {
         let mw = HttpsRedirectMiddleware::new().include_subdomains(true);
         let mut req = Request::new(Method::Get, "/");
-        req.headers_mut()
-            .insert("X-Forwarded-Proto", b"https".to_vec());
+        req.insert_extension(crate::request::ConnectionInfo::HTTPS);
 
         let response = Response::with_status(StatusCode::OK);
         let result = run_after(&mw, &req, response);
@@ -8966,8 +9133,7 @@ mod https_redirect_tests {
     fn hsts_with_preload() {
         let mw = HttpsRedirectMiddleware::new().preload(true);
         let mut req = Request::new(Method::Get, "/");
-        req.headers_mut()
-            .insert("X-Forwarded-Proto", b"https".to_vec());
+        req.insert_extension(crate::request::ConnectionInfo::HTTPS);
 
         let response = Response::with_status(StatusCode::OK);
         let result = run_after(&mw, &req, response);
@@ -8981,8 +9147,7 @@ mod https_redirect_tests {
     fn hsts_disabled_with_zero_max_age() {
         let mw = HttpsRedirectMiddleware::new().hsts_max_age_secs(0);
         let mut req = Request::new(Method::Get, "/");
-        req.headers_mut()
-            .insert("X-Forwarded-Proto", b"https".to_vec());
+        req.insert_extension(crate::request::ConnectionInfo::HTTPS);
 
         let response = Response::with_status(StatusCode::OK);
         let result = run_after(&mw, &req, response);

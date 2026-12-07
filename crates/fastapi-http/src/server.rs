@@ -10514,6 +10514,18 @@ mod tests {
     // One real TCP connection exercises parser -> host admission -> App
     // middleware -> ResponseWriter, and the server thread is joined afterwards.
     fn redirect_over_tcp(config: ServerConfig, https_port: u16, request: &[u8]) -> String {
+        redirect_with_middleware_over_tcp(
+            config,
+            fastapi_core::middleware::HttpsRedirectMiddleware::new().https_port(https_port),
+            request,
+        )
+    }
+
+    fn redirect_with_middleware_over_tcp(
+        config: ServerConfig,
+        middleware: fastapi_core::middleware::HttpsRedirectMiddleware,
+        request: &[u8],
+    ) -> String {
         use std::io::{Read as _, Write as _};
 
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
@@ -10533,10 +10545,7 @@ mod tests {
                     .expect("send address");
                 let (stream, peer) = listener.accept().await.expect("test connection");
                 let app = App::builder()
-                    .middleware(
-                        fastapi_core::middleware::HttpsRedirectMiddleware::new()
-                            .https_port(https_port),
-                    )
+                    .middleware(middleware)
                     .get("/", |_ctx: &RequestContext, _req: &mut Request| async {
                         Response::ok()
                     })
@@ -10631,6 +10640,71 @@ mod tests {
             response_location(&response),
             Some("https://good.example/%40evil.example/")
         );
+    }
+
+    #[test]
+    fn https_redirect_tcp_authenticates_scheme_headers() {
+        for (trusted_proxy, headers, secure) in [
+            (false, "X-Forwarded-Proto: https\r\n", false),
+            (
+                false,
+                "Forwarded: proto=https\r\nX-Forwarded-Ssl: on\r\nFront-End-Https: on\r\n",
+                false,
+            ),
+            (
+                true,
+                "X-Forwarded-Proto: https\r\nForwarded: proto=http\r\n",
+                true,
+            ),
+            (
+                true,
+                "Forwarded: proto=https\r\nX-Forwarded-Ssl: on\r\nFront-End-Https: on\r\n",
+                false,
+            ),
+            (
+                true,
+                "X-Forwarded-Proto: http\r\nForwarded: proto=https\r\n",
+                false,
+            ),
+            (true, "X-Forwarded-Proto: https, http\r\n", false),
+            (
+                true,
+                "X-Forwarded-Proto: http\r\nX-Forwarded-Proto: https\r\n",
+                false,
+            ),
+        ] {
+            let mut middleware = fastapi_core::middleware::HttpsRedirectMiddleware::new();
+            if trusted_proxy {
+                middleware = middleware.trust_loopback_proxy();
+            }
+            let request = format!(
+                "GET / HTTP/1.1\r\nHost: example.com\r\n{headers}Connection: close\r\n\r\n"
+            );
+            let response = redirect_with_middleware_over_tcp(
+                ServerConfig::default(),
+                middleware,
+                request.as_bytes(),
+            );
+            let expected_status = if secure {
+                "HTTP/1.1 200"
+            } else {
+                "HTTP/1.1 301"
+            };
+            assert!(response.starts_with(expected_status), "{response}");
+            assert_eq!(
+                response_location(&response),
+                if secure {
+                    None
+                } else {
+                    Some("https://example.com/")
+                }
+            );
+            let has_hsts = response.lines().any(|line| {
+                line.split_once(':')
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case("strict-transport-security"))
+            });
+            assert_eq!(has_hsts, secure, "{response}");
+        }
     }
 
     #[test]

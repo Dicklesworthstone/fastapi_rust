@@ -214,6 +214,51 @@ guarantee their proxy replaces these headers and prevents direct access. It
 trusts raw header text and is not the default. Proxy client-IP configuration
 does not establish trust for forwarded host or scheme headers.
 
+### HttpsRedirectMiddleware
+
+HTTPS redirects trust the actual connection by default. A caller cannot bypass
+them by supplying `X-Forwarded-Proto`, `Forwarded`, `X-Forwarded-Ssl` or
+`Front-End-Https`.
+
+For TLS termination at a reverse proxy, explicitly allow that proxy's connection
+address and configure it to replace `X-Forwarded-Proto` with the verified
+original scheme:
+
+```rust
+use fastapi_core::{App, middleware::HttpsRedirectMiddleware};
+
+let app = App::builder()
+    .middleware(
+        HttpsRedirectMiddleware::new()
+            .trust_proxy_cidr("10.0.0.10/32")
+    )
+    .build();
+```
+
+Use `trust_loopback_proxy()` for a local proxy only when local callers may act
+as trusted proxies. IPv4-mapped IPv6 addresses follow the same CIDR policy as
+their IPv4 equivalents. The bundled server supplies the actual `RemoteAddr`;
+custom transports must supply it too. Missing peer metadata does not establish
+proxy trust.
+
+Exactly one `X-Forwarded-Proto` field is accepted. Its value may have surrounding
+spaces or tabs and must be the scalar `https` to identify a secure request.
+A plain `http` value, missing or malformed values, comma-separated chains, and
+duplicate fields do not suppress redirects or cause HSTS to be added on plain
+TCP. `Forwarded`, `X-Forwarded-Ssl` and `Front-End-Https` are never fallbacks,
+even when the connection peer is trusted. This matters when a proxy overwrites
+one header but forwards other client-supplied headers unchanged.
+
+With several proxies, configure the final trusted proxy to normalize the
+verified original scheme to one value. Separate `X-Forwarded-For` and
+`X-Forwarded-Proto` lists are not correlated by this middleware. Existing proxy
+deployments must opt into their proxy addresses and this normalization; scheme
+headers were previously accepted without peer authentication.
+
+Server-supplied `ConnectionInfo::HTTPS` remains authoritative. The same verified
+scheme decision controls both redirects and HSTS. Forwarded host admission and
+rate-limit proxy trust are configured separately; neither grants scheme trust.
+
 ## Creating Custom Middleware
 
 Implement the `Middleware` trait:
