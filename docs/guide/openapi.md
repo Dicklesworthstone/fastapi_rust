@@ -73,6 +73,39 @@ tuples are supported; tuple aliases and arbitrary extractor metadata remain limi
 Manually created `RouteEntry` values can use `.path_schema::<T>(&["id"])` while
 retaining parameter descriptions and examples from their router metadata.
 
+## Return Type Aliases
+
+Route macros resolve JSON success schemas through the concrete Rust return type,
+including aliases of `Json<T>`, `ValidatedResponse<T>`, and nested `Result` wrappers:
+
+```rust
+use fastapi_rust::prelude::*;
+
+type ApiResult<T> = Result<Json<T>, HttpError>;
+
+#[derive(Serialize, JsonSchema)]
+struct User {
+    id: u64,
+}
+
+#[get("/users", status_code = 201)]
+async fn users() -> ApiResult<Vec<User>> {
+    Ok(Json(vec![User { id: 1 }]))
+}
+```
+
+This documents a `201` JSON array using `User`'s serialization schema. Container
+and nullable payloads retain their full shape. The JSON model must implement
+`JsonSchema`, whether the handler spells the wrapper directly or uses an alias.
+An explicit `response(201, Vec<User>, "Created users")` retains its description
+and is checked against the actual successful payload, including through nested
+`Result` aliases. Handler errors keep their normal status and exception handling.
+
+Custom and non-JSON responders keep the metadata supplied by
+`IntoResponse::openapi_success_response`. Opaque `impl IntoResponse` return types
+still require explicit route metadata because the route factory cannot name
+their concrete type.
+
 ## Exact Numeric Constraints
 
 Derived `minimum`, `maximum`, `exclusiveMinimum`, and `exclusiveMaximum` values

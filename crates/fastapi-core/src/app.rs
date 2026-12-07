@@ -334,6 +334,51 @@ impl<T> FormRequestSchema for &std::marker::PhantomData<T> {
     }
 }
 
+/// Registration helper for a concrete handler's JSON success type.
+///
+/// Autoref selection keeps custom and non-JSON responders on their existing
+/// `IntoResponse` metadata path while resolving aliases of JSON/validated values
+/// and nested `Result` types without inspecting type names.
+/// The schema bound belongs to the method so a JSON responder whose model lacks
+/// `JsonSchema` fails to compile rather than silently selecting the fallback.
+///
+/// ```compile_fail
+/// use fastapi_core::app::JsonResponseSchema as _;
+/// use std::marker::PhantomData;
+/// struct Undocumented;
+/// type Reply = Result<fastapi_core::Json<Undocumented>, fastapi_core::HttpError>;
+/// fn register(entry: fastapi_core::RouteEntry) {
+///     (&&PhantomData::<Reply>).register_json_response(entry, 200);
+/// }
+/// ```
+#[doc(hidden)]
+pub trait JsonResponseSchema {
+    type Model;
+
+    fn register_json_response(self, entry: RouteEntry, status: u16) -> RouteEntry
+    where
+        Self::Model: fastapi_openapi::JsonSchema;
+}
+
+impl<T: crate::response::JsonResponsePayload> JsonResponseSchema for &&std::marker::PhantomData<T> {
+    type Model = T::Model;
+
+    fn register_json_response(self, entry: RouteEntry, status: u16) -> RouteEntry
+    where
+        Self::Model: fastapi_openapi::JsonSchema,
+    {
+        entry.response_schema::<T::Model>(status, "Successful response")
+    }
+}
+
+impl<T> JsonResponseSchema for &std::marker::PhantomData<T> {
+    type Model = ();
+
+    fn register_json_response(self, entry: RouteEntry, _status: u16) -> RouteEntry {
+        entry
+    }
+}
+
 #[derive(Clone, Default)]
 struct RouteOpenApi {
     success_response: Option<(StatusCode, fastapi_openapi::Response)>,

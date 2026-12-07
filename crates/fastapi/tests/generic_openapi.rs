@@ -5,6 +5,249 @@ use fastapi_rust::prelude::*;
 use fastapi_rust::testing::TestClient;
 use serde_json::{Value, json};
 
+mod response_aliases {
+    use super::*;
+
+    #[derive(Serialize, Deserialize, JsonSchema, Validate)]
+    struct AliasPayload {
+        #[serde(rename(deserialize = "input_name", serialize = "display_name"))]
+        #[validate(length(min = 1))]
+        name: String,
+    }
+
+    impl IntoResponse for AliasPayload {
+        fn into_response(self) -> Response {
+            Json(self).into_response()
+        }
+    }
+
+    fn payload() -> AliasPayload {
+        AliasPayload {
+            name: "visible".into(),
+        }
+    }
+
+    type JsonReply<T> = Json<T>;
+    type Reply<T> = std::result::Result<JsonReply<T>, HttpError>;
+    type NestedReply<T> = std::result::Result<Reply<T>, HttpError>;
+    type ValidatedReply = Result<ValidatedResponse<AliasPayload>, HttpError>;
+    type TextReply = Result<fastapi_rust::Text, HttpError>;
+    type ModelReply = Result<Result<AliasPayload, HttpError>, HttpError>;
+
+    #[get("/alias-json")]
+    async fn json_alias() -> JsonReply<AliasPayload> {
+        Json(payload())
+    }
+
+    #[get("/alias-nested")]
+    async fn nested_alias() -> NestedReply<AliasPayload> {
+        Ok(Ok(Json(payload())))
+    }
+
+    #[get("/alias-result/{id}", status_code = 201)]
+    async fn result_alias(id: u8) -> Reply<Vec<Option<AliasPayload>>> {
+        if id == 0 {
+            return Err(HttpError::forbidden());
+        }
+        Ok(Json(vec![Some(payload()), None]))
+    }
+
+    #[get(
+        "/alias-explicit/{id}",
+        status_code = 202,
+        response(202, AliasPayload, "Queued alias"),
+        response(409, String, "Alias conflict")
+    )]
+    async fn explicit_alias(id: u8) -> NestedReply<AliasPayload> {
+        if id == 0 {
+            return Err(HttpError::forbidden());
+        }
+        if id == 1 {
+            return Ok(Err(HttpError::not_found()));
+        }
+        Ok(Ok(Json(payload())))
+    }
+
+    #[get("/alias-validated/{id}")]
+    async fn validated_alias(id: u8) -> ValidatedReply {
+        Ok(ValidatedResponse::new(AliasPayload {
+            name: if id == 0 {
+                String::new()
+            } else {
+                "valid".into()
+            },
+        }))
+    }
+
+    #[get("/alias-empty", status_code = 204)]
+    async fn empty_alias() -> Reply<AliasPayload> {
+        Ok(Json(payload()))
+    }
+
+    #[get("/alias-text")]
+    async fn text_alias() -> TextReply {
+        Ok(fastapi_rust::Text::new("plain text"))
+    }
+
+    // A custom responder need not acquire a JsonSchema requirement merely
+    // because the route factory probes its concrete return type.
+    struct CustomReply;
+
+    impl IntoResponse for CustomReply {
+        fn openapi_success_response() -> Option<(StatusCode, fastapi_openapi::Response)> {
+            Some((
+                StatusCode::ACCEPTED,
+                fastapi_openapi::Response {
+                    description: "Custom response contract".into(),
+                    content: std::collections::HashMap::from([(
+                        "text/plain".into(),
+                        fastapi_openapi::MediaType {
+                            schema: Some(fastapi_openapi::Schema::string()),
+                            example: Some(json!("custom")),
+                        },
+                    )]),
+                },
+            ))
+        }
+
+        fn into_response(self) -> Response {
+            Response::with_status(StatusCode::ACCEPTED).body_text("custom")
+        }
+    }
+
+    type CustomAlias = Result<CustomReply, HttpError>;
+
+    #[get("/alias-custom")]
+    async fn custom_alias() -> CustomAlias {
+        Ok(CustomReply)
+    }
+
+    #[get(
+        "/alias-custom-declared",
+        response(200, AliasPayload, "Declared custom model")
+    )]
+    async fn custom_model_alias() -> ModelReply {
+        Ok(Ok(payload()))
+    }
+
+    fn application() -> App {
+        App::builder()
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .route_entry(json_alias_route())
+            .route_entry(nested_alias_route())
+            .route_entry(result_alias_route())
+            .route_entry(explicit_alias_route())
+            .route_entry(validated_alias_route())
+            .route_entry(empty_alias_route())
+            .route_entry(text_alias_route())
+            .route_entry(custom_alias_route())
+            .route_entry(custom_model_alias_route())
+            .build()
+    }
+
+    #[test]
+    fn inferred_alias_schemas_preserve_output_models_and_collection_shapes() {
+        let app = application();
+        let exported = serde_json::to_value(app.openapi_builder().build()).unwrap();
+        let spec: Value = TestClient::new(app)
+            .get("/openapi.json")
+            .send()
+            .json()
+            .unwrap();
+        assert_eq!(spec, exported);
+        let output_ref = json!({"$ref": "#/components/schemas/AliasPayload-Output"});
+        for path in ["/alias-json", "/alias-nested", "/alias-validated/{id}"] {
+            assert_eq!(
+                spec["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
+                output_ref,
+                "{path}"
+            );
+        }
+        let model = &spec["components"]["schemas"]["AliasPayload-Output"];
+        assert_eq!(model["required"], json!(["display_name"]));
+        assert_eq!(model["properties"]["display_name"]["type"], "string");
+        assert!(model["properties"].get("input_name").is_none());
+        let responses = &spec["paths"]["/alias-result/{id}"]["get"]["responses"];
+        let collection = &responses["201"]["content"]["application/json"]["schema"];
+        assert_eq!(collection["type"], "array");
+        assert_eq!(collection["items"]["anyOf"][0], *model);
+        assert_eq!(collection["items"]["anyOf"][1]["type"], "null");
+        assert!(responses.get("200").is_none());
+    }
+
+    #[test]
+    fn explicit_and_non_json_contracts_take_precedence_over_alias_inference() {
+        let spec = serde_json::to_value(application().openapi_builder().build()).unwrap();
+        let explicit = &spec["paths"]["/alias-explicit/{id}"]["get"]["responses"];
+        assert_eq!(explicit["202"]["description"], "Queued alias");
+        assert_eq!(
+            explicit["202"]["content"]["application/json"]["schema"],
+            json!({"$ref": "#/components/schemas/AliasPayload-Output"})
+        );
+        assert_eq!(explicit["409"]["description"], "Alias conflict");
+        assert!(explicit.get("200").is_none());
+        let empty = &spec["paths"]["/alias-empty"]["get"]["responses"];
+        assert!(empty["204"].get("content").is_none());
+        assert!(empty.get("200").is_none());
+        let text = &spec["paths"]["/alias-text"]["get"]["responses"]["200"]["content"];
+        assert_eq!(text["text/plain"]["schema"]["type"], "string");
+        assert!(text.get("application/json").is_none());
+        let custom = &spec["paths"]["/alias-custom"]["get"]["responses"];
+        assert_eq!(custom["202"]["description"], "Custom response contract");
+        assert_eq!(custom["202"]["content"]["text/plain"]["example"], "custom");
+        assert!(custom.get("200").is_none());
+        let model = &spec["paths"]["/alias-custom-declared"]["get"]["responses"]["200"];
+        assert_eq!(model["description"], "Declared custom model");
+        assert_eq!(
+            model["content"]["application/json"]["schema"],
+            json!({"$ref": "#/components/schemas/AliasPayload-Output"})
+        );
+    }
+
+    #[test]
+    fn alias_metadata_does_not_change_result_errors_or_response_validation() {
+        let client = TestClient::new(application());
+        for path in ["/alias-json", "/alias-nested"] {
+            let payload = client.get(path).send();
+            assert_eq!(payload.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                payload.json::<Value>().unwrap(),
+                json!({"display_name": "visible"}),
+                "{path}"
+            );
+        }
+        let collection = client.get("/alias-result/2").send();
+        assert_eq!(collection.status(), StatusCode::CREATED);
+        assert_eq!(
+            collection.json::<Value>().unwrap(),
+            json!([{"display_name": "visible"}, null])
+        );
+        for (path, status) in [
+            ("/alias-result/0", StatusCode::FORBIDDEN),
+            ("/alias-explicit/0", StatusCode::FORBIDDEN),
+            ("/alias-explicit/1", StatusCode::NOT_FOUND),
+            ("/alias-explicit/2", StatusCode::ACCEPTED),
+            ("/alias-validated/0", StatusCode::INTERNAL_SERVER_ERROR),
+            ("/alias-validated/1", StatusCode::OK),
+        ] {
+            assert_eq!(client.get(path).send().status(), status, "{path}");
+        }
+        let empty = client.get("/alias-empty").send();
+        assert_eq!(empty.status(), StatusCode::NO_CONTENT);
+        assert!(empty.text().is_empty());
+        assert_eq!(client.get("/alias-text").send().text(), "plain text");
+        let custom = client.get("/alias-custom").send();
+        assert_eq!(custom.status(), StatusCode::ACCEPTED);
+        assert_eq!(custom.text(), "custom");
+        let model = client.get("/alias-custom-declared").send();
+        assert_eq!(model.status(), StatusCode::OK);
+        assert_eq!(
+            model.json::<Value>().unwrap(),
+            json!({"display_name": "visible"})
+        );
+    }
+}
+
 mod webhook_contracts {
     use super::*;
 

@@ -1838,6 +1838,64 @@ impl<T: serde::Serialize + 'static> ResponseProduces<T> for crate::extract::Json
 
 impl<T: ResponseModel> ResponseProduces<T> for ValidatedResponse<T> {}
 
+/// Resolve the JSON success payload through aliases and fallible wrappers.
+///
+/// Route registration uses the Rust type system rather than the spelling of a
+/// handler's return type. This metadata never participates in response conversion:
+/// each `Result` error still follows its ordinary `IntoResponse` implementation.
+#[doc(hidden)]
+pub trait JsonResponsePayload {
+    type Model;
+}
+
+impl<T> JsonResponsePayload for crate::extract::Json<T> {
+    type Model = T;
+}
+
+impl<T> JsonResponsePayload for ValidatedResponse<T> {
+    type Model = T;
+}
+
+impl<T: JsonResponsePayload, E> JsonResponsePayload for Result<T, E> {
+    type Model = T::Model;
+}
+
+/// Check an explicitly declared response against a concrete handler type.
+///
+/// The marker distinguishes direct values from fallible wrappers, allowing
+/// recursive `Result` forwarding without overlapping the identity implementation
+/// of `ResponseProduces`. The compiler infers the marker from each concrete
+/// handler and declared model; incompatible models have no implementation.
+///
+/// ```
+/// use fastapi_core::response::ResponseTypeCheck;
+/// fn check<R, T, K>() where R: ResponseTypeCheck<T, K> {}
+/// type Reply = Result<fastapi_core::Json<u32>, fastapi_core::HttpError>;
+/// check::<Reply, u32, _>();
+/// ```
+///
+/// ```compile_fail
+/// use fastapi_core::response::ResponseTypeCheck;
+/// fn check<R, T, K>() where R: ResponseTypeCheck<T, K> {}
+/// type Reply = Result<fastapi_core::Json<u32>, fastapi_core::HttpError>;
+/// check::<Reply, String, _>();
+/// ```
+#[doc(hidden)]
+pub trait ResponseTypeCheck<T, Kind> {}
+
+#[doc(hidden)]
+pub struct DirectResponseModel;
+
+#[doc(hidden)]
+pub struct ResultResponseModel<Inner>(std::marker::PhantomData<Inner>);
+
+impl<R: ResponseProduces<T>, T> ResponseTypeCheck<T, DirectResponseModel> for R {}
+
+impl<R, E, T, Inner> ResponseTypeCheck<T, ResultResponseModel<Inner>> for Result<R, E> where
+    R: ResponseTypeCheck<T, Inner>
+{
+}
+
 // =============================================================================
 // Specialized Response Types
 // =============================================================================
