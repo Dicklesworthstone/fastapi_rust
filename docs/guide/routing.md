@@ -281,6 +281,23 @@ An operation ID declared in the current application takes precedence over a
 mount-qualified name with the same spelling. Each mounted copy can have its
 own namespace; inside the child its existing local operation IDs still work.
 
+To generate a WebSocket URL, register a named `WebSocketRouteEntry`. A child
+app can include this router and expose it through a named mount. For example,
+`url_for("stable:events", &[("id", "42")], &[])` then builds the public path
+to the session, including the router and mount prefixes.
+
+```rust
+use fastapi_rust::prelude::*;
+
+let events = WebSocketRouteEntry::new("/events/{id:int}", |_, _, ws| async move {
+    assert_eq!(ws.subprotocol(), Some("events.v1"));
+    Ok(())
+})
+.name("events")
+.require_subprotocols(["events.v1"]);
+let router = APIRouter::with_prefix("/live").websocket_route_entry(events);
+```
+
 The outer transport owns request cancellation, deadlines, and protocol settings.
 Mounting does not start a second server. When the transport supplies a deadline,
 each child's `AppConfig::request_timeout_ms` can shorten the remaining budget;

@@ -825,16 +825,41 @@ impl UrlRegistry {
         self.mounts.insert(name, (public_prefix, child));
     }
 
-    /// Check if a route with the given name exists.
-    #[must_use]
-    pub fn has_route(&self, name: &str) -> bool {
-        self.routes.contains_key(name)
+    /// Resolve local and mount-qualified names under the same precedence rules.
+    /// Prefixes are visited in request order so URL generation can append them
+    /// while queries about route metadata avoid allocating a path.
+    fn lookup(
+        &self,
+        name: &str,
+        mut visit_prefix: impl FnMut(&str),
+    ) -> Option<(&RoutePattern, bool)> {
+        let mut registry = self;
+        let mut local_name = name;
+        loop {
+            if let Some(pattern) = registry.routes.get(local_name) {
+                return Some((pattern, registry.ambiguous_names.contains(local_name)));
+            }
+            let (mount, rest) = local_name.split_once(':')?;
+            let (prefix, child) = registry.mounts.get(mount)?;
+            visit_prefix(prefix);
+            registry = child;
+            local_name = rest;
+        }
     }
 
-    /// Get the pattern for a named route.
+    /// Check if a local or mount-qualified route name exists. A registered
+    /// name can still be ambiguous when generating its URL.
+    #[must_use]
+    pub fn has_route(&self, name: &str) -> bool {
+        self.lookup(name, |_| {}).is_some()
+    }
+
+    /// Get the route's declared path pattern, relative to the application
+    /// that defines it. Accepts local and mount-qualified names.
     #[must_use]
     pub fn get_pattern(&self, name: &str) -> Option<&str> {
-        self.routes.get(name).map(|p| p.pattern.as_str())
+        self.lookup(name, |_| {})
+            .map(|(pattern, _)| pattern.pattern.as_str())
     }
 
     /// Generate a URL for a named route.
@@ -880,29 +905,12 @@ impl UrlRegistry {
         root_path: &str,
     ) -> Result<String, UrlError> {
         let mut path = root_path.to_owned();
-        let mut registry = self;
-        let mut local_name = name;
-        // Prefer an exact local operation ID, including pre-existing IDs with
-        // colons. Otherwise descend through explicitly named mounts.
-        let pattern = loop {
-            if let Some(pattern) = registry.routes.get(local_name) {
-                break pattern;
-            }
-            let Some((prefix, child, rest)) = local_name.split_once(':').and_then(|(mount, rest)| {
-                registry
-                    .mounts
-                    .get(mount)
-                    .map(|(prefix, child)| (prefix, child, rest))
-            }) else {
-                return Err(UrlError::RouteNotFound {
-                    name: name.to_owned(),
-                });
-            };
-            path.push_str(prefix);
-            registry = child;
-            local_name = rest;
-        };
-        if registry.ambiguous_names.contains(local_name) {
+        let (pattern, ambiguous) = self
+            .lookup(name, |prefix| path.push_str(prefix))
+            .ok_or_else(|| UrlError::RouteNotFound {
+                name: name.to_owned(),
+            })?;
+        if ambiguous {
             return Err(UrlError::AmbiguousRoute {
                 name: name.to_owned(),
             });
@@ -992,19 +1000,19 @@ impl UrlRegistry {
         Ok(path)
     }
 
-    /// Get the number of registered routes.
+    /// Get the number of locally registered route names.
     #[must_use]
     pub fn len(&self) -> usize {
         self.routes.len()
     }
 
-    /// Check if the registry is empty.
+    /// Check if the registry has no locally registered names.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.routes.is_empty()
     }
 
-    /// Get an iterator over route names.
+    /// Iterate over names registered in this application, excluding child registries.
     pub fn route_names(&self) -> impl Iterator<Item = &str> {
         self.routes.keys().map(String::as_str)
     }
@@ -1645,6 +1653,20 @@ mod tests {
         let mut parent = UrlRegistry::new();
         parent.register_mount("v1".into(), "/foo//bar".into(), std::sync::Arc::new(leaf));
         parent.register("v1:colon:id", "/parent");
+
+        assert!(parent.has_route("v1:shared"));
+        assert_eq!(parent.get_pattern("v1:root"), Some("//"));
+        assert_eq!(parent.get_pattern("v1:colon:id"), Some("/parent"));
+        assert!(!parent.has_route("missing:root"));
+        assert_eq!(parent.get_pattern("missing:root"), None);
+        let mut outer = UrlRegistry::new();
+        outer.register_mount(
+            "api".into(),
+            "/api".into(),
+            std::sync::Arc::new(parent.clone()),
+        );
+        assert!(outer.has_route("api:v1:root"));
+        assert_eq!(outer.get_pattern("api:v1:colon:id"), Some("/parent"));
 
         assert_eq!(parent.url_for("v1:root", &[], &[]).unwrap(), "/foo//bar//");
         assert_eq!(parent.url_for("v1:colon:id", &[], &[]).unwrap(), "/parent");

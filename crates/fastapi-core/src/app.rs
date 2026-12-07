@@ -1133,6 +1133,7 @@ pub struct WebSocketRouteEntry {
     pub path: String,
     /// Handler function.
     handler: Arc<BoxWebSocketHandler>,
+    name: Option<String>,
     subprotocols: Arc<[String]>,
     dependencies: Arc<[crate::api_router::RouterDependency]>,
 }
@@ -1369,6 +1370,7 @@ impl WebSocketRouteEntry {
         Self {
             path: path.into(),
             handler: Arc::new(handler),
+            name: None,
             subprotocols: Arc::default(),
             dependencies: Arc::default(),
         }
@@ -1385,6 +1387,15 @@ impl WebSocketRouteEntry {
                 .cloned()
                 .collect();
         }
+    }
+
+    /// Register a name for reverse URL generation with `App::url_for` or
+    /// `Request::url_for`. Router prefixes, mount namespaces, path converters,
+    /// and query encoding work the same way as for named HTTP operations.
+    #[must_use]
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     /// Require one of these case-sensitive subprotocols. The first configured
@@ -1431,6 +1442,7 @@ impl WebSocketRouteEntry {
 impl std::fmt::Debug for WebSocketRouteEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WebSocketRouteEntry")
+            .field("name", &self.name)
             .field("path", &self.path)
             .finish_non_exhaustive()
     }
@@ -2825,6 +2837,9 @@ impl AppBuilder {
         // Build the websocket router separately (so websocket + HTTP can share the same path).
         let mut ws_router = Router::new();
         for entry in &self.ws_routes {
+            if let Some(name) = &entry.name {
+                url_registry.register(name, &entry.path);
+            }
             ws_router
                 .add(Route::new(Method::Get, &entry.path))
                 .expect("websocket route conflict during App::build()");

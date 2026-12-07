@@ -707,3 +707,31 @@ fn middleware_cannot_upgrade_with_an_unoffered_subprotocol() {
     let (ws, _client) = socket_pair();
     assert!(ready(app.handle_websocket(&ctx, &mut req, ws)).is_err());
 }
+
+#[test]
+fn named_websocket_urls_round_trip_across_router_and_mount_prefixes() {
+    let route = WebSocketRouteEntry::new("/rooms/{id:int}/", |_, _, _| async { Ok(()) })
+        .name("room");
+    let child = Arc::new(
+        App::builder()
+            .include_router(APIRouter::with_prefix("/live").websocket_route_entry(route))
+            .build(),
+    );
+    let app = App::builder()
+        .config(AppConfig::new().root_path("/proxy"))
+        .mount_named("/v1", "stable", Arc::clone(&child))
+        .mount_named("/preview", "preview", child)
+        .build();
+    for (name, prefix) in [("stable:room", "/v1"), ("preview:room", "/preview")] {
+        let url = app.url_for(name, &[("id", "42")], &[("topic", "a/b")]).unwrap();
+        assert_eq!(url, format!("/proxy{prefix}/live/rooms/42/?topic=a%2Fb"));
+        let mut req = Request::from_target(Method::Get, url.strip_prefix("/proxy").unwrap()).unwrap();
+        assert!(app.has_websocket_route(req.path()));
+        let ctx = context(&app, 1);
+        let response = ready(app.handle_websocket_upgrade(&ctx, &mut req, "accept"));
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let (ws, _client) = socket_pair();
+        ready(app.handle_websocket(&ctx, &mut req, ws)).unwrap();
+        assert!(app.url_for(name, &[("id", "not-an-int")], &[]).is_err());
+    }
+}
