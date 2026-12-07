@@ -9,7 +9,8 @@
 //! - Collections: `Vec<T>`, `Option<T>`, `HashMap<K, V>`
 //! - Custom structs, flattened object/map fields, and transparent wrappers
 //! - Serde enums: external, internal, adjacent, and untagged representations,
-//!   including directional renames, skipped fields/variants, and ordered tuples.
+//!   including directional renames, flattened objects and maps in named variants,
+//!   skipped fields/variants, and ordered tuples.
 //!
 //! Input schemas describe deserialization; output schemas describe serialization.
 //! Nested models retain the same direction through the shared schema generator.
@@ -598,7 +599,8 @@ fn generate_field_schema(
 enum RepresentationSite {
     Struct,
     Enum,
-    EnumField,
+    NamedEnumField,
+    TupleEnumField,
 }
 
 /// Reject shapes whose wire type cannot be inferred. A declared wire type
@@ -631,7 +633,8 @@ fn serde_representation_attrs(
                     .iter()
                     .any(|name| path.is_ident(name))
             } else {
-                path.is_ident("flatten") || path.is_ident("transparent")
+                (path.is_ident("flatten") && site != RepresentationSite::NamedEnumField)
+                    || path.is_ident("transparent")
             };
             let codec_attr = match direction {
                 SchemaDirection::Input => "deserialize_with",
@@ -651,7 +654,10 @@ fn serde_representation_attrs(
             if unsupported
                 || (path.is_ident("other") && site != RepresentationSite::Enum)
                 || incompatible_shape
-                || (site == RepresentationSite::EnumField && path.is_ident("alias"))
+                || (matches!(
+                    site,
+                    RepresentationSite::TupleEnumField | RepresentationSite::NamedEnumField
+                ) && path.is_ident("alias"))
             {
                 return Err(syn::Error::new_spanned(
                     &item,
@@ -668,6 +674,44 @@ fn enum_serde_attrs(
     direction: SchemaDirection,
 ) -> syn::Result<SerdeSchemaAttrs> {
     serde_representation_attrs(attributes, RepresentationSite::Enum, false, direction)
+}
+
+/// Apply the same shape checks to flattened structs and enum payloads.
+fn flattened_field_schema(
+    field: &syn::Field,
+    serde: &SerdeSchemaAttrs,
+    attrs: &SchemaAttrs,
+    validation: &crate::validate::FieldValidation,
+) -> syn::Result<TokenStream2> {
+    if unwrap_option_type(&field.ty).is_some() || serde.skip_serializing_if {
+        return Err(syn::Error::new_spanned(
+            field,
+            "optional or conditional flattened fields require an explicit JsonSchema implementation",
+        ));
+    }
+    if attrs.nullable || attrs.format.is_some() {
+        return Err(syn::Error::new_spanned(
+            field,
+            "flattened fields must retain their object schema",
+        ));
+    }
+    if validation.length_min.is_some()
+        || validation.length_max.is_some()
+        || validation.multiple_of.is_some()
+        || validation.range_ge.is_some()
+        || validation.range_gt.is_some()
+        || validation.range_le.is_some()
+        || validation.range_lt.is_some()
+        || validation.email
+        || validation.url
+        || validation.regex.is_some()
+    {
+        return Err(syn::Error::new_spanned(
+            field,
+            "schema constraints on a flattened field require an explicit JsonSchema implementation; validate its inner fields instead",
+        ));
+    }
+    Ok(generate_field_schema(&field.ty, attrs, validation))
 }
 
 /// Compose named object fields or delegate a transparent wrapper to its value.
@@ -740,35 +784,7 @@ fn generate_struct_representation(
     let mut names = std::collections::HashSet::new();
     for (field, serde, attrs, validation) in fields {
         if serde.flatten {
-            if unwrap_option_type(&field.ty).is_some() || serde.skip_serializing_if {
-                return Err(syn::Error::new_spanned(
-                    field,
-                    "optional or conditional flattened fields require an explicit JsonSchema implementation",
-                ));
-            }
-            if attrs.nullable || attrs.format.is_some() {
-                return Err(syn::Error::new_spanned(
-                    field,
-                    "flattened fields must retain their object schema",
-                ));
-            }
-            if validation.length_min.is_some()
-                || validation.length_max.is_some()
-                || validation.multiple_of.is_some()
-                || validation.range_ge.is_some()
-                || validation.range_gt.is_some()
-                || validation.range_le.is_some()
-                || validation.range_lt.is_some()
-                || validation.email
-                || validation.url
-                || validation.regex.is_some()
-            {
-                return Err(syn::Error::new_spanned(
-                    field,
-                    "schema constraints on a flattened field require an explicit JsonSchema implementation; validate its inner fields instead",
-                ));
-            }
-            flattened.push(generate_field_schema(&field.ty, &attrs, &validation));
+            flattened.push(flattened_field_schema(field, &serde, &attrs, &validation)?);
             continue;
         }
         let Some(ident) = &field.ident else {
@@ -865,8 +881,9 @@ fn enum_named_payload(
     tag: Option<&str>,
     direction: SchemaDirection,
 ) -> syn::Result<TokenStream2> {
-    let mut insertions = Vec::new();
+    let mut properties = Vec::new();
     let mut required = Vec::new();
+    let mut flattened = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for field in &fields.named {
         let attrs = SchemaAttrs::from_attributes(&field.attrs, direction, false)?;
@@ -876,10 +893,21 @@ fn enum_named_payload(
         }
         serde_representation_attrs(
             &field.attrs,
-            RepresentationSite::EnumField,
+            RepresentationSite::NamedEnumField,
             attrs.value_type.is_some(),
             direction,
         )?;
+        let validation = crate::validate::parse_validation_attrs(&field.attrs)?;
+        if serde.flatten {
+            if deny_unknown_fields {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "Serde flatten cannot be combined with deny_unknown_fields",
+                ));
+            }
+            flattened.push(flattened_field_schema(field, &serde, &attrs, &validation)?);
+            continue;
+        }
         let ident = field.ident.as_ref().expect("named field");
         let rust_name = ident.unraw().to_string();
         let name = serde.rename.clone().unwrap_or_else(|| {
@@ -900,9 +928,8 @@ fn enum_named_payload(
                 "duplicate serialized field name in enum variant",
             ));
         }
-        let validation = crate::validate::parse_validation_attrs(&field.attrs)?;
         let schema = generate_field_schema(&field.ty, &attrs, &validation);
-        insertions.push(quote! { properties.insert(#name.to_string(), #schema); });
+        properties.push(quote! { (#name.to_string(), #schema) });
         required.push(serde.required_property(
             &name,
             &field.ty,
@@ -917,18 +944,35 @@ fn enum_named_payload(
     } else {
         quote! { None }
     };
-    Ok(quote! {
+    let payload = quote! {
         fastapi_openapi::Schema::Object(fastapi_openapi::ObjectSchema {
-            properties: {
-                let mut properties = std::collections::HashMap::new();
-                #(#insertions)*
-                properties
-            },
+            properties: std::collections::HashMap::from([#(#properties),*]),
             required: #required,
             additional_properties: #additional,
             ..fastapi_openapi::ObjectSchema::default()
         })
-    })
+    };
+    if flattened.is_empty() {
+        return Ok(payload);
+    }
+    // A flattened model's property names are known only after Rust has
+    // resolved its type and the selected wire direction.
+    let check_tag = tag.map(|tag| {
+        quote! {
+            if let fastapi_openapi::Schema::Object(object) = &payload {
+                assert!(
+                    !object.properties.contains_key(#tag),
+                    "payload field conflicts with the internal Serde tag {}",
+                    #tag
+                );
+            }
+        }
+    });
+    Ok(quote! {{
+        let payload = __fastapi_schema_generator.flattened_schema(#payload, vec![#(#flattened),*]);
+        #check_tag
+        payload
+    }})
 }
 
 /// The untagged payload and whether it is represented as a unit variant.
@@ -956,7 +1000,7 @@ fn enum_payload(
                 if !attrs.skip && !serde.skip {
                     serde_representation_attrs(
                         &field.attrs,
-                        RepresentationSite::EnumField,
+                        RepresentationSite::TupleEnumField,
                         attrs.value_type.is_some(),
                         direction,
                     )?;
@@ -1772,7 +1816,7 @@ mod enum_tests {
     #[test]
     fn rejects_uninferable_custom_representations() {
         for source in [
-            r"enum E { A { #[serde(flatten)] field: String } }",
+            r"enum E { A(#[serde(flatten)] String) }",
             r#"enum E { A { #[serde(with = "codec")] field: String } }"#,
         ] {
             assert!(error_for(source).contains("implement JsonSchema explicitly"));

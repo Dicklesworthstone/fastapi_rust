@@ -1504,3 +1504,138 @@ fn adjacent_catchall_describes_optional_null_content_and_closed_envelope() {
         json!({"type":"Unknown"})
     );
 }
+
+#[test]
+fn flattened_variant_fields_follow_recursive_input_and_output_contracts() {
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    struct Metadata {
+        #[serde(rename(deserialize = "label_in", serialize = "label_out"))]
+        label: String,
+        child: Option<Box<Event>>,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "kind")]
+    enum Event {
+        Record {
+            count: u32,
+            #[serde(flatten)]
+            metadata: Metadata,
+        },
+        End,
+    }
+
+    let event: Event = serde_json::from_value(json!({
+        "kind":"Record", "count":1, "label_in":"root", "child":{"kind":"End"}
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(event).unwrap(),
+        json!({"kind":"Record", "count":1, "label_out":"root", "child":{"kind":"End"}})
+    );
+    assert!(serde_json::from_value::<Event>(json!({"kind":"Record","count":1})).is_err());
+    for (root, name, required) in [
+        (
+            Event::input_schema(),
+            "label_in",
+            json!(["count", "label_in", "kind"]),
+        ),
+        (
+            Event::output_schema(),
+            "label_out",
+            json!(["count", "label_out", "child", "kind"]),
+        ),
+    ] {
+        let root = serde_json::to_value(root).unwrap();
+        let branch = &root["oneOf"][0];
+        assert_eq!(branch["required"], required);
+        assert_eq!(branch["properties"][name]["type"], "string");
+        assert_eq!(branch["properties"]["kind"]["enum"], json!(["Record"]));
+        assert!(branch["properties"].get("metadata").is_none());
+        assert_local_references(&root, &root);
+    }
+}
+
+#[test]
+fn flattened_variant_map_values_keep_their_types_in_each_envelope() {
+    macro_rules! model {
+        ($name:ident $(, $attrs:meta)?) => {
+            #[derive(Serialize, Deserialize, JsonSchema)]
+            $(#[$attrs])?
+            enum $name<T> {
+                Record {
+                    label: String,
+                    #[serde(flatten)]
+                    counts: T,
+                },
+            }
+        };
+    }
+    model!(External);
+    model!(Adjacent, serde(tag = "kind", content = "body"));
+    model!(Untagged, serde(untagged));
+
+    type Counts = std::collections::BTreeMap<String, u32>;
+    let payload = json!({"label":"ok","extra":7});
+    let external = json!({"Record":payload});
+    let adjacent = json!({"kind":"Record","body":payload});
+    let a: External<Counts> = serde_json::from_value(external.clone()).unwrap();
+    let b: Adjacent<Counts> = serde_json::from_value(adjacent.clone()).unwrap();
+    let c: Untagged<Counts> = serde_json::from_value(payload.clone()).unwrap();
+    assert_eq!(serde_json::to_value(a).unwrap(), external);
+    assert_eq!(serde_json::to_value(b).unwrap(), adjacent);
+    assert_eq!(serde_json::to_value(c).unwrap(), payload);
+    let invalid = json!({"label":"ok","extra":"bad"});
+    assert!(serde_json::from_value::<Untagged<Counts>>(invalid).is_err());
+    for (schema, pointer) in [
+        (
+            External::<Counts>::input_schema(),
+            "/oneOf/0/properties/Record",
+        ),
+        (
+            Adjacent::<Counts>::input_schema(),
+            "/oneOf/0/properties/body",
+        ),
+        (Untagged::<Counts>::input_schema(), "/anyOf/0"),
+    ] {
+        let schema = serde_json::to_value(schema).unwrap();
+        let branch = schema.pointer(pointer).unwrap();
+        assert_eq!(branch["required"], json!(["label"]));
+        assert_eq!(branch["properties"]["label"]["type"], "string");
+        assert_eq!(branch["additionalProperties"]["type"], "integer");
+    }
+}
+
+#[test]
+#[should_panic(expected = "flattened fields must have object or map schemas")]
+fn scalar_flattened_variant_payload_is_rejected_after_type_resolution() {
+    #[allow(dead_code)]
+    #[derive(JsonSchema)]
+    enum Invalid {
+        Record {
+            #[serde(flatten)]
+            field: String,
+        },
+    }
+    let _ = Invalid::schema();
+}
+
+#[test]
+#[should_panic(expected = "payload field conflicts with the internal Serde tag kind")]
+fn flattened_field_cannot_silently_replace_the_variant_tag() {
+    #[allow(dead_code)]
+    #[derive(JsonSchema)]
+    struct Metadata {
+        kind: u32,
+    }
+    #[allow(dead_code)]
+    #[derive(JsonSchema)]
+    #[serde(tag = "kind")]
+    enum Invalid {
+        Record {
+            #[serde(flatten)]
+            fields: Metadata,
+        },
+    }
+    let _ = Invalid::schema();
+}
