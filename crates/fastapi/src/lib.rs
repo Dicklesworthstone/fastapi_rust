@@ -383,7 +383,9 @@ pub use fastapi_core::{
 // Re-export testing utilities
 #[cfg(feature = "testing")]
 pub use fastapi_core::{CookieJar, RequestBuilder, TestClient, TestResponse};
-pub use fastapi_macros::{JsonSchema, Validate, delete, get, head, options, patch, post, put};
+pub use fastapi_macros::{
+    JsonSchema, Validate, delete, depends, get, head, options, patch, post, put,
+};
 pub use fastapi_openapi::{OpenApi, OpenApiBuilder, SchemaRegistry};
 pub use fastapi_router::{
     // Route matching
@@ -519,6 +521,7 @@ pub mod prelude {
         WebSocketMessage,
         WebSocketOpCode,
         delete,
+        depends,
         get,
         head,
         ndjson_iter,

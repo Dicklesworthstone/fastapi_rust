@@ -27,11 +27,33 @@
 
 use proc_macro::TokenStream;
 
+mod depends;
 mod openapi;
 mod param;
 mod response_model;
 mod route;
 mod validate;
+
+/// Register a free function as the dependency provider for its local result type.
+///
+/// Return `Result<Value, Error>`. Owned parameters use `FromRequest` in declaration
+/// order and their errors convert to `Error` via `From`. The provider may also
+/// borrow `&Cx`, `&RequestContext`, `&Request`, or `&mut Request`. Both sync and
+/// async functions work with the usual `Depends<Value>` cache, scopes and overrides.
+/// A value type has one provider implementation. Distinct providers for the same
+/// underlying value can use distinct newtypes.
+///
+/// Use `security = ExtractorType` to expose a credential extractor's OpenAPI
+/// metadata, and `is_missing = predicate` to classify absent inputs when a route
+/// takes an optional dependency.
+#[proc_macro_attribute]
+pub fn depends(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let options = syn::parse_macro_input!(attr as depends::Options);
+    let function = syn::parse_macro_input!(item as syn::ItemFn);
+    depends::expand(options, function)
+        .unwrap_or_else(|error| error.to_compile_error())
+        .into()
+}
 
 /// Mark a function as a GET handler.
 ///
