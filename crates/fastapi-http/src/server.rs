@@ -689,13 +689,9 @@ async fn admit_request_head(
     let Some(response) = refusal else {
         return Ok(HeadAdmission::Admitted);
     };
-    let (response, _) = crate::connection::with_response_persistence(response, false);
-    write_response_with_timeout(
-        stream,
-        response_writer.write_for_method(head.method(), response),
-        config.response_write_timeout,
-    )
-    .await?;
+    let (write, _) =
+        response_writer.write_for_connection(head.method(), head.version(), response, false);
+    write_response_with_timeout(stream, write, config.response_write_timeout).await?;
     linger_after_refusal(stream, read_buffer, config).await;
     Ok(HeadAdmission::Refused)
 }
@@ -1934,6 +1930,8 @@ async fn with_http1_body<F: Future>(
 /// Own both directions throughout a request, including when a response stream
 /// continues consuming its upload. No input pump or detached task is needed.
 struct Http1RequestIo<'a> {
+    method: Method,
+    version: fastapi_core::HttpVersion,
     output: Http1ResponseIo,
     input: Option<Http1IncomingBody>,
     config: &'a ServerConfig,
@@ -1951,6 +1949,8 @@ impl<'a> Http1RequestIo<'a> {
     ) -> Self {
         let Some(streaming) = streaming else {
             return Self {
+                method: request.method(),
+                version: request.version(),
                 output: Http1ResponseIo::Whole(stream),
                 input: None,
                 config,
@@ -1986,6 +1986,8 @@ impl<'a> Http1RequestIo<'a> {
         };
         request.set_body(body);
         Self {
+            method: request.method(),
+            version: request.version(),
             output: Http1ResponseIo::Split(writer),
             input: Some(Http1IncomingBody {
                 owner,
@@ -2055,10 +2057,9 @@ impl<'a> Http1RequestIo<'a> {
         }
         let mut sent = false;
         let written = if let Some(response) = response {
-            let (response, reusable) =
-                crate::connection::with_response_persistence(response, keep_alive);
+            let (write, reusable) =
+                writer.write_for_connection(self.method, self.version, response, keep_alive);
             keep_alive = reusable;
-            let write = writer.write_for_method(request.method(), response);
             if let ResponseWrite::Full(bytes) = &write
                 && let Some(metrics) = &self.metrics
             {
@@ -2119,7 +2120,7 @@ impl<'a> Http1RequestIo<'a> {
                         .header("connection", b"close".to_vec());
                     match write_response_with_timeout(
                         &mut self.output,
-                        writer.write_for_method(request.method(), refusal),
+                        writer.write_for_method(self.method, refusal),
                         self.config.response_write_timeout,
                     )
                     .await
@@ -2360,8 +2361,12 @@ where
 
         // Run header-only validators before honoring Expect: 100-continue or reading any body bytes.
         if !streamed && let Err(response) = config.pre_body_validators.validate_all(&request) {
-            let (response, _) = crate::connection::with_response_persistence(response, false);
-            let response_write = response_writer.write_for_method(request_method, response);
+            let (response_write, _) = response_writer.write_for_connection(
+                request_method,
+                request.version(),
+                response,
+                false,
+            );
             write_response_with_timeout(&mut stream, response_write, config.response_write_timeout)
                 .await?;
             return Ok(());
@@ -6410,8 +6415,12 @@ impl TcpServer {
             if !streamed
                 && let Err(response) = self.config.pre_body_validators.validate_all(&request)
             {
-                let (response, _) = crate::connection::with_response_persistence(response, false);
-                let response_write = response_writer.write_for_method(request_method, response);
+                let (response_write, _) = response_writer.write_for_connection(
+                    request_method,
+                    request.version(),
+                    response,
+                    false,
+                );
                 write_response_with_timeout(
                     &mut stream,
                     response_write,
@@ -6509,6 +6518,7 @@ impl TcpServer {
                 // Authentication, rate limits, and other application middleware
                 // must decide whether to admit the HTTP handshake before 101 is
                 // written. Keep their resources on this request for the session.
+                let request_version = request.version();
                 let response = match timeout_at(deadline, async {
                     let response = app
                         .handle_websocket_upgrade(&ctx, &mut request, &accept)
@@ -6529,22 +6539,22 @@ impl TcpServer {
                     }
                 };
                 let accepted = response.status() == StatusCode::SWITCHING_PROTOCOLS;
-                let response = if accepted {
+                let response_write = if accepted {
                     // Protocol fields belong to the transport. Preserve cookies
                     // and custom middleware headers while emitting one valid handshake.
-                    response
+                    let handshake = response
                         .remove_header("upgrade")
                         .remove_header("connection")
                         .remove_header("sec-websocket-accept")
                         .header("upgrade", b"websocket".to_vec())
                         .header("connection", b"Upgrade".to_vec())
-                        .header("sec-websocket-accept", accept.into_bytes())
+                        .header("sec-websocket-accept", accept.into_bytes());
+                    response_writer.write_for_method(request_method, handshake)
                 } else {
-                    response
-                        .remove_header("connection")
-                        .header("connection", b"close".to_vec())
+                    response_writer
+                        .write_for_connection(request_method, request_version, response, false)
+                        .0
                 };
-                let response_write = response_writer.write_for_method(request_method, response);
                 if let ResponseWrite::Full(ref bytes) = response_write {
                     self.record_bytes_out(bytes.len() as u64);
                 }
@@ -6898,8 +6908,12 @@ impl TcpServer {
             if !streamed
                 && let Err(response) = self.config.pre_body_validators.validate_all(&request)
             {
-                let (response, _) = crate::connection::with_response_persistence(response, false);
-                let response_write = response_writer.write_for_method(request_method, response);
+                let (response_write, _) = response_writer.write_for_connection(
+                    request_method,
+                    request.version(),
+                    response,
+                    false,
+                );
                 write_response_with_timeout(
                     &mut stream,
                     response_write,

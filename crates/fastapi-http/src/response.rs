@@ -1,7 +1,7 @@
 //! HTTP response writer.
 
 use asupersync::stream::Stream;
-use fastapi_core::{BodyStream, Method, Response, ResponseBody, StatusCode, StreamError};
+use fastapi_core::{BodyStream, HttpVersion, Method, Response, ResponseBody, StatusCode, StreamError};
 use std::borrow::Cow;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 pub enum ResponseWrite {
     /// Fully-buffered response bytes.
     Full(Vec<u8>),
-    /// Chunked stream (head + body chunks).
+    /// Streaming response (head followed by version-appropriate body framing).
     Stream(ChunkedEncoder),
 }
 
@@ -77,7 +77,16 @@ impl Trailers {
     }
 }
 
-/// Streaming chunked response encoder.
+/// Framing for HTTP/1 response streams. A fixed-length stream withholds its
+/// final byte until the producer confirms EOF, so a late failure cannot appear
+/// complete to a client that stops reading at Content-Length.
+enum StreamFraming {
+    Chunked,
+    CloseDelimited,
+    FixedLength { remaining: u64, last: Option<u8> },
+}
+
+/// HTTP/1 streaming response encoder.
 ///
 /// A body failure is emitted once and terminates the encoder without a final
 /// zero chunk or trailers. The transport must close the incomplete response.
@@ -86,15 +95,17 @@ pub struct ChunkedEncoder {
     body: Option<BodyStream>,
     finished: bool,
     trailers: Option<Trailers>,
+    framing: StreamFraming,
 }
 
 impl ChunkedEncoder {
-    fn new(head: Vec<u8>, body: BodyStream) -> Self {
+    fn new(head: Vec<u8>, body: BodyStream, framing: StreamFraming) -> Self {
         Self {
             head: Some(head),
             body: Some(body),
             finished: false,
             trailers: None,
+            framing,
         }
     }
 
@@ -136,7 +147,11 @@ impl Stream for ChunkedEncoder {
     type Item = Result<Vec<u8>, StreamError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(head) = self.head.take() {
+        // For Content-Length: 0 the head itself completes the wire response.
+        let verify_empty = matches!(self.framing, StreamFraming::FixedLength { remaining: 0, .. });
+        if !verify_empty
+            && let Some(head) = self.head.take()
+        {
             return Poll::Ready(Some(Ok(head)));
         }
 
@@ -144,24 +159,53 @@ impl Stream for ChunkedEncoder {
             return Poll::Ready(None);
         }
 
-        let Some(body) = self.body.as_mut() else {
-            return Poll::Ready(None);
-        };
-        match fastapi_core::poll_body_chunk(body, cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(Self::encode_chunk(&chunk)))),
-            Poll::Ready(Some(Err(error))) => {
-                self.finished = true;
-                // Release the failed producer before the transport begins
-                // connection teardown and request dependency cleanup.
-                drop(self.body.take());
-                Poll::Ready(Some(Err(error)))
-            }
-            Poll::Ready(None) => {
-                self.finished = true;
-                drop(self.body.take());
-                Poll::Ready(Some(Ok(self.encode_final_chunk())))
-            }
+        loop {
+            let Some(body) = self.body.as_mut() else {
+                return Poll::Ready(None);
+            };
+            return match fastapi_core::poll_body_chunk(body, cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Some(Ok(mut chunk))) => {
+                    match &mut self.framing {
+                        StreamFraming::Chunked => chunk = Self::encode_chunk(&chunk),
+                        StreamFraming::CloseDelimited => {}
+                        StreamFraming::FixedLength { remaining, last } => {
+                            // into_parts_for_method wraps this source with the length checker.
+                            *remaining -= chunk.len() as u64;
+                            if *remaining == 0 {
+                                *last = chunk.pop();
+                                if chunk.is_empty() {
+                                    // Confirm EOF before emitting the entire final one-byte chunk.
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    Poll::Ready(Some(Ok(chunk)))
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    self.finished = true;
+                    // Release the failed producer before the transport begins
+                    // connection teardown and request dependency cleanup.
+                    drop(self.body.take());
+                    Poll::Ready(Some(Err(error)))
+                }
+                Poll::Ready(None) => {
+                    self.finished = true;
+                    drop(self.body.take());
+                    if let Some(empty_head) = self.head.take() {
+                        return Poll::Ready(Some(Ok(empty_head)));
+                    }
+                    let tail = match &mut self.framing {
+                        StreamFraming::Chunked => Some(self.encode_final_chunk()),
+                        StreamFraming::CloseDelimited => None,
+                        StreamFraming::FixedLength { last, .. } => {
+                            last.take().map(|byte| vec![byte])
+                        }
+                    };
+                    Poll::Ready(tail.map(Ok))
+                }
+            };
         }
     }
 }
@@ -207,11 +251,52 @@ impl ResponseWriter {
     /// Serialize a response with the original request method's wire semantics.
     #[must_use]
     pub fn write_for_method(&mut self, method: Method, response: Response) -> ResponseWrite {
+        self.write_wire(WireResponse::new(method, response), StreamFraming::Chunked)
+    }
+
+    /// Select persistence and body framing together, using the request version
+    /// supplied by the peer. An HTTP/1.0 peer cannot decode chunked bodies.
+    pub(crate) fn write_for_connection(
+        &mut self,
+        method: Method,
+        version: HttpVersion,
+        response: Response,
+        keep_alive: bool,
+    ) -> (ResponseWrite, bool) {
+        let mut wire = WireResponse::new(method, response);
+        let mut framing = StreamFraming::Chunked;
+        if version == HttpVersion::Http10 {
+            wire.headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case("trailer"));
+            if matches!(wire.body, Some(ResponseBody::Stream(_))) {
+                // The core normalized all valid declarations to a single ASCII decimal.
+                let length = wire
+                    .headers
+                    .iter()
+                    .find(|(name, _)| is_content_length(name))
+                    .and_then(|(_, bytes)| std::str::from_utf8(bytes).ok()?.parse::<u64>().ok());
+                framing = match length {
+                    Some(remaining) => StreamFraming::FixedLength {
+                        remaining,
+                        last: None,
+                    },
+                    None => StreamFraming::CloseDelimited,
+                };
+            }
+        }
+        let reusable = crate::connection::set_response_persistence(
+            &mut wire.headers,
+            keep_alive && !matches!(framing, StreamFraming::CloseDelimited),
+        );
+        (self.write_wire(wire, framing), reusable)
+    }
+
+    fn write_wire(&mut self, wire: WireResponse, framing: StreamFraming) -> ResponseWrite {
         let WireResponse {
             status,
             headers,
             body,
-        } = WireResponse::new(method, response);
+        } = wire;
         let Some(body) = body else {
             self.start_response(status);
             for (name, value) in headers {
@@ -230,8 +315,8 @@ impl ResponseWriter {
                 ResponseWrite::Full(bytes)
             }
             ResponseBody::Stream(body) => {
-                let head = self.write_stream_head(status, &headers);
-                ResponseWrite::Stream(ChunkedEncoder::new(head, body))
+                let head = self.write_stream_head(status, &headers, &framing);
+                ResponseWrite::Stream(ChunkedEncoder::new(head, body, framing))
             }
         }
     }
@@ -267,20 +352,26 @@ impl ResponseWriter {
         self.take_buffer()
     }
 
-    fn write_stream_head(&mut self, status: StatusCode, headers: &[(String, Vec<u8>)]) -> Vec<u8> {
+    fn write_stream_head(
+        &mut self,
+        status: StatusCode,
+        headers: &[(String, Vec<u8>)],
+        framing: &StreamFraming,
+    ) -> Vec<u8> {
         self.start_response(status);
 
-        // Headers (filter hop-by-hop content-length/transfer-encoding)
+        let chunked = matches!(framing, StreamFraming::Chunked);
         for (name, value) in headers {
-            if is_content_length(name) || is_transfer_encoding(name) {
+            if (chunked && is_content_length(name)) || is_transfer_encoding(name) {
                 continue;
             }
             write_header_line(&mut self.buffer, name, value);
         }
 
-        // Transfer-Encoding: chunked
-        self.buffer
-            .extend_from_slice(b"transfer-encoding: chunked\r\n");
+        if chunked {
+            self.buffer
+                .extend_from_slice(b"transfer-encoding: chunked\r\n");
+        }
 
         // End of headers
         self.buffer.extend_from_slice(b"\r\n");
@@ -436,6 +527,104 @@ mod tests {
 
         let expected = b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n";
         assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn http10_stream_framing_controls_reuse_and_suppresses_trailers() {
+        for (declared, expected_length, reusable) in [
+            (None, None, false),
+            (Some("3, 3"), Some("3"), true),
+        ] {
+            let mut response = Response::ok()
+                .header("trailer", b"Checksum".to_vec())
+                .header("connection", b"Keep-Alive".to_vec())
+                .body(ResponseBody::stream(iter([b"ab".to_vec(), b"c".to_vec()])));
+            if let Some(declared) = declared {
+                response = response.header("Content-Length", declared.as_bytes().to_vec());
+            }
+            let (wire, keep_alive) = ResponseWriter::new().write_for_connection(
+                Method::Get,
+                HttpVersion::Http10,
+                response,
+                true,
+            );
+            assert_eq!(keep_alive, reusable);
+            let ResponseWrite::Stream(wire) = wire else {
+                panic!("stream expected");
+            };
+            let bytes = collect_stream(wire.with_trailers(Trailers::new().add("Checksum", "ok")));
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            assert_eq!(body, "abc");
+            assert!(!head.to_ascii_lowercase().contains("transfer-encoding"));
+            assert!(!head.to_ascii_lowercase().contains("trailer"));
+            assert_eq!(
+                head.lines()
+                    .find_map(|line| line.strip_prefix("content-length: ")),
+                expected_length,
+            );
+            let connection = if reusable { "keep-alive" } else { "close" };
+            assert!(head.lines().any(|line| line == format!("connection: {connection}")));
+        }
+    }
+
+    #[test]
+    fn http10_fixed_length_waits_for_source_eof_before_wire_completion() {
+        for (declared, actual, expected_prefix) in [
+            ("6", b"prefix".as_slice(), b"prefi".as_slice()),
+            ("1", b"x", b""),
+            ("0", b"", b""),
+        ] {
+            let source = iter([
+                Ok(actual.to_vec()),
+                Err(StreamError::Io(std::io::Error::other("late source failure"))),
+            ]);
+            let response = Response::ok()
+                .header("content-length", declared.as_bytes().to_vec())
+                .body(ResponseBody::try_stream(source));
+            let (ResponseWrite::Stream(mut encoder), true) = ResponseWriter::new()
+                .write_for_connection(Method::Get, HttpVersion::Http10, response, true)
+            else {
+                panic!("expected a fixed-length stream");
+            };
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut bytes = Vec::new();
+            loop {
+                match Pin::new(&mut encoder).poll_next(&mut cx) {
+                    Poll::Ready(Some(Ok(part))) => bytes.extend_from_slice(&part),
+                    Poll::Ready(Some(Err(StreamError::Io(error)))) => {
+                        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+                        break;
+                    }
+                    _ => panic!("source error must reach transport"),
+                }
+            }
+            assert!(matches!(
+                Pin::new(&mut encoder).poll_next(&mut cx),
+                Poll::Ready(None)
+            ));
+            if declared == "0" {
+                assert!(bytes.is_empty(), "zero-length head must wait for EOF");
+            } else {
+                let text = std::str::from_utf8(&bytes).unwrap();
+                let (head, prefix) = text.split_once("\r\n\r\n").unwrap();
+                assert!(head.lines().any(|line| line == format!("content-length: {declared}")));
+                assert_eq!(prefix.as_bytes(), expected_prefix);
+            }
+        }
+
+        let response = Response::ok()
+            .header("content-length", b"0".to_vec())
+            .body(ResponseBody::stream(iter(Vec::<Vec<u8>>::new())));
+        let (ResponseWrite::Stream(encoder), true) = ResponseWriter::new().write_for_connection(
+            Method::Get,
+            HttpVersion::Http10,
+            response,
+            true,
+        ) else {
+            panic!("empty stream expected");
+        };
+        assert!(collect_stream(encoder).ends_with(b"\r\n\r\n"));
     }
 
     #[test]
@@ -675,7 +864,7 @@ mod tests {
         let body = Box::pin(stream) as BodyStream;
         let head = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
         let trailers = Trailers::new().add("Checksum", "deadbeef");
-        let encoder = ChunkedEncoder::new(head, body).with_trailers(trailers);
+        let encoder = ChunkedEncoder::new(head, body, StreamFraming::Chunked).with_trailers(trailers);
         let bytes = collect_stream(encoder);
         let s = std::str::from_utf8(&bytes).unwrap();
         // Should contain the trailer after the final chunk
@@ -687,7 +876,7 @@ mod tests {
         let stream = iter(vec![Ok::<_, StreamError>(b"hi".to_vec())]);
         let body = Box::pin(stream) as BodyStream;
         let head = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
-        let encoder = ChunkedEncoder::new(head, body);
+        let encoder = ChunkedEncoder::new(head, body, StreamFraming::Chunked);
         let bytes = collect_stream(encoder);
         assert!(bytes.ends_with(b"0\r\n\r\n"));
     }

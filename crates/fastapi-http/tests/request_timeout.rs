@@ -1250,6 +1250,70 @@ fn spawn_configured_cleanup_server(
     )
 }
 
+/// An HTTP/1.0 client can pipeline behind a known-length stream. A stream
+/// with no declared length consumes the connection through EOF, even when
+/// the client has already sent another request and requested persistence.
+#[test]
+fn http10_streams_respect_wire_boundaries_before_the_next_request() {
+    for handler_mode in [false, true] {
+        let health_calls = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&health_calls);
+        let app = App::builder()
+            .get("/stream", |_, request| {
+                let known = request.query() == Some("known");
+                // Handler-side request edits must not change the peer's wire protocol.
+                request.set_version(fastapi_core::HttpVersion::Http11);
+                let mut response = Response::ok()
+                    .header("connection", b"keep-alive".to_vec())
+                    .header("trailer", b"X-Checksum".to_vec())
+                    .body(ResponseBody::stream(asupersync::stream::iter([
+                        b"prefix".to_vec(),
+                        b"tail".to_vec(),
+                    ])));
+                if known {
+                    response = response.header("content-length", b"10".to_vec());
+                }
+                std::future::ready(response)
+            })
+            .get("/health", move |_, _| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Response::ok().body_text("healthy"))
+            })
+            .build();
+        let (server, addr, thread) = spawn_cleanup_server(app, handler_mode);
+        for known in [false, true] {
+            let mut client = TcpStream::connect(addr).expect("connect");
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let query = if known { "?known" } else { "" };
+            write!(
+                client,
+                "GET /stream{query} HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /health HTTP/1.0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            let mut bytes = String::new();
+            client.read_to_string(&mut bytes).unwrap();
+            let (head, rest) = bytes.split_once("\r\n\r\n").expect("response head");
+            let head = head.to_ascii_lowercase();
+            assert!(!head.contains("transfer-encoding") && !head.contains("trailer"));
+            if known {
+                assert!(head.lines().any(|line| line == "content-length: 10"));
+                assert!(head.lines().any(|line| line == "connection: keep-alive"));
+                assert!(rest.starts_with("prefixtailHTTP/1.1 200 "));
+                assert!(rest.ends_with("\r\n\r\nhealthy"));
+            } else {
+                assert!(!head.contains("content-length"));
+                assert!(head.lines().any(|line| line == "connection: close"));
+                assert_eq!(rest, "prefixtail");
+            }
+            assert_eq!(health_calls.load(Ordering::SeqCst), u64::from(known));
+        }
+        server.shutdown();
+        thread.join().expect("server join");
+    }
+}
+
 #[test]
 fn response_write_error_still_cleans_up_and_skips_background_tasks() {
     let released = Arc::new(AtomicBool::new(false));

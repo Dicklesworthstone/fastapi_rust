@@ -24,7 +24,7 @@
 //! assert!(info.hop_by_hop_headers.contains(&"x-custom-header".to_string()));
 //! ```
 
-use fastapi_core::{HttpVersion, Request, Response};
+use fastapi_core::{HttpVersion, Request};
 
 /// Standard hop-by-hop headers that should always be stripped when forwarding.
 ///
@@ -174,12 +174,12 @@ pub fn should_keep_alive(request: &Request) -> bool {
 /// Reconcile application connection options with the transport's decision.
 /// Either side may require closure. Preserve unrelated options so a peer
 /// still knows which extension fields apply to this hop.
-pub(crate) fn with_response_persistence(
-    response: Response,
+pub(crate) fn set_response_persistence(
+    headers: &mut Vec<(String, Vec<u8>)>,
     mut keep_alive: bool,
-) -> (Response, bool) {
+) -> bool {
     let mut options = Vec::new();
-    for (name, field) in response.headers() {
+    for (name, field) in headers.iter() {
         if !name.eq_ignore_ascii_case("connection") {
             continue;
         }
@@ -193,12 +193,9 @@ pub(crate) fn with_response_persistence(
         }
     }
     options.extend_from_slice(if keep_alive { b"keep-alive" } else { b"close" });
-    (
-        response
-            .remove_header("connection")
-            .header("connection", options),
-        keep_alive,
-    )
+    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("connection"));
+    headers.push(("connection".to_owned(), options));
+    keep_alive
 }
 
 /// Strip hop-by-hop headers from a request.
@@ -380,14 +377,14 @@ mod tests {
             (false, "Keep-Alive", "x-first, X-Second, close", false),
             (true, "Keep-Alive", "x-first, X-Second, keep-alive", true),
         ] {
-            let response = Response::ok()
-                .header("Connection", format!("x-first, {directive}").into_bytes())
-                .header("CONNECTION", b"Keep-Alive, X-Second".to_vec())
-                .header("x-first", b"metadata".to_vec());
-            let (response, keep_alive) = with_response_persistence(response, transport);
-            assert_eq!(keep_alive, reusable);
+            let mut headers = vec![
+                ("Connection".to_owned(), format!("x-first, {directive}").into_bytes()),
+                ("CONNECTION".to_owned(), b"Keep-Alive, X-Second".to_vec()),
+                ("x-first".to_owned(), b"metadata".to_vec()),
+            ];
+            assert_eq!(set_response_persistence(&mut headers, transport), reusable);
             assert_eq!(
-                response.headers(),
+                headers.as_slice(),
                 &[
                     ("x-first".to_owned(), b"metadata".to_vec()),
                     ("connection".to_owned(), expected.as_bytes().to_vec()),
