@@ -745,6 +745,9 @@ pub struct UrlRegistry {
     routes: HashMap<String, RoutePattern>,
     /// Duplicate names with different paths must never silently select a URL.
     ambiguous_names: HashSet<String>,
+    /// Named child registries with their encoded mount prefixes. Sharing the
+    /// registries avoids expanding every descendant route at each mount.
+    mounts: HashMap<String, (String, std::sync::Arc<UrlRegistry>)>,
     /// Root path prefix for reverse proxy support.
     root_path: String,
 }
@@ -756,6 +759,7 @@ impl UrlRegistry {
         Self {
             routes: HashMap::new(),
             ambiguous_names: HashSet::new(),
+            mounts: HashMap::new(),
             root_path: String::new(),
         }
     }
@@ -778,6 +782,7 @@ impl UrlRegistry {
         Self {
             routes: HashMap::new(),
             ambiguous_names: HashSet::new(),
+            mounts: HashMap::new(),
             root_path: normalize_root_path(&root_path.into()),
         }
     }
@@ -809,6 +814,15 @@ impl UrlRegistry {
         }
         let parsed = RoutePattern::parse(pattern);
         self.routes.insert(name, parsed);
+    }
+
+    pub(crate) fn register_mount(
+        &mut self,
+        name: String,
+        public_prefix: String,
+        child: std::sync::Arc<Self>,
+    ) {
+        self.mounts.insert(name, (public_prefix, child));
     }
 
     /// Check if a route with the given name exists.
@@ -865,26 +879,40 @@ impl UrlRegistry {
         query: &[(&str, &str)],
         root_path: &str,
     ) -> Result<String, UrlError> {
-        if self.ambiguous_names.contains(name) {
+        let mut path = root_path.to_owned();
+        let mut registry = self;
+        let mut local_name = name;
+        // Prefer an exact local operation ID, including pre-existing IDs with
+        // colons. Otherwise descend through explicitly named mounts.
+        let pattern = loop {
+            if let Some(pattern) = registry.routes.get(local_name) {
+                break pattern;
+            }
+            let Some((prefix, child, rest)) = local_name.split_once(':').and_then(|(mount, rest)| {
+                registry
+                    .mounts
+                    .get(mount)
+                    .map(|(prefix, child)| (prefix, child, rest))
+            }) else {
+                return Err(UrlError::RouteNotFound {
+                    name: name.to_owned(),
+                });
+            };
+            path.push_str(prefix);
+            registry = child;
+            local_name = rest;
+        };
+        if registry.ambiguous_names.contains(local_name) {
             return Err(UrlError::AmbiguousRoute {
                 name: name.to_owned(),
             });
         }
-        let pattern = self
-            .routes
-            .get(name)
-            .ok_or_else(|| UrlError::RouteNotFound {
-                name: name.to_string(),
-            })?;
 
         // Build parameter map for fast lookup
         let param_map: HashMap<&str, &str> = params.iter().copied().collect();
 
         // Build the path by substituting parameters
-        let mut path = String::new();
-        if !root_path.is_empty() {
-            path.push_str(root_path);
-        }
+        let has_root = !path.is_empty();
 
         // Track whether we have any segments
         let has_segments = !pattern.segments.is_empty();
@@ -940,7 +968,7 @@ impl UrlRegistry {
             // declared terminal segments without emitting a network-path URL.
             path.push('/');
             for _ in 1..terminal_slashes {
-                if root_path.is_empty() {
+                if !has_root {
                     path.push_str("%2F");
                 } else {
                     path.push('/');
@@ -1605,6 +1633,33 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn mounted_lookup_keeps_local_ids_ambiguity_and_nested_root_layout() {
+        let mut leaf = UrlRegistry::with_root_path("/standalone");
+        leaf.register("root", "//");
+        leaf.register("shared", "/first");
+        leaf.register("shared", "/second");
+        leaf.register("colon:id", "/child");
+        let mut parent = UrlRegistry::new();
+        parent.register_mount("v1".into(), "/foo//bar".into(), std::sync::Arc::new(leaf));
+        parent.register("v1:colon:id", "/parent");
+
+        assert_eq!(parent.url_for("v1:root", &[], &[]).unwrap(), "/foo//bar//");
+        assert_eq!(parent.url_for("v1:colon:id", &[], &[]).unwrap(), "/parent");
+        assert_eq!(
+            parent.url_for("v1:shared", &[], &[]),
+            Err(UrlError::AmbiguousRoute {
+                name: "v1:shared".into()
+            })
+        );
+        assert_eq!(
+            parent.url_for("missing:root", &[], &[]),
+            Err(UrlError::RouteNotFound {
+                name: "missing:root".into()
+            })
+        );
     }
 
     // ========================================================================

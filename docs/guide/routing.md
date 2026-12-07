@@ -272,6 +272,15 @@ the implicit server entry. `service.openapi_spec()` and `service.url_for(...)`
 continue to describe the standalone child, so reusing an `Arc<App>` at multiple
 prefixes does not mutate it. Use `include_router` for one combined OpenAPI document.
 
+Use `.mount_named("/v1", "stable", Arc::clone(&service))` to generate links
+to child operations from the parent. For a child operation ID `get_item`,
+`app.url_for("stable:get_item", &[("id", "42")], &[])` includes the parent's
+public root and `/v1`. A parent handler can use the same name with
+`req.url_for`. Names compose across nested mounts, such as `stable:admin:get_item`.
+An operation ID declared in the current application takes precedence over a
+mount-qualified name with the same spelling. Each mounted copy can have its
+own namespace; inside the child its existing local operation IDs still work.
+
 The outer transport owns request cancellation, deadlines, and protocol settings.
 Mounting does not start a second server. When the transport supplies a deadline,
 each child's `AppConfig::request_timeout_ms` can shorten the remaining budget;

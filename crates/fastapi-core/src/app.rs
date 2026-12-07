@@ -1246,6 +1246,8 @@ impl Drop for MountedRequestFinalizer {
 
 #[derive(Debug)]
 struct MountedApp {
+    /// Optional namespace for looking up child operations from the parent.
+    name: Option<String>,
     /// Decoded literal path used for matching.
     prefix: String,
     /// Encoded public path used for links and redirects.
@@ -1254,7 +1256,7 @@ struct MountedApp {
 }
 
 impl MountedApp {
-    fn new(prefix: String, app: Arc<App>) -> Self {
+    fn new(prefix: String, app: Arc<App>, name: Option<String>) -> Self {
         assert!(
             prefix.starts_with('/') && !prefix.starts_with("//"),
             "mount prefix must start with a single '/'"
@@ -1271,6 +1273,7 @@ impl MountedApp {
         let prefix = prefix.trim_end_matches('/').to_owned();
         let public_prefix = crate::routing::url_encode_path_segment(&prefix);
         Self {
+            name,
             prefix,
             public_prefix,
             app,
@@ -2280,8 +2283,41 @@ impl AppBuilder {
     /// Panics for duplicate prefixes, relative prefixes, parameter patterns,
     /// query/fragment delimiters, control characters, or dot segments.
     #[must_use]
-    pub fn mount(mut self, prefix: impl Into<String>, app: impl Into<Arc<App>>) -> Self {
-        let mount = MountedApp::new(prefix.into(), app.into());
+    pub fn mount(self, prefix: impl Into<String>, app: impl Into<Arc<App>>) -> Self {
+        self.add_mount(MountedApp::new(prefix.into(), app.into(), None))
+    }
+
+    /// Mount an independent application and expose its reverse routes under
+    /// `name:operation_id`. Nested named mounts compose, e.g. `v1:admin:user`.
+    /// An exact operation ID in the calling application takes precedence.
+    /// Dispatch and the child's local operation IDs are the same as for [`Self::mount`].
+    ///
+    /// # Panics
+    ///
+    /// Panics for invalid or duplicate prefixes or names. Names must be
+    /// nonempty, unique in this application and contain no colons.
+    #[must_use]
+    pub fn mount_named(
+        self,
+        prefix: impl Into<String>,
+        name: impl Into<String>,
+        app: impl Into<Arc<App>>,
+    ) -> Self {
+        let name = name.into();
+        assert!(
+            !name.is_empty() && !name.contains(':'),
+            "application mount names must be nonempty and cannot contain ':'"
+        );
+        assert!(
+            self.mounts
+                .iter()
+                .all(|mount| mount.name.as_ref() != Some(&name)),
+            "duplicate application mount name {name}"
+        );
+        self.add_mount(MountedApp::new(prefix.into(), app.into(), Some(name)))
+    }
+
+    fn add_mount(mut self, mount: MountedApp) -> Self {
         assert!(
             !self
                 .mounts
@@ -2735,6 +2771,16 @@ impl AppBuilder {
             router
                 .add(route)
                 .expect("route conflict during App::build()");
+        }
+
+        for mount in &self.mounts {
+            if let Some(name) = &mount.name {
+                url_registry.register_mount(
+                    name.clone(),
+                    mount.public_prefix.clone(),
+                    Arc::clone(&mount.app.url_registry),
+                );
+            }
         }
 
         // Build the websocket router separately (so websocket + HTTP can share the same path).
@@ -5334,6 +5380,71 @@ mod tests {
             };
             assert!(std::panic::catch_unwind(|| App::builder().config(config).build()).is_err());
         }
+    }
+
+    #[test]
+    fn named_mounts_generate_dispatchable_urls_from_apps_and_requests() {
+        let leaf = Arc::new(
+            App::builder()
+                .config(AppConfig::new().root_path("/standalone"))
+                .route_entry(RouteEntry::from_route(
+                    Route::new(Method::Get, "/item/{id:int}/").operation_id("item"),
+                    health_handler,
+                ))
+                .build(),
+        );
+        let middle = Arc::new(
+            App::builder()
+                .mount_named("/café 50%", "store", Arc::clone(&leaf))
+                .get("/link", |_ctx, req| {
+                    let link = req.url_for("store:item", &[("id", "42")], &[("q", "a/b")]);
+                    std::future::ready(Response::ok().body_text(link.unwrap()))
+                })
+                .build(),
+        );
+        let parent = App::builder()
+            .config(AppConfig::new().root_path("/proxy"))
+            .mount_named("/v1", "stable", Arc::clone(&middle))
+            .mount_named("/preview", "preview", middle)
+            .mount("/hidden", Arc::clone(&leaf))
+            .build();
+        for (namespace, prefix) in [("stable", "/v1"), ("preview", "/preview")] {
+            let url = parent
+                .url_for(
+                    &format!("{namespace}:store:item"),
+                    &[("id", "42")],
+                    &[("q", "a/b")],
+                )
+                .unwrap();
+            assert_eq!(
+                url,
+                format!("/proxy{prefix}/caf%C3%A9%2050%25/item/42/?q=a%2Fb")
+            );
+            let response = futures_executor::block_on(parent.handle(
+                &test_context(),
+                &mut Request::new(Method::Get, format!("{prefix}/link")),
+            ));
+            let ResponseBody::Bytes(body) = response.body_ref() else {
+                panic!("expected link generated from the mounted request");
+            };
+            assert_eq!(body.as_slice(), url.as_bytes());
+            let mut request =
+                Request::from_target(Method::Get, url.strip_prefix("/proxy").unwrap()).unwrap();
+            let response = futures_executor::block_on(parent.handle(&test_context(), &mut request));
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(
+            leaf.url_for("item", &[("id", "3")], &[]).unwrap(),
+            "/standalone/item/3/"
+        );
+        assert!(matches!(
+            parent.url_for("hidden:item", &[("id", "3")], &[]),
+            Err(crate::routing::UrlError::RouteNotFound { .. })
+        ));
+        assert!(matches!(
+            parent.url_for("stable:store:item", &[("id", "abc")], &[]),
+            Err(crate::routing::UrlError::InvalidParam { name, .. }) if name == "stable:store:item"
+        ));
     }
 
     #[test]
