@@ -677,26 +677,37 @@ fn json_body_binding(pattern: &syn::Pat) -> Option<String> {
 
 /// A body attribute opts a JSON parameter into an object envelope, optionally
 /// selecting a wire name independent of its binding pattern.
-fn json_body_alias(attribute: &syn::Attribute) -> syn::Result<Option<String>> {
-    let mut embed = false;
-    let mut alias = None;
+#[derive(Default)]
+struct BodyOptions {
+    embed: bool,
+    alias: Option<String>,
+    validate: bool,
+}
+
+fn body_options(attribute: &syn::Attribute) -> syn::Result<BodyOptions> {
+    let mut options = BodyOptions::default();
+    if matches!(attribute.meta, syn::Meta::Path(_)) {
+        return Ok(options);
+    }
     attribute.parse_nested_meta(|meta| {
-        if meta.path.is_ident("embed") && !embed {
-            embed = true;
-        } else if meta.path.is_ident("alias") && alias.is_none() {
-            alias = Some(meta.value()?.parse::<LitStr>()?.value());
+        if meta.path.is_ident("embed") && !options.embed {
+            options.embed = true;
+        } else if meta.path.is_ident("alias") && options.alias.is_none() {
+            options.alias = Some(meta.value()?.parse::<LitStr>()?.value());
+        } else if meta.path.is_ident("validate") && !options.validate {
+            options.validate = true;
         } else {
-            return Err(meta.error("expected embed or alias = \"field\", each at most once"));
+            return Err(meta.error("expected embed, validate, or alias = \"field\", each at most once"));
         }
         Ok(())
     })?;
-    if !embed && alias.is_none() {
+    if !options.embed && options.alias.is_none() && !options.validate {
         return Err(syn::Error::new_spanned(
             attribute,
             "use #[body(embed)] or #[body(alias = \"field\")]",
         ));
     }
-    Ok(alias)
+    Ok(options)
 }
 
 /// Multiple JSON parameters share an object. With one JSON parameter the
@@ -731,8 +742,9 @@ fn json_body_parameters(
                     "#[body(...)] requires a Json<T> extractor",
                 ));
             }
-            embedded = true;
-            json_body_alias(attribute)?
+            let options = body_options(attribute)?;
+            embedded |= options.embed || options.alias.is_some();
+            options.alias
         } else {
             None
         };
@@ -799,19 +811,78 @@ fn is_named_input(attr: &syn::Attribute) -> bool {
         .any(|name| attr.path().is_ident(*name))
 }
 
+/// The handler accepts the inner value while all registration and extraction
+/// operates on the canonical extractor type.
+#[derive(Debug)]
+struct LoweredInput {
+    marker: Option<proc_macro2::TokenStream>,
+    optional: bool,
+    validated_body: bool,
+}
+
+impl LoweredInput {
+    fn argument(&self, ident: &syn::Ident) -> proc_macro2::TokenStream {
+        let inner = if self.validated_body {
+            quote! { .into_inner().into_inner() }
+        } else {
+            quote! { .into_inner() }
+        };
+        if self.optional {
+            quote! { #ident.map(|parameter| parameter #inner) }
+        } else {
+            quote! { #ident #inner }
+        }
+    }
+}
+
+/// Lower explicit body values before scalar inference so a primitive body
+/// parameter never becomes a query or path parameter.
+fn lower_body_parameter(parameter: &mut syn::PatType) -> syn::Result<Option<LoweredInput>> {
+    let Some(attribute) = parameter.attrs.iter().find(|attr| attr.path().is_ident("body")) else {
+        return Ok(None);
+    };
+    let options = body_options(attribute)?;
+    if let Some(info) = extract_body_info(&parameter.ty) {
+        if options.validate {
+            return Err(syn::Error::new_spanned(attribute, "use #[body(validate)] on the model type, or use Valid<Json<T>>"));
+        }
+        // Explicit extractors keep their own public argument types. The shared
+        // parameter pass also rejects incompatible media types.
+        if info.content_type == "application/json" {
+            return Ok(None);
+        }
+        return Err(syn::Error::new_spanned(attribute, "a JSON body cannot use another body encoding"));
+    }
+    let optional = generic_types(&parameter.ty, "Option").and_then(|args| args.first().copied());
+    let model = optional.unwrap_or(&parameter.ty);
+    let json = quote! { fastapi_core::extract::Json<#model> };
+    let extractor = if options.validate {
+        quote! { fastapi_core::extract::Valid<#json> }
+    } else {
+        json
+    };
+    let optional = optional.is_some();
+    *parameter.ty = if optional {
+        syn::parse_quote! { ::core::option::Option<#extractor> }
+    } else {
+        syn::parse_quote! { #extractor }
+    };
+    Ok(Some(LoweredInput { marker: None, optional, validated_body: options.validate }))
+}
+
 /// Lower a named argument to an ordinary extractor for route analysis. The
 /// handler keeps its declared type, so direct Rust calls need no wrappers.
 fn lower_named_parameter(
     arg: &mut FnArg,
     handler: &syn::Ident,
     index: usize,
-) -> syn::Result<Option<proc_macro2::TokenStream>> {
+) -> syn::Result<Option<LoweredInput>> {
     let FnArg::Typed(parameter) = arg else {
         return Ok(None);
     };
     let mut sources = parameter.attrs.iter().filter(|attr| is_named_input(attr));
     let Some(source) = sources.next() else {
-        return Ok(None);
+        return lower_body_parameter(parameter);
     };
     if let Some(other) = sources.next() {
         return Err(syn::Error::new_spanned(
@@ -881,19 +952,21 @@ fn lower_named_parameter(
             quote! { fastapi_core::extract::QueryParam<#value, #key> },
         )
     };
-    *parameter.ty = if optional.is_some() {
+    let optional = optional.is_some();
+    *parameter.ty = if optional {
         syn::parse_quote! { ::core::option::Option<#extractor> }
     } else {
         syn::parse_quote! { #extractor }
     };
-    Ok(Some(quote! {
+    let marker = quote! {
         #[doc(hidden)]
         #[allow(non_camel_case_types)]
         struct #key;
         impl #marker for #key {
             const NAME: &'static str = #name;
         }
-    }))
+    };
+    Ok(Some(LoweredInput { marker: Some(marker), optional, validated_body: false }))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -903,13 +976,14 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     // Analyze named parameters as their canonical extractors, while preserving
     // the user's Rust signature and ordinary attributes on the emitted handler.
     let mut route_inputs = input_fn.sig.inputs.clone();
-    let mut parameter_keys = Vec::with_capacity(route_inputs.len());
+    let mut lowered_inputs = Vec::with_capacity(route_inputs.len());
     for (index, parameter) in route_inputs.iter_mut().enumerate() {
         match lower_named_parameter(parameter, &input_fn.sig.ident, index) {
-            Ok(key) => parameter_keys.push(key),
+            Ok(input) => lowered_inputs.push(input),
             Err(error) => return error.to_compile_error().into(),
         }
     }
+    let parameter_keys = lowered_inputs.iter().flatten().filter_map(|input| input.marker.as_ref());
     let json_fields = match json_body_parameters(&route_inputs) {
         Ok(fields) => fields,
         Err(error) => return error.to_compile_error().into(),
@@ -1477,6 +1551,10 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
 
         let ident = syn::Ident::new(&format!("__fastapi_arg_{i}"), Span::call_site());
         extracted_args.push(ident.clone());
+        let argument = lowered_inputs[i].as_ref().map_or_else(
+            || quote! { #ident },
+            |input| input.argument(&ident),
+        );
         if let Some(scalar) = &scalars[i] {
             let value = scalar.ty;
             let extract = if let Some(key) = &scalar.query_key {
@@ -1532,7 +1610,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
                     None => None,
                 };
             });
-            call_args.push(quote! { #ident });
+            call_args.push(argument);
             continue;
         }
         if first_multipart == Some(i) {
@@ -1602,13 +1680,6 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
                 Err(response) => return response,
             };
         });
-        let argument = if parameter_keys[i].is_none() {
-            quote! { #ident }
-        } else if generic_types(ty, "Option").is_some() {
-            quote! { #ident.map(|parameter| parameter.into_inner()) }
-        } else {
-            quote! { #ident.into_inner() }
-        };
         call_args.push(argument);
     }
 
@@ -1794,6 +1865,36 @@ mod tests {
         }
         let attrs: super::RouteAttrs = syn::parse_quote! { "/items" };
         assert_eq!(attrs.status_code, None);
+    }
+
+    #[test]
+    fn direct_bodies_use_typed_extractors_before_scalar_and_envelope_inference() {
+        let mut inputs: Punctuated<FnArg, Token![,]> = syn::parse_quote! {
+            #[body(validate, alias = "line")] order: Option<Order>,
+            #[body] count: u32,
+            label: Json<String>,
+        };
+        let handler = syn::parse_quote!(handler);
+        let mut lowered = Vec::new();
+        for (index, input) in inputs.iter_mut().enumerate() {
+            lowered.push(lower_named_parameter(input, &handler, index).unwrap());
+        }
+        let order = lowered[0].as_ref().unwrap();
+        assert!(order.validated_body && order.optional);
+        assert!(!lowered[1].as_ref().unwrap().optional);
+        assert!(lowered[2].is_none());
+        assert!(scalar_parameters(&inputs, &[]).unwrap().iter().all(Option::is_none));
+        let fields = json_body_parameters(&inputs).unwrap();
+        assert_eq!(fields.iter().map(|f| (f.name.as_str(), f.info.required)).collect::<Vec<_>>(),
+            [("line", false), ("count", true), ("label", true)]);
+        assert_eq!(fields[0].info.type_name, "Order");
+
+        let mut single: Punctuated<FnArg, Token![,]> = syn::parse_quote!(#[body] amount: Option<u64>);
+        lower_named_parameter(single.first_mut().unwrap(), &handler, 0).unwrap();
+        assert!(json_body_parameters(&single).unwrap().is_empty());
+        let info = find_body_extractor(&single).unwrap();
+        assert!(!info.required);
+        assert_eq!(info.type_name, "u64");
     }
 
     #[test]

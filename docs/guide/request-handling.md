@@ -291,6 +291,15 @@ preserve each value's validator order.
 
 ## Embedded and multiple JSON body parameters
 
+Declare a plain Rust argument with `#[body]` to extract the entire JSON value.
+For example, `#[body] amount: Option<u64>` accepts an integer, a JSON null,
+or an empty body. `#[body(validate)] order: Order` runs the model's
+`Validate` implementation after deserialization. Direct Rust calls still take
+the declared type. Add `embed` or `alias = "line-item"` to select an object
+property. These parameters can share one JSON object with explicit `Json<T>`
+extractors; both forms use the same size limits, validation and OpenAPI
+registration.
+
 A single `Json<T>` parameter reads the entire JSON body by default. Add
 `#[body(embed)]` to read it from an object property named after the handler
 parameter. For example, `#[body(embed)] item: Json<Item>` accepts
