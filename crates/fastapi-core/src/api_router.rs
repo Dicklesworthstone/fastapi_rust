@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::app::{RouteEntry, WebSocketRouteEntry};
+use crate::app::{LifecycleHooks, RouteEntry, StartupHook, StartupHookError, WebSocketRouteEntry};
 use crate::context::RequestContext;
 use crate::middleware::BoxFuture;
 use crate::request::{Method, Request};
@@ -420,6 +420,9 @@ pub struct APIRouter {
     /// The routes in this router.
     routes: Vec<RouterRoute>,
     websocket_routes: Vec<WebSocketRouteEntry>,
+    // Keep the router shareable even when a once-only hook captures a !Sync
+    // resource. Registration and transfer have exclusive access via get_mut.
+    pub(crate) lifecycle: parking_lot::Mutex<LifecycleHooks>,
 }
 
 impl Default for APIRouter {
@@ -441,6 +444,7 @@ impl APIRouter {
             include_in_schema: true,
             routes: Vec::new(),
             websocket_routes: Vec::new(),
+            lifecycle: parking_lot::Mutex::default(),
         }
     }
 
@@ -530,6 +534,52 @@ impl APIRouter {
     #[must_use]
     pub fn include_in_schema(mut self, include: bool) -> Self {
         self.include_in_schema = include;
+        self
+    }
+
+    /// Run a startup hook when the application starts. A nested router's hooks
+    /// join the registration order at the point where it is included.
+    #[must_use]
+    pub fn on_startup<F>(mut self, hook: F) -> Self
+    where
+        F: FnOnce() -> Result<(), StartupHookError> + Send + 'static,
+    {
+        self.lifecycle
+            .get_mut()
+            .startup
+            .push(StartupHook::sync(hook));
+        self
+    }
+
+    /// Await a startup hook in the application's startup sequence.
+    #[must_use]
+    pub fn on_startup_async<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), StartupHookError>> + Send + 'static,
+    {
+        self.lifecycle
+            .get_mut()
+            .startup
+            .push(StartupHook::async_fn(hook));
+        self
+    }
+
+    /// Run a shutdown hook in reverse registration order with the app's hooks.
+    #[must_use]
+    pub fn on_shutdown(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
+        self.lifecycle.get_mut().on_shutdown(hook);
+        self
+    }
+
+    /// Await a shutdown hook during application teardown.
+    #[must_use]
+    pub fn on_shutdown_async<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.lifecycle.get_mut().on_shutdown_async(hook);
         self
     }
 
@@ -714,7 +764,12 @@ impl APIRouter {
     /// // Routes: /api/v1/users with ["api", "users"] tags
     /// ```
     #[must_use]
-    pub fn include_router_with_config(mut self, other: APIRouter, config: IncludeConfig) -> Self {
+    pub fn include_router_with_config(
+        mut self,
+        mut other: APIRouter,
+        config: IncludeConfig,
+    ) -> Self {
+        self.lifecycle.get_mut().append(other.lifecycle.get_mut());
         // Determine effective values with config overrides
         let effective_deprecated = config.deprecated.or(other.deprecated);
         let effective_include_in_schema =
@@ -829,6 +884,7 @@ impl APIRouter {
     }
 
     /// Materialize both HTTP and WebSocket routes with their final prefixes and dependencies.
+    /// Use [`crate::AppBuilder::include_router`] to install lifecycle hooks with them.
     #[must_use]
     pub fn into_routes(self) -> (Vec<RouteEntry>, Vec<WebSocketRouteEntry>) {
         let mut websocket_routes = self.websocket_routes;
@@ -955,6 +1011,87 @@ mod tests {
         assert!(spec["paths"].get("/internal/status").is_none());
         assert!(spec["paths"].get("/public/hidden").is_none());
         assert!(spec["paths"].get("/public/status").is_some());
+    }
+
+    #[test]
+    fn included_router_lifecycle_composes_with_app_and_siblings_in_registration_order() {
+        let history = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = |event: &'static str| {
+            let history = Arc::clone(&history);
+            move || history.lock().unwrap().push(event)
+        };
+        let started = record("inner start");
+        let stopped = record("inner stop");
+        let inner = APIRouter::new()
+            .on_startup_async(move || async move {
+                started();
+                Ok(())
+            })
+            .on_shutdown_async(move || async move {
+                stopped();
+            });
+        let started = record("outer start");
+        let outer = APIRouter::new()
+            .on_startup(move || {
+                started();
+                Ok(())
+            })
+            .on_shutdown(record("outer stop"))
+            .include_router_with_config(inner, IncludeConfig::new().prefix("/nested"));
+        let started = record("sibling start");
+        let sibling = APIRouter::new()
+            .on_startup(move || {
+                started();
+                Ok(())
+            })
+            .on_shutdown(record("sibling stop"));
+        let started = record("app start");
+        let app = App::builder()
+            .on_startup(move || {
+                started();
+                Ok(())
+            })
+            .on_shutdown(record("app stop"))
+            .include_router_with_config(outer, IncludeConfig::new().prefix("/api"))
+            .include_router(sibling)
+            .build();
+        for _ in 0..2 {
+            assert!(futures_executor::block_on(app.run_startup_hooks()).can_proceed());
+            futures_executor::block_on(app.run_shutdown_hooks());
+        }
+        assert_eq!(
+            *history.lock().unwrap(),
+            [
+                "app start",
+                "outer start",
+                "inner start",
+                "sibling start",
+                "sibling stop",
+                "inner stop",
+                "outer stop",
+                "app stop"
+            ]
+        );
+    }
+
+    #[test]
+    fn included_router_lifecycle_propagates_startup_failure_and_retains_teardown() {
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::clone(&stopped);
+        let app = App::builder()
+            .include_router(
+                APIRouter::new()
+                    .on_startup(|| Err(StartupHookError::new("router unavailable")))
+                    .on_shutdown(move || stopped.store(true, std::sync::atomic::Ordering::SeqCst)),
+            )
+            .on_startup(|| panic!("unexpected startup after fatal router failure"))
+            .build();
+        let error = futures_executor::block_on(app.run_startup_hooks())
+            .into_error()
+            .unwrap();
+        assert_eq!(error.message, "router unavailable");
+        futures_executor::block_on(app.run_shutdown_hooks());
+        assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

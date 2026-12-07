@@ -97,6 +97,44 @@ impl StartupHook {
     }
 }
 
+/// Included routers transfer their hooks to the parent at each inclusion site.
+#[derive(Default)]
+pub(crate) struct LifecycleHooks {
+    pub(crate) startup: Vec<StartupHook>,
+    shutdown: Vec<CleanupFn>,
+}
+
+impl LifecycleHooks {
+    pub(crate) fn append(&mut self, other: &mut Self) {
+        self.startup.append(&mut other.startup);
+        self.shutdown.append(&mut other.shutdown);
+    }
+
+    pub(crate) fn on_shutdown(&mut self, hook: impl FnOnce() + Send + 'static) {
+        self.on_shutdown_async(move || {
+            hook();
+            std::future::ready(())
+        });
+    }
+
+    pub(crate) fn on_shutdown_async<F, Fut>(&mut self, hook: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.shutdown.push(Box::new(move || Box::pin(hook())));
+    }
+}
+
+impl std::fmt::Debug for LifecycleHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LifecycleHooks")
+            .field("startup", &self.startup.len())
+            .field("shutdown", &self.shutdown.len())
+            .finish()
+    }
+}
+
 /// Own user startup code through polling and destruction. An aborted or
 /// cancelled startup also drops unstarted callbacks separately: one panicking
 /// destructor must not unwind through application shutdown.
@@ -1910,8 +1948,7 @@ pub struct AppBuilder {
     middleware: Vec<Arc<dyn Middleware>>,
     state: StateContainer,
     exception_handlers: ExceptionHandlers,
-    startup_hooks: Vec<StartupHook>,
-    shutdown_hooks: Vec<CleanupFn>,
+    lifecycle: LifecycleHooks,
     openapi_config: Option<OpenApiConfig>,
     docs_config: Option<crate::docs::DocsConfig>,
     /// API metadata set via [`AppBuilder::title`] / [`AppBuilder::version`] /
@@ -1933,8 +1970,7 @@ impl Default for AppBuilder {
             middleware: Vec::new(),
             state: StateContainer::default(),
             exception_handlers: ExceptionHandlers::default(),
-            startup_hooks: Vec::new(),
-            shutdown_hooks: Vec::new(),
+            lifecycle: LifecycleHooks::default(),
             openapi_config: None,
             docs_config: None,
             api_title: None,
@@ -2153,7 +2189,8 @@ impl AppBuilder {
 
     /// Includes a group of routes, applying its prefix, dependencies and documentation.
     #[must_use]
-    pub fn include_router(mut self, router: crate::api_router::APIRouter) -> Self {
+    pub fn include_router(mut self, mut router: crate::api_router::APIRouter) -> Self {
+        self.lifecycle.append(router.lifecycle.get_mut());
         let (routes, websocket_routes) = router.into_routes();
         self.routes.extend(routes);
         self.ws_routes.extend(websocket_routes);
@@ -2389,7 +2426,7 @@ impl AppBuilder {
     where
         F: FnOnce() -> Result<(), StartupHookError> + Send + 'static,
     {
-        self.startup_hooks.push(StartupHook::Sync(Box::new(hook)));
+        self.lifecycle.startup.push(StartupHook::sync(hook));
         self
     }
 
@@ -2413,9 +2450,7 @@ impl AppBuilder {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), StartupHookError>> + Send + 'static,
     {
-        self.startup_hooks.push(StartupHook::AsyncFactory(Box::new(
-            move || Box::pin(hook()),
-        )));
+        self.lifecycle.startup.push(StartupHook::async_fn(hook));
         self
     }
 
@@ -2441,10 +2476,7 @@ impl AppBuilder {
     where
         F: FnOnce() + Send + 'static,
     {
-        self.shutdown_hooks.push(Box::new(move || {
-            hook();
-            Box::pin(std::future::ready(()))
-        }));
+        self.lifecycle.on_shutdown(hook);
         self
     }
 
@@ -2468,20 +2500,20 @@ impl AppBuilder {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.shutdown_hooks.push(Box::new(move || Box::pin(hook())));
+        self.lifecycle.on_shutdown_async(hook);
         self
     }
 
     /// Returns the number of registered startup hooks.
     #[must_use]
     pub fn startup_hook_count(&self) -> usize {
-        self.startup_hooks.len()
+        self.lifecycle.startup.len()
     }
 
     /// Returns the number of registered shutdown hooks.
     #[must_use]
     pub fn shutdown_hook_count(&self) -> usize {
-        self.shutdown_hooks.len()
+        self.lifecycle.shutdown.len()
     }
 
     /// Builds the application.
@@ -2669,7 +2701,7 @@ impl AppBuilder {
         }
 
         let shutdown_hooks = CleanupStack::new();
-        for hook in self.shutdown_hooks {
+        for hook in self.lifecycle.shutdown {
             shutdown_hooks.push(hook);
         }
 
@@ -2687,7 +2719,7 @@ impl AppBuilder {
             state: Arc::new(self.state),
             exception_handlers: Arc::new(self.exception_handlers),
             dependency_overrides: Arc::new(crate::dependency::DependencyOverrides::new()),
-            startup_hooks: parking_lot::Mutex::new(self.startup_hooks),
+            startup_hooks: parking_lot::Mutex::new(self.lifecycle.startup),
             shutdown_hooks,
             openapi_config,
             openapi_route_count,
@@ -2851,7 +2883,7 @@ impl std::fmt::Debug for AppBuilder {
             .field("middleware", &self.middleware.len())
             .field("state", &self.state)
             .field("exception_handlers", &self.exception_handlers)
-            .field("startup_hooks", &self.startup_hooks.len())
+            .field("startup_hooks", &self.lifecycle.startup.len())
             .field("shutdown_hooks", &self.shutdown_hook_count())
             .finish()
     }
