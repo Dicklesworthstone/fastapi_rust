@@ -272,11 +272,22 @@ request. `Validate` uses this naming convention when called directly and by
 
 An enum validator cannot infer input paths through Serde conversion types,
 identifier representations, or custom enum/variant codecs. Validated fields with
-custom input codecs, `flatten`, or input skipping also require an explicit
+custom input codecs or input skipping also require an explicit
 `Validate` implementation. These combinations produce compile-time diagnostics;
 constraints are never silently discarded. Ordinary unvalidated skipped fields
 and variants are allowed. Variant-wide constraints likewise require an explicit
 implementation; derive attributes belong on fields.
+
+Use `#[serde(flatten)] #[validate(nested)]` to validate a child model in the
+containing JSON object. Errors follow the child's wire field names for both
+structs and named enum variants. For example, flattening a child with a
+`quantity` field gives `["body","quantity"]` at the top level.
+
+`HashMap` and `BTreeMap` with string-like keys validate their values recursively.
+A failed value in `{"items":{"a.b":[{"quantity":0}]}}` can report
+`["body","items","a.b",0,"quantity"]`. Keys retain their literal spelling,
+including dots and numeric strings. Error lists use lexical key order and
+preserve each value's validator order.
 
 ## Embedded and multiple JSON body parameters
 

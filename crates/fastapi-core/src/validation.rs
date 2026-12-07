@@ -371,6 +371,47 @@ impl<T: Validate, const N: usize> Validate for [T; N] {
     }
 }
 
+/// JSON object keys are wire path segments. Keep all errors for each key in the
+/// value validator's order. Only failing values need storage and sorting.
+fn validate_map<'a, K: AsRef<str> + 'a, V: Validate + 'a>(
+    entries: impl Iterator<Item = (&'a K, &'a V)>,
+) -> Result<(), Box<ValidationErrors>> {
+    let mut invalid: Vec<_> = entries
+        .filter_map(|(key, value)| value.validate().err().map(|errors| (key.as_ref(), errors)))
+        .collect();
+    if invalid.is_empty() {
+        return Ok(());
+    }
+
+    invalid.sort_unstable_by_key(|(key, _)| *key);
+    let mut errors = ValidationErrors::new();
+    for (key, mut value_errors) in invalid {
+        for error in &mut value_errors.errors {
+            // Establish an explicit root even for custom, relative errors.
+            // Otherwise the literal map key "body" could be stripped as a root
+            // by a parent validator or an extractor.
+            if error.loc.first().and_then(LocItem::as_str) != Some("body") {
+                error.loc.insert(0, LocItem::field("body"));
+            }
+            error.loc.insert(1, LocItem::field(key));
+        }
+        errors.merge(*value_errors);
+    }
+    Err(Box::new(errors))
+}
+
+impl<K: AsRef<str>, V: Validate, S> Validate for std::collections::HashMap<K, V, S> {
+    fn validate(&self) -> Result<(), Box<ValidationErrors>> {
+        validate_map(self.iter())
+    }
+}
+
+impl<K: AsRef<str>, V: Validate> Validate for std::collections::BTreeMap<K, V> {
+    fn validate(&self) -> Result<(), Box<ValidationErrors>> {
+        validate_map(self.iter())
+    }
+}
+
 impl<T: Validate> Validate for Option<T> {
     fn validate(&self) -> Result<(), Box<ValidationErrors>> {
         self.as_ref().map_or(Ok(()), Validate::validate)
@@ -734,6 +775,25 @@ mod tests {
         );
         let empty: [Invalid; 0] = [];
         assert!(empty.validate().is_ok());
+    }
+
+    #[test]
+    fn map_validation_preserves_literal_body_key_before_a_relative_error() {
+        struct Relative;
+        impl Validate for Relative {
+            fn validate(&self) -> Result<(), Box<ValidationErrors>> {
+                Err(Box::new(ValidationErrors::single(
+                    crate::error::ValidationError::value_error(vec![LocItem::field("name")], "bad"),
+                )))
+            }
+        }
+
+        let map = std::collections::BTreeMap::from([("body", Relative)]);
+        let errors = map.validate().unwrap_err();
+        assert_eq!(
+            errors.errors[0].loc,
+            [LocItem::field("body"), LocItem::field("body"), LocItem::field("name")]
+        );
     }
 
     #[test]

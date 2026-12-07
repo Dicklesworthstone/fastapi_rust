@@ -483,43 +483,6 @@ fn expand_validate(input: &DeriveInput) -> syn::Result<TokenStream2> {
     Ok(expanded)
 }
 
-/// Read the name Serde accepts on input, including directional renames.
-fn serde_input_name(attrs: &[Attribute], key: &str) -> Option<String> {
-    for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
-        let Ok(items) = attr
-            .parse_args_with(syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated)
-        else {
-            continue;
-        };
-        for item in items {
-            let value = match item {
-                Meta::NameValue(value) if value.path.is_ident(key) => Some(value.value),
-                Meta::List(list) if list.path.is_ident(key) => list
-                    .parse_args_with(
-                        syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
-                    )
-                    .ok()?
-                    .into_iter()
-                    .find_map(|item| match item {
-                        Meta::NameValue(value) if value.path.is_ident("deserialize") => {
-                            Some(value.value)
-                        }
-                        _ => None,
-                    }),
-                _ => None,
-            };
-            if let Some(Expr::Lit(syn::ExprLit {
-                lit: Lit::Str(name),
-                ..
-            })) = value
-            {
-                return Some(name.value());
-            }
-        }
-    }
-    None
-}
-
 fn generate_struct_validations(
     fields: &Fields,
     rename_all: Option<&str>,
@@ -531,20 +494,26 @@ fn generate_struct_validations(
         Fields::Named(named) => {
             for field in &named.named {
                 let field_name = field.ident.as_ref().unwrap();
-                let field_name_str =
-                    serde_input_name(&field.attrs, "rename").unwrap_or_else(|| {
-                        let canonical = field_name.unraw().to_string();
-                        rename_all.map_or_else(
-                            || canonical.clone(),
-                            |rule| crate::response_model::apply_rename_all(rule, &canonical),
-                        )
-                    });
+                let serde = crate::openapi::SerdeSchemaAttrs::from_attributes(
+                    &field.attrs,
+                    crate::openapi::SchemaDirection::Input,
+                )?;
+                if serde.flatten && field.attrs.iter().any(|attr| attr.path().is_ident("validate")) {
+                    validation_serde_attrs(&field.attrs, true)?;
+                }
+                let field_name_str = serde.rename.unwrap_or_else(|| {
+                    let canonical = field_name.unraw().to_string();
+                    rename_all.map_or_else(
+                        || canonical.clone(),
+                        |rule| crate::response_model::apply_rename_all(rule, &canonical),
+                    )
+                });
                 let field_type = &field.ty;
 
                 let validation = parse_validation_attrs(&field.attrs)?;
                 let member = Member::Named(field_name.clone());
                 let value = quote! { self.#member };
-                let loc = if transparent {
+                let loc = if transparent || serde.flatten {
                     quote! { vec![LocItem::field("body")] }
                 } else {
                     quote! { vec![LocItem::field("body"), LocItem::field(#field_name_str)] }
@@ -599,7 +568,7 @@ fn generate_enum_validations(
     attributes: &[Attribute],
 ) -> syn::Result<TokenStream2> {
     reject_non_field_validators(attributes)?;
-    let container = enum_validation_serde_attrs(attributes)?;
+    let container = validation_serde_attrs(attributes, false)?;
     let tagging = &container.tagging;
     if tagging.other {
         return Err(syn::Error::new_spanned(
@@ -631,7 +600,7 @@ fn generate_enum_validations(
     let mut has_untagged = tagging.untagged;
     for (index, variant) in data.variants.iter().enumerate() {
         reject_non_field_validators(&variant.attrs)?;
-        let attrs = enum_validation_serde_attrs(&variant.attrs)?;
+        let attrs = validation_serde_attrs(&variant.attrs, false)?;
         if attrs.tagging.tag.is_some() || attrs.tagging.content.is_some() {
             return Err(syn::Error::new_spanned(
                 variant,
@@ -741,8 +710,9 @@ fn reject_skipped_validators(attributes: &[Attribute]) -> syn::Result<()> {
 
 /// Codecs and conversion types can change the payload shape independently of
 /// the Rust fields. An explicit validator must choose their error locations.
-fn enum_validation_serde_attrs(
+fn validation_serde_attrs(
     attributes: &[Attribute],
+    named_field: bool,
 ) -> syn::Result<crate::openapi::SerdeSchemaAttrs> {
     for attribute in attributes
         .iter()
@@ -752,12 +722,11 @@ fn enum_validation_serde_attrs(
             syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
         )?;
         for item in items {
-            if [
+            if (!named_field && item.path().is_ident("flatten")) || [
                 "field_identifier",
                 "variant_identifier",
                 "from",
                 "try_from",
-                "flatten",
                 "transparent",
                 "with",
                 "deserialize_with",
@@ -812,7 +781,7 @@ fn generate_variant_validation(
             .iter()
             .any(|attr| attr.path().is_ident("validate"))
         {
-            enum_validation_serde_attrs(&field.attrs)?;
+            validation_serde_attrs(&field.attrs, field.ident.is_some())?;
         }
         let mut location = prefix.to_vec();
         if !attrs.skip && !attrs.flatten {
@@ -1480,7 +1449,7 @@ mod enum_tests {
             r#"#[serde(transparent)] enum Model { Value(#[validate(email)] String) }"#,
             r#"enum Model { #[serde(deserialize_with = "read")] Value(#[validate(email)] String) }"#,
             r#"enum Model { Value(#[serde(with = "codec")] #[validate(nested)] Inner) }"#,
-            r#"enum Model { Value { #[serde(flatten)] #[validate(nested)] inner: Inner } }"#,
+            r#"enum Model { Value { #[serde(flatten, with = "codec")] #[validate(nested)] inner: Inner } }"#,
         ] {
             assert!(
                 error(source).contains("cannot infer input locations"),
@@ -1574,6 +1543,7 @@ mod enum_tests {
     fn accepts_each_enum_representation_and_output_only_metadata() {
         for source in [
             "enum Empty {}",
+            r#"enum Model { Value { #[serde(flatten)] #[validate(nested)] inner: Inner } }"#,
             "enum Model { Value { #[validate(email)] email: String }, Pair(#[validate(range(ge = 1))] u64, String), Newtype(#[validate(nested)] Inner), Unit }",
             r#"#[serde(tag = "kind")] enum Model { Value { #[validate(email)] email: String }, Newtype(#[validate(nested)] Inner), #[serde(other)] Other }"#,
             r#"#[serde(tag = "kind", content = "data")] enum Model { Value(#[validate(email)] String), Pair(#[validate(range(ge = 1))] u64, String) }"#,
