@@ -82,23 +82,51 @@ Default headers added:
 
 ### CORS Middleware
 
-Enable Cross-Origin Resource Sharing:
+Configure the origins and browser request headers that your application accepts:
 
 ```rust
-use fastapi::core::{Cors, CorsConfig};
+use fastapi_rust::{App, Cors, Method};
 
-// Allow all origins (development only!)
-let mw = Cors::permissive();
-
-// Production configuration
-let config = CorsConfig::new()
-    .allow_origins(vec!["https://example.com".into()])
-    .allow_methods(vec!["GET".into(), "POST".into()])
-    .allow_headers(vec!["Content-Type".into()])
-    .max_age(3600);
-
-let mw = Cors::new(config);
+let app = App::builder()
+    .middleware(
+        Cors::new()
+            .allow_origin("https://example.com")
+            .allow_origin_regex(r"https://[a-z0-9-]+\.example\.com")
+            .allow_methods([Method::Get, Method::Post])
+            .allow_headers(["Authorization", "Content-Type"])
+            .expose_headers(["X-Request-Id"])
+            .allow_credentials(true)
+            .max_age(3600),
+    )
+    .build();
 ```
+
+Wildcard and regex origin patterns match the complete serialized origin. They
+are compiled once with bounded regex size. `try_allow_origin_regex` returns a
+configuration error for an invalid pattern; `allow_origin_regex` panics instead.
+`allow_any_origin` permits any well-formed origin. When credentials are enabled,
+the response names the actual origin instead of using `*`.
+
+An OPTIONS request with both Origin and Access-Control-Request-Method is a
+preflight. Allowed requests receive 204 without invoking the route. A disallowed
+origin, method, or requested header receives 403; malformed or duplicate
+singleton headers receive 400. Method names are case-sensitive and header names
+are case-insensitive. Accept, Accept-Language, Content-Language and Content-Type
+are always allowed as requested header names. `allow_headers(["*"])` explicitly
+reflects requested names, including Authorization, in either credentials mode.
+
+Responses vary on Origin even when it is absent or disallowed. Preflights also
+vary on Access-Control-Request-Method and Access-Control-Request-Headers. These
+tokens preserve existing Vary fields. Credentialed `expose_headers(["*"])`
+lists actual response header names, excluding cookies and CORS control headers.
+
+When multiple CORS middleware layers run for an ordinary request, their origin,
+credentials, and exposed-header grants are intersected and emitted once. A
+preflight is handled by the first CORS layer it reaches; place the complete
+preflight policy there when mounting applications with additional CORS layers.
+An ordinary request from a disallowed origin still reaches the handler and
+receives no CORS grant. Authentication and CSRF protection remain separate
+application decisions.
 
 ### CompressionMiddleware
 

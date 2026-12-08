@@ -20,6 +20,224 @@ use fastapi_rust::testing::TestClient;
 use fastapi_rust::{PathParams, ResponseBody};
 use std::sync::{Arc, Mutex};
 
+mod cors_policy {
+    use super::*;
+    use fastapi_rust::testing::TestResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[post("/cors-change")]
+    async fn change(
+        State(calls): State<Arc<AtomicUsize>>,
+        response: ResponseContext,
+    ) -> Json<usize> {
+        let calls = calls.fetch_add(1, Ordering::SeqCst) + 1;
+        response.set_header("Vary", b"Accept-Encoding".to_vec());
+        response.set_header("X-Shared", b"shared".to_vec());
+        response.set_header("X-Parent", b"parent".to_vec());
+        response.set_header("X-Child", b"child".to_vec());
+        // CORS must replace stale grants, including when a disallowed ordinary
+        // request still invokes this handler and injects response metadata.
+        response.append_header("Access-Control-Allow-Origin", b"*".to_vec());
+        response.append_header("Access-Control-Allow-Credentials", b"true".to_vec());
+        response.append_header(
+            "Access-Control-Expose-Headers",
+            b"X-Parent, X-Child".to_vec(),
+        );
+        Json(calls)
+    }
+
+    fn tokens(response: &TestResponse, name: &str) -> Vec<String> {
+        let mut values: Vec<_> = response
+            .headers()
+            .iter()
+            .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+            .flat_map(|(_, value)| std::str::from_utf8(value).unwrap().split(','))
+            .map(|value| value.trim().to_ascii_lowercase())
+            .collect();
+        values.sort();
+        values
+    }
+
+    fn singleton(response: &TestResponse, name: &str, expected: Option<&str>) {
+        let values: Vec<_> = response
+            .headers()
+            .iter()
+            .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| std::str::from_utf8(value).unwrap())
+            .collect();
+        assert_eq!(values, expected.into_iter().collect::<Vec<_>>(), "{name}");
+    }
+
+    #[test]
+    fn regex_preflights_authorize_requested_headers_without_invoking_typed_handlers() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = TestClient::new(
+            App::builder()
+                .state(Arc::clone(&calls))
+                .middleware(
+                    Cors::new()
+                        .allow_origin_regex(r"https://[a-z0-9-]+\.example\.com")
+                        .allow_credentials(true)
+                        .allow_methods([Method::Post])
+                        .allow_headers(["*"]),
+                )
+                .route_entry(change_route())
+                .build(),
+        );
+        let origin = "https://tenant-7.example.com";
+        let preflight = client
+            .options("/cors-change")
+            .header("Origin", origin)
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "Authorization, X-Trace")
+            .header("access-control-request-headers", "x-trace, Content-Type")
+            .send();
+        assert_eq!(preflight.status_code(), 204);
+        assert!(preflight.bytes().is_empty());
+        singleton(&preflight, "access-control-allow-origin", Some(origin));
+        singleton(&preflight, "access-control-allow-credentials", Some("true"));
+        assert_eq!(
+            tokens(&preflight, "access-control-allow-headers"),
+            ["authorization", "content-type", "x-trace"]
+        );
+        assert_eq!(tokens(&preflight, "access-control-allow-methods"), ["post"]);
+        assert_eq!(
+            tokens(&preflight, "vary"),
+            [
+                "access-control-request-headers",
+                "access-control-request-method",
+                "origin"
+            ]
+        );
+
+        for (origin, method, headers, status) in [
+            (
+                "https://tenant-7.example.com.evil",
+                "POST",
+                "Authorization",
+                403,
+            ),
+            (origin, "DELETE", "Authorization", 403),
+            (origin, "POST, GET", "Authorization", 400),
+            (origin, "POST", "bad header", 400),
+            (
+                "https://tenant-7.example.com/path",
+                "POST",
+                "Authorization",
+                400,
+            ),
+        ] {
+            let response = client
+                .options("/cors-change")
+                .header("origin", origin)
+                .header("access-control-request-method", method)
+                .header("access-control-request-headers", headers)
+                .send();
+            assert_eq!(response.status_code(), status);
+            singleton(&response, "access-control-allow-origin", None);
+            assert_eq!(response.header_str("cache-control"), Some("no-store"));
+        }
+        let repeated = client
+            .options("/cors-change")
+            .header("Origin", origin)
+            .header("origin", origin)
+            .header("Access-Control-Request-Method", "POST")
+            .send();
+        assert_eq!(repeated.status_code(), 400);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let response = client
+            .post("/cors-change")
+            .header("Origin", origin)
+            .header("Authorization", "Bearer access-token")
+            .send();
+        assert_eq!(response.status_code(), 200);
+        assert_eq!(response.json::<usize>().unwrap(), 1);
+        singleton(&response, "access-control-allow-origin", Some(origin));
+        singleton(&response, "access-control-allow-credentials", Some("true"));
+        assert_eq!(tokens(&response, "vary"), ["accept-encoding", "origin"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn mounted_policies_intersect_actual_response_grants_and_preserve_ordinary_requests() {
+        for (parent_credentials, child_credentials) in [(true, true), (true, false), (false, true)]
+        {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let child = App::builder()
+                .state(Arc::clone(&calls))
+                .middleware(
+                    Cors::new()
+                        .allow_origin("https://app.example")
+                        .allow_origin("https://child-only.example")
+                        .allow_credentials(child_credentials)
+                        .expose_headers(["x-shared", "X-Child"]),
+                )
+                .route_entry(change_route())
+                .build();
+            let client = TestClient::new(
+                App::builder()
+                    .middleware(
+                        Cors::new()
+                            .allow_origin("https://app.example")
+                            .allow_origin("https://parent-only.example")
+                            .allow_credentials(parent_credentials)
+                            .allow_headers(["*"])
+                            .expose_headers(["X-Shared", "X-Parent"]),
+                    )
+                    .mount("/api", child)
+                    .build(),
+            );
+
+            // The first entered policy answers a preflight at its own scope.
+            let preflight = client
+                .options("/api/cors-change")
+                .header("Origin", "https://parent-only.example")
+                .header("Access-Control-Request-Method", "POST")
+                .header("Access-Control-Request-Headers", "Authorization")
+                .send();
+            assert_eq!(preflight.status_code(), 204);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+            let accepted = client
+                .post("/api/cors-change")
+                .header("Origin", "https://app.example")
+                .send();
+            assert_eq!(accepted.status_code(), 200);
+            assert_eq!(accepted.json::<usize>().unwrap(), 1);
+            singleton(
+                &accepted,
+                "access-control-allow-origin",
+                Some("https://app.example"),
+            );
+            singleton(
+                &accepted,
+                "access-control-allow-credentials",
+                (parent_credentials && child_credentials).then_some("true"),
+            );
+            singleton(&accepted, "access-control-expose-headers", Some("x-shared"));
+            assert_eq!(tokens(&accepted, "vary"), ["accept-encoding", "origin"]);
+
+            for (index, origin) in ["https://parent-only.example", "https://child-only.example"]
+                .into_iter()
+                .enumerate()
+            {
+                let denied = client
+                    .post("/api/cors-change")
+                    .header("Origin", origin)
+                    .send();
+                assert_eq!(denied.status_code(), 200);
+                assert_eq!(denied.json::<usize>().unwrap(), index + 2);
+                singleton(&denied, "access-control-allow-origin", None);
+                singleton(&denied, "access-control-allow-credentials", None);
+                singleton(&denied, "access-control-expose-headers", None);
+                assert_eq!(tokens(&denied, "vary"), ["accept-encoding", "origin"]);
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+        }
+    }
+}
+
 mod csrf_rotation {
     use super::*;
     use fastapi_rust::middleware::{CsrfConfig, CsrfMiddleware, CsrfToken};

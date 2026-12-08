@@ -714,19 +714,52 @@ pub enum OriginPattern {
     Exact(String),
     /// Wildcard match (supports `*`).
     Wildcard(String),
-    /// Simple regex match (supports `^`, `$`, `.`, `*`).
+    /// A Rust regular expression matched against the complete origin.
     Regex(String),
 }
 
 impl OriginPattern {
+    fn compile(&self) -> Result<CompiledOriginPattern, regex::Error> {
+        match self {
+            Self::Any => Ok(CompiledOriginPattern::Any),
+            Self::Exact(value) => Ok(CompiledOriginPattern::Exact(value.clone())),
+            Self::Wildcard(pattern) => {
+                let expression = pattern
+                    .split('*')
+                    .map(regex::escape)
+                    .collect::<Vec<_>>()
+                    .join(".*");
+                compile_origin_regex(&expression).map(CompiledOriginPattern::Pattern)
+            }
+            Self::Regex(pattern) => {
+                compile_origin_regex(pattern).map(CompiledOriginPattern::Pattern)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CompiledOriginPattern {
+    Any,
+    Exact(String),
+    Pattern(regex::Regex),
+}
+
+impl CompiledOriginPattern {
     fn matches(&self, origin: &str) -> bool {
         match self {
             Self::Any => true,
             Self::Exact(value) => value == origin,
-            Self::Wildcard(pattern) => wildcard_match(pattern, origin),
-            Self::Regex(pattern) => regex_match(pattern, origin),
+            Self::Pattern(pattern) => pattern.is_match(origin),
         }
     }
+}
+
+fn compile_origin_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(&format!(r"\A(?:{pattern})\z"))
+        .size_limit(256 * 1024)
+        .dfa_size_limit(256 * 1024)
+        .build()
 }
 
 /// Cross-Origin Resource Sharing (CORS) configuration.
@@ -810,10 +843,22 @@ impl Default for CorsConfig {
     }
 }
 
-/// CORS middleware.
+/// CORS middleware with validated preflights and compiled origin policies.
+///
+/// An ordinary disallowed-origin request still reaches the handler; CORS governs
+/// browser response access and is not authentication or CSRF protection. Invalid
+/// origin syntax or repeated original Origin fields are rejected with 400.
+/// Preflights reject malformed fields with 400 and policy violations with 403.
+///
+/// All entered CORS policies intersect their origin, credentials and exposed
+/// header grants. Response hooks produce one authoritative grant, preserving
+/// other Vary fields and adding Origin even for absent or denied origins. The
+/// first CORS policy reached answers a preflight before later middleware or
+/// mounted applications run; place the desired preflight policy at that scope.
 #[derive(Debug, Clone)]
 pub struct Cors {
     config: CorsConfig,
+    origins: Vec<CompiledOriginPattern>,
 }
 
 impl Cors {
@@ -822,12 +867,21 @@ impl Cors {
     pub fn new() -> Self {
         Self {
             config: CorsConfig::default(),
+            origins: Vec::new(),
         }
     }
 
-    /// Replace the configuration entirely.
+    /// Replace the configuration entirely, compiling origin patterns once.
+    ///
+    /// Panics if a configured pattern is invalid or exceeds the regex size limit.
     #[must_use]
     pub fn config(mut self, config: CorsConfig) -> Self {
+        self.origins = config
+            .origins
+            .iter()
+            .map(OriginPattern::compile)
+            .collect::<Result<_, _>>()
+            .expect("invalid CORS origin pattern");
         self.config = config;
         self
     }
@@ -842,28 +896,46 @@ impl Cors {
     /// Allow a single exact origin.
     #[must_use]
     pub fn allow_origin(mut self, origin: impl Into<String>) -> Self {
-        self.config
-            .origins
-            .push(OriginPattern::Exact(origin.into()));
+        let origin = origin.into();
+        self.origins
+            .push(CompiledOriginPattern::Exact(origin.clone()));
+        self.config.origins.push(OriginPattern::Exact(origin));
         self
     }
 
     /// Allow a wildcard origin pattern (supports `*`).
     #[must_use]
     pub fn allow_origin_wildcard(mut self, pattern: impl Into<String>) -> Self {
-        self.config
-            .origins
-            .push(OriginPattern::Wildcard(pattern.into()));
+        let pattern = OriginPattern::Wildcard(pattern.into());
+        self.origins.push(
+            pattern
+                .compile()
+                .expect("CORS wildcard pattern is too large"),
+        );
+        self.config.origins.push(pattern);
         self
     }
 
-    /// Allow a simple regex origin pattern (supports `^`, `$`, `.`, `*`).
+    /// Allow a Rust regular expression, matched against the entire origin.
+    ///
+    /// Patterns are compiled once with bounded automata size. Panics on an
+    /// invalid or oversized pattern; use [`Self::try_allow_origin_regex`] for
+    /// configuration loaded at runtime.
     #[must_use]
-    pub fn allow_origin_regex(mut self, pattern: impl Into<String>) -> Self {
-        self.config
-            .origins
-            .push(OriginPattern::Regex(pattern.into()));
-        self
+    pub fn allow_origin_regex(self, pattern: impl Into<String>) -> Self {
+        self.try_allow_origin_regex(pattern)
+            .expect("invalid CORS origin regular expression")
+    }
+
+    /// Add a complete-origin regex, reporting invalid configuration explicitly.
+    pub fn try_allow_origin_regex(
+        mut self,
+        pattern: impl Into<String>,
+    ) -> Result<Self, regex::Error> {
+        let pattern = OriginPattern::Regex(pattern.into());
+        self.origins.push(pattern.compile()?);
+        self.config.origins.push(pattern);
+        Ok(self)
     }
 
     /// Allow credentials for CORS responses.
@@ -884,6 +956,10 @@ impl Cors {
     }
 
     /// Override allowed headers for preflight.
+    ///
+    /// `*` allows and explicitly reflects requested names, including Authorization.
+    /// The standard Accept, Accept-Language, Content-Language and Content-Type
+    /// names are also allowed. Panics if an entry is not an HTTP field name.
     #[must_use]
     pub fn allow_headers<I, S>(mut self, headers: I) -> Self
     where
@@ -891,10 +967,20 @@ impl Cors {
         S: Into<String>,
     {
         self.config.allowed_headers = headers.into_iter().map(Into::into).collect();
+        assert!(
+            self.config
+                .allowed_headers
+                .iter()
+                .all(|name| cors_token(name.as_bytes())),
+            "CORS allowed headers must be HTTP field names or *"
+        );
         self
     }
 
     /// Add exposed headers for responses.
+    ///
+    /// With credentials, `*` expands to the response's actual exposable names;
+    /// Set-Cookie and Set-Cookie2 are never exposed. Panics on invalid field names.
     #[must_use]
     pub fn expose_headers<I, S>(mut self, headers: I) -> Self
     where
@@ -902,6 +988,13 @@ impl Cors {
         S: Into<String>,
     {
         self.config.expose_headers = headers.into_iter().map(Into::into).collect();
+        assert!(
+            self.config
+                .expose_headers
+                .iter()
+                .all(|name| cors_token(name.as_bytes())),
+            "CORS exposed headers must be HTTP field names or *"
+        );
         self
     }
 
@@ -916,21 +1009,7 @@ impl Cors {
         if self.config.allow_any_origin {
             return true;
         }
-        self.config
-            .origins
-            .iter()
-            .any(|pattern| pattern.matches(origin))
-    }
-
-    fn allow_origin_value(&self, origin: &str) -> Option<String> {
-        if !self.is_origin_allowed(origin) {
-            return None;
-        }
-        if self.config.allow_any_origin && !self.config.allow_credentials {
-            Some("*".to_string())
-        } else {
-            Some(origin.to_string())
-        }
+        self.origins.iter().any(|pattern| pattern.matches(origin))
     }
 
     fn allow_methods_value(&self) -> String {
@@ -942,53 +1021,35 @@ impl Cors {
             .join(", ")
     }
 
-    fn allow_headers_value(&self, request: &Request) -> Option<String> {
-        if self.config.allowed_headers.is_empty() {
-            // No allowed headers configured — do NOT reflect the request's
-            // Access-Control-Request-Headers back, as that effectively allows
-            // arbitrary headers. Return None so the header is omitted entirely,
-            // meaning only CORS-safelisted request headers are permitted.
-            return None;
+    fn preflight_headers(&self, requested: &[String]) -> Result<Option<String>, ()> {
+        if self
+            .config
+            .allowed_headers
+            .iter()
+            .any(|header| header == "*")
+        {
+            // Explicit reflection also authorizes Authorization, which Fetch
+            // deliberately excludes from literal wildcard header grants.
+            return Ok((!requested.is_empty()).then(|| requested.join(", ")));
         }
-
-        // Check for wildcard "*" — if any entry is wildcard, reflect request
-        // headers (standard CORS wildcard behavior when credentials are not
-        // in use). When credentials are enabled, wildcard is NOT valid per
-        // the Fetch spec, so we reflect the requested headers instead.
-        if self.config.allowed_headers.iter().any(|h| h == "*") {
-            if self.config.allow_credentials {
-                // With credentials, we cannot use literal "*" so reflect
-                // the request's headers as an explicit allow list.
-                return request
-                    .headers()
-                    .get("access-control-request-headers")
-                    .and_then(|value| std::str::from_utf8(value).ok())
-                    .map(ToString::to_string);
+        let mut allowed = self.config.allowed_headers.clone();
+        for name in requested {
+            let safelisted_name = [
+                "accept",
+                "accept-language",
+                "content-language",
+                "content-type",
+            ]
+            .iter()
+            .any(|safe| name.eq_ignore_ascii_case(safe));
+            if !safelisted_name && !allowed.iter().any(|field| field.eq_ignore_ascii_case(name)) {
+                return Err(());
             }
-            return Some("*".to_string());
-        }
-
-        Some(self.config.allowed_headers.join(", "))
-    }
-
-    fn apply_common_headers(&self, mut response: Response, origin: &str) -> Response {
-        if let Some(allow_origin) = self.allow_origin_value(origin) {
-            let is_wildcard = allow_origin == "*";
-            response = response.header("access-control-allow-origin", allow_origin.into_bytes());
-            if !is_wildcard {
-                response = response.header("vary", b"Origin".to_vec());
-            }
-            if self.config.allow_credentials {
-                response = response.header("access-control-allow-credentials", b"true".to_vec());
-            }
-            if !self.config.expose_headers.is_empty() {
-                response = response.header(
-                    "access-control-expose-headers",
-                    self.config.expose_headers.join(", ").into_bytes(),
-                );
+            if !allowed.iter().any(|field| field.eq_ignore_ascii_case(name)) {
+                allowed.push(name.clone());
             }
         }
-        response
+        Ok((!allowed.is_empty()).then(|| allowed.join(", ")))
     }
 }
 
@@ -999,7 +1060,222 @@ impl Default for Cors {
 }
 
 #[derive(Debug, Clone)]
-struct CorsOrigin(String);
+struct CorsRequestState {
+    origin: Option<String>,
+    allowed: bool,
+    credentials: bool,
+    wildcard_origin: bool,
+    exposed: Vec<String>,
+    preflight: bool,
+}
+
+impl CorsRequestState {
+    fn intersect(&mut self, previous: &Self) {
+        self.allowed &= previous.allowed && self.origin == previous.origin;
+        self.credentials &= previous.credentials;
+        self.wildcard_origin &= previous.wildcard_origin;
+        self.preflight |= previous.preflight;
+        if previous.exposed.iter().any(|name| name == "*") {
+            return;
+        }
+        if self.exposed.iter().any(|name| name == "*") {
+            self.exposed.clone_from(&previous.exposed);
+        } else {
+            self.exposed.retain(|name| {
+                previous
+                    .exposed
+                    .iter()
+                    .any(|old| old.eq_ignore_ascii_case(name))
+            });
+        }
+    }
+
+    fn apply(&self, mut response: Response) -> Response {
+        response = cors_vary(response, "Origin");
+        if self.preflight {
+            response = cors_vary(response, "Access-Control-Request-Method");
+            response = cors_vary(response, "Access-Control-Request-Headers");
+        }
+        // Each entered policy applies the same aggregate decision, so nested
+        // stacks neither duplicate singleton grants nor widen a stricter policy.
+        for name in [
+            "access-control-allow-origin",
+            "access-control-allow-credentials",
+            "access-control-expose-headers",
+        ] {
+            response = response.remove_header(name);
+        }
+        let Some(origin) = self.origin.as_ref().filter(|_| self.allowed) else {
+            for name in [
+                "access-control-allow-methods",
+                "access-control-allow-headers",
+                "access-control-max-age",
+            ] {
+                response = response.remove_header(name);
+            }
+            return response;
+        };
+        let allow_origin = if self.wildcard_origin && !self.credentials {
+            "*"
+        } else {
+            origin.as_str()
+        };
+        response = response.header(
+            "access-control-allow-origin",
+            allow_origin.as_bytes().to_vec(),
+        );
+        if self.credentials {
+            response = response.header("access-control-allow-credentials", b"true".to_vec());
+        }
+        let mut exposed = self.exposed.clone();
+        if self.credentials && exposed.iter().any(|name| name == "*") {
+            exposed.clear();
+            for (name, _) in response.headers() {
+                if !name.eq_ignore_ascii_case("set-cookie")
+                    && !name.eq_ignore_ascii_case("set-cookie2")
+                    && !name.to_ascii_lowercase().starts_with("access-control-")
+                    && !exposed.iter().any(|old| old.eq_ignore_ascii_case(name))
+                {
+                    exposed.push(name.clone());
+                }
+            }
+        }
+        if !exposed.is_empty() {
+            response = response.header(
+                "access-control-expose-headers",
+                exposed.join(", ").into_bytes(),
+            );
+        }
+        response
+    }
+}
+
+fn cors_vary(response: Response, field: &str) -> Response {
+    let present = response.headers().iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("vary")
+            && value.split(|byte| *byte == b',').any(|name| {
+                let name = name.trim_ascii();
+                name == b"*" || name.eq_ignore_ascii_case(field.as_bytes())
+            })
+    });
+    if present {
+        response
+    } else {
+        response.header("Vary", field.as_bytes().to_vec())
+    }
+}
+
+fn cors_token(value: &[u8]) -> bool {
+    !value.is_empty()
+        && value.iter().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn cors_single_header<'a>(request: &'a Request, name: &str) -> Result<Option<&'a str>, ()> {
+    let mut fields = request.headers().get_all(name);
+    let value = fields.next();
+    if fields.next().is_some() {
+        return Err(());
+    }
+    value
+        .map(|value| {
+            std::str::from_utf8(value)
+                .map(|value| value.trim_matches([' ', '\t']))
+                .map_err(|_| ())
+        })
+        .transpose()
+}
+
+fn cors_valid_origin(value: &str) -> bool {
+    if value == "null" {
+        return true;
+    }
+    if !value.is_ascii() || value.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
+        return false;
+    }
+    let Some((scheme, authority)) = value.split_once("://") else {
+        return false;
+    };
+    if !scheme
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let valid_port = |port: &str| {
+        !port.is_empty()
+            && port.bytes().all(|byte| byte.is_ascii_digit())
+            && port.parse::<u16>().is_ok()
+    };
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, rest)) = bracketed.split_once(']') else {
+            return false;
+        };
+        return host.parse::<std::net::Ipv6Addr>().is_ok()
+            && (rest.is_empty() || rest.strip_prefix(':').is_some_and(valid_port));
+    }
+    let host = match authority.split_once(':') {
+        Some((host, port)) if valid_port(port) => host,
+        Some(_) => return false,
+        None => authority,
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+}
+
+fn cors_requested_headers(request: &Request) -> Result<Vec<String>, ()> {
+    let mut names: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for value in request.headers().get_all("access-control-request-headers") {
+        let value = std::str::from_utf8(value).map_err(|_| ())?;
+        let mut found = false;
+        for name in value.split(',').map(|name| name.trim_matches([' ', '\t'])) {
+            if name.is_empty() {
+                continue;
+            }
+            if !cors_token(name.as_bytes()) {
+                return Err(());
+            }
+            found = true;
+            let name = name.to_ascii_lowercase();
+            if seen.insert(name.clone()) {
+                names.push(name);
+            }
+        }
+        if !found {
+            return Err(());
+        }
+    }
+    Ok(names)
+}
 
 impl Middleware for Cors {
     fn before<'a>(
@@ -1007,54 +1283,87 @@ impl Middleware for Cors {
         _ctx: &'a RequestContext,
         req: &'a mut Request,
     ) -> BoxFuture<'a, ControlFlow> {
-        let origin = req
-            .headers()
-            .get("origin")
-            .and_then(|value| std::str::from_utf8(value).ok())
-            .map(ToString::to_string);
-
-        let Some(origin) = origin else {
-            return Box::pin(async { ControlFlow::Continue });
+        let origin = cors_single_header(req, "origin").and_then(|origin| match origin {
+            Some(value) if !cors_valid_origin(value) => Err(()),
+            value => Ok(value.map(ToOwned::to_owned)),
+        });
+        let malformed_origin = origin.is_err();
+        let origin = origin.ok().flatten();
+        let preflight = req.method() == crate::request::Method::Options
+            && req.headers().get_all("origin").next().is_some()
+            && req
+                .headers()
+                .get_all("access-control-request-method")
+                .next()
+                .is_some();
+        let mut state = CorsRequestState {
+            allowed: origin
+                .as_ref()
+                .is_some_and(|value| self.is_origin_allowed(value)),
+            origin,
+            credentials: self.config.allow_credentials,
+            wildcard_origin: self.config.allow_any_origin && !self.config.allow_credentials,
+            exposed: self.config.expose_headers.clone(),
+            preflight,
         };
-
-        if !self.is_origin_allowed(&origin) {
-            let is_preflight = req.method() == crate::request::Method::Options
-                && req.headers().get("access-control-request-method").is_some();
-            if is_preflight {
-                return Box::pin(async {
-                    ControlFlow::Break(Response::with_status(
-                        crate::response::StatusCode::FORBIDDEN,
-                    ))
-                });
-            }
-            return Box::pin(async { ControlFlow::Continue });
+        if let Some(previous) = req.get_extension::<CorsRequestState>() {
+            state.intersect(previous);
         }
-
-        let is_preflight = req.method() == crate::request::Method::Options
-            && req.headers().get("access-control-request-method").is_some();
-
-        if is_preflight {
-            let mut response = Response::no_content();
-            response = self.apply_common_headers(response, &origin);
-            response = response.header(
+        let mut rejection = malformed_origin.then_some(crate::StatusCode::BAD_REQUEST);
+        let mut allowed_headers = None;
+        if preflight && rejection.is_none() {
+            match (
+                cors_single_header(req, "access-control-request-method"),
+                cors_requested_headers(req),
+            ) {
+                (Ok(Some(method)), Ok(headers)) if cors_token(method.as_bytes()) => {
+                    if !state.allowed
+                        || !self
+                            .config
+                            .allowed_methods
+                            .iter()
+                            .any(|allowed| allowed.as_str() == method)
+                    {
+                        rejection = Some(crate::StatusCode::FORBIDDEN);
+                    } else {
+                        match self.preflight_headers(&headers) {
+                            Ok(value) => allowed_headers = value,
+                            Err(()) => rejection = Some(crate::StatusCode::FORBIDDEN),
+                        }
+                    }
+                }
+                _ => rejection = Some(crate::StatusCode::BAD_REQUEST),
+            }
+        }
+        if rejection.is_some() {
+            state.allowed = false;
+        }
+        req.insert_extension(state.clone());
+        let result = if let Some(status) = rejection {
+            ControlFlow::Break(
+                state.apply(
+                    Response::with_status(status)
+                        .header("Cache-Control", b"no-store".to_vec())
+                        .body_text("CORS request rejected"),
+                ),
+            )
+        } else if preflight {
+            let mut response = Response::no_content().header(
                 "access-control-allow-methods",
                 self.allow_methods_value().into_bytes(),
             );
-
-            if let Some(value) = self.allow_headers_value(req) {
+            if let Some(value) = allowed_headers {
                 response = response.header("access-control-allow-headers", value.into_bytes());
             }
-
             if let Some(max_age) = self.config.max_age {
                 response =
                     response.header("access-control-max-age", max_age.to_string().into_bytes());
             }
-
-            return Box::pin(async move { ControlFlow::Break(response) });
-        }
-
-        req.insert_extension(CorsOrigin(origin));
-        Box::pin(async { ControlFlow::Continue })
+            ControlFlow::Break(state.apply(response))
+        } else {
+            ControlFlow::Continue
+        };
+        Box::pin(async move { result })
     }
 
     fn after<'a>(
@@ -1063,10 +1372,9 @@ impl Middleware for Cors {
         req: &'a Request,
         response: Response,
     ) -> BoxFuture<'a, Response> {
-        let origin = req.get_extension::<CorsOrigin>().map(|v| v.0.clone());
         Box::pin(async move {
-            if let Some(origin) = origin {
-                return self.apply_common_headers(response, &origin);
+            if let Some(state) = req.get_extension::<CorsRequestState>() {
+                return state.apply(response);
             }
             response
         })
@@ -1077,112 +1385,16 @@ impl Middleware for Cors {
     }
 }
 
+#[cfg(test)]
 fn wildcard_match(pattern: &str, value: &str) -> bool {
-    // Simple glob matcher for '*'
-    let mut pat_chars = pattern.chars().peekable();
-    let mut val_chars = value.chars().peekable();
-    let mut star = None;
-    let mut match_after_star = None;
-
-    while let Some(p) = pat_chars.next() {
-        match p {
-            '*' => {
-                star = Some(pat_chars.clone());
-                match_after_star = Some(val_chars.clone());
-            }
-            _ => {
-                if let Some(v) = val_chars.next() {
-                    if p != v {
-                        if let (Some(pat_backup), Some(val_backup)) =
-                            (star.clone(), match_after_star.clone())
-                        {
-                            pat_chars = pat_backup;
-                            val_chars = val_backup;
-                            val_chars.next();
-                            match_after_star = Some(val_chars.clone());
-                            continue;
-                        }
-                        return false;
-                    }
-                } else {
-                    return false;
-                }
-            }
-        }
-    }
-
-    // Consume trailing '*' in pattern
-    if pat_chars.peek().is_none() && val_chars.peek().is_none() {
-        return true;
-    }
-
-    if let Some(pat_backup) = star
-        && val_chars.peek().is_none()
-    {
-        let trailing = pat_backup;
-        for ch in trailing {
-            if ch != '*' {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    val_chars.peek().is_none()
+    OriginPattern::Wildcard(pattern.to_owned())
+        .compile()
+        .is_ok_and(|pattern| pattern.matches(value))
 }
 
+#[cfg(test)]
 fn regex_match(pattern: &str, value: &str) -> bool {
-    // Minimal regex engine: supports ^, $, ., *
-    let pat = pattern.as_bytes();
-    let text = value.as_bytes();
-
-    if pat.first() == Some(&b'^') {
-        return regex_match_here(&pat[1..], text);
-    }
-
-    let mut i = 0;
-    loop {
-        if regex_match_here(pat, &text[i..]) {
-            return true;
-        }
-        if i == text.len() {
-            break;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn regex_match_here(pattern: &[u8], text: &[u8]) -> bool {
-    if pattern.is_empty() {
-        return true;
-    }
-    if pattern == b"$" {
-        return text.is_empty();
-    }
-    if pattern.len() >= 2 && pattern[1] == b'*' {
-        return regex_match_star(pattern[0], &pattern[2..], text);
-    }
-    if !text.is_empty() && (pattern[0] == b'.' || pattern[0] == text[0]) {
-        return regex_match_here(&pattern[1..], &text[1..]);
-    }
-    false
-}
-
-fn regex_match_star(ch: u8, pattern: &[u8], text: &[u8]) -> bool {
-    let mut i = 0;
-    loop {
-        if regex_match_here(pattern, &text[i..]) {
-            return true;
-        }
-        if i == text.len() {
-            return false;
-        }
-        if ch != b'.' && text[i] != ch {
-            return false;
-        }
-        i += 1;
-    }
+    compile_origin_regex(pattern).is_ok_and(|pattern| pattern.is_match(value))
 }
 
 // ============================================================================
@@ -9585,6 +9797,11 @@ mod tests {
 
         let result = futures_executor::block_on(cors.before(&ctx, &mut req));
         assert!(matches!(result, ControlFlow::Continue));
+        let response = futures_executor::block_on(cors.after(&ctx, &req, Response::ok()));
+        assert_eq!(
+            header_value(&response, "access-control-allow-origin").as_deref(),
+            Some("https://api.example.com")
+        );
     }
 
     #[test]
@@ -9597,6 +9814,11 @@ mod tests {
 
         let result = futures_executor::block_on(cors.before(&ctx, &mut req));
         assert!(matches!(result, ControlFlow::Continue));
+        let response = futures_executor::block_on(cors.after(&ctx, &req, Response::ok()));
+        assert_eq!(
+            header_value(&response, "access-control-allow-origin").as_deref(),
+            Some("https://svc.example.com")
+        );
     }
 
     #[test]
@@ -9929,6 +10151,347 @@ mod tests {
         } else {
             panic!("Preflight should have been handled (Break)");
         }
+    }
+
+    fn execute_cors(cors: &Cors, request: &mut Request, response: Response) -> Response {
+        let ctx = test_context();
+        let response = match futures_executor::block_on(cors.before(&ctx, request)) {
+            ControlFlow::Continue => response,
+            ControlFlow::Break(response) => response,
+        };
+        futures_executor::block_on(cors.after(&ctx, request, response))
+    }
+
+    fn cors_preflight(method: &str, headers: Option<&str>) -> Request {
+        let mut request = Request::new(crate::Method::Options, "/resource");
+        request
+            .headers_mut()
+            .insert("origin", b"https://client.example".to_vec());
+        request
+            .headers_mut()
+            .insert("access-control-request-method", method.as_bytes().to_vec());
+        if let Some(headers) = headers {
+            request.headers_mut().insert(
+                "access-control-request-headers",
+                headers.as_bytes().to_vec(),
+            );
+        }
+        request
+    }
+
+    #[test]
+    fn cors_compiled_patterns_match_complete_origins_and_trailing_wildcards() {
+        let patterns = [
+            Cors::new().allow_origin_wildcard("https://*"),
+            Cors::new().allow_origin_wildcard("https://*.example.com*"),
+            Cors::new().allow_origin_regex(r"https://[a-z0-9-]+\.example\.com"),
+        ];
+        for cors in patterns {
+            let mut request = Request::new(crate::Method::Get, "/");
+            request
+                .headers_mut()
+                .insert("origin", b"https://api-2.example.com".to_vec());
+            let response = execute_cors(&cors, &mut request, Response::ok());
+            assert_eq!(
+                header_value(&response, "access-control-allow-origin").as_deref(),
+                Some("https://api-2.example.com")
+            );
+        }
+        let cors = Cors::new().allow_origin_regex(r"https://[a-z0-9-]+\.example\.com");
+        for origin in [
+            "https://api.example.com.evil.test",
+            "http://api.example.com",
+            "https://apiXexampleYcom",
+        ] {
+            let mut request = Request::new(crate::Method::Get, "/");
+            request
+                .headers_mut()
+                .insert("origin", origin.as_bytes().to_vec());
+            let response = execute_cors(&cors, &mut request, Response::ok());
+            assert_eq!(header_value(&response, "access-control-allow-origin"), None);
+        }
+        assert!(Cors::new().try_allow_origin_regex("[").is_err());
+        assert!(super::wildcard_match("*", "anything"));
+        assert!(super::wildcard_match("*a", "baaa"));
+    }
+
+    #[test]
+    fn cors_preflight_enforces_methods_and_requested_header_names() {
+        let cors = Cors::new()
+            .allow_any_origin()
+            .allow_methods([crate::Method::Get])
+            .allow_headers(["x-approved"]);
+        for (method, headers, expected) in [
+            (
+                "GET",
+                Some("X-Approved, content-type"),
+                crate::StatusCode::NO_CONTENT,
+            ),
+            ("POST", None, crate::StatusCode::FORBIDDEN),
+            ("get", None, crate::StatusCode::FORBIDDEN),
+            ("GET", Some("x-denied"), crate::StatusCode::FORBIDDEN),
+            ("GET", Some("authorization"), crate::StatusCode::FORBIDDEN),
+            ("GET, POST", None, crate::StatusCode::BAD_REQUEST),
+            ("", None, crate::StatusCode::BAD_REQUEST),
+            ("GET", Some("x bad"), crate::StatusCode::BAD_REQUEST),
+        ] {
+            let response =
+                execute_cors(&cors, &mut cors_preflight(method, headers), Response::ok());
+            assert_eq!(response.status(), expected, "{method} {headers:?}");
+            if expected != crate::StatusCode::NO_CONTENT {
+                assert_eq!(header_value(&response, "access-control-allow-origin"), None);
+                assert_eq!(
+                    header_value(&response, "cache-control").as_deref(),
+                    Some("no-store")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cors_wildcard_headers_explicitly_authorize_bearer_requests_in_both_credential_modes() {
+        for credentials in [false, true] {
+            for combined in [false, true] {
+                let cors = Cors::new()
+                    .allow_any_origin()
+                    .allow_credentials(credentials)
+                    .allow_headers(["*"]);
+                let mut request = cors_preflight("POST", Some("Authorization, X-Trace"));
+                if combined {
+                    request.headers_mut().append_with_separator(
+                        "access-control-request-headers",
+                        b"x-trace, CONTENT-TYPE".to_vec(),
+                        b", ",
+                    );
+                } else {
+                    request.headers_mut().append(
+                        "access-control-request-headers",
+                        b"x-trace, CONTENT-TYPE".to_vec(),
+                    );
+                }
+                let response = execute_cors(&cors, &mut request, Response::ok());
+                assert_eq!(response.status(), crate::StatusCode::NO_CONTENT);
+                assert_eq!(
+                    header_value(&response, "access-control-allow-headers").as_deref(),
+                    Some("authorization, x-trace, content-type")
+                );
+                assert_eq!(
+                    header_value(&response, "access-control-allow-origin").as_deref(),
+                    Some(if credentials {
+                        "https://client.example"
+                    } else {
+                        "*"
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cors_rejects_ambiguous_singletons_and_invalid_serialized_origins() {
+        let cors = Cors::new().allow_any_origin().allow_headers(["*"]);
+        for name in ["origin", "access-control-request-method"] {
+            for combined in [false, true] {
+                let mut request = cors_preflight("POST", None);
+                let value = request.headers().get(name).unwrap().to_vec();
+                if combined {
+                    request
+                        .headers_mut()
+                        .append_with_separator(name, value, b", ");
+                } else {
+                    request.headers_mut().append(name, value);
+                }
+                let response = execute_cors(&cors, &mut request, Response::ok());
+                assert_eq!(response.status(), crate::StatusCode::BAD_REQUEST);
+                assert_eq!(header_value(&response, "access-control-allow-origin"), None);
+            }
+        }
+        for origin in [
+            b"https://client.example/".as_slice(),
+            b"https://trusted@evil.example",
+            b"https://one.example https://two.example",
+            b"https://host:99999",
+            b"https://\xff.example",
+            b"*",
+        ] {
+            let mut request = Request::new(crate::Method::Get, "/");
+            request.headers_mut().insert("origin", origin.to_vec());
+            assert_eq!(
+                execute_cors(&cors, &mut request, Response::ok()).status(),
+                crate::StatusCode::BAD_REQUEST
+            );
+        }
+        for origin in [
+            "null",
+            "http://localhost:0",
+            "https://example.com.",
+            "https://[::1]:8443",
+            "chrome-extension://abc123",
+        ] {
+            let mut request = Request::new(crate::Method::Get, "/");
+            request
+                .headers_mut()
+                .insert("origin", origin.as_bytes().to_vec());
+            assert_eq!(
+                execute_cors(&cors, &mut request, Response::ok()).status(),
+                crate::StatusCode::OK
+            );
+        }
+    }
+
+    #[test]
+    fn cors_variation_covers_absent_and_denied_origins_without_losing_existing_fields() {
+        let cors = Cors::new().allow_origin("https://client.example");
+        for origin in [
+            None,
+            Some("https://client.example"),
+            Some("https://denied.example"),
+        ] {
+            let mut request = Request::new(crate::Method::Get, "/");
+            if let Some(origin) = origin {
+                request
+                    .headers_mut()
+                    .insert("origin", origin.as_bytes().to_vec());
+            }
+            let response = execute_cors(
+                &cors,
+                &mut request,
+                Response::ok()
+                    .header("Vary", b"Accept-Encoding, Accept".to_vec())
+                    .header("vary", b"X-API-Version".to_vec()),
+            );
+            let values = response
+                .headers()
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("vary"))
+                .flat_map(|(_, value)| std::str::from_utf8(value).unwrap().split(','))
+                .map(str::trim)
+                .collect::<Vec<_>>();
+            for name in ["Accept-Encoding", "Accept", "X-API-Version", "Origin"] {
+                assert!(values.contains(&name));
+            }
+            assert_eq!(values.iter().filter(|name| **name == "Origin").count(), 1);
+        }
+        let response = execute_cors(
+            &cors,
+            &mut Request::new(crate::Method::Get, "/"),
+            Response::ok().header("Vary", b"*".to_vec()),
+        );
+        assert_eq!(
+            response
+                .headers()
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("vary"))
+                .count(),
+            1
+        );
+        let rejected = execute_cors(&cors, &mut cors_preflight("INVALID", None), Response::ok());
+        let vary = rejected
+            .headers()
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("vary"))
+            .map(|(_, value)| std::str::from_utf8(value).unwrap())
+            .collect::<Vec<_>>();
+        assert!(vary.contains(&"Origin"));
+        assert!(vary.contains(&"Access-Control-Request-Method"));
+        assert!(vary.contains(&"Access-Control-Request-Headers"));
+    }
+
+    #[test]
+    fn cors_nested_policies_intersect_grants_and_emit_singleton_headers_once() {
+        let ctx = test_context();
+        for denied in [None, Some(0), Some(1)] {
+            let policies = [
+                Cors::new()
+                    .allow_origin(if denied == Some(0) {
+                        "https://other.example"
+                    } else {
+                        "https://client.example"
+                    })
+                    .allow_credentials(true)
+                    .expose_headers(["x-shared", "x-outer"]),
+                Cors::new()
+                    .allow_origin(if denied == Some(1) {
+                        "https://other.example"
+                    } else {
+                        "https://client.example"
+                    })
+                    .allow_credentials(false)
+                    .expose_headers(["X-Shared", "x-inner"]),
+            ];
+            let mut request = Request::new(crate::Method::Get, "/");
+            request
+                .headers_mut()
+                .insert("origin", b"https://client.example".to_vec());
+            for cors in &policies {
+                assert!(matches!(
+                    futures_executor::block_on(cors.before(&ctx, &mut request)),
+                    ControlFlow::Continue
+                ));
+            }
+            let mut response = Response::ok().header(
+                "Access-Control-Allow-Origin",
+                b"https://injected.example".to_vec(),
+            );
+            for cors in policies.iter().rev() {
+                response = futures_executor::block_on(cors.after(&ctx, &request, response));
+            }
+            assert_eq!(
+                response
+                    .headers()
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("access-control-allow-origin"))
+                    .count(),
+                usize::from(denied.is_none())
+            );
+            assert_eq!(
+                header_value(&response, "access-control-allow-credentials"),
+                None
+            );
+            if denied.is_none() {
+                assert_eq!(
+                    header_value(&response, "access-control-allow-origin").as_deref(),
+                    Some("https://client.example")
+                );
+                assert_eq!(
+                    header_value(&response, "access-control-expose-headers").as_deref(),
+                    Some("X-Shared")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cors_credentialed_exposure_wildcard_lists_actual_headers_without_cookies() {
+        let cors = Cors::new()
+            .allow_any_origin()
+            .allow_credentials(true)
+            .expose_headers(["*"]);
+        let mut request = Request::new(crate::Method::Get, "/");
+        request
+            .headers_mut()
+            .insert("origin", b"https://client.example".to_vec());
+        let response = execute_cors(
+            &cors,
+            &mut request,
+            Response::ok()
+                .header("X-Download-Id", b"42".to_vec())
+                .header("Set-Cookie", b"session=secret".to_vec()),
+        );
+        let exposed = header_value(&response, "access-control-expose-headers")
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(
+            exposed
+                .split(',')
+                .any(|name| name.trim() == "x-download-id")
+        );
+        assert!(!exposed.contains("set-cookie"));
+        assert!(!exposed.contains('*'));
+        assert_eq!(
+            header_value(&response, "set-cookie").as_deref(),
+            Some("session=secret")
+        );
     }
 
     // =========================================================================
