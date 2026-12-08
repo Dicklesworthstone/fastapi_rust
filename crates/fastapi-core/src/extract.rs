@@ -787,13 +787,62 @@ pub(crate) async fn extract_optional<T: FromRequest>(
     }
 }
 
+/// Authorization represents one credential, not a comma-separated list. Read
+/// the original fields so HTTP/1's last-value view and HTTP/2's combined view
+/// cannot select different identities from the same ambiguous request.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DuplicateAuthorization;
+
+pub(crate) fn authorization_header(req: &Request) -> Result<Option<&[u8]>, DuplicateAuthorization> {
+    let mut fields = req.headers().get_all("authorization");
+    let first = fields.next();
+    if fields.next().is_some() {
+        return Err(DuplicateAuthorization);
+    }
+    Ok(first)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TokenCredentialError {
+    InvalidScheme,
+    Empty,
+    InvalidFormat,
+}
+
+/// Basic and Bearer use token68 credentials (RFC 9110 section 11.2 and
+/// RFC 6750 section 2.1). Consume the complete field rather than silently
+/// authenticating the first word of a malformed or combined credential.
+fn token_credential<'a>(
+    header: &'a str,
+    expected_scheme: &str,
+) -> Result<&'a str, TokenCredentialError> {
+    let header = header.trim_matches([' ', '\t']);
+    let (scheme, token) = header.split_once(' ').unwrap_or((header, ""));
+    if !scheme.eq_ignore_ascii_case(expected_scheme) {
+        return Err(TokenCredentialError::InvalidScheme);
+    }
+    let token = token.trim_start_matches(' ');
+    if token.is_empty() {
+        return Err(TokenCredentialError::Empty);
+    }
+    let unpadded = token.trim_end_matches('=');
+    if unpadded.is_empty()
+        || !unpadded.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        })
+    {
+        return Err(TokenCredentialError::InvalidFormat);
+    }
+    Ok(token)
+}
+
 /// Authorization is shared by several credential extractors. A different valid
 /// scheme means this credential was not supplied; malformed input for the
-/// selected scheme still reaches its typed parser and rejection.
+/// selected scheme or multiple fields still reaches its typed rejection.
 pub(crate) fn has_other_authorization_scheme(req: &Request, expected: &str) -> bool {
-    let Some(scheme) = req
-        .headers()
-        .get("authorization")
+    let Some(scheme) = authorization_header(req)
+        .ok()
+        .flatten()
         .and_then(|header| std::str::from_utf8(header).ok())
         .and_then(|header| header.split_ascii_whitespace().next())
     else {
@@ -6186,13 +6235,25 @@ pub struct OAuth2BearerError {
 pub enum OAuth2BearerErrorKind {
     /// Authorization header is missing.
     MissingHeader,
+    /// More than one Authorization field was supplied.
+    DuplicateHeader,
     /// Authorization header doesn't start with "Bearer ".
     InvalidScheme,
     /// Token is empty after "Bearer " prefix.
     EmptyToken,
+    /// The complete credential does not follow the Bearer token grammar.
+    InvalidFormat,
 }
 
 impl OAuth2BearerError {
+    /// Create an ambiguous credentials error.
+    #[must_use]
+    pub fn duplicate_header() -> Self {
+        Self {
+            kind: OAuth2BearerErrorKind::DuplicateHeader,
+        }
+    }
+
     /// Create a new missing header error.
     #[must_use]
     pub fn missing_header() -> Self {
@@ -6216,6 +6277,14 @@ impl OAuth2BearerError {
             kind: OAuth2BearerErrorKind::EmptyToken,
         }
     }
+
+    /// Create a malformed credential error.
+    #[must_use]
+    pub fn invalid_format() -> Self {
+        Self {
+            kind: OAuth2BearerErrorKind::InvalidFormat,
+        }
+    }
 }
 
 impl fmt::Display for OAuth2BearerError {
@@ -6224,11 +6293,17 @@ impl fmt::Display for OAuth2BearerError {
             OAuth2BearerErrorKind::MissingHeader => {
                 write!(f, "Missing Authorization header")
             }
+            OAuth2BearerErrorKind::DuplicateHeader => {
+                write!(f, "Multiple Authorization headers are not allowed")
+            }
             OAuth2BearerErrorKind::InvalidScheme => {
                 write!(f, "Authorization header must use Bearer scheme")
             }
             OAuth2BearerErrorKind::EmptyToken => {
                 write!(f, "Bearer token is empty")
+            }
+            OAuth2BearerErrorKind::InvalidFormat => {
+                write!(f, "Invalid format in Bearer credentials")
             }
         }
     }
@@ -6240,18 +6315,31 @@ impl IntoResponse for OAuth2BearerError {
 
         let message = match self.kind {
             OAuth2BearerErrorKind::MissingHeader => "Not authenticated",
+            OAuth2BearerErrorKind::DuplicateHeader => {
+                "Multiple Authorization headers are not allowed"
+            }
             OAuth2BearerErrorKind::InvalidScheme => "Invalid authentication credentials",
             OAuth2BearerErrorKind::EmptyToken => "Invalid authentication credentials",
+            OAuth2BearerErrorKind::InvalidFormat => "Invalid authentication credentials",
         };
 
         let body = serde_json::json!({
             "detail": message
         });
 
-        Response::with_status(StatusCode::UNAUTHORIZED)
-            .header("www-authenticate", b"Bearer".to_vec())
-            .header("content-type", b"application/json".to_vec())
-            .body(ResponseBody::Bytes(body.to_string().into_bytes()))
+        let duplicate = self.kind == OAuth2BearerErrorKind::DuplicateHeader;
+        let response = Response::with_status(if duplicate {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::UNAUTHORIZED
+        })
+        .header("content-type", b"application/json".to_vec())
+        .body(ResponseBody::Bytes(body.to_string().into_bytes()));
+        if duplicate {
+            response
+        } else {
+            response.header("www-authenticate", b"Bearer".to_vec())
+        }
     }
 }
 
@@ -6286,25 +6374,18 @@ impl FromRequest for OAuth2PasswordBearer {
     }
 
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
-        // Get the Authorization header
-        let auth_header = req
-            .headers()
-            .get("authorization")
+        let auth_header = authorization_header(req)
+            .map_err(|_| OAuth2BearerError::duplicate_header())?
             .ok_or_else(OAuth2BearerError::missing_header)?;
 
         let auth_str =
             std::str::from_utf8(auth_header).map_err(|_| OAuth2BearerError::invalid_scheme())?;
 
-        let mut parts = auth_str.split_whitespace();
-        let scheme = parts.next().ok_or_else(OAuth2BearerError::invalid_scheme)?;
-        if !scheme.eq_ignore_ascii_case("bearer") {
-            return Err(OAuth2BearerError::invalid_scheme());
-        }
-
-        let token = parts.next().unwrap_or("");
-        if token.is_empty() {
-            return Err(OAuth2BearerError::empty_token());
-        }
+        let token = token_credential(auth_str, "Bearer").map_err(|error| match error {
+            TokenCredentialError::InvalidScheme => OAuth2BearerError::invalid_scheme(),
+            TokenCredentialError::Empty => OAuth2BearerError::empty_token(),
+            TokenCredentialError::InvalidFormat => OAuth2BearerError::invalid_format(),
+        })?;
 
         // Reject excessively long tokens to prevent memory/DoS issues
         const MAX_TOKEN_LEN: usize = 8192;
@@ -6594,6 +6675,8 @@ impl OpenIdConnectConfig {
 pub enum OpenIdConnectError {
     /// No Authorization header was supplied.
     MissingHeader,
+    /// More than one Authorization field was supplied.
+    DuplicateHeader,
     /// The supplied header is empty.
     EmptyHeader,
     /// The supplied header is not valid UTF-8.
@@ -6606,6 +6689,7 @@ impl fmt::Display for OpenIdConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::MissingHeader => "Missing Authorization header",
+            Self::DuplicateHeader => "Multiple Authorization headers are not allowed",
             Self::EmptyHeader => "Authorization header is empty",
             Self::InvalidUtf8 => "Authorization header is not valid UTF-8",
             Self::HeaderTooLong => "Authorization header exceeds 8 KiB",
@@ -6617,19 +6701,27 @@ impl IntoResponse for OpenIdConnectError {
     fn into_response(self) -> crate::response::Response {
         use crate::response::{Response, ResponseBody, StatusCode};
 
-        let detail = if self == Self::MissingHeader {
-            "Not authenticated"
-        } else {
-            "Invalid authentication credentials"
+        let detail = match self {
+            Self::MissingHeader => "Not authenticated",
+            Self::DuplicateHeader => "Multiple Authorization headers are not allowed",
+            _ => "Invalid authentication credentials",
         };
-        Response::with_status(StatusCode::UNAUTHORIZED)
-            .header("www-authenticate", b"Bearer".to_vec())
-            .header("content-type", b"application/json".to_vec())
-            .body(ResponseBody::Bytes(
-                serde_json::json!({"detail": detail})
-                    .to_string()
-                    .into_bytes(),
-            ))
+        let response = Response::with_status(if self == Self::DuplicateHeader {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::UNAUTHORIZED
+        })
+        .header("content-type", b"application/json".to_vec())
+        .body(ResponseBody::Bytes(
+            serde_json::json!({"detail": detail})
+                .to_string()
+                .into_bytes(),
+        ));
+        if self == Self::DuplicateHeader {
+            response
+        } else {
+            response.header("www-authenticate", b"Bearer".to_vec())
+        }
     }
 }
 
@@ -6650,9 +6742,8 @@ impl FromRequest for OpenIdConnect {
     }
 
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
-        let header = req
-            .headers()
-            .get("authorization")
+        let header = authorization_header(req)
+            .map_err(|_| OpenIdConnectError::DuplicateHeader)?
             .ok_or(OpenIdConnectError::MissingHeader)?;
         if header.is_empty() {
             return Err(OpenIdConnectError::EmptyHeader);
@@ -6968,6 +7059,10 @@ impl BasicAuth {
     fn decode_credentials(encoded: &str) -> Option<(String, String)> {
         // Base64 decode
         let decoded_bytes = base64_decode(encoded)?;
+        // RFC 7617 excludes ASCII control characters from both components.
+        if decoded_bytes.iter().any(u8::is_ascii_control) {
+            return None;
+        }
         let decoded = std::str::from_utf8(&decoded_bytes).ok()?;
 
         // Split on first colon (password may contain colons)
@@ -6979,7 +7074,9 @@ impl BasicAuth {
     }
 }
 
-/// Simple base64 decoder (standard alphabet).
+/// Decode canonical RFC 4648 base64 using the standard alphabet. Basic
+/// credentials must consume complete quartets, with exact terminal padding
+/// and zero pad bits; otherwise a malformed suffix can decode to a valid prefix.
 #[allow(clippy::cast_sign_loss)] // value is validated >= 0 before cast
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
     const DECODE_TABLE: [i8; 256] = {
@@ -6993,8 +7090,14 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
         table
     };
 
-    let input = input.trim_end_matches('=');
-    let bytes = input.as_bytes();
+    let unpadded = input.trim_end_matches('=');
+    let padding = input.len() - unpadded.len();
+    if !input.len().is_multiple_of(4)
+        || !matches!((padding, unpadded.len() % 4), (0, 0) | (1, 3) | (2, 2))
+    {
+        return None;
+    }
+    let bytes = unpadded.as_bytes();
     let output_len = bytes.len() * 3 / 4;
     let mut output = Vec::with_capacity(output_len);
 
@@ -7015,6 +7118,9 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
 
+    if buffer & ((1 << bits_collected) - 1) != 0 {
+        return None;
+    }
     Some(output)
 }
 
@@ -7030,6 +7136,8 @@ pub struct BasicAuthError {
 pub enum BasicAuthErrorKind {
     /// Authorization header is missing.
     MissingHeader,
+    /// More than one Authorization field was supplied.
+    DuplicateHeader,
     /// Authorization header doesn't use Basic scheme.
     InvalidScheme,
     /// Base64 decoding failed.
@@ -7039,6 +7147,14 @@ pub enum BasicAuthErrorKind {
 }
 
 impl BasicAuthError {
+    /// Create an ambiguous credentials error.
+    #[must_use]
+    pub fn duplicate_header() -> Self {
+        Self {
+            kind: BasicAuthErrorKind::DuplicateHeader,
+        }
+    }
+
     /// Create a missing header error.
     #[must_use]
     pub fn missing_header() -> Self {
@@ -7078,6 +7194,9 @@ impl fmt::Display for BasicAuthError {
             BasicAuthErrorKind::MissingHeader => {
                 write!(f, "Missing Authorization header")
             }
+            BasicAuthErrorKind::DuplicateHeader => {
+                write!(f, "Multiple Authorization headers are not allowed")
+            }
             BasicAuthErrorKind::InvalidScheme => {
                 write!(f, "Authorization header must use Basic scheme")
             }
@@ -7097,6 +7216,7 @@ impl IntoResponse for BasicAuthError {
 
         let message = match self.kind {
             BasicAuthErrorKind::MissingHeader => "Not authenticated",
+            BasicAuthErrorKind::DuplicateHeader => "Multiple Authorization headers are not allowed",
             BasicAuthErrorKind::InvalidScheme => "Invalid authentication credentials",
             BasicAuthErrorKind::InvalidEncoding => "Invalid authentication credentials",
             BasicAuthErrorKind::InvalidFormat => "Invalid authentication credentials",
@@ -7106,10 +7226,19 @@ impl IntoResponse for BasicAuthError {
             "detail": message
         });
 
-        Response::with_status(StatusCode::UNAUTHORIZED)
-            .header("www-authenticate", b"Basic realm=\"api\"".to_vec())
-            .header("content-type", b"application/json".to_vec())
-            .body(ResponseBody::Bytes(body.to_string().into_bytes()))
+        let duplicate = self.kind == BasicAuthErrorKind::DuplicateHeader;
+        let response = Response::with_status(if duplicate {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::UNAUTHORIZED
+        })
+        .header("content-type", b"application/json".to_vec())
+        .body(ResponseBody::Bytes(body.to_string().into_bytes()));
+        if duplicate {
+            response
+        } else {
+            response.header("www-authenticate", b"Basic realm=\"api\"".to_vec())
+        }
     }
 }
 
@@ -7138,26 +7267,20 @@ impl FromRequest for BasicAuth {
     }
 
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
-        // Get the Authorization header
-        let auth_header = req
-            .headers()
-            .get("authorization")
+        let auth_header = authorization_header(req)
+            .map_err(|_| BasicAuthError::duplicate_header())?
             .ok_or_else(BasicAuthError::missing_header)?;
 
         // Convert to string
         let auth_str =
             std::str::from_utf8(auth_header).map_err(|_| BasicAuthError::invalid_encoding())?;
 
-        let mut parts = auth_str.split_whitespace();
-        let scheme = parts.next().ok_or_else(BasicAuthError::invalid_scheme)?;
-        if !scheme.eq_ignore_ascii_case("basic") {
-            return Err(BasicAuthError::invalid_scheme());
-        }
-
-        let encoded = parts.next().unwrap_or("");
-        if encoded.is_empty() {
-            return Err(BasicAuthError::invalid_format());
-        }
+        let encoded = token_credential(auth_str, "Basic").map_err(|error| match error {
+            TokenCredentialError::InvalidScheme => BasicAuthError::invalid_scheme(),
+            TokenCredentialError::Empty | TokenCredentialError::InvalidFormat => {
+                BasicAuthError::invalid_format()
+            }
+        })?;
 
         // Reject excessively long credentials to prevent memory/DoS issues
         const MAX_ENCODED_LEN: usize = 8192;
@@ -7166,8 +7289,8 @@ impl FromRequest for BasicAuth {
         }
 
         // Decode and parse credentials
-        let (username, password) = BasicAuth::decode_credentials(encoded.trim())
-            .ok_or_else(BasicAuthError::invalid_format)?;
+        let (username, password) =
+            BasicAuth::decode_credentials(encoded).ok_or_else(BasicAuthError::invalid_format)?;
 
         Ok(BasicAuth::new(username, password))
     }
@@ -7214,15 +7337,27 @@ pub struct BearerTokenError {
 pub enum BearerTokenErrorKind {
     /// Authorization header is missing.
     MissingHeader,
+    /// More than one Authorization field was supplied.
+    DuplicateHeader,
     /// Authorization header isn't valid UTF-8.
     InvalidUtf8,
     /// Authorization header doesn't use the Bearer scheme.
     InvalidScheme,
     /// Authorization header has `Bearer` but no token value.
     EmptyToken,
+    /// The complete credential does not follow the Bearer token grammar.
+    InvalidFormat,
 }
 
 impl BearerTokenError {
+    /// Create an ambiguous credentials error.
+    #[must_use]
+    pub fn duplicate_header() -> Self {
+        Self {
+            kind: BearerTokenErrorKind::DuplicateHeader,
+        }
+    }
+
     #[must_use]
     pub fn missing_header() -> Self {
         Self {
@@ -7250,17 +7385,31 @@ impl BearerTokenError {
             kind: BearerTokenErrorKind::EmptyToken,
         }
     }
+
+    /// Create a malformed credential error.
+    #[must_use]
+    pub fn invalid_format() -> Self {
+        Self {
+            kind: BearerTokenErrorKind::InvalidFormat,
+        }
+    }
 }
 
 impl fmt::Display for BearerTokenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
             BearerTokenErrorKind::MissingHeader => write!(f, "Missing Authorization header"),
+            BearerTokenErrorKind::DuplicateHeader => {
+                write!(f, "Multiple Authorization headers are not allowed")
+            }
             BearerTokenErrorKind::InvalidUtf8 => write!(f, "Invalid Authorization header encoding"),
             BearerTokenErrorKind::InvalidScheme => {
                 write!(f, "Authorization header must use Bearer scheme")
             }
             BearerTokenErrorKind::EmptyToken => write!(f, "Bearer token is empty"),
+            BearerTokenErrorKind::InvalidFormat => {
+                write!(f, "Invalid format in Bearer credentials")
+            }
         }
     }
 }
@@ -7272,16 +7421,29 @@ impl IntoResponse for BearerTokenError {
         // Match FastAPI's typical shape for auth failures: 401 + WWW-Authenticate.
         let detail = match self.kind {
             BearerTokenErrorKind::MissingHeader => "Not authenticated",
+            BearerTokenErrorKind::DuplicateHeader => {
+                "Multiple Authorization headers are not allowed"
+            }
             BearerTokenErrorKind::InvalidUtf8 => "Invalid authentication credentials",
             BearerTokenErrorKind::InvalidScheme => "Invalid authentication credentials",
             BearerTokenErrorKind::EmptyToken => "Invalid authentication credentials",
+            BearerTokenErrorKind::InvalidFormat => "Invalid authentication credentials",
         };
 
         let body = serde_json::json!({ "detail": detail });
-        Response::with_status(StatusCode::UNAUTHORIZED)
-            .header("www-authenticate", b"Bearer".to_vec())
-            .header("content-type", b"application/json".to_vec())
-            .body(ResponseBody::Bytes(body.to_string().into_bytes()))
+        let duplicate = self.kind == BearerTokenErrorKind::DuplicateHeader;
+        let response = Response::with_status(if duplicate {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::UNAUTHORIZED
+        })
+        .header("content-type", b"application/json".to_vec())
+        .body(ResponseBody::Bytes(body.to_string().into_bytes()));
+        if duplicate {
+            response
+        } else {
+            response.header("www-authenticate", b"Bearer".to_vec())
+        }
     }
 }
 
@@ -7310,24 +7472,18 @@ impl FromRequest for BearerToken {
     }
 
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
-        let auth_header = req
-            .headers()
-            .get("authorization")
+        let auth_header = authorization_header(req)
+            .map_err(|_| BearerTokenError::duplicate_header())?
             .ok_or_else(BearerTokenError::missing_header)?;
 
         let auth_str =
             std::str::from_utf8(auth_header).map_err(|_| BearerTokenError::invalid_utf8())?;
 
-        let mut parts = auth_str.split_whitespace();
-        let scheme = parts.next().ok_or_else(BearerTokenError::invalid_scheme)?;
-        if !scheme.eq_ignore_ascii_case("bearer") {
-            return Err(BearerTokenError::invalid_scheme());
-        }
-
-        let token = parts.next().unwrap_or("").trim();
-        if token.is_empty() {
-            return Err(BearerTokenError::empty_token());
-        }
+        let token = token_credential(auth_str, "Bearer").map_err(|error| match error {
+            TokenCredentialError::InvalidScheme => BearerTokenError::invalid_scheme(),
+            TokenCredentialError::Empty => BearerTokenError::empty_token(),
+            TokenCredentialError::InvalidFormat => BearerTokenError::invalid_format(),
+        })?;
 
         // Reject excessively long tokens to prevent memory/DoS issues
         const MAX_TOKEN_LEN: usize = 8192;
@@ -7502,6 +7658,8 @@ pub enum ApiKeyErrorKind {
     Empty,
     /// The header carrying the key is not valid UTF-8.
     InvalidUtf8,
+    /// The configured source contains more than one value for the key.
+    Duplicate,
 }
 
 impl ApiKeyError {
@@ -7534,6 +7692,16 @@ impl ApiKeyError {
             name: name.into(),
         }
     }
+
+    /// Create an ambiguous API key error.
+    #[must_use]
+    pub fn duplicate(location: ApiKeyLocation, name: impl Into<String>) -> Self {
+        Self {
+            kind: ApiKeyErrorKind::Duplicate,
+            location,
+            name: name.into(),
+        }
+    }
 }
 
 impl fmt::Display for ApiKeyError {
@@ -7557,6 +7725,9 @@ impl fmt::Display for ApiKeyError {
                     location_name, self.name
                 )
             }
+            ApiKeyErrorKind::Duplicate => {
+                write!(f, "Multiple API keys in {} '{}'", location_name, self.name)
+            }
         }
     }
 }
@@ -7565,13 +7736,22 @@ impl IntoResponse for ApiKeyError {
     fn into_response(self) -> crate::response::Response {
         use crate::response::{Response, ResponseBody, StatusCode};
 
+        let duplicate = self.kind == ApiKeyErrorKind::Duplicate;
         let body = serde_json::json!({
-            "detail": "Not authenticated"
+            "detail": if duplicate {
+                "Multiple API key values are not allowed"
+            } else {
+                "Not authenticated"
+            }
         });
 
-        Response::with_status(StatusCode::UNAUTHORIZED)
-            .header("content-type", b"application/json".to_vec())
-            .body(ResponseBody::Bytes(body.to_string().into_bytes()))
+        Response::with_status(if duplicate {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::UNAUTHORIZED
+        })
+        .header("content-type", b"application/json".to_vec())
+        .body(ResponseBody::Bytes(body.to_string().into_bytes()))
     }
 }
 
@@ -7602,26 +7782,50 @@ impl FromRequest for ApiKey {
             });
 
         let key = match location {
-            ApiKeyLocation::Header => match req.headers().get(name) {
-                Some(value) => Some(
-                    std::str::from_utf8(value)
-                        .map_err(|_| ApiKeyError::invalid_utf8(location, name))?
-                        .trim()
-                        .to_owned(),
-                ),
-                None => None,
-            },
-            ApiKeyLocation::Query => QueryParams::for_request(req).get(name).map(str::to_owned),
-            ApiKeyLocation::Cookie => match req.headers().get("cookie") {
-                Some(value) => {
-                    let header = std::str::from_utf8(value)
-                        .map_err(|_| ApiKeyError::invalid_utf8(location, name))?;
-                    parse_cookies(header)
-                        .find(|(cookie_name, _)| *cookie_name == name)
-                        .map(|(_, value)| value.to_owned())
+            ApiKeyLocation::Header => {
+                let mut fields = req.headers().get_all(name);
+                let first = fields.next();
+                if fields.next().is_some() {
+                    return Err(ApiKeyError::duplicate(location, name));
                 }
-                None => None,
-            },
+                first
+                    .map(|value| {
+                        std::str::from_utf8(value)
+                            .map(str::trim)
+                            .map(str::to_owned)
+                            .map_err(|_| ApiKeyError::invalid_utf8(location, name))
+                    })
+                    .transpose()?
+            }
+            ApiKeyLocation::Query => {
+                let params = QueryParams::for_request(req);
+                let mut values = params
+                    .pairs()
+                    .iter()
+                    .filter(|(key, _)| key == name)
+                    .map(|(_, value)| value);
+                let first = values.next();
+                if values.next().is_some() {
+                    return Err(ApiKeyError::duplicate(location, name));
+                }
+                first.cloned()
+            }
+            ApiKeyLocation::Cookie => {
+                let mut selected = None;
+                for field in req.headers().get_all("cookie") {
+                    let header = std::str::from_utf8(field)
+                        .map_err(|_| ApiKeyError::invalid_utf8(location, name))?;
+                    for (_, value) in
+                        parse_cookies(header).filter(|(cookie_name, _)| *cookie_name == name)
+                    {
+                        if selected.is_some() {
+                            return Err(ApiKeyError::duplicate(location, name));
+                        }
+                        selected = Some(value.to_owned());
+                    }
+                }
+                selected
+            }
         }
         .ok_or_else(|| ApiKeyError::missing(location, name))?;
 

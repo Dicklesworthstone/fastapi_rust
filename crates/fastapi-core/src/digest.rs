@@ -98,6 +98,8 @@ pub struct DigestAuthError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DigestAuthErrorKind {
     MissingHeader,
+    /// More than one Authorization field was supplied.
+    DuplicateHeader,
     InvalidUtf8,
     InvalidScheme,
     /// The transport did not preserve the original encoded request target.
@@ -116,6 +118,9 @@ impl fmt::Display for DigestAuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             DigestAuthErrorKind::MissingHeader => write!(f, "Missing Authorization header"),
+            DigestAuthErrorKind::DuplicateHeader => {
+                write!(f, "Multiple Authorization headers are not allowed")
+            }
             DigestAuthErrorKind::InvalidUtf8 => write!(f, "Invalid Authorization header encoding"),
             DigestAuthErrorKind::InvalidScheme => {
                 write!(f, "Authorization header must use Digest scheme")
@@ -147,6 +152,9 @@ impl IntoResponse for DigestAuthError {
 
         let detail = match self.kind {
             DigestAuthErrorKind::MissingHeader => "Not authenticated",
+            DigestAuthErrorKind::DuplicateHeader => {
+                "Multiple Authorization headers are not allowed"
+            }
             DigestAuthErrorKind::InvalidUtf8 => "Invalid authentication credentials",
             DigestAuthErrorKind::InvalidScheme => "Invalid authentication credentials",
             DigestAuthErrorKind::MissingRequestTarget => {
@@ -165,7 +173,9 @@ impl IntoResponse for DigestAuthError {
 
         let status = if matches!(
             self.kind,
-            DigestAuthErrorKind::MissingRequestTarget | DigestAuthErrorKind::RequestTargetMismatch
+            DigestAuthErrorKind::DuplicateHeader
+                | DigestAuthErrorKind::MissingRequestTarget
+                | DigestAuthErrorKind::RequestTargetMismatch
         ) {
             StatusCode::BAD_REQUEST
         } else {
@@ -204,9 +214,13 @@ impl FromRequest for DigestAuth {
     }
 
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
-        let auth_header = req.headers().get("authorization").ok_or(DigestAuthError {
-            kind: DigestAuthErrorKind::MissingHeader,
-        })?;
+        let auth_header = crate::extract::authorization_header(req)
+            .map_err(|_| DigestAuthError {
+                kind: DigestAuthErrorKind::DuplicateHeader,
+            })?
+            .ok_or(DigestAuthError {
+                kind: DigestAuthErrorKind::MissingHeader,
+            })?;
         let auth_str = std::str::from_utf8(auth_header).map_err(|_| DigestAuthError {
             kind: DigestAuthErrorKind::InvalidUtf8,
         })?;

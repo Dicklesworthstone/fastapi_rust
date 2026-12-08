@@ -6,6 +6,371 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+mod credential_ambiguity {
+    use super::*;
+    use fastapi_core::{
+        ApiKey, ApiKeyConfig, AppBuilder, BasicAuth, BearerToken, BoxFuture, DigestAuth,
+        FromRequest, IntoResponse, Method, OAuth2AuthorizationCodeBearer, OAuth2PasswordBearer,
+        OpenIdConnect, RouteEntry,
+    };
+
+    fn credential<'a, T: FromRequest + Send + 'static>(
+        ctx: &'a RequestContext,
+        request: &'a mut Request,
+    ) -> BoxFuture<'a, Response> {
+        Box::pin(async move {
+            if request.path().ends_with("/optional") {
+                match Option::<T>::from_request(ctx, request).await {
+                    Ok(Some(_)) => Response::ok().body_text("credential-selected"),
+                    Ok(None) => Response::ok().body_text("credential-absent"),
+                    Err(error) => error.into_response(),
+                }
+            } else {
+                match T::from_request(ctx, request).await {
+                    Ok(_) => Response::ok().body_text("credential-selected"),
+                    Err(error) => error.into_response(),
+                }
+            }
+        })
+    }
+
+    fn routes<T: FromRequest + Send + 'static>(builder: AppBuilder, path: &str) -> AppBuilder {
+        builder
+            .route_entry(RouteEntry::new_boxed(Method::Get, path, credential::<T>))
+            .route_entry(RouteEntry::new_boxed(
+                Method::Get,
+                format!("{path}/optional"),
+                credential::<T>,
+            ))
+    }
+
+    struct Case {
+        target: String,
+        fields: Vec<(String, String)>,
+        status: u16,
+        body: &'static str,
+    }
+
+    impl Case {
+        fn new(
+            target: impl Into<String>,
+            fields: &[(&str, &str)],
+            status: u16,
+            body: &'static str,
+        ) -> Self {
+            Self {
+                target: target.into(),
+                fields: fields
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+                status,
+                body,
+            }
+        }
+    }
+
+    fn connect(addr: SocketAddr) -> TcpStream {
+        let stream = TcpStream::connect(addr).expect("credential client connects");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+    }
+
+    fn check_http1_and_http2(app: App, cases: &[Case], erased_handler: bool) {
+        let (server, addr, thread) = if erased_handler {
+            spawn_server_handler(&(Arc::new(app) as Arc<dyn fastapi_core::Handler>))
+        } else {
+            spawn_server(app)
+        };
+        for case in cases {
+            let mut client = connect(addr);
+            write!(
+                client,
+                "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n",
+                case.target
+            )
+            .unwrap();
+            for (name, value) in &case.fields {
+                write!(client, "{name}: {value}\r\n").unwrap();
+            }
+            client.write_all(b"\r\n").unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            let (headers, body) = response.split_once("\r\n\r\n").expect("HTTP/1 response");
+            assert!(
+                headers.starts_with(&format!("HTTP/1.1 {} ", case.status)),
+                "handler={erased_handler}, target={}: {response}",
+                case.target,
+            );
+            assert!(body.contains(case.body), "{}: {response}", case.target);
+            assert_eq!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("\r\nwww-authenticate:"),
+                case.status == 401,
+                "{}: {headers}",
+                case.target,
+            );
+            if case.status != 200 {
+                assert!(!body.contains("credential-selected"));
+                assert!(!body.contains("credential-absent"));
+            }
+        }
+
+        let mut client = connect(addr);
+        client.write_all(PREFACE).unwrap();
+        write_frame(&mut client, 0x4, 0, 0, &[]);
+        read_settings_handshake(&mut client);
+        write_frame(&mut client, 0x4, 1, 0, &[]);
+        let mut decoder = fastapi_http::http2::HpackDecoder::new();
+        for (index, case) in cases.iter().enumerate() {
+            let id = u32::try_from(index).unwrap() * 2 + 1;
+            let mut request = Vec::new();
+            for (name, value) in [
+                (":method", "GET"),
+                (":path", case.target.as_str()),
+                (":scheme", "http"),
+                (":authority", "localhost"),
+            ] {
+                fastapi_http::http2::hpack_encode_literal_without_indexing(
+                    &mut request,
+                    name.as_bytes(),
+                    value.as_bytes(),
+                );
+            }
+            for (name, value) in &case.fields {
+                fastapi_http::http2::hpack_encode_literal_without_indexing(
+                    &mut request,
+                    name.to_ascii_lowercase().as_bytes(),
+                    value.as_bytes(),
+                );
+            }
+            write_frame(&mut client, 0x1, 0x5, id, &request);
+            let headers = decoder.decode(&read_header_block(&mut client, id)).unwrap();
+            assert!(
+                headers.contains(&(b":status".to_vec(), case.status.to_string().into_bytes())),
+                "handler={erased_handler}, target={}: {headers:?}",
+                case.target,
+            );
+            let bytes = read_data_body(&mut client, id);
+            let body = std::str::from_utf8(&bytes).unwrap();
+            assert!(body.contains(case.body), "{}: {body}", case.target);
+            assert_eq!(
+                headers
+                    .iter()
+                    .any(|(name, _)| name.as_slice() == b"www-authenticate"),
+                case.status == 401,
+                "{}: {headers:?}",
+                case.target,
+            );
+            if case.status != 200 {
+                assert!(!body.contains("credential-selected"));
+                assert!(!body.contains("credential-absent"));
+            }
+        }
+        client.shutdown(Shutdown::Both).unwrap();
+        server.shutdown();
+        drop(TcpStream::connect(addr));
+        thread.join().expect("credential server joins");
+    }
+
+    #[test]
+    fn authorization_ambiguity_and_incomplete_tokens_fail_over_both_protocols() {
+        let mut cases = Vec::new();
+        for path in [
+            "/basic",
+            "/bearer",
+            "/password",
+            "/code",
+            "/oidc",
+            "/digest",
+        ] {
+            let optional = format!("{path}/optional");
+            for target in [path, optional.as_str()] {
+                for fields in [
+                    [
+                        ("Authorization", "Bearer token"),
+                        ("AUTHORIZATION", "Basic dXNlcjpwYXNz"),
+                    ],
+                    [
+                        ("Authorization", "Basic dXNlcjpwYXNz"),
+                        ("AUTHORIZATION", "Bearer token"),
+                    ],
+                    [
+                        ("Authorization", "Bearer token"),
+                        ("AUTHORIZATION", "Bearer token"),
+                    ],
+                ] {
+                    cases.push(Case::new(
+                        target,
+                        &fields,
+                        400,
+                        "Multiple Authorization headers are not allowed",
+                    ));
+                }
+            }
+            cases.push(Case::new(optional, &[], 200, "credential-absent"));
+        }
+        for (path, value) in [
+            ("/basic", "Basic dXNlcjpwYXNz"),
+            ("/bearer", "bEaReR   aZ09-._~+/=="),
+            ("/password", "Bearer token"),
+            ("/code", "Bearer token"),
+            ("/oidc", "Custom opaque credentials"),
+            (
+                "/digest",
+                "Digest username=\"user\", realm=\"api\", nonce=\"nonce\", uri=\"/digest\", response=\"0123456789abcdef0123456789abcdef\"",
+            ),
+        ] {
+            cases.push(Case::new(
+                path,
+                &[("Authorization", value)],
+                200,
+                "credential-selected",
+            ));
+        }
+        for (path, value) in [
+            ("/basic/optional", "Bearer token"),
+            ("/bearer/optional", "Basic dXNlcjpwYXNz"),
+            ("/password/optional", "Basic dXNlcjpwYXNz"),
+            ("/code/optional", "Basic dXNlcjpwYXNz"),
+            ("/digest/optional", "Bearer token"),
+        ] {
+            cases.push(Case::new(
+                path,
+                &[("Authorization", value)],
+                200,
+                "credential-absent",
+            ));
+        }
+        for (path, value) in [
+            ("/basic", "Basic dXNlcjpwYXNz ignored"),
+            ("/basic/optional", "Basic dXNlcjpwYXNzA"),
+            ("/basic/optional", "Basic On=="),
+            ("/bearer", "Bearer token ignored"),
+            ("/bearer/optional", "Bearer token, Bearer second"),
+            ("/bearer/optional", "Bearer token=inside"),
+            ("/password/optional", "Bearer token ignored"),
+            ("/code/optional", "Bearer token ignored"),
+        ] {
+            cases.push(Case::new(
+                path,
+                &[("Authorization", value)],
+                401,
+                "Invalid authentication credentials",
+            ));
+        }
+        for erased_handler in [false, true] {
+            let builder = routes::<BasicAuth>(App::builder(), "/basic");
+            let builder = routes::<BearerToken>(builder, "/bearer");
+            let builder = routes::<OAuth2PasswordBearer>(builder, "/password");
+            let builder = routes::<OAuth2AuthorizationCodeBearer>(builder, "/code");
+            let builder = routes::<OpenIdConnect>(builder, "/oidc");
+            let app = routes::<DigestAuth>(builder, "/digest").build();
+            check_http1_and_http2(app, &cases, erased_handler);
+        }
+    }
+
+    #[test]
+    fn api_key_source_ambiguity_is_preserved_through_http1_http2_and_mounts() {
+        let cases = [
+            Case::new(
+                "/header/key",
+                &[("X-API-Key", "one"), ("x-api-key", "two")],
+                400,
+                "Multiple API key values",
+            ),
+            Case::new(
+                "/header/key/optional",
+                &[("X-API-Key", "same"), ("X-API-Key", "same")],
+                400,
+                "Multiple API key values",
+            ),
+            Case::new(
+                "/header/key",
+                &[
+                    ("X-API-Key", "single,opaque"),
+                    ("X-Other", "one"),
+                    ("X-Other", "two"),
+                ],
+                200,
+                "credential-selected",
+            ),
+            Case::new("/header/key/optional", &[], 200, "credential-absent"),
+            Case::new(
+                "/query/key?api_key=one&api_key=two",
+                &[],
+                400,
+                "Multiple API key values",
+            ),
+            Case::new(
+                "/query/key/optional?api_key=same&api%5Fkey=same",
+                &[],
+                400,
+                "Multiple API key values",
+            ),
+            Case::new(
+                "/query/key?api_key=one&other=one&other=two",
+                &[],
+                200,
+                "credential-selected",
+            ),
+            Case::new(
+                "/query/key/optional?other=one&other=two",
+                &[],
+                200,
+                "credential-absent",
+            ),
+            Case::new(
+                "/cookie/key",
+                &[("Cookie", "api_key=one; api_key=two")],
+                400,
+                "Multiple API key values",
+            ),
+            Case::new(
+                "/cookie/key/optional",
+                &[("Cookie", "api_key=same"), ("Cookie", "api_key=same")],
+                400,
+                "Multiple API key values",
+            ),
+            Case::new(
+                "/cookie/key",
+                &[
+                    ("Cookie", "other=one"),
+                    ("Cookie", "api_key=one; other=two"),
+                ],
+                200,
+                "credential-selected",
+            ),
+            Case::new(
+                "/cookie/key/optional",
+                &[("Cookie", "other=one"), ("Cookie", "other=two")],
+                200,
+                "credential-absent",
+            ),
+        ];
+        for erased_handler in [false, true] {
+            let mut builder = App::builder();
+            for (path, config) in [
+                ("/header", ApiKeyConfig::header("X-API-Key")),
+                ("/query", ApiKeyConfig::query("api_key")),
+                ("/cookie", ApiKeyConfig::cookie("api_key")),
+            ] {
+                builder = builder.mount(
+                    path,
+                    routes::<ApiKey>(App::builder().state(config), "/key").build(),
+                );
+            }
+            check_http1_and_http2(builder.build(), &cases, erased_handler);
+        }
+    }
+}
+
 mod digest_request_targets {
     use super::*;
     use fastapi_core::{

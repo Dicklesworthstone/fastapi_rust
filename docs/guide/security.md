@@ -86,6 +86,46 @@ let app = App::builder()
     .build();
 ```
 
+## Complete, Unambiguous Credentials
+
+Built-in authentication extractors require exactly one credential from their
+configured source. `BasicAuth`, `BearerToken`, both OAuth2 Bearer extractors,
+`OpenIdConnect`, and `DigestAuth` reject multiple original `Authorization` fields
+with HTTP 400 and a typed `DuplicateHeader` error. Identical repeated values are
+also rejected. No authentication challenge is emitted for this malformed
+request. This policy is consistent across the native HTTP/1 and HTTP/2 servers
+and `TestClient`, even when their scalar header views combine values differently.
+
+`Authorization` contains a single credential under
+[RFC 9110 section 11.6.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-11.6.2).
+Basic and Bearer extraction consumes the complete field: an extra word, a
+comma-separated second credential, an embedded control character, or invalid
+token punctuation is rejected instead of authenticating a valid prefix. Bearer
+credentials follow [RFC 6750 section 2.1](https://www.rfc-editor.org/rfc/rfc6750.html#section-2.1),
+including one or more spaces after the case-insensitive scheme and padding only
+at the end of the token. Basic credentials use canonical
+[RFC 4648 Base64](https://www.rfc-editor.org/rfc/rfc4648.html#section-4): complete
+quartets, the correct number of padding characters, and zero unused padding
+bits. A trailing partial sextet cannot silently disappear during decoding.
+Decoded Basic usernames and passwords reject ASCII control characters while
+preserving UTF-8 and colons within the password. Malformed single credentials retain their existing
+HTTP 401 responses. A single Digest field can still contain its ordinary comma
+separated parameters; `OpenIdConnect` still returns one complete header verbatim
+for application validation.
+
+`ApiKey` applies the same single-value rule to its configured header, decoded
+query parameter, or cookie name. Repeated selected keys return HTTP 400 with
+`ApiKeyErrorKind::Duplicate`. Cookie lookup examines every original `Cookie`
+field, so a unique key remains available when an unrelated cookie is sent in
+another field. Repetition of unrelated query parameters or cookie names is
+allowed.
+
+Wrapping an extractor in `Option` preserves these errors. An absent credential
+can still become `None`, and an optional scheme-specific extractor can still
+decline one different authentication scheme. Two competing credentials cannot
+be treated as anonymous input or select whichever identity happens to be last.
+Applications must still validate the extracted credential and authorize access.
+
 ## OAuth2 Password Forms
 
 Token endpoints can extract URL-encoded OAuth2 password credentials directly:
@@ -188,9 +228,13 @@ also apply after `verify_for_request` returns `Ok(true)`.
 
 ## Authentication Middleware
 
-Create an authentication middleware:
+Use the built-in extractor inside custom middleware so malformed or ambiguous
+credentials receive the same rejections as typed handlers:
 
 ```rust
+use fastapi_rust::core::{BoxFuture, ControlFlow, Middleware, constant_time_eq};
+use fastapi_rust::prelude::*;
+
 struct ApiKeyAuth {
     expected_key: String,
 }
@@ -200,19 +244,16 @@ impl Middleware for ApiKeyAuth {
 
     fn before<'a>(
         &'a self,
-        _ctx: &'a RequestContext,
+        ctx: &'a RequestContext,
         req: &'a mut Request,
-    ) -> BoxFuture<'a, ControlFlow<Response>> {
-        let expected = self.expected_key.clone();
+    ) -> BoxFuture<'a, ControlFlow> {
         Box::pin(async move {
-            match req.header("X-API-Key") {
-                Some(key) if key == expected.as_bytes() => {
+            match ApiKey::from_request(ctx, req).await {
+                Ok(key) if constant_time_eq(key.key.as_bytes(), self.expected_key.as_bytes()) => {
                     ControlFlow::Continue
                 }
-                _ => ControlFlow::Stop(
-                    Response::with_status(StatusCode::UNAUTHORIZED)
-                        .header("WWW-Authenticate", "API-Key")
-                ),
+                Ok(_) => ControlFlow::Break(HttpError::unauthorized().into_response()),
+                Err(error) => ControlFlow::Break(error.into_response()),
             }
         })
     }
