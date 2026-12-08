@@ -89,3 +89,45 @@ fn document_whole_and_embedded_schemas_instead_of_query_parameters() {
     assert!(fields["properties"].get("line").is_some());
     assert_eq!(fields["properties"]["count"]["type"], "integer");
 }
+
+#[post("/upload-proof")]
+async fn upload_proof(trailers: RequestTrailers, #[body] value: String) -> Json<String> {
+    let mut result = value;
+    if let Some(fields) = trailers.get() {
+        for proof in fields.get_all("x-proof") {
+            result.push('/');
+            result.push_str(&String::from_utf8_lossy(proof));
+        }
+    }
+    Json(result)
+}
+
+#[test]
+fn typed_trailers_coexist_with_json_body_extraction() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let app = App::builder().route_entry(upload_proof_route()).build();
+    let wire = b"POST /upload-proof HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nX-Proof: initial\r\n\r\n6\r\n\"body\"\r\n0\r\nX-Proof: one\r\nX-Proof: two\r\n\r\n";
+    let mut request = fastapi_rust::http::Parser::new().parse(wire).unwrap();
+    let ctx = RequestContext::new(Cx::for_testing(), 1);
+    let response = match std::pin::pin!(app.handle(&ctx, &mut request))
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(response) => response,
+        Poll::Pending => panic!("a buffered body and typed trailer handle must be immediately ready"),
+    };
+    assert_eq!(response.status(), StatusCode::OK);
+    let fastapi_rust::ResponseBody::Bytes(bytes) = response.body_ref() else {
+        panic!("expected a JSON response");
+    };
+    assert_eq!(serde_json::from_slice::<String>(bytes).unwrap(), "body/one/two");
+
+    let plain = TestClient::new(app)
+        .post("/upload-proof")
+        .header("X-Proof", b"initial".to_vec())
+        .json(&"body")
+        .send();
+    assert_eq!(plain.json::<String>().unwrap(), "body");
+}

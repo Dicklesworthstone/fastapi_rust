@@ -229,14 +229,27 @@ impl RequestAuthority {
 /// Clone the handle before moving a streaming body into an async handler. After
 /// successfully consuming the body, `get` returns its trailing fields when any
 /// were supplied. Malformed or interrupted trailer sections are never published.
-#[derive(Debug, Clone)]
-pub struct RequestTrailers(Arc<OnceLock<Headers>>);
+/// Typed routes can declare this extractor alongside a body parameter. Extraction
+/// only captures the handle and never polls or consumes the request body.
+#[derive(Debug, Clone, Default)]
+pub struct RequestTrailers(Option<Arc<OnceLock<Headers>>>);
 
 impl RequestTrailers {
     /// Return the completed, nonempty trailer section if available.
     #[must_use]
     pub fn get(&self) -> Option<&Headers> {
-        self.0.get()
+        self.0.as_deref()?.get()
+    }
+}
+
+impl crate::FromRequest for RequestTrailers {
+    type Error = std::convert::Infallible;
+
+    async fn from_request(
+        _ctx: &crate::RequestContext,
+        req: &mut Request,
+    ) -> Result<Self, Self::Error> {
+        Ok(req.trailer_handle().unwrap_or_default())
     }
 }
 
@@ -977,7 +990,7 @@ impl Request {
     #[doc(hidden)]
     pub fn prepare_trailers(&mut self) -> Arc<OnceLock<Headers>> {
         let slot = Arc::new(OnceLock::new());
-        self.insert_extension(RequestTrailers(Arc::clone(&slot)));
+        self.insert_extension(RequestTrailers(Some(Arc::clone(&slot))));
         slot
     }
 

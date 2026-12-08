@@ -116,7 +116,7 @@ pub use multipart::{
 pub use ndjson::{NDJSON_CONTENT_TYPE, NdjsonResponse, NdjsonStream, ndjson_iter, ndjson_response};
 pub use request::{
     BackgroundTasks, BackgroundTasksInner, Body, Headers, HttpVersion, Method, Request,
-    RequestAuthority, RequestBodyStream, RequestBodyStreamError,
+    RequestAuthority, RequestBodyStream, RequestBodyStreamError, RequestTrailers,
 };
 // Shared transport adapter used by HTTP owners and integration tests.
 #[doc(hidden)]
