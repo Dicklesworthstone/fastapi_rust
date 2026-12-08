@@ -7,6 +7,10 @@
 
 use std::fmt;
 
+mod media_type;
+
+pub use media_type::{MediaType, MediaTypeError};
+
 /// HTTP method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Method {

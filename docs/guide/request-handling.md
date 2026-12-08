@@ -289,6 +289,22 @@ A failed value in `{"items":{"a.b":[{"quantity":0}]}}` can report
 including dots and numeric strings. Error lists use lexical key order and
 preserve each value's validator order.
 
+## Request media types
+
+`Json<T>` and `Form<T>` validate the complete `Content-Type` field before selecting
+a body parser. Media type and parameter names are case-insensitive. JSON accepts
+`application/json` and application subtypes ending in `+json`; form extraction
+accepts `application/x-www-form-urlencoded`. Quoted parameters may contain
+semicolons, commas, and escaped quotes. `JsonConfig::content_type` selects a custom
+media type using the same grammar and ignores valid parameter values when matching.
+
+A missing or valid unsupported media type returns 415 for a required body.
+Malformed fields, repeated `Content-Type` header lines, and duplicate parameter
+names return 400, including on optional bodies. The original header occurrences
+are checked consistently across HTTP/1 and HTTP/2. An empty optional body may omit
+`Content-Type` or supply a valid different media type. These failures retain
+`JsonExtractError` or `FormExtractError` for registered exception handlers.
+
 ## Embedded and multiple JSON body parameters
 
 Declare a plain Rust argument with `#[body]` to extract the entire JSON value.

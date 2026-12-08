@@ -787,6 +787,37 @@ pub(crate) fn authorization_header(req: &Request) -> Result<Option<&[u8]>, Dupli
     Ok(first)
 }
 
+/// Content-Type is a singleton field. Validate the original occurrences before
+/// choosing a body parser so HTTP/1 and HTTP/2 cannot disagree about its meaning.
+#[derive(Debug)]
+pub(crate) enum ContentTypeError {
+    Duplicate,
+    Malformed(fastapi_types::MediaTypeError),
+}
+
+impl fmt::Display for ContentTypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Duplicate => f.write_str("Multiple Content-Type header fields are not allowed"),
+            Self::Malformed(error) => write!(f, "Invalid Content-Type: {error}"),
+        }
+    }
+}
+
+pub(crate) fn content_type_header(
+    req: &Request,
+) -> Result<Option<fastapi_types::MediaType<'_>>, ContentTypeError> {
+    let mut fields = req.headers().get_all("content-type");
+    let first = fields.next();
+    if fields.next().is_some() {
+        return Err(ContentTypeError::Duplicate);
+    }
+    first
+        .map(fastapi_types::MediaType::parse)
+        .transpose()
+        .map_err(ContentTypeError::Malformed)
+}
+
 #[derive(Debug, Clone, Copy)]
 enum TokenCredentialError {
     InvalidScheme,
@@ -1392,6 +1423,7 @@ impl JsonConfig {
 ///
 /// # Error Responses
 ///
+/// - **400 Bad Request**: Content-Type is malformed or repeated
 /// - **415 Unsupported Media Type**: Content-Type is not `application/json`
 /// - **413 Payload Too Large**: Body exceeds configured size limit
 /// - **422 Unprocessable Entity**: JSON parsing failed
@@ -1439,6 +1471,11 @@ impl<T> DerefMut for Json<T> {
 /// Error returned when JSON extraction fails.
 #[derive(Debug)]
 pub enum JsonExtractError {
+    /// The Content-Type field is malformed or appears more than once.
+    InvalidContentType {
+        /// Why the field cannot safely select a body parser.
+        message: String,
+    },
     /// Content-Type header is missing or not application/json.
     UnsupportedMediaType {
         /// The actual Content-Type received (if any).
@@ -1474,6 +1511,7 @@ pub enum JsonExtractError {
 impl std::fmt::Display for JsonExtractError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidContentType { message } => f.write_str(message),
             Self::UnsupportedMediaType { actual } => {
                 if let Some(ct) = actual {
                     write!(f, "Unsupported Content-Type for JSON body: {ct}")
@@ -1557,6 +1595,9 @@ impl IntoResponse for JsonExtractError {
 
     fn into_response(self) -> crate::response::Response {
         match self {
+            Self::InvalidContentType { message } => HttpError::bad_request()
+                .with_detail(message)
+                .into_response(),
             Self::UnsupportedMediaType { .. } => HttpError::unsupported_media_type()
                 .with_detail(self.to_string())
                 .into_response(),
@@ -1622,28 +1663,25 @@ async fn read_json_body(
     allow_empty: bool,
 ) -> Result<Vec<u8>, JsonExtractError> {
     body_read_checkpoint(ctx).map_err(JsonExtractError::from)?;
-    let content_type = req
-        .headers()
-        .get("content-type")
-        .and_then(|value| std::str::from_utf8(value).ok());
+    let content_type =
+        content_type_header(req).map_err(|error| JsonExtractError::InvalidContentType {
+            message: error.to_string(),
+        })?;
     let default_config = JsonConfig::default();
     let config = extractor_config::<JsonConfig>(req).unwrap_or(&default_config);
-    let is_json = content_type.is_some_and(|ct| {
-        let media_type = ct.split(';').next().unwrap_or_default().trim();
+    let is_json = content_type.as_ref().is_some_and(|media_type| {
         if let Some(expected) = &config.content_type {
-            let expected = expected.split(';').next().unwrap_or_default().trim();
-            return !expected.is_empty() && media_type.eq_ignore_ascii_case(expected);
+            return fastapi_types::MediaType::parse(expected.as_bytes())
+                .is_ok_and(|expected| media_type.matches(expected.type_(), expected.subtype()));
         }
-        media_type.split_once('/').is_some_and(|(kind, subtype)| {
-            kind.eq_ignore_ascii_case("application")
-                && (subtype.eq_ignore_ascii_case("json")
-                    || subtype.rsplit_once('+').is_some_and(|(name, suffix)| {
-                        !name.is_empty() && suffix.eq_ignore_ascii_case("json")
-                    }))
-        })
+        media_type.is_json()
     });
     let mut content_type_error = (!is_json).then(|| JsonExtractError::UnsupportedMediaType {
-        actual: content_type.map(String::from),
+        actual: req
+            .headers()
+            .get_all("content-type")
+            .next()
+            .map(|value| String::from_utf8_lossy(value).into_owned()),
     });
     if !allow_empty && let Some(error) = content_type_error.take() {
         return Err(error);
@@ -8229,6 +8267,8 @@ pub struct FormExtractError {
 /// The specific kind of form extraction error.
 #[derive(Debug)]
 pub enum FormExtractErrorKind {
+    /// The Content-Type field is malformed or appears more than once.
+    InvalidContentType(String),
     /// Wrong content type.
     WrongContentType {
         /// The actual content type received.
@@ -8302,6 +8342,7 @@ impl From<BodyReadError> for FormExtractError {
 impl fmt::Display for FormExtractError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
+            FormExtractErrorKind::InvalidContentType(message) => f.write_str(message),
             FormExtractErrorKind::WrongContentType { actual } => {
                 if let Some(ct) = actual {
                     write!(
@@ -8351,6 +8392,9 @@ impl IntoResponse for FormExtractError {
         }
 
         let (status, detail) = match &self.kind {
+            FormExtractErrorKind::InvalidContentType(_) => {
+                (StatusCode::BAD_REQUEST, self.to_string())
+            }
             FormExtractErrorKind::WrongContentType { .. } => {
                 (StatusCode::UNSUPPORTED_MEDIA_TYPE, self.to_string())
             }
@@ -8530,6 +8574,12 @@ async fn optional_form_present(
     ctx: &RequestContext,
     req: &mut Request,
 ) -> Result<bool, FormExtractError> {
+    body_read_checkpoint(ctx).map_err(FormExtractError::from)?;
+    // Absence may skip media selection, but cannot hide ambiguous or malformed
+    // metadata that another layer could interpret differently.
+    content_type_header(req).map_err(|error| FormExtractError {
+        kind: FormExtractErrorKind::InvalidContentType(error.to_string()),
+    })?;
     let limit = DEFAULT_JSON_LIMIT.min(ctx.max_body_size());
     optional_body_present(ctx, req, limit)
         .await
@@ -8560,23 +8610,19 @@ where
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         body_read_checkpoint(ctx).map_err(FormExtractError::from)?;
-        // Check content type
-        let content_type = req
-            .headers()
-            .get("content-type")
-            .and_then(|v| std::str::from_utf8(v).ok());
-
-        let is_form = content_type.is_some_and(|ct| {
-            ct.split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-        });
+        let content_type = content_type_header(req).map_err(|error| FormExtractError {
+            kind: FormExtractErrorKind::InvalidContentType(error.to_string()),
+        })?;
+        let is_form = content_type
+            .as_ref()
+            .is_some_and(|media_type| media_type.matches("application", "x-www-form-urlencoded"));
 
         if !is_form {
             return Err(FormExtractError::wrong_content_type(
-                content_type.map(String::from),
+                req.headers()
+                    .get_all("content-type")
+                    .next()
+                    .map(|value| String::from_utf8_lossy(value).into_owned()),
             ));
         }
 
