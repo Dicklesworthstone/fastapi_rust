@@ -2176,7 +2176,12 @@ pub struct CsrfConfig {
     pub header_name: String,
     /// CSRF protection mode (default: DoubleSubmit).
     pub mode: CsrfMode,
-    /// Whether to rotate token on each request (default: false).
+    /// Whether to issue a fresh token on each accepted request (default: false).
+    ///
+    /// Unsafe requests are validated against the incoming token before rotation.
+    /// The new token is available to the handler and returned in `Set-Cookie`.
+    /// Double-submit validation is stateless: rotation replaces the browser's
+    /// cookie, but does not maintain a server-side revocation list.
     pub rotate_token: bool,
     /// Whether in production mode (affects Secure cookie flag).
     pub production: bool,
@@ -2225,7 +2230,7 @@ impl CsrfConfig {
         self
     }
 
-    /// Enables token rotation on each request.
+    /// Enables token rotation on each accepted request, including unsafe methods.
     #[must_use]
     pub fn rotate_token(mut self, rotate: bool) -> Self {
         self.rotate_token = rotate;
@@ -2258,6 +2263,12 @@ impl CsrfConfig {
 ///    and sets it in a cookie if not present.
 /// 2. For state-changing methods (POST, PUT, DELETE, PATCH): validates that
 ///    the token in the header matches the token in the cookie.
+/// 3. With rotation enabled, generates a fresh token after validation and makes
+///    that same token available in the request extension and response cookie.
+///
+/// State-changing requests reject repeated CSRF header fields or duplicate
+/// occurrences of the configured cookie instead of selecting one value.
+/// Separate Cookie fields carrying distinct cookie names remain supported.
 ///
 /// # Example
 ///
@@ -2279,6 +2290,19 @@ impl CsrfConfig {
 #[derive(Debug, Clone)]
 pub struct CsrfMiddleware {
     config: CsrfConfig,
+}
+
+/// Accepted CSRF policies share one token and cookie policy per cookie name.
+/// Keeping issuance separate from the public token extension prevents a
+/// rejected request or handler-supplied extension from creating a cookie.
+#[derive(Default)]
+struct PendingCsrfCookies(Vec<PendingCsrfCookie>);
+
+struct PendingCsrfCookie {
+    name: String,
+    token: CsrfToken,
+    secure: bool,
+    issue_cookie: bool,
 }
 
 impl Default for CsrfMiddleware {
@@ -2313,38 +2337,52 @@ impl CsrfMiddleware {
         )
     }
 
-    /// Extracts the CSRF token from the cookie header.
-    fn get_cookie_token(&self, req: &Request) -> Option<String> {
-        let cookie_header = req.headers().get("cookie")?;
-        let cookie_str = std::str::from_utf8(cookie_header).ok()?;
-
-        // Parse cookie header: "name1=value1; name2=value2"
-        for part in cookie_str.split(';') {
-            let part = part.trim();
-            if let Some((name, value)) = part.split_once('=')
-                && name.trim() == self.config.cookie_name
-            {
-                return Some(value.trim().to_string());
+    /// Read every original Cookie field; HTTP/2 may split distinct cookies into
+    /// separate fields, but two occurrences of the CSRF cookie are ambiguous.
+    fn get_cookie_token(&self, req: &Request) -> Result<Option<String>, &'static str> {
+        let mut token = None;
+        for field in req.headers().get_all("cookie") {
+            let cookies = std::str::from_utf8(field).map_err(|_| "Invalid CSRF cookie")?;
+            for part in cookies.split(';') {
+                if let Some((name, value)) = part.trim_matches([' ', '\t']).split_once('=')
+                    && name.trim_matches([' ', '\t']) == self.config.cookie_name
+                {
+                    if token.is_some() {
+                        return Err("Multiple CSRF cookies are not allowed");
+                    }
+                    token = Some(value.trim_matches([' ', '\t']).to_owned());
+                }
             }
         }
-        None
+        Ok(token.filter(|value| !value.is_empty()))
     }
 
     /// Extracts the CSRF token from the request header.
-    fn get_header_token(&self, req: &Request) -> Option<String> {
-        let header_value = req.headers().get(&self.config.header_name)?;
-        std::str::from_utf8(header_value)
-            .ok()
-            .map(|s| s.trim().to_string())
+    fn get_header_token(&self, req: &Request) -> Result<Option<String>, &'static str> {
+        let mut fields = req.headers().get_all(&self.config.header_name);
+        let Some(value) = fields.next() else {
+            return Ok(None);
+        };
+        if fields.next().is_some() {
+            return Err("Multiple CSRF token headers are not allowed");
+        }
+        let token = std::str::from_utf8(value)
+            .map_err(|_| "Invalid CSRF token header")?
+            .trim_matches([' ', '\t']);
+        Ok((!token.is_empty()).then(|| token.to_owned()))
     }
 
     /// Validates the CSRF token for state-changing requests.
-    fn validate_token(&self, req: &Request) -> Result<Option<CsrfToken>, Response> {
-        let header_token = self.get_header_token(req);
+    fn validate_token(&self, req: &Request) -> Result<CsrfToken, Response> {
+        let header_token = self
+            .get_header_token(req)
+            .map_err(|message| self.csrf_error_response(message))?;
 
         match self.config.mode {
             CsrfMode::DoubleSubmit => {
-                let cookie_token = self.get_cookie_token(req);
+                let cookie_token = self
+                    .get_cookie_token(req)
+                    .map_err(|message| self.csrf_error_response(message))?;
 
                 match (header_token, cookie_token) {
                     (Some(header), Some(cookie))
@@ -2354,14 +2392,14 @@ impl CsrfMiddleware {
                                 cookie.as_bytes(),
                             ) =>
                     {
-                        Ok(Some(CsrfToken::new(header)))
+                        Ok(CsrfToken::new(header))
                     }
                     (None, _) | (_, None) => Err(self.csrf_error_response("CSRF token missing")),
                     _ => Err(self.csrf_error_response("CSRF token mismatch")),
                 }
             }
             CsrfMode::HeaderOnly => match header_token {
-                Some(token) if !token.is_empty() => Ok(Some(CsrfToken::new(token))),
+                Some(token) if !token.is_empty() => Ok(CsrfToken::new(token)),
                 _ => Err(self.csrf_error_response("CSRF token missing in header")),
             },
         }
@@ -2391,6 +2429,38 @@ impl CsrfMiddleware {
             .body(crate::response::ResponseBody::Bytes(body.into_bytes()))
     }
 
+    fn prepare_token(&self, req: &mut Request, token: CsrfToken, issue_cookie: bool) {
+        if req.get_extension::<PendingCsrfCookies>().is_none() {
+            req.insert_extension(PendingCsrfCookies::default());
+        }
+        let pending = req
+            .get_extension_mut::<PendingCsrfCookies>()
+            .expect("CSRF policy state was initialized");
+        let token = if let Some(cookie) = pending
+            .0
+            .iter_mut()
+            .find(|cookie| cookie.name == self.config.cookie_name)
+        {
+            // An inner policy cannot remove an outer policy's Secure flag or
+            // cancel a token rotation that has already been accepted.
+            cookie.secure |= self.config.production;
+            if issue_cookie || !cookie.issue_cookie {
+                cookie.token = token;
+            }
+            cookie.issue_cookie |= issue_cookie;
+            cookie.token.clone()
+        } else {
+            pending.0.push(PendingCsrfCookie {
+                name: self.config.cookie_name.clone(),
+                token: token.clone(),
+                secure: self.config.production,
+                issue_cookie,
+            });
+            token
+        };
+        req.insert_extension(token);
+    }
+
     /// Creates the Set-Cookie header value for a CSRF token.
     fn make_set_cookie_header_value(cookie_name: &str, token: &str, production: bool) -> Vec<u8> {
         let mut cookie = format!("{}={}; Path=/; SameSite=Strict", cookie_name, token);
@@ -2413,22 +2483,41 @@ impl Middleware for CsrfMiddleware {
     ) -> BoxFuture<'a, ControlFlow> {
         Box::pin(async move {
             if Self::is_safe_method(req.method()) {
-                // Safe methods: generate token if not present
-                let existing_token = self.get_cookie_token(req);
-                let token = existing_token
-                    .map(CsrfToken::new)
-                    .unwrap_or_else(CsrfToken::generate);
-                req.insert_extension(token);
+                let existing_token = match self.get_cookie_token(req) {
+                    Ok(token) => token,
+                    Err(message) => {
+                        let _ = req.take_extension::<PendingCsrfCookies>();
+                        let _ = req.take_extension::<CsrfToken>();
+                        return ControlFlow::Break(self.csrf_error_response(message));
+                    }
+                };
+                let (token, issue_cookie) = match existing_token {
+                    Some(token) if !self.config.rotate_token => (CsrfToken::new(token), false),
+                    _ => (CsrfToken::generate(), true),
+                };
+                self.prepare_token(req, token, issue_cookie);
                 ControlFlow::Continue
             } else {
-                // State-changing methods: validate token
+                // Never rotate an unvalidated request: a forged POST must not
+                // change the browser's token or reach the application handler.
                 match self.validate_token(req) {
-                    Ok(Some(token)) => {
-                        req.insert_extension(token);
+                    Ok(token) => {
+                        let token = if self.config.rotate_token {
+                            CsrfToken::generate()
+                        } else {
+                            token
+                        };
+                        self.prepare_token(req, token, self.config.rotate_token);
                         ControlFlow::Continue
                     }
-                    Ok(None) => ControlFlow::Continue,
-                    Err(response) => ControlFlow::Break(response),
+                    Err(response) => {
+                        // A later CSRF policy can reject a request accepted by
+                        // an earlier policy, including one using another name.
+                        // None of their pending rotations may reach the client.
+                        let _ = req.take_extension::<PendingCsrfCookies>();
+                        let _ = req.take_extension::<CsrfToken>();
+                        ControlFlow::Break(response)
+                    }
                 }
             }
         })
@@ -2438,28 +2527,32 @@ impl Middleware for CsrfMiddleware {
         &'a self,
         _ctx: &'a RequestContext,
         req: &'a Request,
-        response: Response,
+        mut response: Response,
     ) -> BoxFuture<'a, Response> {
-        let config = self.config.clone();
-        let is_safe = Self::is_safe_method(req.method());
-        let existing_cookie_token = self.get_cookie_token(req);
-        let token = req.get_extension::<CsrfToken>().cloned();
-
         Box::pin(async move {
-            // Set cookie for safe methods if:
-            // 1. No cookie exists yet, or
-            // 2. Token rotation is enabled
-            if is_safe {
-                let should_set_cookie = existing_cookie_token.is_none() || config.rotate_token;
-
-                if should_set_cookie && let Some(token) = token {
-                    let cookie_value = Self::make_set_cookie_header_value(
-                        &config.cookie_name,
-                        token.as_str(),
-                        config.production,
-                    );
-                    return response.header("set-cookie", cookie_value);
-                }
+            if let Some(cookie) = req
+                .get_extension::<PendingCsrfCookies>()
+                .and_then(|pending| {
+                    pending.0.iter().find(|cookie| {
+                        cookie.name == self.config.cookie_name && cookie.issue_cookie
+                    })
+                })
+            {
+                // Publish one authoritative cookie for this policy, preserving
+                // application cookies and tokens issued by other CSRF policies.
+                response.headers_mut().retain(|(name, value)| {
+                    !name.eq_ignore_ascii_case("set-cookie")
+                        || std::str::from_utf8(value)
+                            .ok()
+                            .and_then(|cookie| cookie.split_once('='))
+                            .is_none_or(|(name, _)| name.trim() != self.config.cookie_name)
+                });
+                let cookie_value = Self::make_set_cookie_header_value(
+                    &cookie.name,
+                    cookie.token.as_str(),
+                    cookie.secure,
+                );
+                return response.header("set-cookie", cookie_value);
             }
             response
         })
@@ -11428,8 +11521,13 @@ mod tests {
         let response = Response::ok();
         let result = futures_executor::block_on(csrf.after(&ctx, &req, response));
 
-        // Should set a new cookie even though one exists
-        assert!(header_value(&result, "set-cookie").is_some());
+        let next = req.get_extension::<CsrfToken>().unwrap().as_str();
+        assert_ne!(next, "old-token");
+        assert_eq!(next.len(), 64);
+        assert_eq!(
+            header_value(&result, "set-cookie").unwrap(),
+            format!("csrf_token={next}; Path=/; SameSite=Strict; Secure")
+        );
     }
 
     #[test]
@@ -11937,11 +12035,324 @@ mod tests {
         let result = futures_executor::block_on(csrf.after(&ctx, &req, response));
 
         let cookie_value = header_value(&result, "set-cookie").unwrap();
-        // When rotation is enabled, old token is reused from cookie parse, but
-        // the cookie IS set (which the before phase stored in extension).
-        // The existing token from cookie is used, so cookie_value will contain old_token.
-        // This verifies the Set-Cookie is emitted even with an existing cookie.
-        assert!(cookie_value.starts_with("csrf_token="));
+        let next_token = req.get_extension::<CsrfToken>().unwrap().as_str();
+        assert_ne!(next_token, old_token);
+        assert_eq!(
+            cookie_value,
+            format!("csrf_token={next_token}; Path=/; SameSite=Strict; Secure")
+        );
+    }
+
+    #[test]
+    fn csrf_rotates_only_after_validating_each_unsafe_method() {
+        let csrf = CsrfMiddleware::with_config(CsrfConfig::new().rotate_token(true));
+        let ctx = test_context();
+        for method in [
+            crate::request::Method::Post,
+            crate::request::Method::Put,
+            crate::request::Method::Patch,
+            crate::request::Method::Delete,
+        ] {
+            let mut req = Request::new(method, "/change");
+            req.headers_mut()
+                .insert("cookie", b"csrf_token=old-token".to_vec());
+            req.headers_mut()
+                .insert("x-csrf-token", b"old-token".to_vec());
+            assert!(futures_executor::block_on(csrf.before(&ctx, &mut req)).is_continue());
+            let next_token = req.get_extension::<CsrfToken>().unwrap().as_str();
+            assert_ne!(next_token, "old-token");
+            assert_eq!(next_token.len(), 64);
+            let response = futures_executor::block_on(csrf.after(&ctx, &req, Response::ok()));
+            assert_eq!(
+                header_value(&response, "set-cookie").unwrap(),
+                format!("csrf_token={next_token}; Path=/; SameSite=Strict; Secure")
+            );
+        }
+    }
+
+    #[test]
+    fn csrf_rejected_request_does_not_issue_a_cookie_from_an_unvalidated_extension() {
+        let csrf = CsrfMiddleware::with_config(CsrfConfig::new().rotate_token(true));
+        let ctx = test_context();
+        let mut req = Request::new(crate::request::Method::Post, "/change");
+        req.insert_extension(CsrfToken::new("injected"));
+        req.headers_mut()
+            .insert("cookie", b"csrf_token=expected".to_vec());
+        req.headers_mut().insert("x-csrf-token", b"forged".to_vec());
+        let ControlFlow::Break(response) = futures_executor::block_on(csrf.before(&ctx, &mut req))
+        else {
+            panic!("a mismatched token must be rejected before rotation");
+        };
+        assert!(req.get_extension::<CsrfToken>().is_none());
+        let response = futures_executor::block_on(csrf.after(&ctx, &req, response));
+        assert_eq!(response.status(), crate::response::StatusCode::FORBIDDEN);
+        assert!(header_value(&response, "set-cookie").is_none());
+    }
+
+    #[test]
+    fn csrf_rejects_ambiguous_original_headers_and_cookies() {
+        let csrf = CsrfMiddleware::with_config(CsrfConfig::new().rotate_token(true));
+        let ctx = test_context();
+        for combined in [false, true] {
+            for duplicate_cookie in [false, true] {
+                for other in ["token", "other-token", ""] {
+                    let mut req = Request::new(crate::request::Method::Post, "/change");
+                    req.headers_mut()
+                        .insert("cookie", b"csrf_token=token".to_vec());
+                    req.headers_mut().insert("x-csrf-token", b"token".to_vec());
+                    let (name, value, separator) = if duplicate_cookie {
+                        ("cookie", format!("csrf_token={other}"), b"; ".as_slice())
+                    } else {
+                        ("x-csrf-token", other.to_owned(), b", ".as_slice())
+                    };
+                    if combined {
+                        req.headers_mut().append_with_separator(
+                            name,
+                            value.into_bytes(),
+                            separator,
+                        );
+                    } else {
+                        req.headers_mut().append(name, value.into_bytes());
+                    }
+                    let ControlFlow::Break(response) =
+                        futures_executor::block_on(csrf.before(&ctx, &mut req))
+                    else {
+                        panic!("ambiguous CSRF inputs must not select one matching value");
+                    };
+                    let response = futures_executor::block_on(csrf.after(&ctx, &req, response));
+                    assert_eq!(response.status(), crate::response::StatusCode::FORBIDDEN);
+                    assert!(header_value(&response, "set-cookie").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn csrf_accepts_distinct_split_cookies_and_repairs_an_empty_cookie() {
+        let csrf = CsrfMiddleware::new();
+        let ctx = test_context();
+        let mut req = Request::new(crate::request::Method::Post, "/change");
+        req.headers_mut().append("cookie", b"session=user".to_vec());
+        req.headers_mut()
+            .append("cookie", b"csrf_token=token".to_vec());
+        req.headers_mut().append("cookie", b"theme=dark".to_vec());
+        req.headers_mut().insert("x-csrf-token", b"token".to_vec());
+        assert!(futures_executor::block_on(csrf.before(&ctx, &mut req)).is_continue());
+        assert_eq!(req.get_extension::<CsrfToken>().unwrap().as_str(), "token");
+        let response = futures_executor::block_on(csrf.after(&ctx, &req, Response::ok()));
+        assert!(header_value(&response, "set-cookie").is_none());
+
+        let mut empty = Request::new(crate::request::Method::Get, "/form");
+        empty
+            .headers_mut()
+            .insert("cookie", b"csrf_token=".to_vec());
+        assert!(futures_executor::block_on(csrf.before(&ctx, &mut empty)).is_continue());
+        assert_eq!(
+            empty.get_extension::<CsrfToken>().unwrap().as_str().len(),
+            64
+        );
+        let response = futures_executor::block_on(csrf.after(&ctx, &empty, Response::ok()));
+        assert!(header_value(&response, "set-cookie").is_some());
+    }
+
+    #[test]
+    fn csrf_rotation_preserves_other_cookies_and_publishes_one_authoritative_token() {
+        let csrf = CsrfMiddleware::with_config(CsrfConfig::new().rotate_token(true));
+        let ctx = test_context();
+        let mut req = Request::new(crate::request::Method::Get, "/form");
+        assert!(futures_executor::block_on(csrf.before(&ctx, &mut req)).is_continue());
+        let response = Response::ok()
+            .header("set-cookie", b"session=user; Path=/; HttpOnly".to_vec())
+            .header("Set-Cookie", b"csrf_token=stale; Path=/".to_vec());
+        let response = futures_executor::block_on(csrf.after(&ctx, &req, response));
+        let cookies = response
+            .headers()
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, value)| std::str::from_utf8(value).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(cookies.len(), 2);
+        assert!(cookies.contains(&"session=user; Path=/; HttpOnly"));
+        assert!(
+            cookies.contains(
+                &format!(
+                    "csrf_token={}; Path=/; SameSite=Strict; Secure",
+                    req.get_extension::<CsrfToken>().unwrap().as_str()
+                )
+                .as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn csrf_nested_same_cookie_preserves_rotation_and_secure_in_both_policy_orders() {
+        let ctx = test_context();
+        for method in [crate::request::Method::Get, crate::request::Method::Post] {
+            for (outer_rotate, inner_rotate) in [(true, false), (false, true), (true, true)] {
+                for (outer_secure, inner_secure) in [(true, false), (false, true)] {
+                    let outer = CsrfMiddleware::with_config(
+                        CsrfConfig::new()
+                            .rotate_token(outer_rotate)
+                            .production(outer_secure),
+                    );
+                    let inner = CsrfMiddleware::with_config(
+                        CsrfConfig::new()
+                            .rotate_token(inner_rotate)
+                            .production(inner_secure),
+                    );
+                    let mut req = Request::new(method, "/form");
+                    req.headers_mut()
+                        .insert("cookie", b"csrf_token=old-token".to_vec());
+                    req.headers_mut()
+                        .insert("x-csrf-token", b"old-token".to_vec());
+                    assert!(futures_executor::block_on(outer.before(&ctx, &mut req)).is_continue());
+                    let outer_token = req.get_extension::<CsrfToken>().unwrap().clone();
+                    assert!(futures_executor::block_on(inner.before(&ctx, &mut req)).is_continue());
+                    let handler_token = req.get_extension::<CsrfToken>().unwrap().as_str();
+                    assert_ne!(handler_token, "old-token");
+                    if outer_rotate && !inner_rotate {
+                        assert_eq!(handler_token, outer_token.as_str());
+                    }
+                    let response =
+                        futures_executor::block_on(inner.after(&ctx, &req, Response::ok()));
+                    let response = futures_executor::block_on(outer.after(&ctx, &req, response));
+                    let cookies = response
+                        .headers()
+                        .iter()
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+                        .map(|(_, value)| std::str::from_utf8(value).unwrap())
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        cookies,
+                        [format!(
+                            "csrf_token={handler_token}; Path=/; SameSite=Strict; Secure"
+                        )]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn csrf_nested_nonrotating_policies_keep_the_existing_cookie() {
+        let ctx = test_context();
+        let outer = CsrfMiddleware::new();
+        let inner = CsrfMiddleware::with_config(CsrfConfig::new().production(false));
+        let mut req = Request::new(crate::request::Method::Post, "/change");
+        req.headers_mut()
+            .insert("cookie", b"csrf_token=existing".to_vec());
+        req.headers_mut()
+            .insert("x-csrf-token", b"existing".to_vec());
+        assert!(futures_executor::block_on(outer.before(&ctx, &mut req)).is_continue());
+        assert!(futures_executor::block_on(inner.before(&ctx, &mut req)).is_continue());
+        assert_eq!(
+            req.get_extension::<CsrfToken>().unwrap().as_str(),
+            "existing"
+        );
+        let response = futures_executor::block_on(inner.after(&ctx, &req, Response::ok()));
+        let response = futures_executor::block_on(outer.after(&ctx, &req, response));
+        assert!(header_value(&response, "set-cookie").is_none());
+    }
+
+    #[test]
+    fn csrf_nested_rejection_cancels_pending_cookies_from_every_policy() {
+        let ctx = test_context();
+        for (outer_name, inner_name) in [
+            ("csrf_a", "csrf_b"),
+            ("csrf_b", "csrf_a"),
+            ("csrf_a", "csrf_a"),
+        ] {
+            for method in [crate::request::Method::Get, crate::request::Method::Post] {
+                let outer = CsrfMiddleware::with_config(
+                    CsrfConfig::new()
+                        .cookie_name(outer_name)
+                        .header_name("x-outer-csrf")
+                        .rotate_token(true),
+                );
+                let inner = CsrfMiddleware::with_config(
+                    CsrfConfig::new()
+                        .cookie_name(inner_name)
+                        .header_name("x-inner-csrf")
+                        .rotate_token(true),
+                );
+                let mut req = Request::new(method, "/change");
+                req.headers_mut()
+                    .append("cookie", format!("{outer_name}=old-token").into_bytes());
+                if inner_name != outer_name {
+                    req.headers_mut()
+                        .append("cookie", format!("{inner_name}=old-token").into_bytes());
+                }
+                req.headers_mut()
+                    .insert("x-outer-csrf", b"old-token".to_vec());
+                req.headers_mut().insert("x-inner-csrf", b"forged".to_vec());
+                assert!(futures_executor::block_on(outer.before(&ctx, &mut req)).is_continue());
+                if method == crate::request::Method::Get {
+                    // Simulate an inner adapter appending another original
+                    // field after the outer policy has accepted its input.
+                    req.headers_mut()
+                        .append("cookie", format!("{inner_name}=other-token").into_bytes());
+                }
+                let ControlFlow::Break(response) =
+                    futures_executor::block_on(inner.before(&ctx, &mut req))
+                else {
+                    panic!("the inner CSRF policy must reject its invalid input");
+                };
+                assert!(req.get_extension::<CsrfToken>().is_none());
+                let response = futures_executor::block_on(inner.after(&ctx, &req, response));
+                let response = futures_executor::block_on(outer.after(&ctx, &req, response));
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                assert!(header_value(&response, "set-cookie").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn csrf_nested_distinct_names_keep_their_own_tokens_and_cookie_attributes() {
+        let ctx = test_context();
+        for (outer_name, inner_name) in [("csrf_a", "csrf_b"), ("csrf_b", "csrf_a")] {
+            let outer = CsrfMiddleware::with_config(
+                CsrfConfig::new().cookie_name(outer_name).rotate_token(true),
+            );
+            let inner = CsrfMiddleware::with_config(
+                CsrfConfig::new()
+                    .cookie_name(inner_name)
+                    .rotate_token(true)
+                    .production(false),
+            );
+            let mut req = Request::new(crate::request::Method::Get, "/form");
+            assert!(futures_executor::block_on(outer.before(&ctx, &mut req)).is_continue());
+            let outer_token = req.get_extension::<CsrfToken>().unwrap().clone();
+            assert!(futures_executor::block_on(inner.before(&ctx, &mut req)).is_continue());
+            let inner_token = req.get_extension::<CsrfToken>().unwrap();
+            assert_ne!(outer_token.as_str(), inner_token.as_str());
+            let response = futures_executor::block_on(inner.after(&ctx, &req, Response::ok()));
+            let response = futures_executor::block_on(outer.after(&ctx, &req, response));
+            let cookies = response
+                .headers()
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+                .map(|(_, value)| std::str::from_utf8(value).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(cookies.len(), 2);
+            assert!(
+                cookies.contains(
+                    &format!(
+                        "{outer_name}={}; Path=/; SameSite=Strict; Secure",
+                        outer_token.as_str()
+                    )
+                    .as_str()
+                )
+            );
+            assert!(
+                cookies.contains(
+                    &format!(
+                        "{inner_name}={}; Path=/; SameSite=Strict",
+                        inner_token.as_str()
+                    )
+                    .as_str()
+                )
+            );
+        }
     }
 
     #[test]

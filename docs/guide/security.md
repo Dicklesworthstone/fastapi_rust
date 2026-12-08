@@ -318,10 +318,58 @@ let app = App::builder()
 // Auth middleware can log request IDs for audit trails
 ```
 
+## CSRF Protection and Token Rotation
+
+`CsrfMiddleware` implements double-submit validation for cookie-authenticated
+applications. Safe requests receive a cryptographically generated `csrf_token`
+cookie when no nonempty token exists. Before a state-changing request reaches its
+handler, the middleware compares that cookie with the `x-csrf-token` header using
+constant-time comparison. Missing, mismatched, or ambiguous tokens produce 403.
+Duplicate occurrences of the configured cookie are rejected, including duplicates
+inside one Cookie field; separate Cookie fields with distinct names are supported.
+
+```rust
+use fastapi_rust::prelude::*;
+use fastapi_rust::middleware::{CsrfConfig, CsrfMiddleware};
+
+let app = App::builder()
+    .middleware(CsrfMiddleware::with_config(
+        CsrfConfig::new().rotate_token(true),
+    ))
+    // Register the application's routes here.
+    .build();
+```
+
+Rotation defaults to off. With `rotate_token(true)`, every accepted request gets
+a fresh token, including POST, PUT, PATCH, and DELETE. Unsafe requests first
+validate their incoming token; requests rejected by CSRF validation do not
+receive a replacement cookie. The handler can read the replacement from
+`request.get_extension::<fastapi_rust::middleware::CsrfToken>()`, and the response
+sets that same value in the cookie. Other application cookies are preserved.
+
+Nested policies with the same cookie name share the issued token. Rotation
+requested by either policy is preserved, and `Secure` remains enabled if either
+policy requires it. A rejection by any CSRF policy cancels all pending CSRF
+cookies and removes the public token extension. Policies with distinct cookie
+names retain separate response cookies; the public `CsrfToken` extension contains
+the token from the innermost accepted policy.
+
+Browser clients should read the current cookie before each state-changing request
+and send it in the configured header. After rotation, submitting an older header
+with the new cookie fails validation. Rotation can invalidate other open forms and
+concurrent requests, so leave it disabled when a stable per-browser token better
+fits the application. Double-submit validation remains stateless: rotation does
+not revoke an old matching header-and-cookie pair on the server.
+
+Issued cookies use `Path=/; SameSite=Strict; Secure` by default. They intentionally
+omit `HttpOnly` so browser JavaScript can copy the token into the header. Use
+`production(false)` only for development over plain HTTP. `CsrfMode::HeaderOnly`
+checks for a single nonempty custom header; it does not compare a token with a
+cookie or an application session.
+
 ## Not Built In Yet (Or App-Specific)
 
 - OAuth2/JWT validation logic is application-specific (extractors provide credentials, apps validate)
-- CSRF protection primitives are not provided as a first-class built-in yet
 - Rate limiting support depends on which middleware you enable/configure (and is still being expanded)
 
 ## Next Steps

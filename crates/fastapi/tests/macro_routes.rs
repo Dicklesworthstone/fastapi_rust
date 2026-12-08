@@ -20,6 +20,146 @@ use fastapi_rust::testing::TestClient;
 use fastapi_rust::{PathParams, ResponseBody};
 use std::sync::{Arc, Mutex};
 
+mod csrf_rotation {
+    use super::*;
+    use fastapi_rust::middleware::{CsrfConfig, CsrfMiddleware, CsrfToken};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[get("/csrf-form")]
+    async fn form(request: &Request) -> Json<String> {
+        Json(
+            request
+                .get_extension::<CsrfToken>()
+                .unwrap()
+                .as_str()
+                .to_owned(),
+        )
+    }
+
+    #[post("/csrf-change")]
+    async fn change(request: &Request, State(calls): State<Arc<AtomicUsize>>) -> Json<String> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Json(
+            request
+                .get_extension::<CsrfToken>()
+                .unwrap()
+                .as_str()
+                .to_owned(),
+        )
+    }
+
+    fn client(calls: &Arc<AtomicUsize>, rotate: bool) -> TestClient<App> {
+        TestClient::new(
+            App::builder()
+                .state(Arc::clone(calls))
+                .middleware(CsrfMiddleware::with_config(
+                    CsrfConfig::new().production(false).rotate_token(rotate),
+                ))
+                .route_entry(form_route())
+                .route_entry(change_route())
+                .build(),
+        )
+    }
+
+    #[test]
+    fn client_follows_rotated_cookie_through_typed_state_changing_requests() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = client(&calls, true);
+        let first = client.get("/csrf-form").send().json::<String>().unwrap();
+        assert_eq!(first.len(), 64);
+        assert_eq!(client.cookies().get("csrf_token"), Some(first.as_str()));
+
+        let accepted = client
+            .post("/csrf-change")
+            .header("x-csrf-token", &first)
+            .send();
+        assert_eq!(accepted.status_code(), 200);
+        let second = accepted.json::<String>().unwrap();
+        assert_ne!(second, first);
+        assert_eq!(client.cookies().get("csrf_token"), Some(second.as_str()));
+        assert_eq!(
+            accepted.header_str("set-cookie"),
+            Some(format!("csrf_token={second}; Path=/; SameSite=Strict").as_str())
+        );
+
+        // Once the browser has replaced its cookie, an older form/header must
+        // fail without calling the state-changing handler or rotating again.
+        let stale = client
+            .post("/csrf-change")
+            .header("x-csrf-token", &first)
+            .send();
+        assert_eq!(stale.status_code(), 403);
+        assert_eq!(stale.header_str("set-cookie"), None);
+        assert_eq!(client.cookies().get("csrf_token"), Some(second.as_str()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let next = client
+            .post("/csrf-change")
+            .header("x-csrf-token", &second)
+            .send();
+        assert_eq!(next.status_code(), 200);
+        let third = next.json::<String>().unwrap();
+        assert_ne!(third, second);
+        assert_eq!(client.cookies().get("csrf_token"), Some(third.as_str()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn default_policy_keeps_a_valid_token_and_repairs_an_empty_cookie() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = client(&calls, false);
+        client.cookies().set("csrf_token", "");
+        let issued = client.get("/csrf-form").send();
+        assert_eq!(issued.status_code(), 200);
+        let token = issued.json::<String>().unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(issued.header_str("set-cookie").is_some());
+
+        let unchanged = client.get("/csrf-form").send();
+        assert_eq!(unchanged.json::<String>().unwrap(), token);
+        assert_eq!(unchanged.header_str("set-cookie"), None);
+        let changed = client
+            .post("/csrf-change")
+            .header("x-csrf-token", &token)
+            .send();
+        assert_eq!(changed.status_code(), 200);
+        assert_eq!(changed.json::<String>().unwrap(), token);
+        assert_eq!(changed.header_str("set-cookie"), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn duplicate_tokens_never_reach_a_typed_state_changing_handler() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        for fields in [
+            vec![
+                ("cookie", "csrf_token=valid; csrf_token=other"),
+                ("x-csrf-token", "valid"),
+            ],
+            vec![
+                ("cookie", "csrf_token=valid"),
+                ("cookie", "csrf_token=valid"),
+                ("x-csrf-token", "valid"),
+            ],
+            vec![
+                ("cookie", "csrf_token=valid"),
+                ("x-csrf-token", "other"),
+                ("X-CSRF-Token", "valid"),
+            ],
+        ] {
+            let client = client(&calls, true);
+            let mut request = client.post("/csrf-change");
+            for (name, value) in fields {
+                request = request.header(name, value);
+            }
+            let response = request.send();
+            assert_eq!(response.status_code(), 403);
+            assert_eq!(response.header_str("set-cookie"), None);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
 mod digest_request_targets {
     use super::*;
     use fastapi_rust::core::DigestAuth;
