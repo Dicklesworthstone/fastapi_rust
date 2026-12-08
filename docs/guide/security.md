@@ -134,6 +134,58 @@ document. As with ordinary typed forms, aliases that hide the extractor name
 need explicit route metadata. The framework extracts credentials; the
 application authenticates them, authorizes scopes, and issues tokens.
 
+## HTTP Digest Request Binding
+
+Use `fastapi_rust::core::DigestAuth` as a typed handler parameter to extract Digest
+credentials. To enforce the request binding required by
+[RFC 7616 section 3.4.6](https://www.rfc-editor.org/rfc/rfc7616.html#section-3.4.6),
+the extractor requires exact agreement between the header's `uri` and the
+original encoded request target. This implementation preserves percent escapes,
+query ordering, repeated query parameters, and an explicitly empty query. A
+target ending in `?` differs from one without it.
+
+A mismatch returns a typed `DigestAuthErrorKind::RequestTargetMismatch` with
+HTTP 400. Missing original-target metadata returns
+`DigestAuthErrorKind::MissingRequestTarget`, also with HTTP 400. Neither response
+issues an authentication challenge. Missing or malformed Digest credentials keep
+their existing HTTP 401 behavior. `Option<DigestAuth>` allows absent credentials
+or another authentication scheme, while supplied Digest target errors remain
+terminal failures.
+
+The bundled HTTP/1 and HTTP/2 servers and `TestClient` preserve the original
+target. Mounted applications compare the full public target, including mount
+prefixes, even though their routing path has been decoded and shortened. Custom
+transports should construct requests with `Request::from_target`, or explicitly
+preserve the parser's original target with `Request::set_raw_target`.
+`Request::new` accepts an already-decoded routing path and does not provide this
+metadata automatically.
+
+Reverse proxies must preserve the authenticated path and query when forwarding
+requests to the built-in extractor. A proxy rewrite can make a legitimate
+client's Digest URI differ from the received target and be rejected. Forwarding
+headers do not establish target identity, and these APIs never reconstruct it
+from a decoded or mounted routing path.
+
+Credential verification remains explicit:
+
+| API | Checks provided |
+|---|---|
+| `DigestAuth::from_request` | Parses credentials and checks their URI against the original request target. |
+| `DigestAuth::parse` | Parses one header value without request binding or credential verification. |
+| `DigestAuth::verify_for_request` | Checks the original target, derives the actual request method, and verifies the response against the supplied realm, nonce and password. |
+| `DigestAuth::verify` / `verify_for_challenge` | Lower-level checks using the method supplied by the caller and the URI stored in the credentials; callers must establish request binding themselves. |
+
+Prefer `verify_for_request(&request, realm, issued_nonce, password)` when working
+with manually parsed credentials or custom authentication middleware. It shares
+the extractor's target check and returns `Ok(false)` for an incorrect password,
+method or supplied challenge. Target-binding errors remain typed errors that
+convert to HTTP 400.
+
+The application must issue challenges, validate nonce freshness, enforce nonce
+counts or another replay policy, and authorize the authenticated user. Matching
+a supplied nonce alone does not provide replay protection. These responsibilities
+also apply after `verify_for_request` returns `Ok(true)`.
+
 ## Authentication Middleware
 
 Create an authentication middleware:

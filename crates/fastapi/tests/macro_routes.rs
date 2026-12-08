@@ -20,6 +20,207 @@ use fastapi_rust::testing::TestClient;
 use fastapi_rust::{PathParams, ResponseBody};
 use std::sync::{Arc, Mutex};
 
+mod digest_request_targets {
+    use super::*;
+    use fastapi_rust::core::DigestAuth;
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const REALM: &str = "testrealm@host.com";
+    const NONCE: &str = "dcd98b7102dd2f0e8b11d0f600bfb0c093";
+    const PASSWORD: &str = "Circle Of Life";
+    const RFC_TARGET: &str = "/dir/index.html";
+    const RFC_RESPONSE: &str = "6629fae49393a05397450978507c4ef1";
+    const PUBLIC_TARGET: &str = "/api/dir/index%2Ehtml?tag=a&tag=b&next=%2F";
+    // Independent hashlib vector using the RFC 2617 credentials and PUBLIC_TARGET.
+    const PUBLIC_RESPONSE: &str = "03637d5ecbdffc2da9d65c93a57d92f0";
+
+    fn authorization(uri: &str, response: &str) -> String {
+        format!(
+            r#"Digest username="Mufasa", realm="{REALM}", nonce="{NONCE}", uri="{uri}", qop=auth, nc=00000001, cnonce="0a4f113b", response="{response}""#
+        )
+    }
+
+    #[get("/dir/index.html")]
+    async fn document(
+        credential: DigestAuth,
+        State(calls): State<Arc<AtomicUsize>>,
+        request: &Request,
+    ) -> Result<Json<Value>, HttpError> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        if !credential
+            .verify_for_request(request, REALM, NONCE, PASSWORD)
+            .map_err(|_| HttpError::unauthorized())?
+        {
+            return Err(HttpError::unauthorized());
+        }
+        Ok(Json(json!({
+            "path": request.path(),
+            "target": request.raw_target(),
+            "query": request.query(),
+            "root": request.root_path(),
+        })))
+    }
+
+    #[get("/optional")]
+    async fn optional(
+        credential: Option<DigestAuth>,
+        State(calls): State<Arc<AtomicUsize>>,
+    ) -> Json<bool> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Json(credential.is_some())
+    }
+
+    fn client(calls: &Arc<AtomicUsize>) -> TestClient<App> {
+        let child = App::builder()
+            .state(Arc::clone(calls))
+            .route_entry(document_route())
+            .build();
+        TestClient::new(
+            App::builder()
+                .state(Arc::clone(calls))
+                .route_entry(document_route())
+                .route_entry(optional_route())
+                .mount("/api", child)
+                .build(),
+        )
+    }
+
+    #[test]
+    fn typed_digest_verifies_the_rfc_response_and_an_explicitly_empty_query() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = client(&calls);
+        for (target, digest, query) in [
+            (RFC_TARGET, RFC_RESPONSE, Value::Null),
+            (
+                "/dir/index.html?",
+                "9bf0692745ecf6df9daa3d38bd0d6611",
+                json!(""),
+            ),
+        ] {
+            let response = client
+                .get(target)
+                .header("authorization", authorization(target, digest))
+                .send();
+            assert_eq!(response.status_code(), 200);
+            assert_eq!(
+                response.json::<Value>().unwrap(),
+                json!({"path": RFC_TARGET, "target": target, "query": query, "root": ""}),
+            );
+        }
+        let wrong_credentials = client
+            .get(RFC_TARGET)
+            .header(
+                "authorization",
+                authorization(RFC_TARGET, "00000000000000000000000000000000"),
+            )
+            .send();
+        assert_eq!(wrong_credentials.status_code(), 401);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn typed_digest_rejects_retargeting_before_the_handler_runs() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = client(&calls);
+        for target in [
+            "/dir/%69ndex.html",
+            "/dir/index.html?admin=true",
+            "/dir/index.html?",
+            "/api/dir/index.html",
+        ] {
+            let response = client
+                .get(target)
+                .header("authorization", authorization(RFC_TARGET, RFC_RESPONSE))
+                .header("x-original-url", RFC_TARGET)
+                .send();
+            assert_eq!(response.status_code(), 400, "{target}");
+            assert_eq!(response.header_str("www-authenticate"), None);
+            assert_eq!(
+                response.json::<Value>().unwrap()["detail"],
+                "Digest URI does not match the request target",
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn mounted_digest_uses_the_public_encoded_target_and_complete_query() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = client(&calls);
+        let response = client
+            .get(PUBLIC_TARGET)
+            .header(
+                "authorization",
+                authorization(PUBLIC_TARGET, PUBLIC_RESPONSE),
+            )
+            .send();
+        assert_eq!(response.status_code(), 200);
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!({
+                "path": RFC_TARGET,
+                "target": PUBLIC_TARGET,
+                "query": "tag=a&tag=b&next=%2F",
+                "root": "/api",
+            }),
+        );
+        for (target, uri, digest) in [
+            (PUBLIC_TARGET, RFC_TARGET, RFC_RESPONSE),
+            (
+                PUBLIC_TARGET,
+                "/dir/index%2Ehtml?tag=a&tag=b&next=%2F",
+                "094a54e3bb54c8c0b206192dfb6b56ed",
+            ),
+            (
+                "/api/dir/index%2Ehtml?tag=b&tag=a&next=%2F",
+                PUBLIC_TARGET,
+                PUBLIC_RESPONSE,
+            ),
+            (
+                "/api/dir/index%2ehtml?tag=a&tag=b&next=%2F",
+                PUBLIC_TARGET,
+                PUBLIC_RESPONSE,
+            ),
+        ] {
+            let response = client
+                .get(target)
+                .header("authorization", authorization(uri, digest))
+                .send();
+            assert_eq!(response.status_code(), 400, "{target}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn optional_digest_does_not_turn_a_supplied_target_mismatch_into_absence() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = client(&calls);
+        for value in [None, Some("Basic dXNlcjpwYXNz")] {
+            let request = client.get("/optional");
+            let response = if let Some(value) = value {
+                request.header("authorization", value).send()
+            } else {
+                request.send()
+            };
+            assert_eq!(response.status_code(), 200);
+            assert!(!response.json::<bool>().unwrap());
+        }
+        let mismatch = client
+            .get("/optional")
+            .header("authorization", authorization(RFC_TARGET, RFC_RESPONSE))
+            .send();
+        assert_eq!(mismatch.status_code(), 400);
+        assert_eq!(mismatch.header_str("www-authenticate"), None);
+        let malformed = client
+            .get("/optional")
+            .header("authorization", "Digest")
+            .send();
+        assert_eq!(malformed.status_code(), 401);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
+
 mod route_status_defaults {
     use super::*;
     use fastapi_rust::core::{Redirect, Text};

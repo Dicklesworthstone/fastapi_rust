@@ -100,6 +100,10 @@ pub enum DigestAuthErrorKind {
     MissingHeader,
     InvalidUtf8,
     InvalidScheme,
+    /// The transport did not preserve the original encoded request target.
+    MissingRequestTarget,
+    /// The Digest URI differs from the original encoded request target.
+    RequestTargetMismatch,
     InvalidFormat(&'static str),
     MissingField(&'static str),
     UnsupportedQop,
@@ -115,6 +119,15 @@ impl fmt::Display for DigestAuthError {
             DigestAuthErrorKind::InvalidUtf8 => write!(f, "Invalid Authorization header encoding"),
             DigestAuthErrorKind::InvalidScheme => {
                 write!(f, "Authorization header must use Digest scheme")
+            }
+            DigestAuthErrorKind::MissingRequestTarget => {
+                write!(
+                    f,
+                    "Original request target is required for Digest authentication"
+                )
+            }
+            DigestAuthErrorKind::RequestTargetMismatch => {
+                write!(f, "Digest URI does not match the request target")
             }
             DigestAuthErrorKind::InvalidFormat(m) => write!(f, "Invalid Digest header: {m}"),
             DigestAuthErrorKind::MissingField(k) => write!(f, "Digest header missing field: {k}"),
@@ -136,6 +149,12 @@ impl IntoResponse for DigestAuthError {
             DigestAuthErrorKind::MissingHeader => "Not authenticated",
             DigestAuthErrorKind::InvalidUtf8 => "Invalid authentication credentials",
             DigestAuthErrorKind::InvalidScheme => "Invalid authentication credentials",
+            DigestAuthErrorKind::MissingRequestTarget => {
+                "Original request target is required for Digest authentication"
+            }
+            DigestAuthErrorKind::RequestTargetMismatch => {
+                "Digest URI does not match the request target"
+            }
             DigestAuthErrorKind::InvalidFormat(_) => "Invalid authentication credentials",
             DigestAuthErrorKind::MissingField(_) => "Invalid authentication credentials",
             DigestAuthErrorKind::UnsupportedQop => "Invalid authentication credentials",
@@ -144,14 +163,26 @@ impl IntoResponse for DigestAuthError {
             DigestAuthErrorKind::InvalidResponseHex => "Invalid authentication credentials",
         };
 
+        let status = if matches!(
+            self.kind,
+            DigestAuthErrorKind::MissingRequestTarget | DigestAuthErrorKind::RequestTargetMismatch
+        ) {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
         let body = serde_json::json!({ "detail": detail });
-        Response::with_status(StatusCode::UNAUTHORIZED)
-            .header(
+        let response = Response::with_status(status)
+            .header("content-type", b"application/json".to_vec())
+            .body(ResponseBody::Bytes(body.to_string().into_bytes()));
+        if status == StatusCode::UNAUTHORIZED {
+            response.header(
                 "www-authenticate",
                 b"Digest realm=\"api\", qop=\"auth\", algorithm=MD5".to_vec(),
             )
-            .header("content-type", b"application/json".to_vec())
-            .body(ResponseBody::Bytes(body.to_string().into_bytes()))
+        } else {
+            response
+        }
     }
 }
 
@@ -179,12 +210,36 @@ impl FromRequest for DigestAuth {
         let auth_str = std::str::from_utf8(auth_header).map_err(|_| DigestAuthError {
             kind: DigestAuthErrorKind::InvalidUtf8,
         })?;
-        Self::parse(auth_str)
+        let credentials = Self::parse(auth_str)?;
+        credentials.validate_request_target(req)?;
+        Ok(credentials)
     }
 }
 
 impl DigestAuth {
+    fn validate_request_target(&self, request: &Request) -> Result<(), DigestAuthError> {
+        let target = request.raw_target().ok_or(DigestAuthError {
+            kind: DigestAuthErrorKind::MissingRequestTarget,
+        })?;
+        // RFC 7616 section 3.4.6 binds the digest to the actual request target.
+        // Routing paths may be decoded or stripped by mounted applications;
+        // forwarding headers cannot establish the original target either.
+        if self.uri != target {
+            return Err(DigestAuthError {
+                kind: DigestAuthErrorKind::RequestTargetMismatch,
+            });
+        }
+        Ok(())
+    }
+
     /// Parse an `Authorization` header value of the form `Digest ...`.
+    ///
+    /// This is a syntax-only helper: it does not bind the URI to an HTTP request
+    /// or verify credentials. Prefer the [`FromRequest`] extractor for HTTP
+    /// handlers; it requires [`Request::raw_target`] and checks exact URI
+    /// agreement, including percent escapes and the complete query string.
+    /// Manually parsed credentials can be checked against a request and challenge
+    /// with [`Self::verify_for_request`].
     pub fn parse(header_value: &str) -> Result<Self, DigestAuthError> {
         let mut it = header_value.splitn(2, char::is_whitespace);
         let scheme = it.next().unwrap_or("");
@@ -363,6 +418,14 @@ impl DigestAuth {
     }
 
     /// Verify `response=` against the expected value (timing-safe).
+    ///
+    /// The caller must supply the actual request method. This checks the digest
+    /// using the URI stored in these credentials; callers of [`Self::parse`]
+    /// must separately compare that URI with the original encoded request target.
+    /// The [`FromRequest`] extractor performs that comparison automatically.
+    /// [`Self::verify_for_request`] also performs it and obtains the actual method.
+    /// Challenge validity, nonce freshness and replay protection remain the
+    /// application's responsibility.
     pub fn verify(
         &self,
         method: Method,
@@ -377,6 +440,12 @@ impl DigestAuth {
     }
 
     /// Verify with challenge constraints, including nonce/realm matching.
+    ///
+    /// As with [`Self::verify`], the method must come from the actual request,
+    /// and manually parsed credentials require a separate request-target check.
+    /// Use [`Self::verify_for_request`] to bind both method and target to a request.
+    /// Matching the supplied nonce does not establish its freshness or validate
+    /// the nonce count; the application must enforce its challenge/replay policy.
     pub fn verify_for_challenge(
         &self,
         method: Method,
@@ -393,6 +462,26 @@ impl DigestAuth {
             return Ok(false);
         }
         self.verify(method, realm, password)
+    }
+
+    /// Verify credentials against a request and the application's expected challenge.
+    ///
+    /// Requires the original encoded [`Request::raw_target`], checks exact URI
+    /// agreement, and uses [`Request::method`] for the digest calculation.
+    /// Missing target metadata or a mismatch produces a typed 400 rejection;
+    /// incorrect credentials or a mismatched challenge return false.
+    ///
+    /// The application still owns challenge issuance, nonce freshness, nonce-count
+    /// tracking and authorization. Matching a supplied nonce is not replay protection.
+    pub fn verify_for_request(
+        &self,
+        request: &Request,
+        realm: &str,
+        nonce: &str,
+        password: &str,
+    ) -> Result<bool, DigestAuthError> {
+        self.validate_request_target(request)?;
+        self.verify_for_challenge(request.method(), realm, nonce, password)
     }
 }
 
@@ -682,6 +771,211 @@ const SHA256_K: [u32; 64] = [
 mod tests {
     use super::*;
     use crate::response::IntoResponse;
+
+    const REALM: &str = "testrealm@host.com";
+    const NONCE: &str = "dcd98b7102dd2f0e8b11d0f600bfb0c093";
+    const PASSWORD: &str = "Circle Of Life";
+    const RFC_TARGET: &str = "/dir/index.html";
+    const RFC_RESPONSE: &str = "6629fae49393a05397450978507c4ef1";
+
+    fn authorization(uri: &str, response: &str) -> String {
+        format!(
+            r#"Digest username="Mufasa", realm="{REALM}", nonce="{NONCE}", uri="{uri}", qop=auth, nc=00000001, cnonce="0a4f113b", response="{response}""#
+        )
+    }
+
+    fn digest_request(target: &str, uri: &str, response: &str) -> Request {
+        let mut request = Request::from_target(Method::Get, target).expect("test target");
+        request
+            .headers_mut()
+            .insert("authorization", authorization(uri, response).into_bytes());
+        request
+    }
+
+    fn extract_digest(request: &mut Request) -> Result<DigestAuth, DigestAuthError> {
+        let ctx = RequestContext::new(asupersync::Cx::for_testing(), 1);
+        futures_executor::block_on(DigestAuth::from_request(&ctx, request))
+    }
+
+    fn assert_target_error(error: DigestAuthError, kind: DigestAuthErrorKind) {
+        assert_eq!(error.kind, kind);
+        let response = error.into_response();
+        assert_eq!(response.status().as_u16(), 400);
+        assert!(
+            response
+                .headers()
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("www-authenticate"))
+        );
+    }
+
+    #[test]
+    fn from_request_accepts_exact_encoded_targets_and_empty_queries() {
+        // The first response is RFC 2617's published vector. The additional
+        // vectors use the same credentials and independent Python hashlib MD5.
+        for (target, response) in [
+            (RFC_TARGET, RFC_RESPONSE),
+            ("/dir/index.html?", "9bf0692745ecf6df9daa3d38bd0d6611"),
+            (
+                "/dir/index%2Ehtml?tag=a&tag=b&next=%2F",
+                "094a54e3bb54c8c0b206192dfb6b56ed",
+            ),
+        ] {
+            let mut request = digest_request(target, target, response);
+            let credentials = extract_digest(&mut request).expect("matching original target");
+            assert_eq!(credentials.uri, target);
+            assert!(
+                credentials
+                    .verify_for_request(&request, REALM, NONCE, PASSWORD)
+                    .expect("valid Digest parameters")
+            );
+            assert!(
+                !credentials
+                    .verify_for_request(&request, REALM, NONCE, "wrong password")
+                    .expect("valid Digest parameters")
+            );
+        }
+    }
+
+    #[test]
+    fn from_request_rejects_retargeting_an_otherwise_valid_digest() {
+        for target in [
+            "/admin",
+            "/dir/index.html?admin=true",
+            "/dir/index.html?",
+            "/dir/%69ndex.html",
+        ] {
+            let mut request = digest_request(target, RFC_TARGET, RFC_RESPONSE);
+            request
+                .headers_mut()
+                .insert("x-original-url", RFC_TARGET.as_bytes().to_vec());
+            request
+                .headers_mut()
+                .insert("x-rewrite-url", RFC_TARGET.as_bytes().to_vec());
+            assert_target_error(
+                extract_digest(&mut request).expect_err("a digest cannot authorize another target"),
+                DigestAuthErrorKind::RequestTargetMismatch,
+            );
+        }
+    }
+
+    #[test]
+    fn from_request_preserves_query_order_escaping_and_empty_query_identity() {
+        let uri = "/dir/index%2Ehtml?tag=a&tag=b&next=%2F";
+        for target in [
+            "/dir/index.html?tag=a&tag=b&next=%2F",
+            "/dir/index%2ehtml?tag=a&tag=b&next=%2F",
+            "/dir/index%2Ehtml?tag=b&tag=a&next=%2F",
+            "/dir/index%2Ehtml?tag=a&tag=b&next=/",
+            "/dir/index%2Ehtml?tag=a&tag=b&next=%2f",
+            "/dir/index%2Ehtml",
+        ] {
+            let mut request = digest_request(target, uri, "094a54e3bb54c8c0b206192dfb6b56ed");
+            assert_target_error(
+                extract_digest(&mut request).expect_err("the encoded target must agree exactly"),
+                DigestAuthErrorKind::RequestTargetMismatch,
+            );
+        }
+        let mut request = digest_request(
+            RFC_TARGET,
+            "/dir/index.html?",
+            "9bf0692745ecf6df9daa3d38bd0d6611",
+        );
+        assert_target_error(
+            extract_digest(&mut request).expect_err("an empty query is still part of the target"),
+            DigestAuthErrorKind::RequestTargetMismatch,
+        );
+    }
+
+    #[test]
+    fn from_request_requires_original_target_metadata_from_custom_transports() {
+        let mut request = Request::new(Method::Get, RFC_TARGET);
+        request.headers_mut().insert(
+            "authorization",
+            authorization(RFC_TARGET, RFC_RESPONSE).into_bytes(),
+        );
+        request
+            .headers_mut()
+            .insert("x-original-url", RFC_TARGET.as_bytes().to_vec());
+        assert_target_error(
+            extract_digest(&mut request).expect_err("decoded paths cannot recover a wire target"),
+            DigestAuthErrorKind::MissingRequestTarget,
+        );
+        request.set_raw_target(RFC_TARGET);
+        assert!(extract_digest(&mut request).is_ok());
+    }
+
+    #[test]
+    fn optional_digest_preserves_target_failures_as_bad_requests() {
+        let ctx = RequestContext::new(asupersync::Cx::for_testing(), 1);
+        let mut request = digest_request("/admin", RFC_TARGET, RFC_RESPONSE);
+        assert_target_error(
+            futures_executor::block_on(Option::<DigestAuth>::from_request(&ctx, &mut request))
+                .expect_err("a supplied mismatched Digest is not absent"),
+            DigestAuthErrorKind::RequestTargetMismatch,
+        );
+        let mut request = Request::new(Method::Get, RFC_TARGET);
+        request.headers_mut().insert(
+            "authorization",
+            authorization(RFC_TARGET, RFC_RESPONSE).into_bytes(),
+        );
+        assert_target_error(
+            futures_executor::block_on(Option::<DigestAuth>::from_request(&ctx, &mut request))
+                .expect_err("missing transport metadata is not missing credentials"),
+            DigestAuthErrorKind::MissingRequestTarget,
+        );
+        for authorization in [None, Some("Basic dXNlcjpwYXNz")] {
+            let mut request = Request::new(Method::Get, "/");
+            if let Some(value) = authorization {
+                request
+                    .headers_mut()
+                    .insert("authorization", value.as_bytes().to_vec());
+            }
+            assert!(
+                futures_executor::block_on(Option::<DigestAuth>::from_request(&ctx, &mut request))
+                    .expect("genuinely absent Digest credentials")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn manually_parsed_credentials_bind_verification_to_the_request_method_and_target() {
+        let credentials = DigestAuth::parse(&authorization(RFC_TARGET, RFC_RESPONSE))
+            .expect("RFC credentials parse");
+        let request = Request::from_target(Method::Get, RFC_TARGET).unwrap();
+        assert!(
+            credentials
+                .verify_for_request(&request, REALM, NONCE, PASSWORD)
+                .unwrap()
+        );
+        assert!(
+            !credentials
+                .verify_for_request(&request, REALM, "another nonce", PASSWORD)
+                .unwrap()
+        );
+
+        let wrong_method = Request::from_target(Method::Post, RFC_TARGET).unwrap();
+        assert!(
+            !credentials
+                .verify_for_request(&wrong_method, REALM, NONCE, PASSWORD)
+                .unwrap()
+        );
+        let wrong_target = Request::from_target(Method::Get, "/admin").unwrap();
+        assert_target_error(
+            credentials
+                .verify_for_request(&wrong_target, REALM, NONCE, PASSWORD)
+                .expect_err("valid credentials cannot authorize a different target"),
+            DigestAuthErrorKind::RequestTargetMismatch,
+        );
+        let missing_target = Request::new(Method::Get, RFC_TARGET);
+        assert_target_error(
+            credentials
+                .verify_for_request(&missing_target, REALM, NONCE, PASSWORD)
+                .expect_err("manual verification also requires original target metadata"),
+            DigestAuthErrorKind::MissingRequestTarget,
+        );
+    }
 
     #[test]
     fn rfc_2617_mufasa_vector_md5_auth() {

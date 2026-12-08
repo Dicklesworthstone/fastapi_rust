@@ -6,6 +6,175 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+mod digest_request_targets {
+    use super::*;
+    use fastapi_core::{
+        BoxFuture, DigestAuth, FromRequest, IntoResponse, Method, RouteEntry, StatusCode,
+    };
+
+    const REALM: &str = "testrealm@host.com";
+    const NONCE: &str = "dcd98b7102dd2f0e8b11d0f600bfb0c093";
+    const RFC_TARGET: &str = "/dir/index.html";
+    const RFC_RESPONSE: &str = "6629fae49393a05397450978507c4ef1";
+    const PUBLIC_TARGET: &str = "/api/dir/index%2Ehtml?tag=a&tag=b&next=%2F";
+    // Independent hashlib vector using the RFC 2617 credentials and PUBLIC_TARGET.
+    const PUBLIC_RESPONSE: &str = "03637d5ecbdffc2da9d65c93a57d92f0";
+
+    fn authorization(uri: &str, response: &str) -> String {
+        format!(
+            r#"Digest username="Mufasa", realm="{REALM}", nonce="{NONCE}", uri="{uri}", qop=auth, nc=00000001, cnonce="0a4f113b", response="{response}""#
+        )
+    }
+
+    fn protected<'a>(ctx: &'a RequestContext, request: &'a mut Request) -> BoxFuture<'a, Response> {
+        Box::pin(async move {
+            let credential = match DigestAuth::from_request(ctx, request).await {
+                Ok(credential) => credential,
+                Err(error) => return error.into_response(),
+            };
+            match credential.verify_for_request(request, REALM, NONCE, "Circle Of Life") {
+                Ok(true) => Response::ok()
+                    .header("x-digest-target", credential.uri.into_bytes())
+                    .body_text("digest-verified"),
+                Ok(false) => Response::with_status(StatusCode::UNAUTHORIZED),
+                Err(error) => error.into_response(),
+            }
+        })
+    }
+
+    #[test]
+    fn digest_binds_http1_and_http2_to_original_targets_including_mounts() {
+        let cases = [
+            (RFC_TARGET, RFC_TARGET, RFC_RESPONSE, "200"),
+            (
+                "/dir/index.html?admin=true",
+                RFC_TARGET,
+                RFC_RESPONSE,
+                "400",
+            ),
+            ("/dir/%69ndex.html", RFC_TARGET, RFC_RESPONSE, "400"),
+            ("/dir/index.html?", RFC_TARGET, RFC_RESPONSE, "400"),
+            (
+                "/dir/index.html?",
+                "/dir/index.html?",
+                "9bf0692745ecf6df9daa3d38bd0d6611",
+                "200",
+            ),
+            (PUBLIC_TARGET, PUBLIC_TARGET, PUBLIC_RESPONSE, "200"),
+            (PUBLIC_TARGET, RFC_TARGET, RFC_RESPONSE, "400"),
+            (
+                "/api/dir/index%2Ehtml?tag=b&tag=a&next=%2F",
+                PUBLIC_TARGET,
+                PUBLIC_RESPONSE,
+                "400",
+            ),
+        ];
+        for erased_handler in [false, true] {
+            let child = App::builder()
+                .route_entry(RouteEntry::new_boxed(Method::Get, RFC_TARGET, protected))
+                .build();
+            let app = App::builder()
+                .route_entry(RouteEntry::new_boxed(Method::Get, RFC_TARGET, protected))
+                .mount("/api", child)
+                .build();
+            let (server, addr, thread) = if erased_handler {
+                spawn_server_handler(&(Arc::new(app) as Arc<dyn fastapi_core::Handler>))
+            } else {
+                spawn_server(app)
+            };
+
+            for (target, uri, digest, status) in cases {
+                let mut client = TcpStream::connect(addr).expect("connect HTTP/1");
+                client
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                client
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let credentials = authorization(uri, digest);
+                write!(
+                    client,
+                    "GET {target} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {credentials}\r\nX-Original-URL: {RFC_TARGET}\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).unwrap();
+                let (headers, body) = response.split_once("\r\n\r\n").expect("response headers");
+                assert!(
+                    headers.starts_with(&format!("HTTP/1.1 {status} ")),
+                    "handler={erased_handler}, target={target}: {response}",
+                );
+                if status == "200" {
+                    assert_eq!(body, "digest-verified");
+                } else {
+                    assert!(body.contains("Digest URI does not match the request target"));
+                    assert!(!headers.to_ascii_lowercase().contains("www-authenticate:"));
+                }
+            }
+
+            let mut client = TcpStream::connect(addr).expect("connect HTTP/2");
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client.write_all(PREFACE).unwrap();
+            write_frame(&mut client, 0x4, 0, 0, &[]);
+            read_settings_handshake(&mut client);
+            write_frame(&mut client, 0x4, 1, 0, &[]);
+            let mut decoder = fastapi_http::http2::HpackDecoder::new();
+            for (index, (target, uri, digest, status)) in cases.into_iter().enumerate() {
+                let id = u32::try_from(index).unwrap() * 2 + 1;
+                let credentials = authorization(uri, digest);
+                let mut request = Vec::new();
+                for (name, value) in [
+                    (":method", "GET"),
+                    (":path", target),
+                    (":scheme", "http"),
+                    (":authority", "localhost"),
+                    ("authorization", credentials.as_str()),
+                    ("x-original-url", RFC_TARGET),
+                ] {
+                    fastapi_http::http2::hpack_encode_literal_without_indexing(
+                        &mut request,
+                        name.as_bytes(),
+                        value.as_bytes(),
+                    );
+                }
+                write_frame(&mut client, 0x1, 0x5, id, &request);
+                let headers = decoder.decode(&read_header_block(&mut client, id)).unwrap();
+                assert!(
+                    headers.contains(&(b":status".to_vec(), status.as_bytes().to_vec())),
+                    "handler={erased_handler}, target={target}: {headers:?}",
+                );
+                let body = read_data_body(&mut client, id);
+                if status == "200" {
+                    assert_eq!(body.as_slice(), b"digest-verified");
+                    assert!(
+                        headers.contains(&(b"x-digest-target".to_vec(), uri.as_bytes().to_vec(),))
+                    );
+                } else {
+                    assert!(
+                        std::str::from_utf8(&body)
+                            .unwrap()
+                            .contains("Digest URI does not match the request target")
+                    );
+                    assert!(
+                        headers
+                            .iter()
+                            .all(|(name, _)| name.as_slice() != b"www-authenticate")
+                    );
+                }
+            }
+            client.shutdown(Shutdown::Both).unwrap();
+            server.shutdown();
+            drop(TcpStream::connect(addr));
+            thread.join().expect("Digest target server joins");
+        }
+    }
+}
+
 #[test]
 fn http2_peer_reaches_header_admission_and_every_request_stream() {
     use fastapi_core::StatusCode;
