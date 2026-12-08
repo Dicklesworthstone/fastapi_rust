@@ -4653,8 +4653,8 @@ pub enum ETagMode {
     /// Automatically generate ETag from response body hash.
     /// Uses FNV-1a hash for fast, consistent ETag generation.
     Auto,
-    /// Expect handler to set ETag manually. Middleware only handles
-    /// conditional request logic (If-None-Match checking).
+    /// Expect handler to set ETag manually. Middleware still evaluates
+    /// retrieval preconditions, including existence and Last-Modified dates.
     Manual,
     /// Disable ETag handling entirely.
     Disabled,
@@ -4720,13 +4720,15 @@ impl ETagConfig {
 
 /// Middleware for ETag generation and conditional request handling.
 ///
-/// Implements HTTP caching through ETags as defined in RFC 7232.
+/// Implements HTTP retrieval preconditions as defined in RFC 9110.
 ///
 /// # Features
 ///
 /// - **Automatic ETag generation**: Computes ETag from response body hash
 /// - **If-None-Match handling**: Returns 304 Not Modified for GET/HEAD when ETag matches
+/// - **Precondition ordering**: Applies If-Match and date guards before cache validation
 /// - **Weak and strong ETags**: Configurable ETag strength
+/// - **Original fields**: Preserves repeated tag lists and opaque byte-valued validators
 ///
 /// # Example
 ///
@@ -4747,17 +4749,23 @@ impl ETagConfig {
 ///
 /// # Conditional Request Flow
 ///
-/// For GET/HEAD requests with `If-None-Match` header:
-/// 1. Generate ETag for response body
-/// 2. Compare with client's cached ETag
-/// 3. If match: return 304 Not Modified (empty body)
-/// 4. If no match: return full response with ETag header
+/// Successful GET/HEAD responses can return 304 for matching cache validators or
+/// 412 for a failed If-Match/If-Unmodified-Since guard. Existence conditions and
+/// dates remain effective when hashing is disabled or unavailable for the body.
+/// Existing errors and redirects retain their status. Entity-tag syntax errors
+/// produce 400; an invalid response validator is a server error.
+///
+/// When combining with compression, register this middleware **before** the
+/// compression middleware so its `after` hook evaluates the final selected
+/// representation. Middleware `after` hooks execute in reverse registration
+/// order; compression can change the body and weaken its validator.
 ///
 /// # Note on If-Match
 ///
-/// `If-Match` handling for PUT/PATCH/DELETE is typically done at the
-/// application level since it requires knowledge of the current resource
-/// state before the modification occurs.
+/// This `after` hook does not protect state-changing handlers. Use
+/// [`crate::response::RequestPreconditions`] with a current
+/// [`crate::response::RepresentationValidators`] snapshot before mutating the
+/// resource, with evaluation and mutation in the same transaction or lock.
 pub struct ETagMiddleware {
     config: ETagConfig,
 }
@@ -4808,93 +4816,12 @@ impl ETagMiddleware {
         }
     }
 
-    /// Parse ETags from If-None-Match header value.
-    ///
-    /// Handles:
-    /// - Single ETag: "abc123"
-    /// - Multiple ETags: "abc123", "def456"
-    /// - Wildcard: *
-    /// - Weak ETags: W/"abc123"
-    fn parse_if_none_match(value: &str) -> Vec<String> {
-        let trimmed = value.trim();
-
-        // Handle wildcard
-        if trimmed == "*" {
-            return vec!["*".to_string()];
-        }
-
-        let mut etags = Vec::new();
-        let mut current = String::new();
-        let mut in_quote = false;
-        let mut prev_char = '\0';
-
-        for ch in trimmed.chars() {
-            match ch {
-                '"' if prev_char != '\\' => {
-                    current.push(ch);
-                    if in_quote {
-                        // End of ETag value
-                        let etag = current.trim().to_string();
-                        if !etag.is_empty() {
-                            etags.push(etag);
-                        }
-                        current.clear();
-                    }
-                    in_quote = !in_quote;
-                }
-                ',' if !in_quote => {
-                    // ETag separator, already handled by quote closing
-                    current.clear();
-                }
-                _ => {
-                    current.push(ch);
-                }
-            }
-            prev_char = ch;
-        }
-
-        etags
-    }
-
-    /// Check if two ETags match according to weak comparison rules.
-    ///
-    /// Weak comparison (for If-None-Match with GET/HEAD):
-    /// - W/"a" matches W/"a"
-    /// - W/"a" matches "a"
-    /// - "a" matches W/"a"
-    /// - "a" matches "a"
-    fn etags_match_weak(etag1: &str, etag2: &str) -> bool {
-        // Strip W/ prefix for weak comparison
-        let e1 = Self::strip_weak_prefix(etag1);
-        let e2 = Self::strip_weak_prefix(etag2);
-        e1 == e2
-    }
-
-    /// Strip the weak ETag prefix (W/) if present.
-    fn strip_weak_prefix(s: &str) -> &str {
-        if s.starts_with("W/") || s.starts_with("w/") {
-            &s[2..]
-        } else {
-            s
-        }
-    }
-
     /// Check if request method is cacheable (GET or HEAD).
     fn is_cacheable_method(method: crate::request::Method) -> bool {
         matches!(
             method,
             crate::request::Method::Get | crate::request::Method::Head
         )
-    }
-
-    /// Get existing ETag from response headers.
-    fn get_existing_etag(headers: &[(String, Vec<u8>)]) -> Option<String> {
-        for (name, value) in headers {
-            if name.eq_ignore_ascii_case("etag") {
-                return std::str::from_utf8(value).ok().map(String::from);
-            }
-        }
-        None
     }
 }
 
@@ -4903,7 +4830,7 @@ impl Middleware for ETagMiddleware {
         &'a self,
         _ctx: &'a RequestContext,
         req: &'a Request,
-        response: Response,
+        mut response: Response,
     ) -> BoxFuture<'a, Response> {
         let config = self.config.clone();
 
@@ -4918,7 +4845,10 @@ impl Middleware for ETagMiddleware {
                 return response;
             }
 
-            use crate::response::{ResponseBody, StatusCode};
+            use crate::response::{
+                IntoResponse, RequestPreconditions, ResponseBody, StatusCode, conditional_response,
+                response_validators,
+            };
 
             // Only a successful retrieval can be turned into a cache hit. A
             // handler may already have evaluated file preconditions (304/412).
@@ -4929,53 +4859,40 @@ impl Middleware for ETagMiddleware {
                 return response;
             }
 
-            let (response, etag) = if let Some(tag) = Self::get_existing_etag(response.headers()) {
-                (response, tag)
-            } else {
-                if config.mode != ETagMode::Auto || response.status() != StatusCode::OK {
-                    return response;
-                }
+            if config.mode == ETagMode::Auto
+                && response.status() == StatusCode::OK
+                && !response
+                    .headers()
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("etag"))
+            {
                 let bytes = match response.body_ref() {
-                    ResponseBody::Bytes(bytes) => bytes.as_slice(),
-                    ResponseBody::Empty if req.method() == crate::request::Method::Get => &[],
-                    _ => return response,
+                    ResponseBody::Bytes(bytes) => Some(bytes.as_slice()),
+                    ResponseBody::Empty if req.method() == crate::request::Method::Get => {
+                        Some(&[][..])
+                    }
+                    _ => None,
                 };
-                if bytes.len() < config.min_size {
-                    return response;
+                if let Some(bytes) = bytes.filter(|bytes| bytes.len() >= config.min_size) {
+                    let tag = Self::generate_etag(bytes, config.weak);
+                    response = response.header("etag", tag.into_bytes());
                 }
-                let tag = Self::generate_etag(bytes, config.weak);
-                (response.header("etag", tag.as_bytes().to_vec()), tag)
-            };
-
-            let matches = req
-                .headers()
-                .get("if-none-match")
-                .and_then(|value| std::str::from_utf8(value).ok())
-                .is_some_and(|value| {
-                    Self::parse_if_none_match(value).iter().any(|candidate| {
-                        candidate == "*" || Self::etags_match_weak(candidate, &etag)
-                    })
-                });
-            if !matches {
-                return response;
             }
 
-            let (_, mut headers, _) = response.into_parts();
-            // Preserve cache policy, validators, variants, cookies and CORS.
-            // Payload headers described the previous 200/206 body.
-            headers.retain(|(name, _)| {
-                !matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "content-length"
-                        | "transfer-encoding"
-                        | "trailer"
-                        | "content-range"
-                        | "content-type"
-                        | "content-encoding"
-                        | "content-disposition"
-                )
-            });
-            Response::with_status(StatusCode::NOT_MODIFIED).rebuild_with_headers(headers)
+            // Existence and date preconditions still apply when automatic
+            // hashing is disabled, filtered by size, or unavailable for a stream.
+            let conditions = match RequestPreconditions::parse(req) {
+                Ok(conditions) => conditions,
+                Err(error) => return error.into_response(),
+            };
+            let representation = match response_validators(&response) {
+                Ok(representation) => representation,
+                Err(error) => return error.into_response(),
+            };
+            match conditions.evaluate(&representation).status() {
+                Some(status) => conditional_response(response, status),
+                None => response,
+            }
         })
     }
 
@@ -15578,6 +15495,323 @@ mod rate_limit_tests {
 
         // Weak comparison should match
         assert_eq!(response2.status().as_u16(), 304);
+    }
+
+    #[test]
+    fn etag_middleware_preserves_original_lists_and_opaque_validator_bytes() {
+        let mw = ETagMiddleware::with_config(ETagConfig::new().mode(ETagMode::Manual));
+        let ctx = test_context();
+        for tag in [b"\"comma,tag\"".as_slice(), b"\"backslash\\\"", b"\"\xff\""] {
+            let mut weak = b"W/".to_vec();
+            weak.extend_from_slice(tag);
+            for combined in [false, true] {
+                for tags in [
+                    [weak.as_slice(), b"\"other\""],
+                    [b"\"other\"".as_slice(), weak.as_slice()],
+                ] {
+                    let mut req = Request::new(Method::Get, "/resource");
+                    for value in tags {
+                        if combined {
+                            req.headers_mut().append_with_separator(
+                                "if-none-match",
+                                value.to_vec(),
+                                b", ",
+                            );
+                        } else {
+                            req.headers_mut().append("if-none-match", value.to_vec());
+                        }
+                    }
+                    let response = Response::ok()
+                        .header("etag", tag.to_vec())
+                        .header("vary", b"Accept-Encoding".to_vec())
+                        .body_text("representation");
+                    let response = futures_executor::block_on(mw.after(&ctx, &req, response));
+                    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+                    assert!(response.body_ref().is_empty());
+                    assert!(
+                        response
+                            .headers()
+                            .iter()
+                            .any(|(name, value)| name.eq_ignore_ascii_case("etag")
+                                && value.as_slice() == tag)
+                    );
+                    assert_eq!(
+                        header_value(&response, "vary").as_deref(),
+                        Some("Accept-Encoding")
+                    );
+                    assert_eq!(header_value(&response, "content-type"), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn etag_middleware_applies_strong_preconditions_before_cache_revalidation() {
+        let mw = ETagMiddleware::with_config(ETagConfig::new().mode(ETagMode::Manual));
+        let ctx = test_context();
+        for method in [Method::Get, Method::Head] {
+            for condition in ["\"stale\"", "W/\"current\""] {
+                let mut req = Request::new(method, "/resource");
+                req.headers_mut()
+                    .insert("if-match", condition.as_bytes().to_vec());
+                req.headers_mut()
+                    .insert("if-none-match", b"\"current\"".to_vec());
+                let response = Response::ok()
+                    .with_etag("\"current\"")
+                    .header("cache-control", b"public, max-age=600".to_vec())
+                    .header("expires", b"Fri, 31 Dec 9999 23:59:59 GMT".to_vec())
+                    .header("content-length", b"14".to_vec())
+                    .header(
+                        "access-control-allow-origin",
+                        b"https://client.example".to_vec(),
+                    )
+                    .body_text("representation");
+                let response = futures_executor::block_on(mw.after(&ctx, &req, response));
+                assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+                assert!(response.body_ref().is_empty());
+                assert_eq!(
+                    header_value(&response, "etag").as_deref(),
+                    Some("\"current\"")
+                );
+                assert_eq!(
+                    header_value(&response, "cache-control").as_deref(),
+                    Some("no-store")
+                );
+                assert_eq!(header_value(&response, "expires"), None);
+                assert_eq!(header_value(&response, "content-type"), None);
+                assert_eq!(header_value(&response, "content-length"), None);
+                assert_eq!(
+                    header_value(&response, "access-control-allow-origin").as_deref(),
+                    Some("https://client.example")
+                );
+            }
+        }
+        let mut req = Request::new(Method::Get, "/resource");
+        req.headers_mut()
+            .insert("if-match", b"\"other\", \"current\"".to_vec());
+        let response = futures_executor::block_on(
+            mw.after(
+                &ctx,
+                &req,
+                Response::ok()
+                    .with_etag("\"current\"")
+                    .body_text("representation"),
+            ),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn etag_middleware_checks_existence_without_requiring_a_generated_validator() {
+        let ctx = test_context();
+        for config in [
+            ETagConfig::new().mode(ETagMode::Manual),
+            ETagConfig::new().min_size(1000),
+        ] {
+            let mw = ETagMiddleware::with_config(config);
+            for method in [Method::Get, Method::Head] {
+                for (condition, expected) in [
+                    ("if-match", StatusCode::OK),
+                    ("if-none-match", StatusCode::NOT_MODIFIED),
+                ] {
+                    for body in [
+                        ResponseBody::Empty,
+                        ResponseBody::Bytes(b"small".to_vec()),
+                        ResponseBody::stream(asupersync::stream::iter([b"streamed".to_vec()])),
+                    ] {
+                        let mut req = Request::new(method, "/resource");
+                        req.headers_mut().insert(condition, b"*".to_vec());
+                        let response = futures_executor::block_on(mw.after(
+                            &ctx,
+                            &req,
+                            Response::ok().body(body),
+                        ));
+                        assert_eq!(response.status(), expected);
+                        assert_eq!(header_value(&response, "etag"), None);
+                        if expected == StatusCode::NOT_MODIFIED {
+                            assert!(response.body_ref().is_empty());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn etag_middleware_evaluates_dates_and_entity_tag_precedence_without_a_tag() {
+        let mw = ETagMiddleware::with_config(ETagConfig::new().mode(ETagMode::Manual));
+        let ctx = test_context();
+        let modified = "Sun, 06 Nov 1994 08:49:37 GMT";
+        let stale = "Thu, 01 Jan 1970 00:00:00 GMT";
+        let future = "Fri, 31 Dec 9999 23:59:59 GMT";
+        for (fields, expected) in [
+            (
+                vec![("if-modified-since", modified)],
+                StatusCode::NOT_MODIFIED,
+            ),
+            (
+                vec![("if-unmodified-since", stale)],
+                StatusCode::PRECONDITION_FAILED,
+            ),
+            (
+                vec![("if-match", "*"), ("if-unmodified-since", stale)],
+                StatusCode::OK,
+            ),
+            (
+                vec![
+                    ("if-none-match", "\"unknown\""),
+                    ("if-modified-since", future),
+                ],
+                StatusCode::OK,
+            ),
+            (
+                vec![("if-none-match", "*"), ("if-unmodified-since", stale)],
+                StatusCode::PRECONDITION_FAILED,
+            ),
+        ] {
+            let mut req = Request::new(Method::Get, "/resource");
+            for (name, value) in fields {
+                req.headers_mut().append(name, value.as_bytes().to_vec());
+            }
+            let response = Response::ok()
+                .header("last-modified", modified.as_bytes().to_vec())
+                .header("cache-control", b"private".to_vec())
+                .body_text("representation");
+            let response = futures_executor::block_on(mw.after(&ctx, &req, response));
+            assert_eq!(response.status(), expected);
+            assert_eq!(
+                header_value(&response, "last-modified").as_deref(),
+                Some(modified)
+            );
+            if expected == StatusCode::NOT_MODIFIED {
+                assert_eq!(
+                    header_value(&response, "cache-control").as_deref(),
+                    Some("private")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn etag_middleware_ignores_duplicate_date_fields_in_request_and_response() {
+        let mw = ETagMiddleware::with_config(ETagConfig::new().mode(ETagMode::Manual));
+        let ctx = test_context();
+        let date = b"Sun, 06 Nov 1994 08:49:37 GMT";
+        for combined in [false, true] {
+            let mut req = Request::new(Method::Get, "/resource");
+            for _ in 0..2 {
+                if combined {
+                    req.headers_mut().append_with_separator(
+                        "if-modified-since",
+                        date.to_vec(),
+                        b", ",
+                    );
+                } else {
+                    req.headers_mut().append("if-modified-since", date.to_vec());
+                }
+            }
+            let response = Response::ok()
+                .header("last-modified", date.to_vec())
+                .body_text("representation");
+            let response = futures_executor::block_on(mw.after(&ctx, &req, response));
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let mut req = Request::new(Method::Get, "/resource");
+        req.headers_mut().insert("if-modified-since", date.to_vec());
+        let response = Response::ok()
+            .header("last-modified", date.to_vec())
+            .header("Last-Modified", date.to_vec())
+            .body_text("representation");
+        let response = futures_executor::block_on(mw.after(&ctx, &req, response));
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn etag_middleware_rejects_invalid_conditions_but_preserves_unrelated_statuses_and_methods() {
+        let mw = ETagMiddleware::with_config(ETagConfig::new().mode(ETagMode::Manual));
+        let ctx = test_context();
+        let mut req = Request::new(Method::Get, "/resource");
+        req.headers_mut()
+            .insert("if-none-match", b"\"unterminated".to_vec());
+        let response =
+            futures_executor::block_on(mw.after(&ctx, &req, Response::ok().with_etag("\"valid\"")));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::TEMPORARY_REDIRECT,
+            StatusCode::PRECONDITION_FAILED,
+            StatusCode::NOT_MODIFIED,
+        ] {
+            let response = Response::with_status(status).with_etag("invalid");
+            let response = futures_executor::block_on(mw.after(&ctx, &req, response));
+            assert_eq!(response.status(), status);
+        }
+        for method in [
+            Method::Post,
+            Method::Put,
+            Method::Patch,
+            Method::Delete,
+            Method::Options,
+            Method::Trace,
+        ] {
+            let mut req = Request::new(method, "/resource");
+            req.headers_mut()
+                .insert("if-match", b"\"unterminated".to_vec());
+            let response = futures_executor::block_on(
+                mw.after(
+                    &ctx,
+                    &req,
+                    Response::ok()
+                        .with_etag("invalid")
+                        .body_text("already completed"),
+                ),
+            );
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let req = Request::new(Method::Get, "/resource");
+        for response in [
+            Response::ok().with_etag("invalid"),
+            Response::ok().with_etag("\"one\"").with_etag("\"two\""),
+        ] {
+            let response = futures_executor::block_on(mw.after(&ctx, &req, response));
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    #[cfg(feature = "compression")]
+    #[test]
+    fn etag_checks_the_final_compressed_representation_in_documented_middleware_order() {
+        let compression = CompressionMiddleware::with_config(CompressionConfig::new().min_size(1));
+        let etags = ETagMiddleware::with_config(ETagConfig::new().mode(ETagMode::Manual));
+        let ctx = test_context();
+        for (condition, expected) in [
+            ("if-match", StatusCode::PRECONDITION_FAILED),
+            ("if-none-match", StatusCode::NOT_MODIFIED),
+        ] {
+            let mut req = Request::new(Method::Get, "/resource");
+            req.headers_mut()
+                .insert("accept-encoding", b"gzip".to_vec());
+            req.headers_mut()
+                .insert(condition, b"\"revision\"".to_vec());
+            let response = Response::ok()
+                .with_etag("\"revision\"")
+                .body_text("compressible representation ".repeat(100));
+            // ETag is registered first: reverse-order after hooks compress before
+            // evaluating the selected representation's weakened validator.
+            let response = futures_executor::block_on(compression.after(&ctx, &req, response));
+            assert_eq!(
+                header_value(&response, "etag").as_deref(),
+                Some("W/\"revision\"")
+            );
+            let response = futures_executor::block_on(etags.after(&ctx, &req, response));
+            assert_eq!(response.status(), expected);
+            assert!(response.body_ref().is_empty());
+            assert_eq!(header_value(&response, "content-encoding"), None);
+            assert_eq!(
+                header_value(&response, "vary").as_deref(),
+                Some("Accept-Encoding")
+            );
+        }
     }
 
     #[test]

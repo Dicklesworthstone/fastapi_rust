@@ -81,6 +81,8 @@ impl StatusCode {
     pub const EXPECTATION_FAILED: Self = Self(417);
     /// 422 Unprocessable Entity
     pub const UNPROCESSABLE_ENTITY: Self = Self(422);
+    /// 428 Precondition Required
+    pub const PRECONDITION_REQUIRED: Self = Self(428);
     /// 429 Too Many Requests
     pub const TOO_MANY_REQUESTS: Self = Self(429);
     /// 431 Request Header Fields Too Large
@@ -147,6 +149,7 @@ impl StatusCode {
             416 => "Range Not Satisfiable",
             417 => "Expectation Failed",
             422 => "Unprocessable Entity",
+            428 => "Precondition Required",
             429 => "Too Many Requests",
             431 => "Request Header Fields Too Large",
             499 => "Client Closed Request",
@@ -3622,14 +3625,507 @@ pub fn include_fields<T: ResponseModel>(value: T, fields: &[&str]) -> ValidatedR
 }
 
 // ============================================================================
-// Conditional request (ETag / If-None-Match / If-Match) utilities
+// Conditional requests and representation preconditions
 // ============================================================================
+
+/// An invalid application-supplied entity tag.
+///
+/// Validators must be complete quoted entity tags, optionally prefixed by the
+/// case-sensitive `W/` marker. This is a server configuration error, distinct
+/// from a malformed conditional request field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidEntityTag;
+
+impl fmt::Display for InvalidEntityTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Invalid representation entity tag")
+    }
+}
+
+impl std::error::Error for InvalidEntityTag {}
+
+impl IntoResponse for InvalidEntityTag {
+    fn into_response(self) -> Response {
+        crate::HttpError::internal()
+            .with_detail(self.to_string())
+            .into_response()
+    }
+}
+
+/// A malformed entity-tag precondition supplied by the client.
+///
+/// Date conditions with invalid syntax or multiple occurrences are ignored.
+/// Entity-tag conditions reject malformed syntax instead of silently allowing
+/// a state-changing request to proceed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreconditionError {
+    /// `If-Match` is not a valid wildcard or entity-tag list.
+    InvalidIfMatch,
+    /// `If-None-Match` is not a valid wildcard or entity-tag list.
+    InvalidIfNoneMatch,
+}
+
+impl fmt::Display for PreconditionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidIfMatch => "Invalid If-Match entity-tag condition",
+            Self::InvalidIfNoneMatch => "Invalid If-None-Match entity-tag condition",
+        })
+    }
+}
+
+impl std::error::Error for PreconditionError {}
+
+impl IntoResponse for PreconditionError {
+    fn into_response(self) -> Response {
+        crate::HttpError::bad_request()
+            .with_detail(self.to_string())
+            .into_response()
+            .header("Cache-Control", b"no-store".to_vec())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EntityTag {
+    bytes: Vec<u8>,
+    weak: bool,
+}
+
+impl EntityTag {
+    fn parse(value: &[u8]) -> Result<Self, InvalidEntityTag> {
+        let value = trim_conditional_ows(value);
+        let (tag, consumed) = Self::parse_prefix(value)?;
+        if consumed != value.len() {
+            return Err(InvalidEntityTag);
+        }
+        Ok(tag)
+    }
+
+    fn parse_prefix(value: &[u8]) -> Result<(Self, usize), InvalidEntityTag> {
+        let weak = value.starts_with(b"W/");
+        let start = if weak { 2 } else { 0 };
+        if value.get(start) != Some(&b'"') {
+            return Err(InvalidEntityTag);
+        }
+        let mut end = start + 1;
+        while let Some(&byte) = value.get(end) {
+            if byte == b'"' {
+                return Ok((
+                    Self {
+                        bytes: value[..=end].to_vec(),
+                        weak,
+                    },
+                    end + 1,
+                ));
+            }
+            // opaque-tag is not a quoted-string: commas and backslashes are
+            // literal bytes; quotes cannot be backslash-escaped. obs-text is
+            // valid even when the field is not UTF-8.
+            if byte < 0x21 || byte == 0x7f {
+                return Err(InvalidEntityTag);
+            }
+            end += 1;
+        }
+        Err(InvalidEntityTag)
+    }
+
+    fn opaque(&self) -> &[u8] {
+        let start = if self.weak { 3 } else { 1 };
+        &self.bytes[start..self.bytes.len() - 1]
+    }
+
+    fn matches(&self, current: &Self, strong: bool) -> bool {
+        (!strong || (!self.weak && !current.weak)) && self.opaque() == current.opaque()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EntityTagCondition {
+    Any,
+    Tags(Vec<EntityTag>),
+}
+
+impl EntityTagCondition {
+    fn parse(fields: &[&[u8]]) -> Result<Self, InvalidEntityTag> {
+        if fields.len() == 1 && trim_conditional_ows(fields[0]) == b"*" {
+            return Ok(Self::Any);
+        }
+        let mut tags = Vec::new();
+        for &field in fields {
+            let mut rest = trim_conditional_ows(field);
+            while !rest.is_empty() {
+                // HTTP list syntax allows empty members, including an empty
+                // list. Presence still suppresses the corresponding date.
+                if let Some(next) = rest.strip_prefix(b",") {
+                    rest = trim_conditional_ows(next);
+                    continue;
+                }
+                let (tag, consumed) = EntityTag::parse_prefix(rest)?;
+                tags.push(tag);
+                rest = trim_conditional_ows(&rest[consumed..]);
+                if let Some(next) = rest.strip_prefix(b",") {
+                    rest = trim_conditional_ows(next);
+                } else if !rest.is_empty() {
+                    return Err(InvalidEntityTag);
+                }
+            }
+        }
+        Ok(Self::Tags(tags))
+    }
+
+    fn matches(&self, current: &RepresentationValidators, strong: bool) -> bool {
+        if !current.exists {
+            return false;
+        }
+        match self {
+            Self::Any => true,
+            Self::Tags(tags) => current
+                .etag
+                .as_ref()
+                .is_some_and(|current| tags.iter().any(|tag| tag.matches(current, strong))),
+        }
+    }
+}
+
+/// Current existence and validators of the representation selected by a route.
+///
+/// Existence is independent of whether an ETag or modification time is known.
+/// Construct this snapshot from the same resource state that will be read or
+/// changed. For writes, retain the application's lock or transaction across
+/// snapshot creation, [`RequestPreconditions::evaluate`], and mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepresentationValidators {
+    exists: bool,
+    etag: Option<EntityTag>,
+    last_modified: Option<i64>,
+}
+
+impl RepresentationValidators {
+    /// A selected representation exists, with no validators known yet.
+    #[must_use]
+    pub fn existing() -> Self {
+        Self {
+            exists: true,
+            etag: None,
+            last_modified: None,
+        }
+    }
+
+    /// No current representation exists at the target.
+    ///
+    /// Use this when normal request checks permit creation. A missing-resource
+    /// retrieval should return its ordinary 404 before evaluating conditions.
+    #[must_use]
+    pub fn absent() -> Self {
+        Self {
+            exists: false,
+            etag: None,
+            last_modified: None,
+        }
+    }
+
+    /// Attach a complete valid entity tag, preserving opaque bytes.
+    ///
+    /// Adding validators never changes existence. An absent representation
+    /// cannot satisfy `If-Match`, even if stale validators were attached.
+    pub fn with_etag(mut self, value: impl AsRef<[u8]>) -> Result<Self, InvalidEntityTag> {
+        self.etag = Some(EntityTag::parse(value.as_ref())?);
+        Ok(self)
+    }
+
+    /// Attach a modification time, compared at HTTP's whole-second precision.
+    #[must_use]
+    pub fn with_last_modified(mut self, time: std::time::SystemTime) -> Self {
+        self.last_modified = conditional_seconds(time);
+        self
+    }
+
+    /// Whether the selected representation currently exists.
+    #[must_use]
+    pub fn exists(&self) -> bool {
+        self.exists
+    }
+
+    /// The complete entity tag, including quotes and any weak marker.
+    #[must_use]
+    pub fn etag(&self) -> Option<&[u8]> {
+        self.etag.as_ref().map(|tag| tag.bytes.as_slice())
+    }
+}
+
+/// Result of checking conditions against the current representation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "check the decision before reading or changing the selected representation"]
+pub enum PreconditionDecision {
+    /// The operation can proceed while the evaluated resource state is current.
+    Proceed,
+    /// GET or HEAD can return a bodyless 304 with current cache metadata.
+    NotModified,
+    /// The operation must not run; return 412.
+    PreconditionFailed,
+}
+
+impl PreconditionDecision {
+    /// Status for a request that must not proceed, or `None` when it may run.
+    #[must_use]
+    pub fn status(self) -> Option<StatusCode> {
+        match self {
+            Self::Proceed => None,
+            Self::NotModified => Some(StatusCode::NOT_MODIFIED),
+            Self::PreconditionFailed => Some(StatusCode::PRECONDITION_FAILED),
+        }
+    }
+}
+
+/// Parsed HTTP preconditions, usable as a generated-route extractor.
+///
+/// Parsing does not access or modify the resource. After authentication and
+/// normal request checks, evaluate against the selected resource's current
+/// [`RepresentationValidators`]. A write must keep the same lock/transaction
+/// held until mutation completes; this type does not provide a database lock
+/// or an atomic compare-and-swap by itself.
+///
+/// `If-Match` precedes `If-Unmodified-Since`, followed by `If-None-Match` and
+/// the GET/HEAD-only `If-Modified-Since`. A supplied entity-tag field suppresses
+/// its date counterpart even when its list is empty. Invalid or repeated date
+/// fields are ignored. OPTIONS and TRACE ignore preconditions entirely. The
+/// framework's method type does not currently represent CONNECT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestPreconditions {
+    method: crate::request::Method,
+    if_match: Option<EntityTagCondition>,
+    if_none_match: Option<EntityTagCondition>,
+    if_unmodified_since: Option<i64>,
+    if_modified_since: Option<i64>,
+}
+
+impl RequestPreconditions {
+    /// Parse all original field occurrences without consuming the request body.
+    pub fn parse(request: &crate::Request) -> Result<Self, PreconditionError> {
+        Self::parse_fields(request.method(), |name| {
+            request.headers().get_all(name).collect()
+        })
+    }
+
+    /// Parse an ordered header list, retaining repeated field semantics.
+    pub fn from_headers(
+        method: crate::request::Method,
+        headers: &[(String, Vec<u8>)],
+    ) -> Result<Self, PreconditionError> {
+        Self::parse_fields(method, |name| {
+            headers
+                .iter()
+                .filter(|(field, _)| field.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_slice())
+                .collect()
+        })
+    }
+
+    /// Whether the request supplies an `If-Match` condition, including an empty list.
+    ///
+    /// Applications can require this for update endpoints. Its absence otherwise
+    /// means that the request does not require an entity-tag match.
+    #[must_use]
+    pub fn has_if_match(&self) -> bool {
+        self.if_match.is_some()
+    }
+
+    /// Whether the request supplies an `If-None-Match` condition.
+    #[must_use]
+    pub fn has_if_none_match(&self) -> bool {
+        self.if_none_match.is_some()
+    }
+
+    fn parse_fields<'a>(
+        method: crate::request::Method,
+        fields: impl Fn(&str) -> Vec<&'a [u8]>,
+    ) -> Result<Self, PreconditionError> {
+        let mut conditions = Self {
+            method,
+            if_match: None,
+            if_none_match: None,
+            if_unmodified_since: None,
+            if_modified_since: None,
+        };
+        if !conditional_representation_method(method) {
+            return Ok(conditions);
+        }
+        let if_match = fields("if-match");
+        if !if_match.is_empty() {
+            conditions.if_match = Some(
+                EntityTagCondition::parse(&if_match)
+                    .map_err(|_| PreconditionError::InvalidIfMatch)?,
+            );
+        }
+        let if_none_match = fields("if-none-match");
+        if !if_none_match.is_empty() {
+            conditions.if_none_match = Some(
+                EntityTagCondition::parse(&if_none_match)
+                    .map_err(|_| PreconditionError::InvalidIfNoneMatch)?,
+            );
+        }
+        if conditions.if_match.is_none() {
+            conditions.if_unmodified_since = conditional_date(&fields("if-unmodified-since"));
+        }
+        if conditions.if_none_match.is_none()
+            && matches!(method, crate::Method::Get | crate::Method::Head)
+        {
+            conditions.if_modified_since = conditional_date(&fields("if-modified-since"));
+        }
+        Ok(conditions)
+    }
+
+    /// Evaluate without side effects against the currently selected resource.
+    ///
+    /// Failed `If-None-Match` returns 304 only for GET/HEAD, otherwise 412.
+    /// Missing validators do not imply an absent resource: wildcard conditions
+    /// use existence, while a concrete tag requires an available matching tag.
+    pub fn evaluate(&self, current: &RepresentationValidators) -> PreconditionDecision {
+        if !conditional_representation_method(self.method) {
+            return PreconditionDecision::Proceed;
+        }
+        if let Some(condition) = &self.if_match {
+            if !condition.matches(current, true) {
+                return PreconditionDecision::PreconditionFailed;
+            }
+        } else if current.exists
+            && current
+                .last_modified
+                .zip(self.if_unmodified_since)
+                .is_some_and(|(modified, limit)| modified > limit)
+        {
+            return PreconditionDecision::PreconditionFailed;
+        }
+        if let Some(condition) = &self.if_none_match {
+            if condition.matches(current, false) {
+                return if matches!(self.method, crate::Method::Get | crate::Method::Head) {
+                    PreconditionDecision::NotModified
+                } else {
+                    PreconditionDecision::PreconditionFailed
+                };
+            }
+        } else if current.exists
+            && current
+                .last_modified
+                .zip(self.if_modified_since)
+                .is_some_and(|(modified, limit)| modified <= limit)
+        {
+            return PreconditionDecision::NotModified;
+        }
+        PreconditionDecision::Proceed
+    }
+}
+
+impl crate::FromRequest for RequestPreconditions {
+    type Error = PreconditionError;
+
+    async fn from_request(
+        _ctx: &crate::RequestContext,
+        request: &mut crate::Request,
+    ) -> Result<Self, Self::Error> {
+        Self::parse(request)
+    }
+}
+
+fn conditional_representation_method(method: crate::Method) -> bool {
+    !matches!(method, crate::Method::Options | crate::Method::Trace)
+}
+
+fn trim_conditional_ows(value: &[u8]) -> &[u8] {
+    let start = value
+        .iter()
+        .position(|&byte| !matches!(byte, b' ' | b'\t'))
+        .unwrap_or(value.len());
+    let end = value
+        .iter()
+        .rposition(|&byte| !matches!(byte, b' ' | b'\t'))
+        .map_or(start, |index| index + 1);
+    &value[start..end]
+}
+
+fn conditional_date(fields: &[&[u8]]) -> Option<i64> {
+    let [value] = fields else {
+        return None;
+    };
+    std::str::from_utf8(trim_conditional_ows(value))
+        .ok()
+        .and_then(crate::static_files::parse_http_date)
+}
+
+fn conditional_seconds(time: std::time::SystemTime) -> Option<i64> {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).ok(),
+        Err(error) => {
+            let duration = error.duration();
+            let seconds = i64::try_from(duration.as_secs()).ok()?;
+            seconds
+                .checked_neg()?
+                .checked_sub(i64::from(duration.subsec_nanos() != 0))
+        }
+    }
+}
+
+/// Build an existing-representation snapshot for successful response adapters.
+pub(crate) fn response_validators(
+    response: &Response,
+) -> Result<RepresentationValidators, InvalidEntityTag> {
+    let mut current = RepresentationValidators::existing();
+    let mut etags = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("etag"));
+    if let Some((_, tag)) = etags.next() {
+        if etags.next().is_some() {
+            return Err(InvalidEntityTag);
+        }
+        current = current.with_etag(tag)?;
+    }
+    let dates: Vec<_> = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("last-modified"))
+        .map(|(_, value)| value.as_slice())
+        .collect();
+    current.last_modified = conditional_date(&dates);
+    Ok(current)
+}
+
+/// Drop the previous payload while retaining validators and response metadata.
+pub(crate) fn conditional_response(response: Response, status: StatusCode) -> Response {
+    let (_, mut headers, _) = response.into_parts();
+    headers.retain(|(name, _)| {
+        !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "content-length"
+                | "transfer-encoding"
+                | "trailer"
+                | "content-range"
+                | "content-type"
+                | "content-encoding"
+                | "content-disposition"
+                | "content-md5"
+                | "content-digest"
+                | "digest"
+        ) && (status == StatusCode::NOT_MODIFIED
+            || (!name.eq_ignore_ascii_case("cache-control")
+                && !name.eq_ignore_ascii_case("expires")))
+    });
+    let response = Response::with_status(status).rebuild_with_headers(headers);
+    if status == StatusCode::NOT_MODIFIED {
+        response
+    } else {
+        response.header("Cache-Control", b"no-store".to_vec())
+    }
+}
 
 /// Check an `If-None-Match` header value against an ETag.
 ///
 /// Returns `true` if the condition is met (i.e., the resource HAS changed and the
-/// full response should be sent). Returns `false` if a 304 Not Modified should be
-/// returned instead.
+/// full response should be sent). Returns `false` only for a matching valid
+/// condition and validator. Invalid syntax is a cache miss (`true`), never a
+/// claim that a cached representation is current. Use [`RequestPreconditions`]
+/// for typed malformed-request rejections and all mutation conditions; this
+/// legacy cache predicate cannot report a 400 error.
 ///
 /// Handles:
 /// - `*` wildcard (matches any ETag)
@@ -3647,24 +4143,11 @@ pub fn include_fields<T: ResponseModel>(value: T, fields: &[&str]) -> ValidatedR
 /// assert!(!check_if_none_match(if_none_match, current_etag));
 /// ```
 pub fn check_if_none_match(if_none_match: &str, current_etag: &str) -> bool {
-    let if_none_match = if_none_match.trim();
-
-    // Wildcard matches everything
-    if if_none_match == "*" {
-        return false; // Resource exists, send 304
-    }
-
-    let current_stripped = strip_weak_prefix(current_etag.trim());
-
-    // Check each ETag in the comma-separated list
-    for candidate in if_none_match.split(',') {
-        let candidate = strip_weak_prefix(candidate.trim());
-        if candidate == current_stripped {
-            return false; // Match found, send 304
-        }
-    }
-
-    true // No match, send full response
+    let Ok(current) = RepresentationValidators::existing().with_etag(current_etag) else {
+        return true;
+    };
+    EntityTagCondition::parse(&[if_none_match.as_bytes()])
+        .map_or(true, |condition| !condition.matches(&current, false))
 }
 
 /// Check an `If-Match` header value against an ETag.
@@ -3673,105 +4156,64 @@ pub fn check_if_none_match(if_none_match: &str, current_etag: &str) -> bool {
 /// request should proceed). Returns `false` if a 412 Precondition Failed
 /// should be returned.
 ///
-/// Uses strong comparison (W/ weak ETags never match).
+/// Uses strong comparison (W/ weak ETags never match). Invalid syntax returns
+/// false. Prefer [`RequestPreconditions`] for typed request rejections and
+/// checking a resource atomically before mutation.
 pub fn check_if_match(if_match: &str, current_etag: &str) -> bool {
-    let if_match = if_match.trim();
-
-    // Wildcard matches everything
-    if if_match == "*" {
-        return true;
-    }
-
-    let current = current_etag.trim();
-
-    // Weak ETags never match for If-Match (strong comparison required)
-    if current.starts_with("W/") {
+    let Ok(current) = RepresentationValidators::existing().with_etag(current_etag) else {
         return false;
-    }
-
-    for candidate in if_match.split(',') {
-        let candidate = candidate.trim();
-        // Weak ETags don't match in strong comparison
-        if candidate.starts_with("W/") {
-            continue;
-        }
-        if candidate == current {
-            return true;
-        }
-    }
-
-    false
-}
-
-/// Strip the `W/` weak ETag prefix for weak comparison.
-fn strip_weak_prefix(etag: &str) -> &str {
-    etag.strip_prefix("W/").unwrap_or(etag)
+    };
+    EntityTagCondition::parse(&[if_match.as_bytes()])
+        .is_ok_and(|condition| condition.matches(&current, true))
 }
 
 /// Evaluate conditional request headers against a response and return the
 /// appropriate response (304, 412, or the original).
 ///
-/// This checks `If-None-Match` (for GET/HEAD) and `If-Match` (for PUT/PATCH/DELETE)
-/// against the response's ETag header.
+/// Applies only to GET/HEAD responses with status 200 or 206. Other methods and
+/// statuses pass through unchanged. This function runs after a response has
+/// been prepared and cannot prevent or undo a mutation; write handlers must use
+/// [`RequestPreconditions::evaluate`] while holding their resource lock or
+/// transaction before changing state.
 ///
 /// # Arguments
 ///
 /// * `request_headers` - Iterator of (name, value) pairs from the request
 /// * `method` - The HTTP method
-/// * `response` - The prepared response (must have ETag header set)
+/// * `response` - The prepared 200/206 representation, with any available
+///   ETag and Last-Modified metadata. Wildcards do not require an ETag.
 ///
 /// # Returns
 ///
-/// Either the original response or a 304/412 response as appropriate.
+/// Either the original response or a bodyless 304/412 with current metadata.
+/// Malformed entity-tag conditions return 400; invalid response validators are
+/// server configuration errors. A 304 retains cache policy, Vary, validators,
+/// cookies and security headers while dropping payload framing and metadata.
 pub fn apply_conditional(
     request_headers: &[(String, Vec<u8>)],
     method: crate::request::Method,
     response: Response,
 ) -> Response {
-    // Find the ETag from the response
-    let response_etag = response
-        .headers()
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
-        .and_then(|(_, value)| std::str::from_utf8(value).ok())
-        .map(String::from);
-
-    let Some(response_etag) = response_etag else {
-        return response; // No ETag, can't do conditional
+    if !matches!(method, crate::Method::Get | crate::Method::Head)
+        || !matches!(
+            response.status(),
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT
+        )
+    {
+        return response;
+    }
+    let conditions = match RequestPreconditions::from_headers(method, request_headers) {
+        Ok(conditions) => conditions,
+        Err(error) => return error.into_response(),
     };
-
-    // Check If-None-Match (for GET/HEAD - returns 304)
-    if matches!(
-        method,
-        crate::request::Method::Get | crate::request::Method::Head
-    ) && let Some(if_none_match) = find_header(request_headers, "if-none-match")
-        && !check_if_none_match(&if_none_match, &response_etag)
-    {
-        return Response::not_modified().with_etag(response_etag);
+    let current = match response_validators(&response) {
+        Ok(current) => current,
+        Err(error) => return error.into_response(),
+    };
+    match conditions.evaluate(&current).status() {
+        Some(status) => conditional_response(response, status),
+        None => response,
     }
-
-    // Check If-Match (for unsafe methods - returns 412)
-    if matches!(
-        method,
-        crate::request::Method::Put
-            | crate::request::Method::Patch
-            | crate::request::Method::Delete
-    ) && let Some(if_match) = find_header(request_headers, "if-match")
-        && !check_if_match(&if_match, &response_etag)
-    {
-        return Response::precondition_failed();
-    }
-
-    response
-}
-
-/// Find a header value by name (case-insensitive).
-fn find_header(headers: &[(String, Vec<u8>)], name: &str) -> Option<String> {
-    headers
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(name))
-        .and_then(|(_, v)| std::str::from_utf8(v).ok())
-        .map(String::from)
 }
 
 // ============================================================================
@@ -6288,13 +6730,20 @@ mod tests {
     }
 
     #[test]
-    fn apply_conditional_put_412() {
+    fn apply_conditional_does_not_claim_to_protect_completed_mutations() {
         use crate::request::Method;
 
         let headers = vec![("If-Match".to_string(), b"\"old\"".to_vec())];
-        let response = Response::ok().with_etag("\"new\"");
-        let result = apply_conditional(&headers, Method::Put, response);
-        assert_eq!(result.status().as_u16(), 412);
+        for method in [Method::Post, Method::Put, Method::Patch, Method::Delete] {
+            let response = Response::created()
+                .with_etag("\"new\"")
+                .body_text("already changed");
+            let result = apply_conditional(&headers, method, response);
+            assert_eq!(result.status(), StatusCode::CREATED);
+            assert!(
+                matches!(result.body_ref(), ResponseBody::Bytes(bytes) if bytes == b"already changed")
+            );
+        }
     }
 
     #[test]
@@ -6315,6 +6764,412 @@ mod tests {
         let response = Response::ok(); // No ETag
         let result = apply_conditional(&headers, Method::Get, response);
         assert_eq!(result.status().as_u16(), 200);
+    }
+
+    fn parsed_preconditions(
+        method: crate::Method,
+        fields: &[(&str, &[u8])],
+    ) -> RequestPreconditions {
+        let mut request = crate::Request::new(method, "/resource");
+        for &(name, value) in fields {
+            request.headers_mut().append(name, value.to_vec());
+        }
+        RequestPreconditions::parse(&request).unwrap()
+    }
+
+    #[test]
+    fn preconditions_use_existence_independently_of_validator_availability() {
+        use crate::Method;
+        use PreconditionDecision::{NotModified, PreconditionFailed, Proceed};
+
+        for method in [
+            Method::Get,
+            Method::Head,
+            Method::Post,
+            Method::Put,
+            Method::Patch,
+            Method::Delete,
+        ] {
+            let required = parsed_preconditions(method, &[("if-match", b"*")]);
+            assert_eq!(
+                required.evaluate(&RepresentationValidators::existing()),
+                Proceed
+            );
+            assert_eq!(
+                required.evaluate(&RepresentationValidators::absent()),
+                PreconditionFailed
+            );
+            let excluded = parsed_preconditions(method, &[("if-none-match", b"*")]);
+            assert_eq!(
+                excluded.evaluate(&RepresentationValidators::absent()),
+                Proceed
+            );
+            assert_eq!(
+                excluded.evaluate(&RepresentationValidators::existing()),
+                if matches!(method, Method::Get | Method::Head) {
+                    NotModified
+                } else {
+                    PreconditionFailed
+                }
+            );
+        }
+        let required = parsed_preconditions(Method::Put, &[("if-match", b"\"revision\"")]);
+        let stale_absent = RepresentationValidators::absent()
+            .with_etag("\"revision\"")
+            .unwrap();
+        assert_eq!(required.evaluate(&stale_absent), PreconditionFailed);
+        assert_eq!(
+            required.evaluate(&RepresentationValidators::existing()),
+            PreconditionFailed
+        );
+        let no_conditions = parsed_preconditions(Method::Put, &[]);
+        assert!(!no_conditions.has_if_match());
+        assert!(!no_conditions.has_if_none_match());
+        assert_eq!(
+            no_conditions.evaluate(&RepresentationValidators::absent()),
+            Proceed
+        );
+    }
+
+    #[test]
+    fn preconditions_compare_opaque_bytes_and_all_original_header_occurrences() {
+        use crate::Method;
+        use PreconditionDecision::{NotModified, PreconditionFailed, Proceed};
+
+        for tag in [b"\"a,b\"".as_slice(), b"\"a\\\"", b"\"\xff\"", b"\"\""] {
+            let current = RepresentationValidators::existing().with_etag(tag).unwrap();
+            assert_eq!(
+                parsed_preconditions(Method::Put, &[("if-match", tag)]).evaluate(&current),
+                Proceed
+            );
+            assert_eq!(
+                parsed_preconditions(Method::Post, &[("if-none-match", tag)]).evaluate(&current),
+                PreconditionFailed
+            );
+            for combined in [false, true] {
+                let mut request = crate::Request::new(Method::Get, "/resource");
+                request.headers_mut().append("If-None-Match", tag.to_vec());
+                if combined {
+                    request.headers_mut().append_with_separator(
+                        "if-none-match",
+                        b"\"other\"".to_vec(),
+                        b", ",
+                    );
+                } else {
+                    request
+                        .headers_mut()
+                        .append("if-none-match", b"\"other\"".to_vec());
+                }
+                assert_eq!(
+                    RequestPreconditions::parse(&request)
+                        .unwrap()
+                        .evaluate(&current),
+                    NotModified
+                );
+            }
+        }
+        let strong = RepresentationValidators::existing()
+            .with_etag("\"a,b\"")
+            .unwrap();
+        let weak = RepresentationValidators::existing()
+            .with_etag("W/\"a,b\"")
+            .unwrap();
+        let weak_match = parsed_preconditions(Method::Put, &[("if-match", b"W/\"a,b\"")]);
+        assert_eq!(weak_match.evaluate(&strong), PreconditionFailed);
+        assert_eq!(weak_match.evaluate(&weak), PreconditionFailed);
+        let weak_cache = parsed_preconditions(Method::Get, &[("if-none-match", b"W/\"a,b\"")]);
+        assert_eq!(weak_cache.evaluate(&strong), NotModified);
+        assert_eq!(weak_cache.evaluate(&weak), NotModified);
+        assert!(check_if_match("\"other\", \"a,b\"", "\"a,b\""));
+        assert!(!check_if_none_match("\"other\", W/\"a,b\"", "\"a,b\""));
+    }
+
+    #[test]
+    fn malformed_tag_conditions_are_typed_errors_while_empty_lists_remain_conditions() {
+        use crate::Method;
+        for name in ["if-match", "if-none-match"] {
+            for value in [
+                b"unquoted".as_slice(),
+                b"w/\"tag\"",
+                b"W/ \"tag\"",
+                b"\"tag",
+                b"\"a b\"",
+                b"\"a\x7f\"",
+                b"*, \"tag\"",
+                b"\"tag\" \"other\"",
+            ] {
+                let fields = vec![(name.to_owned(), value.to_vec())];
+                let error = RequestPreconditions::from_headers(Method::Put, &fields).unwrap_err();
+                assert_eq!(
+                    error,
+                    if name == "if-match" {
+                        PreconditionError::InvalidIfMatch
+                    } else {
+                        PreconditionError::InvalidIfNoneMatch
+                    }
+                );
+                let response = error.into_response();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert!(
+                    response
+                        .headers()
+                        .iter()
+                        .any(|(name, value)| name.eq_ignore_ascii_case("cache-control")
+                            && value == b"no-store")
+                );
+            }
+            let repeated_wildcard = vec![
+                (name.to_owned(), b"*".to_vec()),
+                (name.to_owned(), b"*".to_vec()),
+            ];
+            assert!(RequestPreconditions::from_headers(Method::Put, &repeated_wildcard).is_err());
+        }
+        let empty_match = parsed_preconditions(Method::Put, &[("if-match", b", ,\t")]);
+        assert!(empty_match.has_if_match());
+        assert_eq!(
+            empty_match.evaluate(&RepresentationValidators::existing()),
+            PreconditionDecision::PreconditionFailed
+        );
+        let empty_none = parsed_preconditions(Method::Get, &[("if-none-match", b"")]);
+        assert!(empty_none.has_if_none_match());
+        assert_eq!(
+            empty_none.evaluate(&RepresentationValidators::existing()),
+            PreconditionDecision::Proceed
+        );
+        assert!(check_if_none_match("\"unterminated", "\"current\""));
+        assert!(!check_if_match("\"unterminated", "\"current\""));
+        assert_eq!(
+            InvalidEntityTag.into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(StatusCode::PRECONDITION_REQUIRED.as_u16(), 428);
+        assert_eq!(
+            StatusCode::PRECONDITION_REQUIRED.canonical_reason(),
+            "Precondition Required"
+        );
+    }
+
+    #[test]
+    fn preconditions_preserve_tag_date_precedence_and_ignore_invalid_or_repeated_dates() {
+        use crate::Method;
+        use PreconditionDecision::{NotModified, PreconditionFailed, Proceed};
+        const PAST: &[u8] = b"Thu, 01 Jan 1970 00:00:01 GMT";
+        const SAME: &[u8] = b"Thu, 01 Jan 1970 00:00:02 GMT";
+        const FUTURE: &[u8] = b"Thu, 01 Jan 1970 00:00:03 GMT";
+        let current = RepresentationValidators::existing()
+            .with_etag("\"current\"")
+            .unwrap()
+            .with_last_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(2999));
+        for (fields, expected) in [
+            (
+                vec![
+                    ("if-match", b"\"other\"".as_slice()),
+                    ("if-none-match", b"\"current\""),
+                ],
+                PreconditionFailed,
+            ),
+            (
+                vec![
+                    ("if-match", b"\"current\"".as_slice()),
+                    ("if-unmodified-since", PAST),
+                ],
+                Proceed,
+            ),
+            (
+                vec![
+                    ("if-unmodified-since", PAST),
+                    ("if-none-match", b"\"current\""),
+                ],
+                PreconditionFailed,
+            ),
+            (
+                vec![
+                    ("if-none-match", b"\"other\"".as_slice()),
+                    ("if-modified-since", FUTURE),
+                ],
+                Proceed,
+            ),
+            (
+                vec![
+                    ("if-none-match", b"".as_slice()),
+                    ("if-modified-since", FUTURE),
+                ],
+                Proceed,
+            ),
+            (vec![("if-modified-since", SAME)], NotModified),
+            (vec![("if-unmodified-since", SAME)], Proceed),
+            (
+                vec![("if-unmodified-since", PAST), ("if-unmodified-since", PAST)],
+                Proceed,
+            ),
+            (
+                vec![("if-modified-since", FUTURE), ("if-modified-since", FUTURE)],
+                Proceed,
+            ),
+            (
+                vec![("if-modified-since", b"invalid date".as_slice())],
+                Proceed,
+            ),
+            (
+                vec![("if-unmodified-since", b"invalid date".as_slice())],
+                Proceed,
+            ),
+        ] {
+            assert_eq!(
+                parsed_preconditions(Method::Get, &fields).evaluate(&current),
+                expected,
+                "{fields:?}"
+            );
+        }
+        assert_eq!(
+            parsed_preconditions(Method::Put, &[("if-modified-since", FUTURE)]).evaluate(&current),
+            Proceed
+        );
+        assert_eq!(
+            parsed_preconditions(Method::Get, &[("if-modified-since", FUTURE)])
+                .evaluate(&RepresentationValidators::existing()),
+            Proceed
+        );
+        assert_eq!(
+            conditional_seconds(std::time::UNIX_EPOCH - std::time::Duration::from_millis(1)),
+            Some(-1)
+        );
+    }
+
+    #[test]
+    fn non_representation_methods_ignore_even_malformed_conditions() {
+        for method in [crate::Method::Options, crate::Method::Trace] {
+            let conditions = parsed_preconditions(
+                method,
+                &[("if-match", b"invalid"), ("if-none-match", b"*, \"tag\"")],
+            );
+            assert!(!conditions.has_if_match());
+            assert!(!conditions.has_if_none_match());
+            assert_eq!(
+                conditions.evaluate(&RepresentationValidators::absent()),
+                PreconditionDecision::Proceed
+            );
+        }
+    }
+
+    #[test]
+    fn response_adapter_preserves_cache_metadata_and_evaluates_match_before_cache_hits() {
+        use crate::Method;
+        let original = || {
+            Response::ok()
+                .with_etag("\"a,b\"")
+                .header("Last-Modified", b"Thu, 01 Jan 1970 00:00:02 GMT".to_vec())
+                .header("Cache-Control", b"private, max-age=60".to_vec())
+                .header("Vary", b"Accept-Encoding".to_vec())
+                .header("Content-Location", b"/resource".to_vec())
+                .header("Date", b"Thu, 01 Jan 1970 00:00:03 GMT".to_vec())
+                .header("Expires", b"Thu, 01 Jan 1970 00:01:03 GMT".to_vec())
+                .header("Set-Cookie", b"session=kept; Secure".to_vec())
+                .header(
+                    "Access-Control-Allow-Origin",
+                    b"https://example.test".to_vec(),
+                )
+                .header("Content-Length", b"7".to_vec())
+                .header("Content-Range", b"bytes 0-6/20".to_vec())
+                .header("Content-Digest", b"sha-256=:old:".to_vec())
+                .body_text("payload")
+        };
+        let headers = vec![
+            ("If-None-Match".to_owned(), b"\"other\"".to_vec()),
+            ("if-none-match".to_owned(), b"W/\"a,b\"".to_vec()),
+        ];
+        let cached = apply_conditional(&headers, Method::Get, original());
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+        assert!(cached.body_ref().is_empty());
+        for name in [
+            "etag",
+            "last-modified",
+            "cache-control",
+            "vary",
+            "content-location",
+            "date",
+            "expires",
+            "set-cookie",
+            "access-control-allow-origin",
+        ] {
+            assert_eq!(
+                cached
+                    .headers()
+                    .iter()
+                    .filter(|(field, _)| field.eq_ignore_ascii_case(name))
+                    .count(),
+                1,
+                "{name}"
+            );
+        }
+        for name in [
+            "content-length",
+            "content-range",
+            "content-type",
+            "content-digest",
+        ] {
+            assert!(
+                cached
+                    .headers()
+                    .iter()
+                    .all(|(field, _)| !field.eq_ignore_ascii_case(name))
+            );
+        }
+        let headers = vec![
+            ("If-Match".to_owned(), b"\"other\"".to_vec()),
+            ("If-None-Match".to_owned(), b"*".to_vec()),
+        ];
+        let failed = apply_conditional(&headers, Method::Get, original());
+        assert_eq!(failed.status(), StatusCode::PRECONDITION_FAILED);
+        assert!(failed.headers().iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("cache-control") && value == b"no-store"
+        }));
+        assert!(
+            failed
+                .headers()
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("expires"))
+        );
+        let no_tag = apply_conditional(
+            &[("If-None-Match".to_owned(), b"*".to_vec())],
+            Method::Head,
+            Response::ok(),
+        );
+        assert_eq!(no_tag.status(), StatusCode::NOT_MODIFIED);
+        let dates = apply_conditional(
+            &[(
+                "If-Modified-Since".to_owned(),
+                b"Thu, 01 Jan 1970 00:00:02 GMT".to_vec(),
+            )],
+            Method::Get,
+            Response::ok().header("Last-Modified", b"Thu, 01 Jan 1970 00:00:01 GMT".to_vec()),
+        );
+        assert_eq!(dates.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[test]
+    fn response_adapter_keeps_normal_request_failures_and_non_representation_statuses() {
+        for status in [
+            StatusCode::ACCEPTED,
+            StatusCode::NO_CONTENT,
+            StatusCode::NOT_FOUND,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::METHOD_NOT_ALLOWED,
+            StatusCode::TEMPORARY_REDIRECT,
+            StatusCode::PRECONDITION_FAILED,
+        ] {
+            for value in [b"*".as_slice(), b"malformed"] {
+                let headers = vec![("If-None-Match".to_owned(), value.to_vec())];
+                let response = Response::with_status(status)
+                    .with_etag("\"existing\"")
+                    .body_text("original outcome");
+                let result = apply_conditional(&headers, crate::Method::Get, response);
+                assert_eq!(result.status(), status);
+                assert!(
+                    matches!(result.body_ref(), ResponseBody::Bytes(bytes) if bytes == b"original outcome")
+                );
+            }
+        }
     }
 
     // ====================================================================

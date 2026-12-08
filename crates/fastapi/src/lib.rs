@@ -317,6 +317,12 @@ pub use fastapi_core::{
     ApiVersion, VersionConfig, VersionConfigError, VersionError, VersionMiddleware, VersionStrategy,
 };
 
+// Re-export preconditions for conditional reads and atomic application writes.
+pub use fastapi_core::{
+    InvalidEntityTag, PreconditionDecision, PreconditionError, RepresentationValidators,
+    RequestPreconditions,
+};
+
 // Re-export extractors
 pub use fastapi_core::{
     // Common header types
@@ -471,6 +477,7 @@ pub mod prelude {
         HttpError,
         IncludeConfig,
         IntoResponse,
+        InvalidEntityTag,
         // Extractors
         Json,
         // Macros
@@ -493,13 +500,17 @@ pub mod prelude {
         // Pagination
         Pagination,
         Path,
+        PreconditionDecision,
+        PreconditionError,
         Query,
         QueryName,
         QueryParam,
+        RepresentationValidators,
         Request,
         RequestContext,
         RequestId,
         RequestIdMiddleware,
+        RequestPreconditions,
         RequestTrailers,
         Response,
         ResponseContext,

@@ -63,8 +63,8 @@ use crate::range::{
     ByteRange, IfRangeResult, MultipartRanges, RangeError, check_if_range, response_ranges,
 };
 use crate::response::{
-    MultipartFileStream, check_if_match, check_if_none_match, mime_type_for_extension,
-    open_response_file,
+    IntoResponse, MultipartFileStream, PreconditionError, RepresentationValidators,
+    RequestPreconditions, conditional_response, mime_type_for_extension, open_response_file,
 };
 use crate::{
     FileStream, Method, Request, RequestContext, Response, ResponseBody, StatusCode, StreamConfig,
@@ -96,6 +96,8 @@ pub struct StaticFilesConfig {
     ///
     /// Framing, range, and validator headers are managed by the file server and
     /// cannot be overridden here. Use this for cache policy or security headers.
+    /// Malformed or failed preconditions retain `Cache-Control: no-store`;
+    /// payload headers are not copied onto a 304 or 412 response.
     pub extra_headers: Vec<(String, String)>,
 }
 
@@ -295,18 +297,41 @@ impl StaticFiles {
     }
 
     fn finish_response(&self, method: Method, mut response: Response) -> Response {
+        let conditional_error = matches!(
+            response.status(),
+            StatusCode::BAD_REQUEST | StatusCode::PRECONDITION_FAILED
+        );
+        let conditional_metadata = response.status() == StatusCode::NOT_MODIFIED
+            || response.status() == StatusCode::PRECONDITION_FAILED;
         let multipart = response.status() == StatusCode::PARTIAL_CONTENT
             && response.headers().iter().any(|(name, value)| {
                 name.eq_ignore_ascii_case("content-type")
                     && value.starts_with(b"multipart/byteranges; boundary=")
             });
         for (name, value) in &self.config.extra_headers {
+            let field = name.to_ascii_lowercase();
+            if (conditional_error
+                && matches!(field.as_str(), "cache-control" | "expires" | "content-type"))
+                || ((conditional_metadata || conditional_error)
+                    && matches!(
+                        field.as_str(),
+                        "content-type"
+                            | "content-encoding"
+                            | "content-disposition"
+                            | "trailer"
+                            | "content-md5"
+                            | "content-digest"
+                            | "digest"
+                    ))
+            {
+                continue;
+            }
             if multipart && name.eq_ignore_ascii_case("content-type") {
                 // The configured type is carried by each MIME part.
                 continue;
             }
             if !matches!(
-                name.to_ascii_lowercase().as_str(),
+                field.as_str(),
                 "content-length"
                     | "transfer-encoding"
                     | "content-range"
@@ -320,6 +345,12 @@ impl StaticFiles {
                     .remove_header(name)
                     .header(name.clone(), value.as_bytes().to_vec());
             }
+        }
+        if conditional_error {
+            response = response
+                .remove_header("cache-control")
+                .remove_header("expires")
+                .header("cache-control", b"no-store".to_vec());
         }
         let (status, headers, body) = response.into_parts_for_method(method);
         Response::with_status(status)
@@ -590,8 +621,10 @@ pub(crate) fn serve_file_stream(
         status == StatusCode::OK && matches!(req.method(), Method::Get | Method::Head)
     });
     let mut response = if let Some(req) = retrieval {
-        if let Some(status) = precondition_status(req, etag.as_deref(), modified) {
-            return response_for(status);
+        match precondition_status(req, etag.as_deref(), modified) {
+            Ok(Some(status)) => return conditional_response(response_for(status), status),
+            Ok(None) => {}
+            Err(error) => return error.into_response(),
         }
         match requested_range(req, size, etag.as_deref(), last_modified.as_deref()) {
             Ok(Some(ranges)) if ranges.len() > 1 => {
@@ -645,41 +678,24 @@ pub(crate) fn serve_file_stream(
     response.body(ResponseBody::try_stream(stream))
 }
 
-fn request_header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
-    request
-        .headers()
-        .get(name)
-        .and_then(|value| std::str::from_utf8(value).ok())
-}
-
-/// Evaluate preconditions in order. Entity tags suppress their date fallbacks,
-/// even when the supplied tag does not match the current representation.
+/// Evaluate original conditional fields against the already-opened file's
+/// metadata before selecting ranges or polling its body stream.
 fn precondition_status(
     request: &Request,
     etag: Option<&str>,
     modified: Option<SystemTime>,
-) -> Option<StatusCode> {
-    if let Some(condition) = request_header(request, "if-match") {
-        if condition.trim() != "*" && !etag.is_some_and(|tag| check_if_match(condition, tag)) {
-            return Some(StatusCode::PRECONDITION_FAILED);
-        }
-    } else if modified_seconds(modified)
-        .zip(request_header(request, "if-unmodified-since").and_then(parse_http_date))
-        .is_some_and(|(modified, limit)| modified > limit)
-    {
-        return Some(StatusCode::PRECONDITION_FAILED);
+) -> Result<Option<StatusCode>, PreconditionError> {
+    let conditions = RequestPreconditions::parse(request)?;
+    let mut representation = RepresentationValidators::existing();
+    if let Some(etag) = etag {
+        representation = representation
+            .with_etag(etag)
+            .expect("generated file ETags use valid entity-tag syntax");
     }
-    if let Some(condition) = request_header(request, "if-none-match") {
-        if condition.trim() == "*" || etag.is_some_and(|tag| !check_if_none_match(condition, tag)) {
-            return Some(StatusCode::NOT_MODIFIED);
-        }
-    } else if modified_seconds(modified)
-        .zip(request_header(request, "if-modified-since").and_then(parse_http_date))
-        .is_some_and(|(modified, limit)| modified <= limit)
-    {
-        return Some(StatusCode::NOT_MODIFIED);
+    if let Some(modified) = modified {
+        representation = representation.with_last_modified(modified);
     }
-    None
+    Ok(conditions.evaluate(&representation).status())
 }
 
 fn requested_range(
@@ -691,14 +707,29 @@ fn requested_range(
     if request.method() != Method::Get {
         return Ok(None);
     }
-    let Some(range_header) = request_header(request, "range") else {
+    let mut range_fields = request.headers().get_all("range");
+    let Some(range_field) = range_fields.next() else {
         return Ok(None);
     };
-    if request_header(request, "if-range").is_some_and(|condition| {
-        condition.trim().is_empty()
-            || check_if_range(condition, etag, last_modified) != IfRangeResult::ServePartial
-    }) {
+    // Each field carries its own range unit. Repeated fields cannot be treated
+    // as one valid byte-range set by selecting whichever happened to be last.
+    if range_fields.next().is_some() {
         return Ok(None);
+    }
+    let Ok(range_header) = std::str::from_utf8(range_field) else {
+        return Ok(None);
+    };
+    let mut if_range_fields = request.headers().get_all("if-range");
+    if let Some(condition) = if_range_fields.next() {
+        let Ok(condition) = std::str::from_utf8(condition) else {
+            return Ok(None);
+        };
+        if if_range_fields.next().is_some()
+            || condition.trim().is_empty()
+            || check_if_range(condition, etag, last_modified) != IfRangeResult::ServePartial
+        {
+            return Ok(None);
+        }
     }
     match response_ranges(range_header, size) {
         Ok(ranges) => Ok(Some(ranges)),
@@ -801,46 +832,46 @@ fn generate_etag(size: u64, modified: SystemTime) -> String {
     )
 }
 
-fn modified_seconds(modified: Option<SystemTime>) -> Option<i64> {
-    let duration = modified?.duration_since(std::time::UNIX_EPOCH).ok()?;
-    i64::try_from(duration.as_secs()).ok()
-}
-
 /// Parse the three HTTP-date forms, ignoring invalid conditional dates.
-fn parse_http_date(value: &str) -> Option<i64> {
-    let value = value.trim();
-    let (day, month, year, time) = if let Some((weekday, rest)) = value.split_once(',') {
-        if !matches!(
-            weekday,
-            "Mon"
-                | "Tue"
-                | "Wed"
-                | "Thu"
-                | "Fri"
-                | "Sat"
-                | "Sun"
-                | "Monday"
-                | "Tuesday"
-                | "Wednesday"
-                | "Thursday"
-                | "Friday"
-                | "Saturday"
-                | "Sunday"
-        ) {
+pub(crate) fn parse_http_date(value: &str) -> Option<i64> {
+    let value = value.trim_matches([' ', '\t']);
+    if !value.is_ascii() || value.bytes().any(|byte| byte.is_ascii_control()) {
+        return None;
+    }
+    let decimal = |field: &str, width: usize| {
+        if field.len() != width || !field.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
+        field.parse::<u64>().ok()
+    };
+    let (day, month, year, time) = if let Some((weekday, rest)) = value.split_once(',') {
+        if !rest.starts_with(' ') {
+            return None;
+        }
+        let short_weekday = matches!(
+            weekday,
+            "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+        );
+        let long_weekday = matches!(
+            weekday,
+            "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday"
+        );
         let fields: Vec<_> = rest.split_ascii_whitespace().collect();
         match fields.as_slice() {
-            [day, month, year, time, "GMT"] => (*day, *month, year.parse::<u64>().ok()?, *time),
-            [date, time, "GMT"] => {
+            [day, month, year, time, "GMT"]
+                if short_weekday && rest.len() == 25 && day.len() == 2 =>
+            {
+                (*day, *month, decimal(year, 4)?, *time)
+            }
+            [date, time, "GMT"] if long_weekday && rest.len() == 23 => {
                 let mut parts = date.split('-');
                 let day = parts.next()?;
                 let month = parts.next()?;
                 let short_year = parts.next()?;
-                if short_year.len() != 2 || parts.next().is_some() {
+                if day.len() != 2 || parts.next().is_some() {
                     return None;
                 }
-                let short_year = short_year.parse::<u64>().ok()?;
+                let short_year = decimal(short_year, 2)?;
                 let current_days = SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .ok()?
@@ -856,6 +887,11 @@ fn parse_http_date(value: &str) -> Option<i64> {
             _ => return None,
         }
     } else {
+        // asctime has fixed columns, with a leading space before a single-digit day.
+        let bytes = value.as_bytes();
+        if bytes.len() != 24 || [3, 7, 10, 19].iter().any(|index| bytes[*index] != b' ') {
+            return None;
+        }
         let fields: Vec<_> = value.split_ascii_whitespace().collect();
         match fields.as_slice() {
             [weekday, month, day, time, year]
@@ -864,7 +900,10 @@ fn parse_http_date(value: &str) -> Option<i64> {
                     "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
                 ) =>
             {
-                (*day, *month, year.parse::<u64>().ok()?, *time)
+                if !matches!(day.len(), 1 | 2) {
+                    return None;
+                }
+                (*day, *month, decimal(year, 4)?, *time)
             }
             _ => return None,
         }
@@ -874,7 +913,7 @@ fn parse_http_date(value: &str) -> Option<i64> {
     ]
     .iter()
     .position(|name| *name == month)?;
-    let day = day.parse::<u64>().ok()?;
+    let day = decimal(day, day.len())?;
     let month_lengths = [
         31,
         if is_leap_year(year) { 29 } else { 28 },
@@ -893,9 +932,9 @@ fn parse_http_date(value: &str) -> Option<i64> {
         return None;
     }
     let mut clock = time.split(':');
-    let hour = clock.next()?.parse::<u64>().ok()?;
-    let minute = clock.next()?.parse::<u64>().ok()?;
-    let second = clock.next()?.parse::<u64>().ok()?;
+    let hour = decimal(clock.next()?, 2)?;
+    let minute = decimal(clock.next()?, 2)?;
+    let second = decimal(clock.next()?, 2)?;
     if hour > 23 || minute > 59 || second > 59 || clock.next().is_some() {
         return None;
     }
@@ -1144,6 +1183,27 @@ mod tests {
             .and_then(|(_, value)| std::str::from_utf8(value).ok())
     }
 
+    fn request_fields(
+        files: &StaticFiles,
+        method: Method,
+        path: &str,
+        fields: &[(&str, &[u8])],
+        combined: bool,
+    ) -> Response {
+        let context = RequestContext::new(asupersync::Cx::for_testing(), 1);
+        let mut request = Request::from_target(method, path).unwrap();
+        for (name, value) in fields {
+            if combined {
+                request
+                    .headers_mut()
+                    .append_with_separator(*name, value.to_vec(), b", ");
+            } else {
+                request.headers_mut().append(*name, value.to_vec());
+            }
+        }
+        files.serve_request(&context, &request)
+    }
+
     fn body_bytes(response: Response) -> Vec<u8> {
         match response.into_parts().2 {
             ResponseBody::Empty => Vec::new(),
@@ -1364,6 +1424,236 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(header(&response, "etag"), None);
         assert_eq!(header(&response, "last-modified"), None);
+    }
+
+    #[test]
+    fn file_conditionals_use_all_original_entity_tag_fields_before_selecting_ranges() {
+        let root = fixture("repeated-validators");
+        std::fs::write(root.join("file.txt"), b"cached").unwrap();
+        let files = StaticFiles::with_config(
+            StaticFilesConfig::new(&root).header("cache-control", "public, max-age=60"),
+        );
+        let base = files.serve("/file.txt");
+        let etag = header(&base, "etag").unwrap().to_owned();
+        let modified = header(&base, "last-modified").unwrap().to_owned();
+        for method in [Method::Get, Method::Head] {
+            for combined in [false, true] {
+                for tags in [
+                    [etag.as_bytes(), b"\"another,tag\""],
+                    [b"\"another,tag\"".as_slice(), etag.as_bytes()],
+                ] {
+                    let response = request_fields(
+                        &files,
+                        method,
+                        "/file.txt",
+                        &[
+                            ("If-None-Match", tags[0]),
+                            ("if-none-match", tags[1]),
+                            ("range", b"bytes=999-"),
+                        ],
+                        combined,
+                    );
+                    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+                    assert_eq!(header(&response, "etag"), Some(etag.as_str()));
+                    assert_eq!(header(&response, "last-modified"), Some(modified.as_str()));
+                    assert_eq!(
+                        header(&response, "cache-control"),
+                        Some("public, max-age=60")
+                    );
+                    assert_eq!(header(&response, "content-range"), None);
+                    assert_eq!(header(&response, "content-length"), None);
+                    assert!(body_bytes(response).is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn file_date_conditionals_ignore_repeated_fields_in_either_storage_mode() {
+        let root = fixture("repeated-dates");
+        std::fs::write(root.join("file.txt"), b"cached").unwrap();
+        let files = StaticFiles::new(&root);
+        let base = files.serve("/file.txt");
+        let modified = header(&base, "last-modified").unwrap().to_owned();
+        let stale = b"Thu, 01 Jan 1970 00:00:00 GMT".as_slice();
+        for combined in [false, true] {
+            for (name, date) in [
+                ("if-modified-since", modified.as_bytes()),
+                ("if-unmodified-since", stale),
+            ] {
+                let response = request_fields(
+                    &files,
+                    Method::Get,
+                    "/file.txt",
+                    &[(name, date), (name, date)],
+                    combined,
+                );
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(body_bytes(response), b"cached");
+            }
+        }
+        let response = request_fields(
+            &files,
+            Method::Get,
+            "/file.txt",
+            &[("if-modified-since", b"\xff")],
+            false,
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn file_entity_tag_syntax_is_byte_correct_and_errors_do_not_replace_custom_404s() {
+        let root = fixture("conditional-syntax");
+        std::fs::write(root.join("file.txt"), b"cached").unwrap();
+        std::fs::write(root.join("404.txt"), b"custom missing").unwrap();
+        let files = StaticFiles::with_config(StaticFilesConfig {
+            not_found_page: Some("404.txt".into()),
+            ..StaticFilesConfig::new(&root)
+        });
+        for malformed in [b"\"unterminated".as_slice(), b"*, \"tag\"", b"w/\"tag\""] {
+            let response = request_fields(
+                &files,
+                Method::Get,
+                "/file.txt",
+                &[("if-none-match", malformed), ("range", b"bytes=0-1")],
+                false,
+            );
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let missing = request_fields(
+                &files,
+                Method::Get,
+                "/missing.txt",
+                &[("if-none-match", malformed)],
+                false,
+            );
+            assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+            assert_eq!(body_bytes(missing), b"custom missing");
+        }
+        for opaque in [b"\"comma,tag\"".as_slice(), b"\"backslash\\\"", b"\"\xff\""] {
+            let response = request_fields(
+                &files,
+                Method::Get,
+                "/file.txt",
+                &[("if-none-match", opaque)],
+                false,
+            );
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_invalid_if_range_returns_the_complete_file() {
+        let root = fixture("ambiguous-if-range");
+        std::fs::write(root.join("file.txt"), b"0123456789").unwrap();
+        let files = StaticFiles::new(&root);
+        let base = files.serve("/file.txt");
+        let modified = header(&base, "last-modified").unwrap().to_owned();
+        for combined in [false, true] {
+            for fields in [
+                vec![
+                    ("range", b"bytes=0-1".as_slice()),
+                    ("if-range", modified.as_bytes()),
+                    ("if-range", modified.as_bytes()),
+                ],
+                vec![("range", b"bytes=0-1".as_slice()), ("if-range", b"\xff")],
+                vec![("range", b"bytes=0-1".as_slice()), ("range", b"bytes=2-3")],
+            ] {
+                let response = request_fields(&files, Method::Get, "/file.txt", &fields, combined);
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(header(&response, "content-range"), None);
+                assert_eq!(body_bytes(response), b"0123456789");
+            }
+        }
+    }
+
+    #[test]
+    fn file_preconditions_keep_existence_and_known_mtime_without_emitting_validators() {
+        let root = fixture("disabled-validator-fields");
+        std::fs::write(root.join("file.txt"), b"cached").unwrap();
+        let files = StaticFiles::with_config(
+            StaticFilesConfig::new(&root)
+                .enable_etag(false)
+                .enable_last_modified(false),
+        );
+        for (condition, value, expected) in [
+            ("if-match", "*", StatusCode::OK),
+            ("if-none-match", "*", StatusCode::NOT_MODIFIED),
+            (
+                "if-unmodified-since",
+                "Thu, 01 Jan 1970 00:00:00 GMT",
+                StatusCode::PRECONDITION_FAILED,
+            ),
+        ] {
+            let response = request(&files, Method::Get, "/file.txt", &[(condition, value)]);
+            assert_eq!(response.status(), expected);
+            assert_eq!(header(&response, "etag"), None);
+            assert_eq!(header(&response, "last-modified"), None);
+        }
+    }
+
+    #[test]
+    fn conditional_file_errors_cannot_inherit_public_freshness_or_payload_headers() {
+        let root = fixture("conditional-cache-policy");
+        let path = root.join("file.txt");
+        std::fs::write(&path, b"cached").unwrap();
+        let files = StaticFiles::with_config(
+            StaticFilesConfig::new(&root)
+                .header("cache-control", "public, max-age=60")
+                .header("expires", "Fri, 31 Dec 9999 23:59:59 GMT")
+                .header("content-type", "application/x-file")
+                .header("content-disposition", "attachment")
+                .header("x-content-type-options", "nosniff"),
+        );
+        for (name, value, expected) in [
+            ("if-match", "\"other\"", StatusCode::PRECONDITION_FAILED),
+            ("if-none-match", "\"unterminated", StatusCode::BAD_REQUEST),
+        ] {
+            let response = request(&files, Method::Get, "/file.txt", &[(name, value)]);
+            assert_eq!(response.status(), expected);
+            assert_eq!(header(&response, "cache-control"), Some("no-store"));
+            assert_eq!(header(&response, "expires"), None);
+            assert_eq!(header(&response, "content-disposition"), None);
+            assert_eq!(header(&response, "x-content-type-options"), Some("nosniff"));
+            if expected == StatusCode::BAD_REQUEST {
+                assert_eq!(header(&response, "content-type"), Some("application/json"));
+            } else {
+                assert_eq!(header(&response, "content-type"), None);
+                assert!(body_bytes(response).is_empty());
+            }
+        }
+        let base = files.serve("/file.txt");
+        let etag = header(&base, "etag").unwrap().to_owned();
+        let response = request(
+            &files,
+            Method::Get,
+            "/file.txt",
+            &[("if-none-match", &etag)],
+        );
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            header(&response, "cache-control"),
+            Some("public, max-age=60")
+        );
+        assert_eq!(
+            header(&response, "expires"),
+            Some("Fri, 31 Dec 9999 23:59:59 GMT")
+        );
+        assert_eq!(header(&response, "content-type"), None);
+        assert_eq!(header(&response, "content-disposition"), None);
+
+        let ctx = RequestContext::new(asupersync::Cx::for_testing(), 1);
+        let mut request = Request::from_target(Method::Get, "/download").unwrap();
+        request
+            .headers_mut()
+            .insert("if-match", b"\"other\"".to_vec());
+        let download = crate::FileResponse::new(path)
+            .download_as("file.txt")
+            .into_response_with_context(&ctx, &request);
+        assert_eq!(download.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(header(&download, "cache-control"), Some("no-store"));
+        assert_eq!(header(&download, "content-disposition"), None);
+        assert!(body_bytes(download).is_empty());
     }
 
     #[test]
@@ -1591,6 +1881,22 @@ mod tests {
             "Thu, 01 Jan 1970 25:00:00 GMT",
             "Thu, 01 Jan 1970 00:00:00 GMT extra",
             "Thu, 01 Jan 1970 00:00:00 UTC",
+            "Sun, +6 Nov 1994 08:49:37 GMT",
+            "Sun, 006 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 01994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 +8:49:37 GMT",
+            "Sun, 06 Nov 1994 8:49:37 GMT",
+            "Sun, 06 Nov 1994 08:9:37 GMT",
+            "Sun, 06 Nov 1994 08:49:7 GMT",
+            "Sunday, +6-Nov-94 08:49:37 GMT",
+            "Sunday, 06-Nov-+4 08:49:37 GMT",
+            "Sunday, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 06-Nov-94 08:49:37 GMT",
+            "Sun  Nov 6 08:49:37 1994",
+            "Sun Nov 6 08:49:37 1994",
+            "Sun,\t06 Nov 1994 08:49:37 GMT",
+            "\nSun, 06 Nov 1994 08:49:37 GMT",
+            "\u{a0}Sun, 06 Nov 1994 08:49:37 GMT",
         ] {
             assert!(parse_http_date(invalid).is_none(), "{invalid}");
         }

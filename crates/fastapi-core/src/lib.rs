@@ -130,11 +130,12 @@ pub use request::{
 pub use response::poll_body_chunk;
 pub use response::{
     Binary, BodyStream, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BUFFER_SIZE, FileResponse, FileStream,
-    Html, IntoResponse, Link, LinkHeader, LinkRel, NoContent, Redirect, Response, ResponseBody,
-    ResponseContext, ResponseFieldSelection, ResponseModel, ResponseModelAliases,
-    ResponseModelConfig, ResponseProduces, SameSite, SetCookie, StatusCode, StreamConfig,
-    StreamError, Text, ValidatedResponse, apply_conditional, check_if_match, check_if_none_match,
-    exclude_fields, include_fields, mime_type_for_extension,
+    Html, IntoResponse, InvalidEntityTag, Link, LinkHeader, LinkRel, NoContent,
+    PreconditionDecision, PreconditionError, Redirect, RepresentationValidators,
+    RequestPreconditions, Response, ResponseBody, ResponseContext, ResponseFieldSelection,
+    ResponseModel, ResponseModelAliases, ResponseModelConfig, ResponseProduces, SameSite,
+    SetCookie, StatusCode, StreamConfig, StreamError, Text, ValidatedResponse, apply_conditional,
+    check_if_match, check_if_none_match, exclude_fields, include_fields, mime_type_for_extension,
 };
 pub use security::{Security, SecurityScopeConfig, SecurityScopes};
 pub use sse::{

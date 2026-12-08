@@ -479,6 +479,107 @@ staged `ResponseContext` metadata do not override its status or headers.
 Middleware can add headers and cookies, or they can be added to the converted
 `Response`. A HEAD request drops the event source without polling it.
 
+## Conditional Reads and Updates
+
+Use `RequestPreconditions` in a typed handler to parse `If-Match`,
+`If-None-Match`, `If-Unmodified-Since`, and `If-Modified-Since` without consuming
+the request body. After authentication and normal request checks, construct
+`RepresentationValidators` from the selected resource and call `evaluate`.
+The result is `Proceed`, `NotModified` (304 for GET/HEAD), or
+`PreconditionFailed` (412). A failed condition must stop the operation.
+
+For updates, keep the resource lock or database transaction open across
+snapshot creation, evaluation, and mutation. Checking a version and releasing
+the lock before writing allows another writer to change the resource in between.
+The framework evaluates the HTTP conditions; the application owns this atomicity.
+
+```rust
+use fastapi_rust::prelude::*;
+use std::sync::{Arc, Mutex};
+
+struct Document {
+    revision: u64,
+    value: String,
+}
+
+#[patch("/document")]
+async fn update_document(
+    conditions: RequestPreconditions,
+    Json(value): Json<String>,
+    State(state): State<Arc<Mutex<Document>>>,
+) -> Result<Response, HttpError> {
+    // This endpoint requires a condition. Without this application policy,
+    // missing conditional fields intentionally allow an unconditional write.
+    if !conditions.has_if_match() {
+        return Ok(Response::with_status(StatusCode::PRECONDITION_REQUIRED)
+            .header("Cache-Control", b"no-store".to_vec())
+            .body_text("Fetch the current ETag and retry with If-Match"));
+    }
+
+    let mut document = state.lock().map_err(|_| HttpError::internal())?;
+    let current_etag = format!("\"{}\"", document.revision);
+    let current = RepresentationValidators::existing()
+        .with_etag(current_etag.as_bytes())
+        .map_err(|_| HttpError::internal())?;
+
+    if let Some(status) = conditions.evaluate(&current).status() {
+        return Ok(Response::with_status(status)
+            .header("ETag", current_etag.into_bytes())
+            .header("Cache-Control", b"no-store".to_vec()));
+    }
+
+    let revision = document.revision.checked_add(1)
+        .ok_or_else(HttpError::internal)?;
+    document.revision = revision;
+    document.value = value;
+    Ok(Json(document.value.clone()).into_response()
+        .header("ETag", format!("\"{revision}\"").into_bytes()))
+}
+
+let app = App::builder()
+    .state(Arc::new(Mutex::new(Document {
+        revision: 1,
+        value: "initial document".to_owned(),
+    })))
+    .route_entry(update_document_route())
+    .build();
+```
+
+A client updating revision 1 sends `If-Match: "1"`. Once one writer commits
+revision 2, another request carrying `"1"` receives 412 and leaves the state
+unchanged. `If-Match: *` checks existence only; clients doing version-aware
+updates must send the concrete strong ETag they read. Missing required
+conditions can receive [428 Precondition Required](https://www.rfc-editor.org/rfc/rfc6585.html#section-3),
+as in the example. Responses with 428 must not be cached.
+
+For create-only operations, evaluate `If-None-Match: *` against
+`RepresentationValidators::absent()` when creation is allowed and no resource
+exists. Use `existing()` once a resource exists, even if it has no ETag or
+modification time. This keeps two competing creates from both succeeding when
+evaluation and insertion share one lock or transaction. `has_if_none_match()`
+lets an application require that selector; the evaluator itself does not require
+clients to send conditions. An absent ordinary GET should return its normal 404
+before evaluation.
+
+Entity-tag lists retain every original field occurrence and preserve quoted
+commas, literal backslashes, and opaque non-UTF-8 bytes. `If-Match` uses strong
+comparison, so weak tags cannot satisfy it; `If-None-Match` uses weak comparison.
+Malformed entity-tag conditions return a typed `PreconditionError` with 400,
+including through optional extraction. An invalid application-supplied ETag is
+an `InvalidEntityTag` server error. Invalid or repeated date conditions are
+ignored. Date comparisons use whole seconds. Entity-tag conditions take
+precedence over their corresponding date fields, including a valid empty tag
+list; OPTIONS and TRACE ignore preconditions.
+
+`ETagMiddleware` and static-file responses share this evaluation behavior for
+GET/HEAD. Register `ETagMiddleware` before `CompressionMiddleware`: response
+hooks run in reverse order, so conditions then evaluate the final representation.
+The response helper `apply_conditional` handles 200 and 206 GET/HEAD responses,
+preserving validators and cache metadata while removing the payload and its
+framing. It leaves other statuses and unsafe-method responses unchanged.
+For write protection, use `RequestPreconditions` before the mutation as shown
+above: changing an already prepared response to 412 cannot undo a completed write.
+
 ## Mounting Static Files
 
 Mount a directory through the ordinary application router:
@@ -511,8 +612,11 @@ already decoded path; the static handler does not decode that path again.
 Static responses support weak metadata ETags, Last-Modified, If-Match,
 If-None-Match, If-Modified-Since, and If-Unmodified-Since, with entity-tag
 preconditions taking precedence over date fallbacks. Matching cache conditions
-return 304; failed preconditions return 412. The ETag describes metadata and does
-not claim to be a content hash.
+return 304; failed preconditions return 412. Every original conditional field is
+considered, and conditions are evaluated before byte-range selection. A file's
+known modification time remains usable for conditions when Last-Modified header
+emission is disabled. The ETag describes metadata and does not claim to be a
+content hash.
 
 A satisfiable single normalized byte range returns 206 with Content-Range.
 Suffix and open-ended ranges are supported; an unsatisfiable range returns 416.
