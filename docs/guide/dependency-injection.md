@@ -73,6 +73,21 @@ value. A direct call to `primary()` still returns `Result<String, Infallible>`.
 An application can replace only the primary with
 `app.override_dependency_value(Primary("test".to_owned()))`.
 
+### Request parameters consumed by providers
+
+A function provider that accepts `Query<T>`, `QueryParam<T, N>`,
+`NamedHeader<T, N>`, `HeaderValues<T, N>`, or `Cookie<T, N>` contributes its
+parameters to each operation that uses it. The framework follows nested
+`Depends`, `DependsCleanup`, and `Security` providers, including application
+and router dependencies. It uses the declared input schema and marker's wire
+name. An optional parameter remains optional unless another consumer requires
+the same input. Repeated consumers of one parameter share one OpenAPI entry.
+
+Models implementing `JsonSchema` expose their input contracts. Custom
+extractors and provider code reading raw request data can supply
+`register_dependency_inputs` explicitly. Runtime overrides retain the
+registered provider's published contract.
+
 ### Scopes and Caching
 
 Dependency caching and resource lifetime are independent. By default, a provider

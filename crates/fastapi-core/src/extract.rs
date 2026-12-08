@@ -733,6 +733,11 @@ pub trait FromRequest: Sized {
         extract_optional::<Self>(ctx, req)
     }
 
+    /// Register request parameters reached through a dependency graph.
+    fn register_dependency_inputs(entry: crate::RouteEntry) -> crate::RouteEntry {
+        entry
+    }
+
     /// Describe authentication performed by this extractor for OpenAPI.
     ///
     /// OpenAPI generation calls this for extractors with static metadata. It does not extract credentials
@@ -1176,6 +1181,10 @@ mod multipart_extractor_tests {
 impl<T: FromRequest> FromRequest for Option<T> {
     type Error = T::Error;
     const HAS_VALIDATION_RESPONSE: bool = T::HAS_VALIDATION_RESPONSE;
+
+    fn register_dependency_inputs(entry: crate::RouteEntry) -> crate::RouteEntry {
+        T::register_dependency_inputs(entry)
+    }
 
     fn validation_location() -> Vec<crate::error::LocItem> {
         T::validation_location()
@@ -8776,6 +8785,10 @@ where
 {
     type Error = ValidExtractError<T::Error>;
     const HAS_VALIDATION_RESPONSE: bool = true;
+
+    fn register_dependency_inputs(entry: crate::RouteEntry) -> crate::RouteEntry {
+        T::register_dependency_inputs(entry)
+    }
 
     fn is_missing(error: &Self::Error) -> bool {
         matches!(error, ValidExtractError::Extract(error) if T::is_missing(error))

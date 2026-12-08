@@ -123,6 +123,10 @@ where
 {
     type Error = T::Error;
 
+    fn register_dependency_inputs(entry: crate::RouteEntry) -> crate::RouteEntry {
+        Depends::<T, C>::register_dependency_inputs(entry)
+    }
+
     fn is_missing(error: &Self::Error) -> bool {
         T::is_missing(error)
     }

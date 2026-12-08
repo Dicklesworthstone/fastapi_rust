@@ -112,6 +112,7 @@ pub(crate) fn expand(options: Options, function: ItemFn) -> syn::Result<TokenStr
     };
 
     let mut extraction = Vec::new();
+    let mut provider_inputs = Vec::new();
     let mut arguments = Vec::new();
     for (index, argument) in signature.inputs.iter().enumerate() {
         let FnArg::Typed(argument) = argument else {
@@ -124,6 +125,7 @@ pub(crate) fn expand(options: Options, function: ItemFn) -> syn::Result<TokenStr
         let expression = if let Type::Reference(reference) = ty.as_ref() {
             borrowed_argument(reference)?
         } else {
+            provider_inputs.push(ty);
             let local = format_ident!("__input_{index}");
             extraction.push(quote! {
                 let #local = <#ty as fastapi_core::FromRequest>::from_request(__ctx, __req).await?;
@@ -207,6 +209,17 @@ pub(crate) fn expand(options: Options, function: ItemFn) -> syn::Result<TokenStr
             },
         )
     };
+    let inputs = (!provider_inputs.is_empty()).then(|| quote! {
+        fn register_dependency_inputs(__entry: fastapi_core::RouteEntry) -> fastapi_core::RouteEntry {
+            use fastapi_core::app::ProviderParameterSchema as _;
+            #(
+                let __entry = (&&::core::marker::PhantomData::<#provider_inputs>)
+                    .register_provider_parameter(__entry);
+                let __entry = <#provider_inputs as fastapi_core::FromRequest>::register_dependency_inputs(__entry);
+            )*
+            __entry
+        }
+    });
     let missing = options.is_missing.map(|predicate| {
         quote! {
             fn is_missing(error: &Self::Error) -> bool { #predicate(error) }
@@ -228,6 +241,7 @@ pub(crate) fn expand(options: Options, function: ItemFn) -> syn::Result<TokenStr
         impl #impl_generics #provider_trait for #provider_type #where_clause {
             #associated
             type Error = #error;
+            #inputs
             #missing
             #security
             #method

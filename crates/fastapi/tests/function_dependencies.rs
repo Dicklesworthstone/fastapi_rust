@@ -307,3 +307,77 @@ fn optional_managed_credentials_keep_missing_error_and_security_metadata() {
             .contains(&serde_json::json!({"LeaseAuth": []}))
     );
 }
+
+struct LimitKey;
+
+impl fastapi_core::QueryName for LimitKey {
+    const NAME: &'static str = "limit";
+}
+
+type LimitInput = fastapi_core::QueryParam<u32, LimitKey>;
+
+#[depends(provider = PageSize)]
+fn page_size(value: LimitInput) -> Result<u32, fastapi_core::extract::QueryExtractError> {
+    Ok(value.into_inner())
+}
+
+#[depends(cleanup, provider = PageLease)]
+fn page_lease(
+    value: Depends<PageSize>,
+) -> Result<(u32, Option<CleanupFn>), fastapi_core::extract::QueryExtractError> {
+    Ok((value.into_inner().0, None))
+}
+
+struct TraceHeader;
+
+impl fastapi_core::HeaderName for TraceHeader {
+    const NAME: &'static str = "X-TRACE";
+}
+
+#[depends(provider = TraceValues)]
+fn trace_values(
+    values: Option<fastapi_core::HeaderValues<u32, TraceHeader>>,
+) -> Result<Vec<u32>, fastapi_core::extract::HeaderValuesExtractError> {
+    Ok(values.map(|v| v.into_inner()).unwrap_or_default())
+}
+
+#[get("/pages")]
+async fn pages(
+    lease: DependsCleanup<PageLease>,
+    trace: Depends<TraceValues>,
+    #[query(alias = "limit")] same_limit: Option<u32>,
+) -> Json<(u32, Vec<u32>)> {
+    assert_eq!(same_limit, Some(lease.0.0));
+    Json((lease.0.0, trace.into_inner().0))
+}
+
+#[test]
+fn typed_function_dependencies_advertise_and_enforce_their_transitive_inputs() {
+    let app = App::builder()
+        .openapi(OpenApiConfig::new())
+        .route_entry(pages_route())
+        .include_router(
+            APIRouter::new()
+                .dependency(RouterDependency::from_extractor::<Depends<PageSize>>())
+                .get("/inherited", |_, _| std::future::ready("ok")),
+        )
+        .build();
+    let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+    let pages = spec["paths"]["/pages"]["get"]["parameters"].as_array().unwrap();
+    assert_eq!(pages.len(), 2);
+    let limit = pages.iter().find(|p| p["in"] == "query").unwrap();
+    assert_eq!(limit["name"], "limit");
+    assert_eq!(limit["required"], true);
+    assert_eq!(limit["schema"]["type"], "integer");
+    let header = pages.iter().find(|p| p["in"] == "header").unwrap();
+    assert_eq!(header["name"], "X-TRACE");
+    assert_eq!(header["required"], false);
+    assert_eq!(header["schema"]["type"], "array");
+    assert_eq!(header["schema"]["items"]["type"], "integer");
+    let inherited = spec["paths"]["/inherited"]["get"]["parameters"].as_array().unwrap();
+    assert_eq!(inherited, &[limit.clone()]);
+    let client = TestClient::new(app);
+    assert_eq!(client.get("/pages").send().status_code(), 422);
+    let response = client.get("/pages?limit=7").header("x-trace", "1").header("X-TRACE", "2").send();
+    assert_eq!(response.json::<(u32, Vec<u32>)>().unwrap(), (7, vec![1, 2]));
+}

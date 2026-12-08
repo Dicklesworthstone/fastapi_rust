@@ -379,6 +379,81 @@ impl<T> JsonResponseSchema for &std::marker::PhantomData<T> {
     }
 }
 
+/// Schema-capable request inputs used by generated function dependencies.
+#[doc(hidden)]
+pub trait ProviderParameter {
+    fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry;
+}
+
+impl<T: fastapi_openapi::JsonSchema> ProviderParameter for crate::extract::Query<T> {
+    fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
+        entry.query_schema::<T>(required)
+    }
+}
+
+impl<T: fastapi_openapi::JsonSchema, N: crate::extract::QueryName> ProviderParameter
+    for crate::extract::QueryParam<T, N>
+{
+    fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
+        entry.query_param_schema::<T, N>(required)
+    }
+}
+
+impl<T: fastapi_openapi::JsonSchema, N: crate::extract::HeaderName> ProviderParameter
+    for crate::extract::NamedHeader<T, N>
+{
+    fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
+        entry.header_schema::<T, N>(required)
+    }
+}
+
+impl<T: fastapi_openapi::JsonSchema, N: crate::extract::HeaderName> ProviderParameter
+    for crate::extract::HeaderValues<T, N>
+{
+    fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
+        entry.header_schema::<Vec<T>, N>(required)
+    }
+}
+
+impl<T: fastapi_openapi::JsonSchema, N: crate::extract::CookieName> ProviderParameter
+    for crate::extract::Cookie<T, N>
+{
+    fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
+        entry.cookie_schema::<T, N>(required)
+    }
+}
+
+impl<T: ProviderParameter> ProviderParameter for Option<T> {
+    fn register_parameter(entry: RouteEntry, _: bool) -> RouteEntry {
+        T::register_parameter(entry, false)
+    }
+}
+
+impl<T: ProviderParameter> ProviderParameter for crate::extract::Valid<T> {
+    fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
+        T::register_parameter(entry, required)
+    }
+}
+
+/// Prefer a known parameter contract at the provider's concrete expansion site.
+/// A custom extractor or a model without JsonSchema can still resolve normally.
+#[doc(hidden)]
+pub trait ProviderParameterSchema {
+    fn register_provider_parameter(self, entry: RouteEntry) -> RouteEntry;
+}
+
+impl<T: ProviderParameter> ProviderParameterSchema for &&std::marker::PhantomData<T> {
+    fn register_provider_parameter(self, entry: RouteEntry) -> RouteEntry {
+        T::register_parameter(entry, true)
+    }
+}
+
+impl<T> ProviderParameterSchema for &std::marker::PhantomData<T> {
+    fn register_provider_parameter(self, entry: RouteEntry) -> RouteEntry {
+        entry
+    }
+}
+
 #[derive(Clone, Default)]
 struct RouteOpenApi {
     success_response: Option<(StatusCode, fastapi_openapi::Response)>,
@@ -387,6 +462,7 @@ struct RouteOpenApi {
     responses: HashMap<String, fastapi_openapi::Response>,
     validation_error_types: Vec<TypeId>,
     parameters: Vec<fastapi_openapi::Parameter>,
+    visited_providers: HashSet<TypeId>,
     path_schemas: HashMap<String, fastapi_openapi::Schema>,
     security: Vec<fn(&StateContainer) -> Option<fastapi_openapi::SecurityMetadata>>,
     security_schemes: HashMap<String, fastapi_openapi::SecurityScheme>,
@@ -514,7 +590,23 @@ impl RouteOpenApi {
                 parameter.schema = Some(schema.clone());
             }
         }
-        operation.parameters.extend(self.parameters.clone());
+        // A route and several providers may read the same wire value. OpenAPI
+        // identifies parameters by (name, location); header names ignore case.
+        for parameter in &self.parameters {
+            let previous = operation.parameters.iter_mut().find(|existing| {
+                std::mem::discriminant(&existing.location) == std::mem::discriminant(&parameter.location)
+                    && if matches!(parameter.location, fastapi_openapi::ParameterLocation::Header) {
+                        existing.name.eq_ignore_ascii_case(&parameter.name)
+                    } else {
+                        existing.name == parameter.name
+                    }
+            });
+            if let Some(previous) = previous {
+                previous.required |= parameter.required;
+            } else {
+                operation.parameters.push(parameter.clone());
+            }
+        }
     }
 
     fn apply_security(
@@ -1008,6 +1100,23 @@ impl RouteEntry {
             );
         }
         self
+    }
+
+    /// Include authentication and transitive dependency parameter metadata for an extractor.
+    #[must_use]
+    pub fn extractor_schema<T: crate::FromRequest>(self) -> Self {
+        T::register_dependency_inputs(self.security_schema::<T>())
+    }
+
+    pub(crate) fn visit_provider<T: 'static>(
+        mut self,
+        register: fn(Self) -> Self,
+    ) -> Self {
+        if self.openapi.visited_providers.insert(TypeId::of::<T>()) {
+            register(self)
+        } else {
+            self
+        }
     }
 
     /// Describe authentication from an extractor, including qualified types and aliases.

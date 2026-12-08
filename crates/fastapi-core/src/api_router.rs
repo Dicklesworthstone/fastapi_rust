@@ -136,7 +136,8 @@ impl RouterDependency {
     ///
     /// Authentication and default validation-response metadata exposed by
     /// [`crate::FromRequest`] are included on every affected HTTP operation.
-    /// Arbitrary provider bodies and their query/body inputs are not inspected.
+    /// Function providers also register the named query, header and cookie inputs
+    /// declared by their typed parameters and nested providers.
     /// A body-consuming extractor consumes the body just as it would in a
     /// handler; use a cached provider if the handler also needs its value.
     #[must_use]
@@ -156,7 +157,7 @@ impl RouterDependency {
             })
         });
         dependency.configure =
-            Some(|entry| entry.security_schema::<T>().validation_error_schema::<T>());
+            Some(|entry| entry.extractor_schema::<T>().validation_error_schema::<T>());
         dependency
     }
 

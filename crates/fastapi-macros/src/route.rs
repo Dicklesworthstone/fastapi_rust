@@ -1201,9 +1201,9 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             {
                 // Shared JSON extraction emits JsonExtractError and ValidationErrors,
                 // registered by json_body_field_schema, not the wrapper's usual error.
-                quote! { .security_schema::<#ty>() }
+                quote! { .extractor_schema::<#ty>() }
             } else {
-                quote! { .security_schema::<#ty>().validation_error_schema::<#ty>() }
+                quote! { .extractor_schema::<#ty>().validation_error_schema::<#ty>() }
             }
         })
         .collect();
