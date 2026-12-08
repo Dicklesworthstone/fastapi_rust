@@ -817,7 +817,10 @@ fn read_buffered_body(
 ) -> Result<usize, ParseError> {
     let bytes = &bytes[..bytes.len().min(max_wire)];
     match parse_body_with_consumed_and_limits(bytes, length, config, max_wire, limits) {
-        Ok((body, consumed)) => {
+        Ok((body, consumed, trailers)) => {
+            if let Some(fields) = trailers {
+                let _ = request.prepare_trailers().set(fields);
+            }
             if let Some(body) = body {
                 request.set_body(Body::Bytes(body));
             }
@@ -2672,6 +2675,19 @@ mod tests {
             }
             assert_eq!(Parser::new().parse(&wire[consumed..]).unwrap().path(), "/next");
         }
+    }
+
+    #[test]
+    fn chunked_trailers_are_separate_repeated_bytes_and_stop_at_the_pipeline_boundary() {
+        let wire = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nX-Tag: head\r\n\r\n1\r\nx\r\n0\r\nX-Tag:  one \t\r\nx-TAG: \xff\r\n\r\n";
+        let next = b"GET /next HTTP/1.1\r\n\r\n";
+        let pipeline = [wire.as_slice(), next.as_slice()].concat();
+        let (request, consumed) = Parser::new().parse_with_consumed(&pipeline).unwrap();
+        assert_eq!(consumed, wire.len());
+        assert_eq!(request.headers().get("x-tag"), Some(b"head".as_slice()));
+        assert_eq!(request.trailers().unwrap().get_all("x-tag").collect::<Vec<_>>(),
+            [b"one".as_slice(), b"\xff".as_slice()]);
+        assert!(Parser::new().parse(&pipeline[consumed..]).unwrap().trailers().is_none());
     }
 
     #[test]

@@ -1973,12 +1973,13 @@ impl<'a> Http1RequestIo<'a> {
             BodyLength::ContentLength(length) => {
                 IncomingBodyOwner::content_length(streaming.buffered, reader, length, &body_config)
             }
-            BodyLength::Chunked => IncomingBodyOwner::chunked(
+            BodyLength::Chunked => IncomingBodyOwner::chunked_with_trailers(
                 streaming.buffered,
                 reader,
                 &body_config,
                 streaming.max_wire_size,
                 &config.parse_limits,
+                Some(request.prepare_trailers()),
             ),
             BodyLength::None | BodyLength::Conflicting => {
                 unreachable!("parser only hands off admitted body framing")

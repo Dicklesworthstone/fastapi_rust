@@ -294,6 +294,8 @@ enum ChunkedState {
 enum ChunkedStep {
     /// Framing bytes that the caller can discard.
     Skip(usize),
+    /// One validated field line, including CRLF in the byte count.
+    Trailer { count: usize, colon: usize },
     /// Decoded body bytes at the beginning of the caller's input.
     Data(usize),
     /// Read at most this many bytes without crossing a message boundary.
@@ -518,7 +520,7 @@ impl ChunkedDecoder {
                     self.state = ChunkedState::Complete;
                     return Ok(ChunkedStep::Skip(2));
                 }
-                validate_trailer_line(&input[..end])?;
+                let colon = validate_trailer_line(&input[..end])?;
                 self.trailer_count =
                     self.trailer_count
                         .checked_add(1)
@@ -532,8 +534,9 @@ impl ChunkedDecoder {
                         max: self.max_trailer_count,
                     });
                 }
-                self.account_wire(end + 2)?;
-                Ok(ChunkedStep::Skip(end + 2))
+                let count = end + 2;
+                self.account_wire(count)?;
+                Ok(ChunkedStep::Trailer { count, colon })
             }
             ChunkedState::Complete => Ok(ChunkedStep::Complete),
             ChunkedState::Error => Err(Self::invalid("chunk decoder has already failed")),
@@ -545,7 +548,7 @@ impl ChunkedDecoder {
         let mut probe = self.clone();
         loop {
             match probe.step(input, usize::MAX)? {
-                ChunkedStep::Skip(count) | ChunkedStep::Data(count) => {
+                ChunkedStep::Skip(count) | ChunkedStep::Data(count) | ChunkedStep::Trailer { count, .. } => {
                     input = &input[count..];
                 }
                 ChunkedStep::Complete => return Ok(true),
@@ -677,10 +680,10 @@ fn parse_chunk_size_line(line: &[u8]) -> Result<(usize, usize), BodyError> {
     Ok((size, line.len() - size_digits))
 }
 
-/// Trailer fields remain separate from the initial headers and are discarded.
+/// Return the name/value separator after validating the complete field line.
 /// Reject malformed fields and fields whose late arrival could change framing,
 /// routing, authentication, or interpretation of the already delivered body.
-fn validate_trailer_line(line: &[u8]) -> Result<(), BodyError> {
+fn validate_trailer_line(line: &[u8]) -> Result<usize, BodyError> {
     let Some(colon) = line.iter().position(|byte| *byte == b':') else {
         return Err(ChunkedDecoder::invalid("chunk trailer has no colon"));
     };
@@ -715,7 +718,13 @@ fn validate_trailer_line(line: &[u8]) -> Result<(), BodyError> {
     {
         return Err(ChunkedDecoder::invalid("forbidden chunk trailer field"));
     }
-    Ok(())
+    Ok(colon)
+}
+
+fn append_trailer(headers: &mut Headers, line: &[u8], colon: usize) {
+    // The decoder already established that every name byte is an ASCII token.
+    let name = std::str::from_utf8(&line[..colon]).expect("validated trailer name");
+    headers.append_from_slice(name, line[colon + 1..].trim_ascii());
 }
 
 /// Parses chunked transfer encoding using the same framing machine as the
@@ -725,6 +734,7 @@ pub struct ChunkedReader<'a> {
     buffer: &'a [u8],
     position: usize,
     decoder: ChunkedDecoder,
+    trailers: Headers,
     initial_capacity: usize,
 }
 
@@ -745,6 +755,7 @@ impl<'a> ChunkedReader<'a> {
             buffer,
             position: 0,
             decoder: ChunkedDecoder::new(config.max_size, max_wire_size, limits),
+            trailers: Headers::default(),
             initial_capacity: config.initial_capacity.min(config.max_size),
         }
     }
@@ -775,6 +786,11 @@ impl<'a> ChunkedReader<'a> {
                 .step(&self.buffer[self.position..], usize::MAX)?
             {
                 ChunkedStep::Skip(count) => self.position += count,
+                ChunkedStep::Trailer { count, colon } => {
+                    let line = &self.buffer[self.position..self.position + count - 2];
+                    append_trailer(&mut self.trailers, line, colon);
+                    self.position += count;
+                }
                 ChunkedStep::Data(count) => {
                     output.extend_from_slice(&self.buffer[self.position..self.position + count]);
                     self.position += count;
@@ -853,6 +869,7 @@ pub fn parse_body_with_consumed(
         usize::MAX,
         &ParseLimits::default(),
     )
+    .map(|(body, consumed, _)| (body, consumed))
 }
 
 /// Parse with the connection's remaining wire budget and metadata limits.
@@ -863,9 +880,9 @@ pub(crate) fn parse_body_with_consumed_and_limits(
     config: &BodyConfig,
     max_wire_size: usize,
     limits: &ParseLimits,
-) -> Result<(Option<Vec<u8>>, usize), BodyError> {
+) -> Result<(Option<Vec<u8>>, usize, Option<Headers>), BodyError> {
     match body_length {
-        BodyLength::None => Ok((None, 0)),
+        BodyLength::None => Ok((None, 0, None)),
         BodyLength::ContentLength(len) => {
             if len > max_wire_size {
                 return Err(BodyError::TooLarge {
@@ -874,16 +891,18 @@ pub(crate) fn parse_body_with_consumed_and_limits(
                 });
             }
             if len == 0 {
-                return Ok((Some(Vec::new()), 0));
+                return Ok((Some(Vec::new()), 0, None));
             }
             let mut reader = ContentLengthReader::new(buffer, len, config)?;
             let body = reader.read_all()?;
-            Ok((Some(body), len))
+            Ok((Some(body), len, None))
         }
         BodyLength::Chunked => {
             let mut reader = ChunkedReader::with_limits(buffer, config, max_wire_size, limits);
             let body = reader.decode_all()?;
-            Ok((Some(body), reader.bytes_consumed()))
+            let consumed = reader.bytes_consumed();
+            let trailers = (!reader.trailers.is_empty()).then_some(reader.trailers);
+            Ok((Some(body), consumed, trailers))
         }
         BodyLength::Conflicting => Err(BodyError::InvalidChunkedEncoding {
             detail: "conflicting body length indicators",
@@ -922,10 +941,10 @@ pub fn validate_content_length(
 
 use asupersync::io::AsyncRead;
 use asupersync::stream::Stream;
-use fastapi_core::RequestBodyStreamError;
+use fastapi_core::{Headers, RequestBodyStreamError};
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 /// Default threshold for enabling streaming (64KB).
@@ -1562,6 +1581,7 @@ where
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn chunked(
         initial_buffer: Vec<u8>,
         reader: R,
@@ -1569,16 +1589,22 @@ where
         max_wire_size: usize,
         limits: &ParseLimits,
     ) -> (Self, fastapi_core::Body) {
-        Self::from_decoder(
-            IncomingBodyDecoder::Chunked(AsyncChunkedStream::with_limits(
-                initial_buffer,
-                reader,
-                config,
-                max_wire_size,
-                limits,
-            )),
-            None,
-        )
+        Self::chunked_with_trailers(initial_buffer, reader, config, max_wire_size, limits, None)
+    }
+
+    pub(crate) fn chunked_with_trailers(
+        initial_buffer: Vec<u8>,
+        reader: R,
+        config: &StreamingBodyConfig,
+        max_wire_size: usize,
+        limits: &ParseLimits,
+        trailer_target: Option<Arc<OnceLock<Headers>>>,
+    ) -> (Self, fastapi_core::Body) {
+        let mut stream = AsyncChunkedStream::with_limits(
+            initial_buffer, reader, config, max_wire_size, limits,
+        );
+        stream.trailer_target = trailer_target;
+        Self::from_decoder(IncomingBodyDecoder::Chunked(stream), None)
     }
 
     fn from_decoder(
@@ -1789,6 +1815,8 @@ where
 /// are retained separately from the decoded and aggregate encoded-body limits.
 pub struct AsyncChunkedStream<R> {
     reader: Option<R>,
+    trailers: Headers,
+    trailer_target: Option<Arc<OnceLock<Headers>>>,
     decoder: ChunkedDecoder,
     chunk_size: usize,
     read_buffer: Vec<u8>,
@@ -1860,6 +1888,8 @@ where
         let chunk_size = config.chunk_size.max(1).min(config.max_size.max(1));
         Self {
             reader: Some(reader),
+            trailers: Headers::default(),
+            trailer_target: None,
             decoder,
             chunk_size,
             read_buffer: vec![0u8; chunk_size],
@@ -1983,7 +2013,22 @@ where
                 .decoder
                 .step(&self.buffer[self.position..], self.chunk_size)
             {
-                Ok(ChunkedStep::Skip(count)) => self.position += count,
+                Ok(ChunkedStep::Skip(count)) => {
+                    self.position += count;
+                    if self.decoder.is_complete()
+                        && let Some(target) = self.trailer_target.take()
+                        && !self.trailers.is_empty()
+                    {
+                        let _ = target.set(std::mem::take(&mut self.trailers));
+                    }
+                }
+                Ok(ChunkedStep::Trailer { count, colon }) => {
+                    if self.trailer_target.is_some() {
+                        let line = &self.buffer[self.position..self.position + count - 2];
+                        append_trailer(&mut self.trailers, line, colon);
+                    }
+                    self.position += count;
+                }
                 Ok(ChunkedStep::Data(count)) => {
                     let data = self.buffer[self.position..self.position + count].to_vec();
                     self.position += count;
@@ -3257,13 +3302,18 @@ mod tests {
             .with_chunk_size(2)
             .with_max_size(5);
         for split in 0..=input.len() {
-            let (mut owner, body) = IncomingBodyOwner::chunked(
+            let mut request = fastapi_core::Request::new(fastapi_core::Method::Post, "/upload");
+            let target = request.prepare_trailers();
+            let handle = request.trailer_handle().unwrap();
+            let (mut owner, body) = IncomingBodyOwner::chunked_with_trailers(
                 input[..split].to_vec(),
                 Cursor::new(input[split..].to_vec()),
                 &config,
                 wire.len(),
                 &ParseLimits::default(),
+                Some(target),
             );
+            assert!(handle.get().is_none(), "a framing probe cannot publish trailers");
             assert_eq!(
                 owner.is_fully_buffered(),
                 split >= wire.len(),
@@ -3277,6 +3327,8 @@ mod tests {
             );
             assert!(owner.is_complete());
             assert!(owner.is_fully_buffered());
+            assert_eq!(handle.get().unwrap().get("x-trace"), Some(b"ok".as_slice()));
+            assert!(!request.headers().contains("x-trace"));
 
             let parts = owner.finish().unwrap();
             assert!(parts.complete);
@@ -3289,6 +3341,26 @@ mod tests {
             recovered_pipeline
                 .extend_from_slice(&parts.reader.get_ref()[parts.reader.position() as usize..]);
             assert_eq!(recovered_pipeline, pipeline, "split {split}");
+        }
+    }
+
+    #[test]
+    fn partial_trailers_are_not_published_after_an_upload_error() {
+        for ending in [b"Broken\r\n\r\n".as_slice(), b"\r"] {
+            let mut request = fastapi_core::Request::new(fastapi_core::Method::Post, "/upload");
+            let target = request.prepare_trailers();
+            let (mut owner, body) = IncomingBodyOwner::chunked_with_trailers(
+                Vec::new(),
+                std::io::Cursor::new([b"1\r\nx\r\n0\r\nX-Trace: early\r\n".as_slice(), ending].concat()),
+                &StreamingBodyConfig::new(),
+                usize::MAX,
+                &ParseLimits::default(),
+                Some(target),
+            );
+            let (mut stream, _) = body.into_stream().unwrap();
+            assert!(collect_chunked_test_stream(stream.as_mut()).is_err());
+            assert!(request.trailers().is_none());
+            assert!(!owner.finish().unwrap().complete);
         }
     }
 

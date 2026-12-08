@@ -6,7 +6,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 // Re-export Method from fastapi-types
 pub use fastapi_types::Method;
@@ -221,6 +221,22 @@ impl RequestAuthority {
         } else {
             self.host.clone()
         }
+    }
+}
+
+/// Read-only handle to validated trailing fields for one request body.
+///
+/// Clone the handle before moving a streaming body into an async handler. After
+/// successfully consuming the body, `get` returns its trailing fields when any
+/// were supplied. Malformed or interrupted trailer sections are never published.
+#[derive(Debug, Clone)]
+pub struct RequestTrailers(Arc<OnceLock<Headers>>);
+
+impl RequestTrailers {
+    /// Return the completed, nonempty trailer section if available.
+    #[must_use]
+    pub fn get(&self) -> Option<&Headers> {
+        self.0.get()
     }
 }
 
@@ -942,6 +958,27 @@ impl Request {
     /// Take the body, replacing with Empty.
     pub fn take_body(&mut self) -> Body {
         std::mem::replace(&mut self.body, Body::Empty)
+    }
+
+    /// Trailing fields validated by the transport, separate from the initial headers.
+    /// Streamed bodies may need to be consumed before the fields become available.
+    #[must_use]
+    pub fn trailers(&self) -> Option<&Headers> {
+        self.get_extension::<RequestTrailers>()?.get()
+    }
+
+    /// Retain access to trailers when moving the request body into an async task.
+    #[must_use]
+    pub fn trailer_handle(&self) -> Option<RequestTrailers> {
+        self.get_extension::<RequestTrailers>().cloned()
+    }
+
+    /// Install a new trailer receiver and return its transport-owned publication slot.
+    #[doc(hidden)]
+    pub fn prepare_trailers(&mut self) -> Arc<OnceLock<Headers>> {
+        let slot = Arc::new(OnceLock::new());
+        self.insert_extension(RequestTrailers(Arc::clone(&slot)));
+        slot
     }
 
     /// Set the body.
