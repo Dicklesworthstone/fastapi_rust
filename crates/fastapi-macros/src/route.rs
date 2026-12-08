@@ -852,7 +852,7 @@ fn get_return_type(output: &ReturnType) -> Option<proc_macro2::TokenStream> {
     }
 }
 
-fn is_named_input(attr: &syn::Attribute) -> bool {
+pub(super) fn is_named_input(attr: &syn::Attribute) -> bool {
     ["query", "header", "cookie"]
         .iter()
         .any(|name| attr.path().is_ident(*name))
@@ -861,14 +861,14 @@ fn is_named_input(attr: &syn::Attribute) -> bool {
 /// The handler accepts the inner value while all registration and extraction
 /// operates on the canonical extractor type.
 #[derive(Debug)]
-struct LoweredInput {
-    marker: Option<proc_macro2::TokenStream>,
+pub(super) struct LoweredInput {
+    pub(super) marker: Option<proc_macro2::TokenStream>,
     optional: bool,
     validated_body: bool,
 }
 
 impl LoweredInput {
-    fn argument(&self, ident: &syn::Ident) -> proc_macro2::TokenStream {
+    pub(super) fn argument(&self, ident: &syn::Ident) -> proc_macro2::TokenStream {
         let inner = if self.validated_body {
             quote! { .into_inner().into_inner() }
         } else {
@@ -952,7 +952,7 @@ fn parameter_wire_name(parameter: &syn::PatType, source: &syn::Attribute) -> syn
 
 /// Lower a named argument to an ordinary extractor for route analysis. The
 /// handler keeps its declared type, so direct Rust calls need no wrappers.
-fn lower_named_parameter(
+pub(super) fn lower_named_parameter(
     arg: &mut FnArg,
     handler: &syn::Ident,
     index: usize,

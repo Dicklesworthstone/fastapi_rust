@@ -381,3 +381,63 @@ fn typed_function_dependencies_advertise_and_enforce_their_transitive_inputs() {
     let response = client.get("/pages?limit=7").header("x-trace", "1").header("X-TRACE", "2").send();
     assert_eq!(response.json::<(u32, Vec<u32>)>().unwrap(), (7, vec![1, 2]));
 }
+
+#[depends(provider = SelectedIds)]
+fn selected_ids(
+    #[query(alias = "id")] ids: Vec<u32>,
+) -> Result<Vec<u32>, fastapi_core::QueryExtractError> {
+    Ok(ids)
+}
+
+#[depends(provider = ProviderScores)]
+fn provider_scores(
+    #[header] x_score: Option<Vec<u32>>,
+) -> Result<Vec<u32>, fastapi_core::HeaderValuesExtractError> {
+    Ok(x_score.unwrap_or_default())
+}
+
+#[depends(cleanup, provider = ProviderRegion)]
+fn provider_region(
+    #[cookie(alias = "region")] value: String,
+) -> Result<(String, Option<CleanupFn>), fastapi_core::CookieExtractError> {
+    Ok((value, None))
+}
+
+#[get("/provider-inputs")]
+async fn provider_inputs(
+    ids: Depends<SelectedIds>,
+    scores: Depends<ProviderScores>,
+    region: DependsCleanup<ProviderRegion>,
+) -> Json<(Vec<u32>, Vec<u32>, String)> {
+    Json((ids.into_inner().0, scores.into_inner().0, region.into_inner().0))
+}
+
+#[test]
+fn plain_provider_arguments_share_route_input_rules_and_metadata() {
+    assert_eq!(selected_ids(vec![4]).unwrap(), vec![4]);
+    assert_eq!(provider_scores(None).unwrap(), Vec::<u32>::new());
+    let app = App::builder()
+        .openapi(OpenApiConfig::new())
+        .route_entry(provider_inputs_route())
+        .build();
+    let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+    let parameters = spec["paths"]["/provider-inputs"]["get"]["parameters"].as_array().unwrap();
+    for (name, location, required, ty) in [
+        ("id", "query", true, "array"),
+        ("x-score", "header", false, "array"),
+        ("region", "cookie", true, "string"),
+    ] {
+        let p = parameters.iter().find(|p| p["name"] == name).unwrap();
+        assert_eq!(p["in"], location);
+        assert_eq!(p["required"], required);
+        assert_eq!(p["schema"]["type"], ty);
+    }
+    let client = TestClient::new(app);
+    let response = client.get("/provider-inputs?id=1&id=3")
+        .header("X-Score", "2").header("x-score", "4").cookie("region", "west").send();
+    assert_eq!(response.json::<(Vec<u32>, Vec<u32>, String)>().unwrap(),
+               (vec![1, 3], vec![2, 4], "west".into()));
+    assert_eq!(client.get("/provider-inputs?id=1").cookie("region", "west")
+        .header("x-score", "bad").send().status_code(), 422);
+    assert_eq!(client.get("/provider-inputs?id=1").send().status_code(), 422);
+}

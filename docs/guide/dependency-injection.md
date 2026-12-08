@@ -75,6 +75,13 @@ An application can replace only the primary with
 
 ### Request parameters consumed by providers
 
+A function provider can take ordinary values using the same named argument
+attributes as a route. For example, `#[query(alias = "tag")] tags: Vec<String>`
+collects repeated query values, `#[header] x_team: Option<String>` reads
+`x-team`, and `#[cookie] region: String` requires a cookie. Both synchronous
+and asynchronous providers keep their normal Rust function signatures. The
+provider's error type must accept errors from each underlying extractor.
+
 A function provider that accepts `Query<T>`, `QueryParam<T, N>`,
 `NamedHeader<T, N>`, `HeaderValues<T, N>`, or `Cookie<T, N>` contributes its
 parameters to each operation that uses it. The framework follows nested

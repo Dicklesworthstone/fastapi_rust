@@ -69,7 +69,13 @@ fn borrowed_argument(reference: &syn::TypeReference) -> syn::Result<TokenStream>
     ))
 }
 
-pub(crate) fn expand(options: Options, function: ItemFn) -> syn::Result<TokenStream> {
+pub(crate) fn expand(options: Options, mut function: ItemFn) -> syn::Result<TokenStream> {
+    let mut provider_args = function.sig.inputs.clone();
+    for argument in &mut function.sig.inputs {
+        if let FnArg::Typed(parameter) = argument {
+            parameter.attrs.retain(|attr| !crate::route::is_named_input(attr));
+        }
+    }
     let signature = &function.sig;
     let result_error = || {
         syn::Error::new_spanned(
@@ -114,7 +120,15 @@ pub(crate) fn expand(options: Options, function: ItemFn) -> syn::Result<TokenStr
     let mut extraction = Vec::new();
     let mut provider_inputs = Vec::new();
     let mut arguments = Vec::new();
-    for (index, argument) in signature.inputs.iter().enumerate() {
+    let mut markers = Vec::new();
+    for (index, argument) in provider_args.iter_mut().enumerate() {
+        let named = if matches!(argument, FnArg::Typed(parameter)
+            if parameter.attrs.iter().any(crate::route::is_named_input))
+        {
+            crate::route::lower_named_parameter(argument, &signature.ident, index)?
+        } else {
+            None
+        };
         let FnArg::Typed(argument) = argument else {
             return Err(syn::Error::new_spanned(
                 argument,
@@ -130,7 +144,13 @@ pub(crate) fn expand(options: Options, function: ItemFn) -> syn::Result<TokenStr
             extraction.push(quote! {
                 let #local = <#ty as fastapi_core::FromRequest>::from_request(__ctx, __req).await?;
             });
-            quote! { #local }
+            if let Some(named) = named {
+                let expression = named.argument(&local);
+                markers.extend(named.marker);
+                expression
+            } else {
+                quote! { #local }
+            }
         };
         arguments.push(expression);
     }
@@ -238,20 +258,33 @@ pub(crate) fn expand(options: Options, function: ItemFn) -> syn::Result<TokenStr
         #declaration
 
         #(#cfg)*
-        impl #impl_generics #provider_trait for #provider_type #where_clause {
-            #associated
-            type Error = #error;
-            #inputs
-            #missing
-            #security
-            #method
-        }
+        const _: () = {
+            #(#markers)*
+
+            impl #impl_generics #provider_trait for #provider_type #where_clause {
+                #associated
+                type Error = #error;
+                #inputs
+                #missing
+                #security
+                #method
+            }
+        };
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_dependency_arguments_reject_ambiguous_sources() {
+        let function = syn::parse_quote! {
+            fn choose(#[query] #[header] name: String) -> Result<String, Error> { unreachable!() }
+        };
+        let error = expand(syn::parse_str("provider = Choice").unwrap(), function).unwrap_err();
+        assert!(error.to_string().contains("choose one parameter source"));
+    }
 
     #[test]
     fn cleanup_requires_a_value_and_a_callback() {
