@@ -77,6 +77,7 @@ pub mod static_files;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod validation;
+pub mod versioning;
 pub mod websocket;
 
 pub use api_router::{APIRouter, IncludeConfig, ResponseDef, RouterDependency, RouterRoute};
@@ -140,6 +141,9 @@ pub use sse::{
     IntoSseEvent, SseConfig, SseEvent, SseEventError, SseResponse, SseStream, sse_response,
 };
 pub use static_files::{StaticFiles, StaticFilesConfig};
+pub use versioning::{
+    ApiVersion, VersionConfig, VersionConfigError, VersionError, VersionMiddleware, VersionStrategy,
+};
 pub use websocket::{
     Frame as WebSocketFrame, Message as WebSocketMessage, OpCode as WebSocketOpCode, WS_GUID,
     WebSocket, WebSocketError, WebSocketHandshakeError, websocket_accept_from_key,

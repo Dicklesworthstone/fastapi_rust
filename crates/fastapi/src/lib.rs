@@ -312,6 +312,11 @@ pub use fastapi_core::{
     readiness_handler,
 };
 
+// Re-export request version selection and negotiation.
+pub use fastapi_core::{
+    ApiVersion, VersionConfig, VersionConfigError, VersionError, VersionMiddleware, VersionStrategy,
+};
+
 // Re-export extractors
 pub use fastapi_core::{
     // Common header types
@@ -428,6 +433,7 @@ pub mod prelude {
         // Auth
         ApiKey,
         ApiKeyConfig,
+        ApiVersion,
         App,
         AppBuilder,
         AppConfig,
@@ -528,6 +534,11 @@ pub mod prelude {
         ValidatedResponse,
         ValidationError,
         ValidationErrors,
+        VersionConfig,
+        VersionConfigError,
+        VersionError,
+        VersionMiddleware,
+        VersionStrategy,
         WebSocket,
         WebSocketError,
         WebSocketFrame,

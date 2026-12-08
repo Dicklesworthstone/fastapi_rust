@@ -341,6 +341,8 @@ let users = APIRouter::new()
 
 ### API Versioning
 
+Use separate router prefixes when versions have separate handlers:
+
 ```rust
 let v1 = APIRouter::new()
     .prefix("/api/v1")
@@ -355,6 +357,83 @@ let app = App::builder()
     .include_router(v2)
     .build();
 ```
+
+For a shared handler that selects behavior by version, install a validated
+`VersionMiddleware` policy and extract `ApiVersion`:
+
+```rust
+use fastapi_rust::prelude::*;
+
+#[get("/status")]
+async fn status(version: ApiVersion) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "api_version": version.0 }))
+}
+
+let versions = VersionConfig::new()
+    .strategy(VersionStrategy::Header)
+    .version_header("X-API-Version")
+    .current(2)
+    .supported(&[1, 2])
+    .deprecated(&[1]);
+
+let app = App::builder()
+    .middleware(VersionMiddleware::new(versions).expect("valid version policy"))
+    .route_entry(status_route())
+    .build();
+```
+
+`X-API-Version: 1` and `X-API-Version: v1` select version 1. An absent header
+selects the configured current version. Empty, malformed, overflowing, or
+repeated version fields return **400**; a well-formed unsupported version
+returns **406** with `X-API-Supported-Versions`. The version header is a single
+value, so even identical repeated occurrences are rejected. Installing an
+invalid policy returns `VersionConfigError` before serving requests. Using the
+extractor without middleware returns a typed server configuration error;
+`Option<ApiVersion>` preserves that error and other rejections.
+
+The middleware emits the selected numeric `X-API-Version` on responses and adds
+the custom `X-API-Deprecation` migration warning for deprecated versions. Header
+policies preserve existing `Vary` fields and add the selector header on success,
+default selection, and rejection. Applications can register an exception
+handler for `VersionError`; its response still receives the appropriate `Vary`.
+
+**Accept negotiation.** Choose `VersionStrategy::AcceptHeader` and configure
+`.accept_media_type_prefix("application/vnd.inventory")` to accept versioned
+JSON types such as `application/vnd.inventory.v2+json`. The default family is
+`application/vnd.api`. Supported explicit versions are ranked by their `q`
+weights; ties prefer the current version, then the configured supported order.
+Explicit positive version requests restrict selection to the versions named by
+the client, so an unsupported version plus `*/*` cannot silently select current.
+If there are no positive explicit version requests, `application/*` and `*/*`
+can select a supported version. Exact exclusions such as
+`application/vnd.inventory.v1+json;q=0` override wildcards, and conflicting
+duplicate media ranges at the same parameter specificity use their lowest
+weight. A matching UTF-8 charset constraint is more specific than a range
+without parameters. Malformed quality values return 400; no acceptable
+supported version returns 406.
+Vendor media names use canonical decimal versions: `v01+json` returns 400,
+instead of being served as the different media type `v1+json`. Numeric URL and
+version-header selectors can still contain leading zeros.
+
+Accept policy honors repeated fields, quoted parameter boundaries, and UTF-8
+charset constraints. It never treats a version inside an unrelated vendor type
+or parameter as the requested version. Additional media parameters must match
+the offered JSON representation; unsupported parameters do not select it. An
+absent Accept field uses current. The policy adds `Vary: Accept` and labels
+`application/json` responses with the selected vendor JSON media type, preserving
+their content type parameters. Handlers remain responsible for producing JSON;
+the middleware does not transform other response formats. Runtime version
+policies do not automatically add OpenAPI request parameters or vendor response
+media types, so declare those in the API's documentation as needed.
+
+**URL policy and mounts.** `VersionStrategy::UrlPrefix` reads the first segment
+of the current application path, such as `/v1/status`; register that prefix in
+the router. It does not rewrite paths, mount roots, encoded targets, or query
+strings. For `/api/v1/status`, mount an application at `/api` and install its URL
+policy there, where the child sees `/v1/status`. An ordinary unversioned path
+uses current; malformed numeric-looking prefixes such as `/v1x` or `/v+1` return
+400. A child policy supersedes the outer selected version and response metadata,
+while both policies retain their cache dependencies in `Vary`.
 
 ## Pitfalls to Avoid
 
