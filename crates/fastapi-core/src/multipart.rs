@@ -207,7 +207,10 @@ impl std::fmt::Display for MultipartError {
                 write!(f, "too many fields: {count} exceeds limit of {max}")
             }
             Self::PartHeadersTooLarge { size, max } => {
-                write!(f, "part headers too large: {size} bytes exceeds limit of {max}")
+                write!(
+                    f,
+                    "part headers too large: {size} bytes exceeds limit of {max}"
+                )
             }
             Self::TooManyPartHeaders { count, max } => {
                 write!(f, "too many part headers: {count} exceeds limit of {max}")

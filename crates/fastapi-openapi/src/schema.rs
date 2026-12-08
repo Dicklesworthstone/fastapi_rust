@@ -31,9 +31,15 @@ pub enum Schema {
     /// Primitive type schema.
     #[serde(serialize_with = "serialize_primitive_schema")]
     Primitive(PrimitiveSchema),
-    /// Object schema. Keep the all-optional object variant last when decoding.
+    /// Schema with an explicit object type.
     #[serde(serialize_with = "serialize_object_schema")]
     Object(ObjectSchema),
+    /// A JSON Schema object whose keywords cannot be represented by a typed variant.
+    ///
+    /// This preserves constraints, annotations, extensions, and reference siblings
+    /// without interpreting arbitrary instance data as schemas. Deserialization
+    /// accepts schema objects and booleans; it does not validate a meta-schema.
+    Raw(serde_json::Map<String, serde_json::Value>),
 }
 
 impl<'de> Deserialize<'de> for Schema {
@@ -96,6 +102,87 @@ fn schema_list_from_json(value: serde_json::Value) -> Result<Vec<Schema>, serde_
     values.into_iter().map(Schema::from_json_value).collect()
 }
 
+/// Only use a typed shape when it can retain the object's keywords and type.
+/// In particular, schema keywords without a `type` do not imply that type.
+fn has_typed_schema_shape(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    use serde_json::Value;
+
+    // JSON Schema integers include integral decimals and have no machine-size
+    // ceiling. Preserve bounds outside the usize-backed typed representation.
+    if [
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "minProperties",
+        "maxProperties",
+    ]
+    .iter()
+    .any(|keyword| {
+        object.get(*keyword).is_some_and(|value| {
+            value
+                .as_u64()
+                .and_then(|number| usize::try_from(number).ok())
+                .is_none()
+        })
+    }) {
+        return false;
+    }
+    let only = |keys: &[&str], constraints: bool| {
+        object.keys().all(|key| {
+            keys.contains(&key.as_str()) || (constraints && SchemaConstraints::is_keyword(key))
+        })
+    };
+    let schema_type = object.get("type").and_then(Value::as_str);
+
+    if object.contains_key("$ref") {
+        return only(&["$ref"], false);
+    }
+    if let Some(values) = object.get("enum") {
+        return schema_type == Some("string")
+            && values
+                .as_array()
+                .is_some_and(|values| values.iter().all(Value::is_string))
+            && only(&["type", "enum"], false);
+    }
+    if object.contains_key("oneOf") {
+        return only(&["oneOf"], false);
+    }
+    if object.contains_key("anyOf") {
+        return only(&["anyOf"], false);
+    }
+    if object.contains_key("allOf") {
+        return only(&["allOf"], true);
+    }
+    if object.contains_key("prefixItems") {
+        return schema_type == Some("array")
+            && object.contains_key("minItems")
+            && object.contains_key("maxItems")
+            && only(&["type", "prefixItems", "minItems", "maxItems"], false);
+    }
+    if object.contains_key("items") {
+        return schema_type == Some("array")
+            && only(&["type", "items", "minItems", "maxItems"], false);
+    }
+    match schema_type {
+        Some("string" | "integer" | "number" | "boolean" | "null") => {
+            only(&["type", "format"], true)
+        }
+        Some("object") => only(
+            &[
+                "type",
+                "title",
+                "description",
+                "properties",
+                "required",
+                "additionalProperties",
+            ],
+            false,
+        ),
+        _ => false,
+    }
+}
+
 fn primitive_schema_from_object(
     mut object: serde_json::Map<String, serde_json::Value>,
 ) -> Result<PrimitiveSchema, serde_json::Error> {
@@ -118,6 +205,160 @@ fn all_of_schema_from_object(
         all_of: schema_list_from_json(branches)?,
         constraints: serde_json::from_value(serde_json::Value::Object(object))?,
     })
+}
+
+/// Visit references only where the 2020-12 vocabularies place schemas. Values
+/// of examples, default, enum, const, and unknown extensions are instance data.
+/// An embedded $id establishes a different resource and must retain its scope.
+fn visit_schema_references(value: &mut serde_json::Value, visitor: &mut impl FnMut(&mut String)) {
+    use serde_json::Value;
+
+    let Value::Object(object) = value else { return };
+    if object.contains_key("$id") {
+        return;
+    }
+    assert!(
+        !object.contains_key("$anchor") && !object.contains_key("$dynamicAnchor"),
+        "automatic schema composition requires an explicit $id on the resource root when using $anchor or $dynamicAnchor"
+    );
+    for keyword in ["$ref", "$dynamicRef"] {
+        if let Some(Value::String(reference)) = object.get_mut(keyword) {
+            visitor(reference);
+        }
+    }
+    // OpenAPI discriminator mappings contain references or bare component
+    // names, not schemas. The visitor changes only local URI fragments.
+    if let Some(Value::Object(discriminator)) = object.get_mut("discriminator")
+        && let Some(Value::Object(mapping)) = discriminator.get_mut("mapping")
+    {
+        for value in mapping.values_mut() {
+            if let Value::String(reference) = value {
+                visitor(reference);
+            }
+        }
+    }
+    for keyword in [
+        "additionalProperties",
+        "unevaluatedProperties",
+        "propertyNames",
+        "contains",
+        "items",
+        "not",
+        "if",
+        "then",
+        "else",
+        "unevaluatedItems",
+        "contentSchema",
+    ] {
+        if let Some(schema) = object.get_mut(keyword) {
+            visit_schema_references(schema, visitor);
+        }
+    }
+    for keyword in ["prefixItems", "allOf", "anyOf", "oneOf"] {
+        if let Some(Value::Array(schemas)) = object.get_mut(keyword) {
+            for schema in schemas {
+                visit_schema_references(schema, visitor);
+            }
+        }
+    }
+    for keyword in [
+        "$defs",
+        "properties",
+        "patternProperties",
+        "dependentSchemas",
+    ] {
+        if let Some(Value::Object(schemas)) = object.get_mut(keyword) {
+            for schema in schemas.values_mut() {
+                visit_schema_references(schema, visitor);
+            }
+        }
+    }
+}
+
+/// Decode the URI fragment before applying JSON Pointer rules. Plain-name
+/// anchors and external/relative document references keep their original URI.
+fn local_schema_pointer(reference: &str) -> Option<String> {
+    let fragment = if reference.is_empty() {
+        ""
+    } else {
+        reference.strip_prefix('#')?
+    };
+    let mut decoded = Vec::with_capacity(fragment.len());
+    let mut bytes = fragment.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            decoded.push(u8::try_from(high * 16 + low).ok()?);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    let pointer = String::from_utf8(decoded).ok()?;
+    (pointer.is_empty() || pointer.starts_with('/')).then_some(pointer)
+}
+
+fn pointer_segment(segment: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(segment.len());
+    let mut chars = segment.chars();
+    while let Some(character) = chars.next() {
+        decoded.push(if character == '~' {
+            match chars.next()? {
+                '0' => '~',
+                '1' => '/',
+                _ => return None,
+            }
+        } else {
+            character
+        });
+    }
+    Some(decoded)
+}
+
+fn local_reference(pointer: &str) -> String {
+    use std::fmt::Write as _;
+    let mut reference = String::from("#");
+    for byte in pointer.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b'$') {
+            reference.push(char::from(byte));
+        } else {
+            write!(reference, "%{byte:02X}").expect("writing to String cannot fail");
+        }
+    }
+    reference
+}
+
+/// Component names have a narrower alphabet than $defs keys. Reserve the
+/// escaping prefix too so two distinct keys can never receive the same name.
+fn imported_definition_name(name: &str) -> String {
+    use std::fmt::Write as _;
+    const PREFIX: &str = "__fastapi_definition__";
+    if !name.is_empty()
+        && !name.starts_with(PREFIX)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+    {
+        return name.to_string();
+    }
+    let mut encoded = String::from(PREFIX);
+    for byte in name.bytes() {
+        write!(encoded, "{byte:02X}").expect("writing to String cannot fail");
+    }
+    encoded
+}
+
+/// A root-relative reference requires retaining the whole standalone root at
+/// an addressable location. Use deterministic content naming, with the normal
+/// full-schema collision check in insert_definition before accepting reuse.
+fn imported_document_name(value: &serde_json::Value) -> String {
+    let bytes = serde_json::to_vec(value).expect("schema is serializable");
+    let fingerprint = bytes
+        .into_iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        });
+    format!("__fastapi_document__{fingerprint:016x}")
 }
 
 /// Definitions attached to the root of a standalone JSON Schema.
@@ -253,14 +494,21 @@ impl Schema {
             }
         };
 
-        // Keep the established untagged variant priority. Each nested schema is
-        // decoded from its owned Value directly, preserving full-width numbers
-        // without a recursive text round trip or repeated subtree cloning.
+        // An identified resource owns its definitions and reference scope. Keep
+        // it intact rather than exposing its $defs to the containing document.
+        if object.contains_key("$id") {
+            return Ok(Self::Raw(object));
+        }
+        // Each nested schema is decoded from its owned Value directly,
+        // preserving full-width numbers without recursive text round trips.
         if let Some(definitions) = object.remove("$defs") {
             return Ok(Self::WithDefinitions(DefinitionsSchema {
                 definitions: schema_map_from_json(definitions)?,
                 schema: Box::new(Self::from_json_value(Value::Object(object))?),
             }));
+        }
+        if !has_typed_schema_shape(&object) {
+            return Ok(Self::Raw(object));
         }
         if object.contains_key("$ref") {
             return serde_json::from_value(Value::Object(object)).map(Self::Ref);
@@ -398,9 +646,10 @@ impl Schema {
         }
         // Keep each union intact. Distributing every sibling into every
         // alternative would grow exponentially for independent flattened enums.
-        if std::iter::once(&self).chain(&fields).any(|part| {
-            matches!(part, Self::OneOf(_) | Self::AnyOf(_) | Self::AllOf(_))
-        }) {
+        if std::iter::once(&self)
+            .chain(&fields)
+            .any(|part| matches!(part, Self::OneOf(_) | Self::AnyOf(_) | Self::AllOf(_)))
+        {
             let parts: Vec<_> = std::iter::once(self).chain(fields).collect();
             let mut used = HashSet::new();
             for part in &parts {
@@ -478,7 +727,10 @@ impl Schema {
         let branches = match self {
             Self::Object(object) => {
                 assert!(
-                    !matches!(object.additional_properties.as_deref(), Some(Self::Boolean(false))),
+                    !matches!(
+                        object.additional_properties.as_deref(),
+                        Some(Self::Boolean(false))
+                    ),
                     "Serde flatten cannot be combined with deny_unknown_fields"
                 );
                 assert!(
@@ -491,7 +743,9 @@ impl Schema {
             Self::OneOf(union) => &union.one_of,
             Self::AnyOf(union) => &union.any_of,
             Self::AllOf(intersection) => &intersection.all_of,
-            _ => panic!("flattened fields must have object or map schemas; implement JsonSchema explicitly"),
+            _ => panic!(
+                "flattened fields must have object or map schemas; implement JsonSchema explicitly"
+            ),
         };
         for branch in branches {
             branch.flattened_property_names(names);
@@ -1003,6 +1257,25 @@ pub struct SchemaConstraints {
 }
 
 impl SchemaConstraints {
+    fn is_keyword(name: &str) -> bool {
+        matches!(
+            name,
+            "multipleOf"
+                | "minimum"
+                | "maximum"
+                | "exclusiveMinimum"
+                | "exclusiveMaximum"
+                | "minLength"
+                | "maxLength"
+                | "minItems"
+                | "maxItems"
+                | "minProperties"
+                | "maxProperties"
+                | "pattern"
+                | "x-validation-pattern"
+        )
+    }
+
     fn is_empty(&self) -> bool {
         self.multiple_of.is_none()
             && self.minimum.is_none()
@@ -1186,6 +1459,13 @@ pub trait JsonSchema {
     /// implementations can inspect generator.mode(). The default preserves a
     /// manual implementation's declared schema in both modes and imports its
     /// standalone definitions without reinterpreting their representation.
+    ///
+    /// # Panics
+    ///
+    /// Automatic composition requires an explicit `$id` on a resource root
+    /// that declares `$anchor` or `$dynamicAnchor`. Identified resources retain
+    /// their own reference scope. Conflicting anonymous `$defs` names are also
+    /// rejected rather than silently changing one model's contract.
     fn schema_with(generator: &SchemaGenerator) -> Schema {
         generator.import_schema(Self::schema())
     }
@@ -1396,14 +1676,25 @@ impl SchemaGenerator {
         }
         match schema {
             Schema::OneOf(union) => Schema::one_of(
-                union.one_of.into_iter().map(|part| self.flattened_object(part)).collect(),
+                union
+                    .one_of
+                    .into_iter()
+                    .map(|part| self.flattened_object(part))
+                    .collect(),
             ),
             Schema::AnyOf(union) => Schema::any_of(
-                union.any_of.into_iter().map(|part| self.flattened_object(part)).collect(),
+                union
+                    .any_of
+                    .into_iter()
+                    .map(|part| self.flattened_object(part))
+                    .collect(),
             ),
             Schema::AllOf(mut intersection) => {
-                intersection.all_of = intersection.all_of.into_iter()
-                    .map(|part| self.flattened_object(part)).collect();
+                intersection.all_of = intersection
+                    .all_of
+                    .into_iter()
+                    .map(|part| self.flattened_object(part))
+                    .collect();
                 Schema::AllOf(intersection)
             }
             other => other,
@@ -1559,69 +1850,91 @@ impl SchemaGenerator {
         merge_definition(&mut state.definitions, name, schema);
     }
 
-    /// Hoist standalone definitions returned by a manual implementation. Only
-    /// local $defs references change; external and component URLs do not.
+    /// Import a standalone document returned by a manual implementation.
+    /// Definitions and pointers share the original resource root; nested $defs
+    /// do not introduce a new reference scope. Explicit $id resources keep their
+    /// own definitions and URIs, including any nested resource boundaries.
     fn import_schema(&self, schema: Schema) -> Schema {
-        match schema {
-            Schema::WithDefinitions(document) => {
-                for (name, definition) in document.definitions {
-                    self.insert_definition(name, self.import_schema(definition));
-                }
-                self.import_schema(*document.schema)
-            }
-            Schema::Ref(mut reference) => {
-                if let Some(name) = reference.reference.strip_prefix("#/$defs/") {
-                    reference.reference = format!("{}{name}", self.reference_prefix);
-                }
-                Schema::Ref(reference)
-            }
-            Schema::Object(mut object) => {
-                object.properties = object
-                    .properties
-                    .into_iter()
-                    .map(|(name, schema)| (name, self.import_schema(schema)))
-                    .collect();
-                object.additional_properties = object
-                    .additional_properties
-                    .map(|schema| Box::new(self.import_schema(*schema)));
-                Schema::Object(object)
-            }
-            Schema::Array(mut array) => {
-                array.items = Box::new(self.import_schema(*array.items));
-                Schema::Array(array)
-            }
-            Schema::Tuple(mut tuple) => {
-                tuple.prefix_items = tuple
-                    .prefix_items
-                    .into_iter()
-                    .map(|schema| self.import_schema(schema))
-                    .collect();
-                Schema::Tuple(tuple)
-            }
-            Schema::OneOf(union) => Schema::one_of(
-                union
-                    .one_of
-                    .into_iter()
-                    .map(|schema| self.import_schema(schema))
-                    .collect(),
-            ),
-            Schema::AnyOf(union) => Schema::any_of(
-                union
-                    .any_of
-                    .into_iter()
-                    .map(|schema| self.import_schema(schema))
-                    .collect(),
-            ),
-            Schema::AllOf(mut intersection) => {
-                intersection.all_of = intersection
-                    .all_of
-                    .into_iter()
-                    .map(|schema| self.import_schema(schema))
-                    .collect();
-                Schema::AllOf(intersection)
-            }
-            schema => schema,
+        if matches!(&schema, Schema::Boolean(_)) {
+            return schema;
         }
+        let mut value = serde_json::to_value(&schema).expect("schema is serializable");
+        if value.get("$id").is_some() {
+            return schema;
+        }
+
+        let mut needs_root = false;
+        visit_schema_references(&mut value, &mut |reference| {
+            if let Some(pointer) = local_schema_pointer(reference)
+                && !pointer.starts_with("/$defs/")
+                && !pointer.starts_with("/components/schemas/")
+            {
+                needs_root = true;
+            }
+        });
+        if needs_root {
+            // Preserve all paths, including nested definitions, under one
+            // component. Hoisting only selected nodes would invalidate pointers
+            // to the original root or to arbitrary subschemas within it.
+            let name = imported_document_name(&value);
+            let root = format!("{}{name}", &self.reference_prefix[1..]);
+            visit_schema_references(&mut value, &mut |reference| {
+                if let Some(pointer) = local_schema_pointer(reference)
+                    && !pointer.starts_with("/components/schemas/")
+                {
+                    *reference = local_reference(&format!("{root}{pointer}"));
+                }
+            });
+            let imported = Schema::from_json_value(value).expect("schema remains representable");
+            self.insert_definition(name, imported);
+            return Schema::Ref(RefSchema {
+                reference: local_reference(&root),
+            });
+        }
+
+        // Moving root definitions is safe when every local pointer targets one
+        // of them. Never promote nested $defs merely because they share a name.
+        let definitions = value.as_object_mut().and_then(|object| {
+            object
+                .get("$defs")
+                .is_some_and(serde_json::Value::is_object)
+                .then(|| object.remove("$defs").expect("definition map exists"))
+        });
+        let names: HashMap<_, _> = definitions
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flat_map(|definitions| definitions.keys())
+            .map(|name| (name.clone(), imported_definition_name(name)))
+            .collect();
+        let mut relocate = |reference: &mut String| {
+            let Some(pointer) = local_schema_pointer(reference) else {
+                return;
+            };
+            let Some(tail) = pointer.strip_prefix("/$defs/") else {
+                return;
+            };
+            let (name, suffix) = tail
+                .find('/')
+                .map_or((tail, ""), |index| tail.split_at(index));
+            let Some(decoded) = pointer_segment(name) else {
+                return;
+            };
+            // An already-imported reference can pass through this method again
+            // during composition. Only rename definitions owned by this root.
+            let name = names.get(&decoded).map_or(name, String::as_str);
+            *reference = local_reference(&format!("{}{name}{suffix}", &self.reference_prefix[1..]));
+        };
+        visit_schema_references(&mut value, &mut relocate);
+        if let Some(serde_json::Value::Object(definitions)) = definitions {
+            for (name, mut definition) in definitions {
+                visit_schema_references(&mut definition, &mut relocate);
+                let definition =
+                    Schema::from_json_value(definition).expect("definition remains representable");
+                self.insert_definition(imported_definition_name(&name), definition);
+            }
+        }
+        Schema::from_json_value(value).expect("schema remains representable")
     }
 }
 

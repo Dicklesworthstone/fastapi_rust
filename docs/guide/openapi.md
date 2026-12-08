@@ -120,6 +120,54 @@ For manually constructed schemas, these `SchemaConstraints` fields are
 string for a full-width integer. Schema serialization and deserialization retain
 those numeric values.
 
+## Custom JSON Schema contracts
+
+A manual `JsonSchema` implementation can return an imported JSON Schema object
+without losing keywords that the typed schema builders do not represent:
+
+```rust
+use fastapi_rust::openapi::{JsonSchema, Schema};
+use serde_json::json;
+
+struct FlexiblePayload;
+
+impl JsonSchema for FlexiblePayload {
+    fn schema() -> Schema {
+        serde_json::from_value(json!({
+            "type": ["object", "null"],
+            "properties": {"kind": {"const": "event"}},
+            "required": ["kind"],
+            "unevaluatedProperties": false,
+            "description": "An event or an explicit null"
+        })).expect("schema object")
+    }
+}
+```
+
+Deserialization preserves type unions, untyped schemas, annotations, arbitrary
+enum/const values, conditional schemas, and constraints alongside `$ref`,
+`oneOf`, or `anyOf`. Ordinary shapes still use the existing typed variants;
+`Schema::Raw` retains objects that those variants cannot express losslessly.
+Boolean schemas remain supported. This loader accepts objects and booleans;
+it does not validate the JSON Schema meta-schema or turn documentation keywords
+into runtime request validation.
+
+When a standalone schema is included in OpenAPI, its root `$defs` are imported
+into components and their local references are relocated. A reference to another
+part of the original document keeps the entire root addressable. Nested `$defs`
+retain their paths, and schemas with their own `$id` retain their resource scope.
+External references and named anchors keep their original URIs. Automatic graph
+composition requires an explicit `$id` on the owning resource root when that
+resource declares `$anchor` or `$dynamicAnchor`; a missing identity causes a
+descriptive construction-time error. This prevents independent contracts from
+silently sharing anchor names after embedding. Conflicting `$defs` names from
+anonymous documents are also rejected.
+
+Reference traversal follows schema-bearing keywords, including conditionals,
+dependent schemas, pattern properties and schema arrays. Objects inside
+`examples`, `default`, `enum`, `const`, or unknown extension values are instance
+data and remain untouched, even when they contain a property named `$ref`.
+
 ## Input and Output Schemas
 
 Generated request bodies, forms, query fields, headers, cookies, and path parameters use
