@@ -5787,18 +5787,24 @@ impl Default for HttpsRedirectConfig {
 ///
 /// A trusted proxy must replace `X-Forwarded-Proto` with one verified `http` or
 /// `https` value. Exactly one field is accepted, with optional surrounding
-/// spaces or tabs. Repeated fields, comma-separated chains and malformed values
-/// cannot identify a secure request. Multiple proxies must normalize the
-/// verified original scheme at the final trusted hop; this middleware does not
-/// correlate separate `X-Forwarded-For` and `X-Forwarded-Proto` lists.
-/// `Forwarded`, `X-Forwarded-Ssl` and `Front-End-Https` are never fallbacks.
+/// spaces or tabs. A valid trusted value describes the original client
+/// connection and takes precedence over the proxy's connection to this server.
+/// Public HTTP forwarded over a TLS backend connection still redirects to
+/// HTTPS and does not receive HSTS.
+///
+/// Without a valid trusted value, actual connection metadata determines whether
+/// the request is secure. This fallback covers missing or untrusted peers,
+/// absent headers, repeated fields, comma-separated chains and malformed values.
+/// Multiple proxies must normalize the verified original scheme at the final
+/// trusted hop; this middleware does not correlate separate `X-Forwarded-For`
+/// and `X-Forwarded-Proto` lists. `Forwarded`, `X-Forwarded-Ssl` and
+/// `Front-End-Https` are never fallbacks.
 ///
 /// Existing proxy deployments must opt into their proxy addresses and configure
-/// this normalization. Actual TLS metadata remains authoritative even when a
-/// forwarded header claims otherwise. Forwarded **host** selection is separate:
-/// redirects use the effective authority admitted by the server, or validate
-/// ordinary `Host` for requests supplied directly. Raw forwarded-host headers
-/// never select a redirect host.
+/// this normalization. Forwarded **host** selection is separate: redirects use
+/// the effective authority admitted by the server, or validate ordinary `Host`
+/// for requests supplied directly. Raw forwarded-host headers never select a
+/// redirect host.
 ///
 /// Redirects preserve the parser's encoded origin-form target. Unsupported
 /// target forms or malformed redirect inputs return 400 without `Location`.
@@ -5944,7 +5950,7 @@ impl HttpsRedirectMiddleware {
         self
     }
 
-    /// Recognize actual TLS or one verified scheme from an explicitly trusted peer.
+    /// Prefer a verified original scheme, falling back to the actual connection.
     fn is_secure(&self, req: &Request) -> bool {
         fn trim_ows(mut bytes: &[u8]) -> &[u8] {
             while matches!(bytes.first(), Some(b' ' | b'\t')) {
@@ -5956,26 +5962,29 @@ impl HttpsRedirectMiddleware {
             bytes
         }
 
-        if let Some(info) = req.get_extension::<crate::request::ConnectionInfo>()
-            && info.is_tls
+        if let Some(peer) = req.get_extension::<RemoteAddr>()
+            && self.trusted_proxies.is_trusted(peer.0)
         {
-            return true;
+            // Original occurrences keep HTTP/1 and HTTP/2 trust checks alike.
+            // Only a single normalized claim describes the public connection;
+            // the proxy's TLS backend hop does not make public HTTP secure.
+            let mut values = req.headers().get_all("x-forwarded-proto");
+            if let Some(value) = values.next()
+                && values.next().is_none()
+            {
+                let value = trim_ows(value);
+                if value.eq_ignore_ascii_case(b"https") {
+                    return true;
+                }
+                if value.eq_ignore_ascii_case(b"http") {
+                    return false;
+                }
+            }
         }
 
-        let Some(peer) = req.get_extension::<RemoteAddr>() else {
-            return false;
-        };
-        if !self.trusted_proxies.is_trusted(peer.0) {
-            return false;
-        }
-
-        // Read original occurrences: HTTP/1 and HTTP/2 expose different scalar
-        // views, and neither may hide a duplicate supplied by an earlier hop.
-        let mut values = req.headers().get_all("x-forwarded-proto");
-        let Some(value) = values.next() else {
-            return false;
-        };
-        values.next().is_none() && trim_ows(value).eq_ignore_ascii_case(b"https")
+        // Unverified or unusable proxy data cannot override transport metadata.
+        req.get_extension::<crate::request::ConnectionInfo>()
+            .is_some_and(|info| info.is_tls)
     }
 
     /// Check if a path should be excluded from redirects.
@@ -8881,6 +8890,138 @@ mod https_redirect_tests {
         assert!(matches!(run_before(&mw, &mut req), ControlFlow::Continue));
         let response = run_after(&mw, &req, Response::ok());
         assert!(find_header(response.headers(), "Strict-Transport-Security").is_some());
+    }
+
+    #[test]
+    fn trusted_proxy_original_scheme_precedes_backend_tls() {
+        let mw = HttpsRedirectMiddleware::new().trust_proxy_cidr("10.0.0.0/8");
+        for (backend_tls, scheme, secure) in [
+            (true, "http", false),
+            (true, " \tHtTp\t ", false),
+            (true, "https", true),
+            (false, "https", true),
+            (false, "http", false),
+        ] {
+            let mut req = request_with_proxy_peer(Some("10.0.0.2"));
+            if backend_tls {
+                req.insert_extension(crate::request::ConnectionInfo::HTTPS);
+            }
+            req.headers_mut()
+                .insert("X-Forwarded-Proto", scheme.as_bytes().to_vec());
+            req.headers_mut()
+                .insert("Forwarded", b"proto=https".to_vec());
+            if secure {
+                assert!(matches!(run_before(&mw, &mut req), ControlFlow::Continue));
+                let response = run_after(&mw, &req, Response::ok());
+                assert!(find_header(response.headers(), "Strict-Transport-Security").is_some());
+            } else {
+                assert_redirect_without_hsts(&mw, &mut req);
+            }
+        }
+    }
+
+    #[test]
+    fn unusable_proxy_scheme_preserves_transport_security() {
+        let cases: &[(bool, Option<&str>, &[&[u8]])] = &[
+            (false, Some("10.0.0.2"), &[b"http"]),
+            (false, Some("10.0.0.2"), &[b"https"]),
+            (true, None, &[b"http"]),
+            (true, None, &[b"https"]),
+            (true, Some("203.0.113.9"), &[b"http"]),
+            (true, Some("203.0.113.9"), &[b"https"]),
+            (true, Some("10.0.0.2"), &[]),
+            (true, Some("10.0.0.2"), &[b""]),
+            (true, Some("10.0.0.2"), &[b" \t"]),
+            (true, Some("10.0.0.2"), &[b"ftp"]),
+            (true, Some("10.0.0.2"), &[b"https://"]),
+            (true, Some("10.0.0.2"), &[b"\"https\""]),
+            (true, Some("10.0.0.2"), &[b"http, https"]),
+            (true, Some("10.0.0.2"), &[b"https, http"]),
+            (true, Some("10.0.0.2"), &[b"http", b"http"]),
+            (true, Some("10.0.0.2"), &[b"http", b"https"]),
+            (true, Some("10.0.0.2"), &[b"https", b"http"]),
+            (true, Some("10.0.0.2"), &[b"https", b"https"]),
+            (true, Some("10.0.0.2"), &[b"https\0"]),
+            (true, Some("10.0.0.2"), &[b"https\n"]),
+            (true, Some("10.0.0.2"), &[b"\xffhttp"]),
+        ];
+        for &(trust_proxy, peer, fields) in cases {
+            let mut mw = HttpsRedirectMiddleware::new();
+            if trust_proxy {
+                mw = mw.trust_proxy_cidr("10.0.0.0/8");
+            }
+            for backend_tls in [false, true] {
+                for combined_scalar in [false, true] {
+                    let mut req = request_with_proxy_peer(peer);
+                    if backend_tls {
+                        req.insert_extension(crate::request::ConnectionInfo::HTTPS);
+                    }
+                    for value in fields {
+                        if combined_scalar {
+                            req.headers_mut().append_with_separator(
+                                "X-Forwarded-Proto",
+                                value.to_vec(),
+                                b", ",
+                            );
+                        } else {
+                            req.headers_mut()
+                                .append_from_slice("X-Forwarded-Proto", value);
+                        }
+                    }
+                    req.headers_mut()
+                        .insert("Forwarded", b"proto=https".to_vec());
+                    req.headers_mut().insert("X-Forwarded-Ssl", b"on".to_vec());
+                    req.headers_mut().insert("Front-End-Https", b"on".to_vec());
+                    if backend_tls {
+                        assert!(matches!(run_before(&mw, &mut req), ControlFlow::Continue));
+                        let response = run_after(&mw, &req, Response::ok());
+                        assert!(
+                            find_header(response.headers(), "Strict-Transport-Security").is_some()
+                        );
+                    } else {
+                        assert_redirect_without_hsts(&mw, &mut req);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trusted_http_on_tls_preserves_redirect_authority_and_raw_target() {
+        let mw = HttpsRedirectMiddleware::new()
+            .trust_proxy_cidr("10.0.0.0/8")
+            .https_port(8443);
+        let raw_target = "/a%3Fpart%23frag%2Fend?tag=a&tag=b&next=https%3A%2F%2Fevil.example";
+        for (host, expected_host) in [
+            ("good.example:8080", "good.example"),
+            ("[2001:db8::1]:8080", "[2001:db8::1]"),
+        ] {
+            let mut req = Request::new(Method::Get, "/a?part#frag/end");
+            req.set_query(Some(
+                "tag=a&tag=b&next=https%3A%2F%2Fevil.example".to_string(),
+            ));
+            req.set_raw_target(raw_target);
+            req.insert_extension(crate::request::ConnectionInfo::HTTPS);
+            req.insert_extension(RemoteAddr("10.0.0.2".parse().expect("test peer")));
+            req.headers_mut().insert("Host", host.as_bytes().to_vec());
+            req.headers_mut()
+                .insert("X-Forwarded-Proto", b"http".to_vec());
+            req.headers_mut()
+                .insert("X-Forwarded-Host", b"evil.example".to_vec());
+            req.headers_mut()
+                .insert("Forwarded", b"proto=https;host=evil.example".to_vec());
+            let ControlFlow::Break(response) = run_before(&mw, &mut req) else {
+                panic!("original public HTTP must redirect despite backend TLS");
+            };
+            let response = run_after(&mw, &req, response);
+            assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+            let expected = format!("https://{expected_host}:8443{raw_target}");
+            assert_eq!(
+                find_header(response.headers(), "Location"),
+                Some(expected.as_bytes())
+            );
+            assert!(find_header(response.headers(), "Strict-Transport-Security").is_none());
+        }
     }
 
     #[test]

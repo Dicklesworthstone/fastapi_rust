@@ -242,12 +242,15 @@ custom transports must supply it too. Missing peer metadata does not establish
 proxy trust.
 
 Exactly one `X-Forwarded-Proto` field is accepted. Its value may have surrounding
-spaces or tabs and must be the scalar `https` to identify a secure request.
-A plain `http` value, missing or malformed values, comma-separated chains, and
-duplicate fields do not suppress redirects or cause HSTS to be added on plain
-TCP. `Forwarded`, `X-Forwarded-Ssl` and `Front-End-Https` are never fallbacks,
-even when the connection peer is trusted. This matters when a proxy overwrites
-one header but forwards other client-supplied headers unchanged.
+spaces or tabs and must be the scalar `http` or `https`. A valid value from a
+trusted peer describes the original client connection and takes precedence over
+the proxy's connection to the application. Public HTTP forwarded over a TLS
+backend connection still redirects to HTTPS and does not receive HSTS. Public
+HTTPS forwarded over plain TCP is treated as secure.
+
+`Forwarded`, `X-Forwarded-Ssl` and `Front-End-Https` are never fallbacks, even when
+the connection peer is trusted. This matters when a proxy overwrites one header
+but forwards other client-supplied headers unchanged.
 
 With several proxies, configure the final trusted proxy to normalize the
 verified original scheme to one value. Separate `X-Forwarded-For` and
@@ -255,9 +258,13 @@ verified original scheme to one value. Separate `X-Forwarded-For` and
 deployments must opt into their proxy addresses and this normalization; scheme
 headers were previously accepted without peer authentication.
 
-Server-supplied `ConnectionInfo::HTTPS` remains authoritative. The same verified
-scheme decision controls both redirects and HSTS. Forwarded host admission and
-rate-limit proxy trust are configured separately; neither grants scheme trust.
+Without a valid trusted scheme claim, server-supplied `ConnectionInfo` determines
+security. This fallback covers missing or untrusted peers, absent or malformed
+values, comma-separated chains, and duplicate fields. On plain TCP these claims
+cannot suppress redirects or add HSTS; on actual TLS they cannot force a
+redirect. The same scheme decision controls both redirects and HSTS. Forwarded
+host admission and rate-limit proxy trust are configured separately; neither
+grants scheme trust.
 
 ## Creating Custom Middleware
 
