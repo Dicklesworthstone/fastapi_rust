@@ -318,6 +318,13 @@ Existing manual implementations remain supported, and the generator imports
 their standalone definitions when they are used through route registration.
 External references remain the implementation's responsibility.
 
+A flattened enum with open object variants can share its containing object's
+wire fields. An internally tagged enum keeps its discriminator and
+variant-specific required fields. An untagged enum keeps its overlapping
+alternatives. The document combines the outer properties and the enum with
+`allOf`, retaining `oneOf` or `anyOf` for the enum. Catch-all maps or closed
+object branches in that combination need an explicit schema.
+
 Finite recursive flattened models and internally tagged recursive newtype
 payloads are supported from either model root. For example, both `Node` and
 `Links` below can generate standalone or route schemas:

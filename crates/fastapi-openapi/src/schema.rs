@@ -363,7 +363,10 @@ impl Schema {
         })
     }
 
-    /// Inline Serde-flattened object fields into this object schema.
+    /// Compose Serde-flattened object fields and object-valued enum alternatives.
+    ///
+    /// Independent open-object alternatives retain their oneOf/anyOf semantics
+    /// inside an allOf. Their properties share the enclosing JSON object.
     ///
     /// Properties, their requiredness, and a single map's additional-properties
     /// schema are preserved. Inner field references remain references. Defaults
@@ -392,6 +395,27 @@ impl Schema {
                 .collect();
             let schema = parent.with_flattened_fields(fields);
             return generator.finish_document(schema);
+        }
+        // Keep each union intact. Distributing every sibling into every
+        // alternative would grow exponentially for independent flattened enums.
+        if std::iter::once(&self).chain(&fields).any(|part| {
+            matches!(part, Self::OneOf(_) | Self::AnyOf(_) | Self::AllOf(_))
+        }) {
+            let parts: Vec<_> = std::iter::once(self).chain(fields).collect();
+            let mut used = HashSet::new();
+            for part in &parts {
+                // Variants of one field may share a tag. Distinct fields must
+                // never claim the same wire key, even in just one alternative.
+                let mut names = HashSet::new();
+                part.flattened_property_names(&mut names);
+                for name in names {
+                    assert!(
+                        used.insert(name),
+                        "duplicate flattened property {name}; implement JsonSchema explicitly"
+                    );
+                }
+            }
+            return Self::all_of(parts);
         }
         let Self::Object(parent) = &mut self else {
             panic!("flattened fields require an object parent schema");
@@ -446,6 +470,32 @@ impl Schema {
             }
         }
         self
+    }
+
+    /// Inspect only composition boundaries; property schemas may be arbitrary,
+    /// including recursive references to this model.
+    fn flattened_property_names<'a>(&'a self, names: &mut HashSet<&'a str>) {
+        let branches = match self {
+            Self::Object(object) => {
+                assert!(
+                    !matches!(object.additional_properties.as_deref(), Some(Self::Boolean(false))),
+                    "Serde flatten cannot be combined with deny_unknown_fields"
+                );
+                assert!(
+                    object.additional_properties.is_none(),
+                    "a catch-all map combined with flattened alternatives requires an explicit JsonSchema implementation"
+                );
+                names.extend(object.properties.keys().map(String::as_str));
+                return;
+            }
+            Self::OneOf(union) => &union.one_of,
+            Self::AnyOf(union) => &union.any_of,
+            Self::AllOf(intersection) => &intersection.all_of,
+            _ => panic!("flattened fields must have object or map schemas; implement JsonSchema explicitly"),
+        };
+        for branch in branches {
+            branch.flattened_property_names(names);
+        }
     }
 
     /// Permit null. Non-primitive schemas use a union with the null schema.
@@ -720,6 +770,10 @@ impl Schema {
                 Self::WithDefinitions(document)
             }
             Schema::Object(mut object) => {
+                assert!(
+                    !object.properties.contains_key(tag),
+                    "payload field conflicts with the internal Serde tag {tag}"
+                );
                 object.properties.insert(tag.to_string(), literal);
                 if !object.required.iter().any(|name| name == tag) {
                     object.required.push(tag.to_string());
@@ -1340,7 +1394,20 @@ impl SchemaGenerator {
         {
             return expanded;
         }
-        schema
+        match schema {
+            Schema::OneOf(union) => Schema::one_of(
+                union.one_of.into_iter().map(|part| self.flattened_object(part)).collect(),
+            ),
+            Schema::AnyOf(union) => Schema::any_of(
+                union.any_of.into_iter().map(|part| self.flattened_object(part)).collect(),
+            ),
+            Schema::AllOf(mut intersection) => {
+                intersection.all_of = intersection.all_of.into_iter()
+                    .map(|part| self.flattened_object(part)).collect();
+                Schema::AllOf(intersection)
+            }
+            other => other,
+        }
     }
 
     /// Add an internal Serde tag, expanding generated references at the payload

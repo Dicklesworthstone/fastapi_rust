@@ -1760,3 +1760,87 @@ fn conditional_tuple_positions_preserve_the_types_that_follow() {
         assert_eq!(tail["prefixItems"][1]["items"]["type"], "integer");
     }
 }
+
+#[test]
+fn flattened_tagged_enum_preserves_shared_fields_and_directional_alternatives() {
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    struct Envelope {
+        id: u32,
+        #[serde(flatten)]
+        action: Action,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "kind")]
+    enum Action {
+        Send {
+            #[serde(rename(deserialize = "to", serialize = "recipient"))]
+            address: String,
+        },
+        Hold,
+    }
+
+    let value: Envelope = serde_json::from_value(json!({"id":2, "kind":"Send", "to":"ops"})).unwrap();
+    assert_eq!(serde_json::to_value(value).unwrap(), json!({"id":2, "kind":"Send", "recipient":"ops"}));
+    assert!(serde_json::from_value::<Envelope>(json!({"id":2, "kind":"Send"})).is_err());
+    assert!(serde_json::from_value::<Envelope>(json!({"id":2, "kind":"Hold"})).is_ok());
+
+    for (schema, field) in [(Envelope::input_schema(), "to"), (Envelope::output_schema(), "recipient")] {
+        let document = serde_json::to_value(schema).unwrap();
+        let parts = document["allOf"].as_array().unwrap();
+        assert_eq!(parts[0]["required"], json!(["id"]));
+        let variants = parts[1]["oneOf"].as_array().unwrap();
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[0]["properties"]["kind"]["enum"], json!(["Send"]));
+        assert_eq!(variants[0]["properties"][field]["type"], "string");
+        assert!(variants[0]["required"].as_array().unwrap().contains(&json!(field)));
+        assert_eq!(variants[1]["required"], json!(["kind"]));
+        let restored: fastapi_openapi::Schema = serde_json::from_value(document.clone()).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), document);
+    }
+}
+
+#[test]
+fn flattening_an_untagged_object_union_retains_overlapping_alternatives() {
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(untagged)]
+    enum Position {
+        Pair { x: i32, y: i32 },
+        Single { x: i32 },
+    }
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    struct Marker {
+        id: String,
+        #[serde(flatten)]
+        position: Position,
+    }
+    let wire = json!({"id":"a", "x":2, "y":3});
+    let marker: Marker = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(marker).unwrap(), wire);
+    for schema in [Marker::input_schema(), Marker::output_schema()] {
+        let value = serde_json::to_value(schema).unwrap();
+        let alternatives = value["allOf"][1]["anyOf"].as_array().unwrap();
+        assert_eq!(alternatives[0]["required"], json!(["x", "y"]));
+        assert_eq!(alternatives[1]["required"], json!(["x"]));
+    }
+}
+
+#[test]
+#[should_panic(expected = "duplicate flattened property label")]
+fn flattened_union_detects_wire_collisions_in_individual_branches() {
+    #[allow(dead_code)]
+    #[derive(JsonSchema)]
+    #[serde(tag = "kind")]
+    enum Action {
+        Tagged { label: String },
+        Untagged,
+    }
+    #[allow(dead_code)]
+    #[derive(JsonSchema)]
+    struct Conflict {
+        label: String,
+        #[serde(flatten)]
+        action: Action,
+    }
+    let _ = Conflict::input_schema();
+}
