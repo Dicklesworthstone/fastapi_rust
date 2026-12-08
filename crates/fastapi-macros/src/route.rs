@@ -642,12 +642,13 @@ fn extract_body_info(ty: &Type) -> Option<BodyExtractorInfo> {
         .or_else(|| extract_model_info(extractor, "Form", FORM_CONTENT_TYPE))
         .or_else(|| extract_oauth2_form_info(extractor))
         .or_else(|| {
-            plain_type(extractor, "MultipartForm").then(|| BodyExtractorInfo {
-                type_name: "MultipartForm".into(),
-                ty: extractor.clone(),
-                content_type: MULTIPART_CONTENT_TYPE,
-                required: true,
-            })
+            (plain_type(extractor, "MultipartForm") || plain_type(extractor, "MultipartStream"))
+                .then(|| BodyExtractorInfo {
+                    type_name: extract_type_name(extractor),
+                    ty: extractor.clone(),
+                    content_type: MULTIPART_CONTENT_TYPE,
+                    required: true,
+                })
         })?;
     info.required = required;
     Some(info)
@@ -2218,6 +2219,8 @@ mod tests {
             syn::parse_quote! { first: Form<Fields>, second: Valid<Form<Fields>> },
             syn::parse_quote! { item: Json<Item>, form: OAuth2PasswordRequestForm },
             syn::parse_quote! { form: MultipartForm, item: Option<Json<Item>> },
+            syn::parse_quote! { stream: MultipartStream, item: Json<Item> },
+            syn::parse_quote! { stream: Option<MultipartStream>, form: MultipartForm },
         ] {
             let error = json_body_parameters(&inputs).err().expect("body conflict");
             assert!(
@@ -2505,6 +2508,22 @@ mod tests {
         // Header extractor is not a body extractor
         let ty: Type = syn::parse_quote! { Header<ContentType> };
         assert!(extract_body_info(&ty).is_none());
+    }
+
+    #[test]
+    fn streaming_multipart_declares_its_media_type_and_optional_body() {
+        for (ty, required) in [
+            (syn::parse_quote! { MultipartStream }, true),
+            (
+                syn::parse_quote! { Option<fastapi_rust::MultipartStream> },
+                false,
+            ),
+        ] {
+            let info = extract_body_info(&ty).expect("streaming multipart body metadata");
+            assert_eq!(info.type_name, "MultipartStream");
+            assert_eq!(info.content_type, MULTIPART_CONTENT_TYPE);
+            assert_eq!(info.required, required);
+        }
     }
 
     #[test]

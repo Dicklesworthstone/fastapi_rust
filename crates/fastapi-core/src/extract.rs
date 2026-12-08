@@ -26,13 +26,13 @@ fn extractor_config<T: Send + Sync + 'static>(req: &Request) -> Option<&T> {
 /// optional extractors and custom exception handlers cannot mistake it for
 /// absent input or a client validation error.
 #[derive(Debug)]
-enum BodyReadError {
+pub(crate) enum BodyReadError {
     Stream(RequestBodyStreamError),
     Cancelled,
     DeadlineExceeded,
 }
 
-fn body_read_checkpoint(ctx: &RequestContext) -> Result<(), BodyReadError> {
+pub(crate) fn body_read_checkpoint(ctx: &RequestContext) -> Result<(), BodyReadError> {
     if ctx.deadline_exceeded() {
         return Err(BodyReadError::DeadlineExceeded);
     }
@@ -48,7 +48,7 @@ fn body_read_checkpoint(ctx: &RequestContext) -> Result<(), BodyReadError> {
 /// Poll with a cancellation wake source and periodically return control even
 /// when the body produces immediately-ready chunks. Byte limits alone cannot
 /// bound work on empty chunks, and awaiting a ready stream does not yield.
-async fn next_body_chunk(
+pub(crate) async fn next_body_chunk(
     ctx: &RequestContext,
     stream: &mut RequestBodyStream,
     chunks_since_yield: &mut u8,
@@ -237,24 +237,9 @@ async fn parse_multipart_limited(
     limit: usize,
     parser: &multipart::MultipartParser,
 ) -> Result<Vec<multipart::Part>, MultipartExtractError> {
-    fn map_parser_error(err: multipart::MultipartError) -> MultipartExtractError {
-        match err {
-            multipart::MultipartError::FileTooLarge { size, max }
-            | multipart::MultipartError::TotalTooLarge { size, max } => {
-                MultipartExtractError::PayloadTooLarge { size, limit: max }
-            }
-            multipart::MultipartError::Io { detail } => {
-                MultipartExtractError::ReadError { message: detail }
-            }
-            other => MultipartExtractError::BadRequest {
-                message: other.to_string(),
-            },
-        }
-    }
-
     body_read_checkpoint(ctx).map_err(MultipartExtractError::from)?;
     match body {
-        Body::Empty => parser.parse(&[]).map_err(map_parser_error),
+        Body::Empty => parser.parse(&[]).map_err(MultipartExtractError::from),
         Body::Bytes(bytes) => {
             if bytes.len() > limit {
                 return Err(MultipartExtractError::PayloadTooLarge {
@@ -262,7 +247,7 @@ async fn parse_multipart_limited(
                     limit,
                 });
             }
-            parser.parse(&bytes).map_err(map_parser_error)
+            parser.parse(&bytes).map_err(MultipartExtractError::from)
         }
         Body::Stream {
             stream,
@@ -294,13 +279,13 @@ async fn parse_multipart_limited(
                 buffer.extend_from_slice(&chunk);
                 let mut newly_parsed = parser
                     .parse_incremental(&mut buffer, &mut state, false)
-                    .map_err(map_parser_error)?;
+                    .map_err(MultipartExtractError::from)?;
                 parts.append(&mut newly_parsed);
             }
 
             let mut tail = parser
                 .parse_incremental(&mut buffer, &mut state, true)
-                .map_err(map_parser_error)?;
+                .map_err(MultipartExtractError::from)?;
             parts.append(&mut tail);
 
             if !state.is_done() {
@@ -875,7 +860,7 @@ pub(crate) fn has_other_authorization_scheme(req: &Request, expected: &str) -> b
 // ============================================================================
 
 /// Error when multipart extraction fails.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum MultipartExtractError {
     /// Wrong or missing content type.
     UnsupportedMediaType { actual: Option<String> },
@@ -917,6 +902,22 @@ impl fmt::Display for MultipartExtractError {
 }
 
 impl std::error::Error for MultipartExtractError {}
+
+impl From<multipart::MultipartError> for MultipartExtractError {
+    fn from(error: multipart::MultipartError) -> Self {
+        match error {
+            multipart::MultipartError::FileTooLarge { size, max }
+            | multipart::MultipartError::TotalTooLarge { size, max }
+            | multipart::MultipartError::PartHeadersTooLarge { size, max } => {
+                Self::PayloadTooLarge { size, limit: max }
+            }
+            multipart::MultipartError::Io { detail } => Self::ReadError { message: detail },
+            other => Self::BadRequest {
+                message: other.to_string(),
+            },
+        }
+    }
+}
 
 impl From<BodyReadError> for MultipartExtractError {
     fn from(error: BodyReadError) -> Self {
@@ -988,6 +989,71 @@ impl IntoResponse for multipart::FileFieldError {
     }
 }
 
+fn multipart_boundary(req: &Request) -> Result<String, MultipartExtractError> {
+    let mut fields = req.headers().get_all("content-type");
+    let first = fields.next();
+    if fields.next().is_some() {
+        return Err(MultipartExtractError::BadRequest {
+            message: "Multiple Content-Type headers are not allowed for multipart bodies".into(),
+        });
+    }
+    let Some(first) = first else {
+        return Err(MultipartExtractError::UnsupportedMediaType { actual: None });
+    };
+    let content_type =
+        std::str::from_utf8(first).map_err(|_| MultipartExtractError::BadRequest {
+            message: "Invalid UTF-8 in multipart Content-Type".into(),
+        })?;
+    let main = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim_matches([' ', '\t']);
+    if !main.eq_ignore_ascii_case("multipart/form-data") {
+        return Err(MultipartExtractError::UnsupportedMediaType {
+            actual: Some(content_type.to_owned()),
+        });
+    }
+    multipart::parse_boundary(content_type).map_err(MultipartExtractError::from)
+}
+
+impl FromRequest for multipart::MultipartStream {
+    type Error = MultipartExtractError;
+
+    async fn from_request_optional(
+        ctx: &RequestContext,
+        req: &mut Request,
+    ) -> Result<Option<Self>, Self::Error> {
+        body_read_checkpoint(ctx).map_err(MultipartExtractError::from)?;
+        // An ambiguous Content-Type is not hidden by an empty optional body.
+        if req.headers().get_all("content-type").nth(1).is_some() {
+            multipart_boundary(req)?;
+        }
+        let limit = extractor_config::<multipart::MultipartConfig>(req)
+            .map_or(
+                multipart::DEFAULT_MAX_TOTAL_SIZE,
+                multipart::MultipartConfig::get_max_total_size,
+            )
+            .min(ctx.max_body_size());
+        if !optional_body_present(ctx, req, limit)
+            .await
+            .map_err(MultipartExtractError::from)?
+        {
+            return Ok(None);
+        }
+        Self::from_request(ctx, req).await.map(Some)
+    }
+
+    async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
+        body_read_checkpoint(ctx).map_err(MultipartExtractError::from)?;
+        let boundary = multipart_boundary(req)?;
+        let config = extractor_config::<multipart::MultipartConfig>(req)
+            .cloned()
+            .unwrap_or_default();
+        Self::from_body(ctx.clone(), req.take_body(), &boundary, config)
+    }
+}
+
 impl FromRequest for multipart::MultipartForm {
     type Error = MultipartExtractError;
 
@@ -995,6 +1061,10 @@ impl FromRequest for multipart::MultipartForm {
         ctx: &RequestContext,
         req: &mut Request,
     ) -> Result<Option<Self>, Self::Error> {
+        body_read_checkpoint(ctx).map_err(MultipartExtractError::from)?;
+        if req.headers().get_all("content-type").nth(1).is_some() {
+            multipart_boundary(req)?;
+        }
         let limit = extractor_config::<multipart::MultipartConfig>(req)
             .map_or(
                 multipart::DEFAULT_MAX_TOTAL_SIZE,
@@ -1012,27 +1082,7 @@ impl FromRequest for multipart::MultipartForm {
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         body_read_checkpoint(ctx).map_err(MultipartExtractError::from)?;
-
-        let content_type = req
-            .headers()
-            .get("content-type")
-            .and_then(|v| std::str::from_utf8(v).ok());
-        let Some(ct) = content_type else {
-            return Err(MultipartExtractError::UnsupportedMediaType { actual: None });
-        };
-
-        let ct = ct.trim();
-        let main = ct.split(';').next().unwrap_or("").trim();
-        if !main.eq_ignore_ascii_case("multipart/form-data") {
-            return Err(MultipartExtractError::UnsupportedMediaType {
-                actual: Some(ct.to_string()),
-            });
-        }
-
-        let boundary =
-            multipart::parse_boundary(ct).map_err(|e| MultipartExtractError::BadRequest {
-                message: e.to_string(),
-            })?;
+        let boundary = multipart_boundary(req)?;
 
         let multipart_config = extractor_config::<multipart::MultipartConfig>(req)
             .cloned()

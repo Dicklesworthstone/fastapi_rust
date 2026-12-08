@@ -117,8 +117,10 @@ pub use middleware::{
     SecurityHeaders, SecurityHeadersConfig, XFrameOptions,
 };
 pub use multipart::{
-    DEFAULT_MAX_FIELDS, DEFAULT_MAX_FILE_SIZE, DEFAULT_MAX_TOTAL_SIZE, MultipartConfig,
-    MultipartError, MultipartForm, MultipartParser, Part, UploadFile, parse_boundary,
+    DEFAULT_MAX_FIELDS, DEFAULT_MAX_FILE_SIZE, DEFAULT_MAX_PART_HEADERS,
+    DEFAULT_MAX_PART_HEADERS_SIZE, DEFAULT_MAX_TOTAL_SIZE, DEFAULT_MULTIPART_CHUNK_SIZE,
+    MultipartConfig, MultipartError, MultipartField, MultipartForm, MultipartParser,
+    MultipartStream, Part, UploadFile, parse_boundary,
 };
 pub use ndjson::{NDJSON_CONTENT_TYPE, NdjsonResponse, NdjsonStream, ndjson_iter, ndjson_response};
 pub use request::{

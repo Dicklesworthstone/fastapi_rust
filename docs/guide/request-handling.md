@@ -426,6 +426,54 @@ contain literal UTF-8, including any plus signs and percent escapes. A field
 name shared by the model and a file is rejected at route registration. Use
 `MultipartForm` for unstructured text and file parts.
 
+## Processing multipart fields as they arrive
+
+`MultipartStream` gives the handler each field's metadata and payload chunks
+without waiting for the complete upload or spooling it to a file:
+
+```rust
+use fastapi_rust::prelude::*;
+use fastapi_rust::core::MultipartExtractError;
+
+#[post("/stream-upload")]
+async fn stream_upload(mut upload: MultipartStream) -> Result<Json<usize>, MultipartExtractError> {
+    let mut received = 0;
+    while let Some(mut field) = upload.next_field().await? {
+        let _field_name = field.name().to_owned();
+        let _filename = field.filename().map(str::to_owned);
+        while let Some(chunk) = field.chunk().await? {
+            // Process or forward this chunk before asking for more input.
+            received += chunk.len();
+        }
+    }
+    Ok(Json(received))
+}
+```
+
+The generated route documents a `multipart/form-data` request body. Wrap the
+extractor in `Option` for an optional body. A route has one multipart consumer;
+combine text and file handling through its fields rather than adding a second
+body extractor or named upload parameter.
+
+Each field borrows the stream, so only one field can be consumed at a time.
+Dropping an unfinished field makes the next `next_field()` drain it while
+enforcing the same limits. `finish()` drains every remaining field and the MIME
+epilogue. Both `finish()` and a final `next_field()` returning `None` check the
+underlying transport through EOF, including late framing, trailer, and read
+errors. Finish consumption before committing work that requires the entire
+upload to be valid; processing earlier chunks does not roll back on a later
+input error.
+
+`MultipartConfig` controls total bytes, bytes per file, and field count for both
+multipart APIs. Each part also has independent default limits of 16 KiB of
+headers and 32 header fields, configurable with `max_part_headers_size` and
+`max_part_headers`. `MultipartField::chunk()` returns at most 64 KiB of payload.
+The parser retains only its current input and boundary lookahead, apart from any
+single chunk already owned by the underlying body source. `MultipartStream`
+does not spool files automatically. Dropping it releases its request body;
+dropping a pending field or chunk read keeps parser progress in the stream so
+the next read can resume safely.
+
 ## Progressive request uploads
 
 The HTTP/1 and HTTP/2 servers hand known-length bodies larger than 64 KiB to the

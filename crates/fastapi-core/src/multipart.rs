@@ -11,6 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::RequestContext;
+use crate::extract::{MultipartExtractError, body_read_checkpoint, next_body_chunk};
+use crate::request::{Body, RequestBodyStream};
+
 /// Default maximum file size (10MB).
 pub const DEFAULT_MAX_FILE_SIZE: usize = 10 * 1024 * 1024;
 
@@ -22,6 +26,12 @@ pub const DEFAULT_MAX_FIELDS: usize = 100;
 
 /// Default threshold for spooling uploads to a temporary file (1MB).
 pub const DEFAULT_SPOOL_THRESHOLD: usize = 1024 * 1024;
+/// Maximum combined part-header bytes, including their terminating empty line.
+pub const DEFAULT_MAX_PART_HEADERS_SIZE: usize = 16 * 1024;
+/// Maximum number of header fields within one multipart part.
+pub const DEFAULT_MAX_PART_HEADERS: usize = 32;
+/// Maximum payload bytes returned by one [`MultipartField::chunk`] call.
+pub const DEFAULT_MULTIPART_CHUNK_SIZE: usize = 64 * 1024;
 /// RFC 2046 recommends multipart boundary length <= 70 characters.
 const MAX_BOUNDARY_LEN: usize = 70;
 /// Maximum MIME delimiter line length, excluding the CRLF.
@@ -30,7 +40,7 @@ const MAX_DELIMITER_LINE_LEN: usize = 998;
 /// Configuration for multipart parsing.
 ///
 /// Register this with `App::builder().state(config)` to configure the
-/// `MultipartForm` extractor. Request extensions can override the parser
+/// `MultipartForm` and [`MultipartStream`] extractors. Request extensions can override the parser
 /// settings, subject to the body limit in the request context.
 #[derive(Debug, Clone)]
 pub struct MultipartConfig {
@@ -42,6 +52,10 @@ pub struct MultipartConfig {
     max_fields: usize,
     /// Threshold above which uploaded files are spooled to a temporary file.
     spool_threshold: usize,
+    /// Maximum header-section bytes in one part, including the final CRLF.
+    max_part_headers_size: usize,
+    /// Maximum header-field count in one part.
+    max_part_headers: usize,
 }
 
 impl Default for MultipartConfig {
@@ -51,6 +65,8 @@ impl Default for MultipartConfig {
             max_total_size: DEFAULT_MAX_TOTAL_SIZE,
             max_fields: DEFAULT_MAX_FIELDS,
             spool_threshold: DEFAULT_SPOOL_THRESHOLD,
+            max_part_headers_size: DEFAULT_MAX_PART_HEADERS_SIZE,
+            max_part_headers: DEFAULT_MAX_PART_HEADERS,
         }
     }
 }
@@ -90,6 +106,21 @@ impl MultipartConfig {
         self
     }
 
+    /// Set the maximum bytes of headers per part, including the empty line.
+    /// This bounds metadata buffering independently of the upload body limit.
+    #[must_use]
+    pub fn max_part_headers_size(mut self, size: usize) -> Self {
+        self.max_part_headers_size = size;
+        self
+    }
+
+    /// Set the maximum number of header fields per part.
+    #[must_use]
+    pub fn max_part_headers(mut self, count: usize) -> Self {
+        self.max_part_headers = count;
+        self
+    }
+
     /// Get the maximum file size.
     #[must_use]
     pub fn get_max_file_size(&self) -> usize {
@@ -113,6 +144,18 @@ impl MultipartConfig {
     pub fn get_spool_threshold(&self) -> usize {
         self.spool_threshold
     }
+
+    /// Get the per-part header-section byte limit.
+    #[must_use]
+    pub fn get_max_part_headers_size(&self) -> usize {
+        self.max_part_headers_size
+    }
+
+    /// Get the per-part header-field count limit.
+    #[must_use]
+    pub fn get_max_part_headers(&self) -> usize {
+        self.max_part_headers
+    }
 }
 
 /// Errors that can occur during multipart parsing.
@@ -128,6 +171,10 @@ pub enum MultipartError {
     TotalTooLarge { size: usize, max: usize },
     /// Too many fields.
     TooManyFields { count: usize, max: usize },
+    /// A part's header section exceeds its independent byte limit.
+    PartHeadersTooLarge { size: usize, max: usize },
+    /// A part contains too many header fields.
+    TooManyPartHeaders { count: usize, max: usize },
     /// Missing Content-Disposition header.
     MissingContentDisposition,
     /// Invalid Content-Disposition header.
@@ -158,6 +205,12 @@ impl std::fmt::Display for MultipartError {
             }
             Self::TooManyFields { count, max } => {
                 write!(f, "too many fields: {count} exceeds limit of {max}")
+            }
+            Self::PartHeadersTooLarge { size, max } => {
+                write!(f, "part headers too large: {size} bytes exceeds limit of {max}")
+            }
+            Self::TooManyPartHeaders { count, max } => {
+                write!(f, "too many part headers: {count} exceeds limit of {max}")
             }
             Self::MissingContentDisposition => {
                 write!(f, "missing Content-Disposition header in part")
@@ -622,28 +675,150 @@ fn spool_to_tempfile(data: &[u8]) -> std::io::Result<PathBuf> {
 ///
 /// Content-Type format: `multipart/form-data; boundary=----WebKitFormBoundary...`
 pub fn parse_boundary(content_type: &str) -> Result<String, MultipartError> {
-    let content_type = content_type.trim();
-    let main = content_type.split(';').next().unwrap_or("").trim();
+    let (main, parameters) =
+        parse_parameters(content_type).map_err(|_| MultipartError::InvalidBoundary)?;
     if !main.eq_ignore_ascii_case("multipart/form-data") {
         return Err(MultipartError::InvalidBoundary);
     }
-
-    for part in content_type.split(';').skip(1) {
-        let part = part.trim();
-        let Some((k, v)) = part.split_once('=') else {
-            continue;
-        };
-        if k.trim().eq_ignore_ascii_case("boundary") {
-            let boundary = v.trim();
-            let boundary = boundary.trim_matches('"').trim_matches('\'');
-            if boundary.is_empty() || boundary.len() > MAX_BOUNDARY_LEN {
-                return Err(MultipartError::InvalidBoundary);
-            }
-            return Ok(boundary.to_string());
-        }
+    let boundary = parameters
+        .into_iter()
+        .find_map(|(name, value)| (name == "boundary").then_some(value))
+        .ok_or(MultipartError::MissingBoundary)?;
+    if boundary.is_empty()
+        || boundary.len() > MAX_BOUNDARY_LEN
+        || boundary.ends_with(' ')
+        || !boundary.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'\''
+                        | b'('
+                        | b')'
+                        | b'+'
+                        | b'_'
+                        | b','
+                        | b'-'
+                        | b'.'
+                        | b'/'
+                        | b':'
+                        | b'='
+                        | b'?'
+                        | b' '
+                )
+        })
+    {
+        return Err(MultipartError::InvalidBoundary);
     }
+    Ok(boundary)
+}
 
-    Err(MultipartError::MissingBoundary)
+fn parameter_token(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Parse MIME parameters without interpreting semicolons inside quoted values.
+/// Duplicate names and trailing junk are ambiguous and rejected. Quoted pairs
+/// are decoded once; apostrophes are ordinary token characters, not quotes.
+fn parse_parameters(value: &str) -> Result<(&str, Vec<(String, String)>), &'static str> {
+    let value = value.trim_matches([' ', '\t']);
+    let (main, mut remaining) = value.find(';').map_or((value, ""), |offset| {
+        (
+            value[..offset].trim_end_matches([' ', '\t']),
+            &value[offset..],
+        )
+    });
+    if main.is_empty()
+        || main
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b' ')
+    {
+        return Err("invalid primary value");
+    }
+    let mut parameters = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    while !remaining.is_empty() {
+        remaining = remaining
+            .strip_prefix(';')
+            .ok_or("unexpected parameter suffix")?
+            .trim_start_matches([' ', '\t']);
+        let key_end = remaining
+            .bytes()
+            .take_while(|byte| parameter_token(*byte))
+            .count();
+        if key_end == 0 {
+            return Err("missing parameter name");
+        }
+        let name = remaining[..key_end].to_ascii_lowercase();
+        if !names.insert(name.clone()) {
+            return Err("duplicate parameter name");
+        }
+        remaining = remaining[key_end..].trim_start_matches([' ', '\t']);
+        remaining = remaining
+            .strip_prefix('=')
+            .ok_or("missing parameter value")?
+            .trim_start_matches([' ', '\t']);
+        let parameter;
+        if let Some(quoted) = remaining.strip_prefix('"') {
+            let mut bytes = Vec::new();
+            let mut offset = 0;
+            let source = quoted.as_bytes();
+            loop {
+                let Some(&byte) = source.get(offset) else {
+                    return Err("unterminated quoted parameter");
+                };
+                offset += 1;
+                if byte == b'"' {
+                    break;
+                }
+                let byte = if byte == b'\\' {
+                    let escaped = *source.get(offset).ok_or("unterminated quoted pair")?;
+                    offset += 1;
+                    escaped
+                } else {
+                    byte
+                };
+                if (byte.is_ascii_control() && byte != b'\t') || byte == 0x7f {
+                    return Err("control character in parameter");
+                }
+                bytes.push(byte);
+            }
+            parameter = String::from_utf8(bytes).map_err(|_| "invalid UTF-8 in parameter")?;
+            remaining = &quoted[offset..];
+        } else {
+            let length = remaining
+                .bytes()
+                .take_while(|byte| parameter_token(*byte))
+                .count();
+            if length == 0 {
+                return Err("empty or invalid parameter value");
+            }
+            parameter = remaining[..length].to_owned();
+            remaining = &remaining[length..];
+        }
+        remaining = remaining.trim_start_matches([' ', '\t']);
+        if !remaining.is_empty() && !remaining.starts_with(';') {
+            return Err("unexpected bytes after parameter");
+        }
+        parameters.push((name, parameter));
+    }
+    Ok((main, parameters))
 }
 
 /// Multipart parser (boundary-based).
@@ -1014,22 +1189,62 @@ impl MultipartParser {
     ) -> Result<(HashMap<String, String>, usize), MultipartError> {
         let mut headers = HashMap::new();
         let mut pos = start;
+        let mut count = 0usize;
+        let limit = self.config.max_part_headers_size;
+        let bounded = &data[..data.len().min(start.saturating_add(limit))];
 
         loop {
-            let line_end = find_crlf(data, pos)?;
+            let line_end = match find_crlf(bounded, pos) {
+                Err(MultipartError::UnexpectedEof) if data.len().saturating_sub(start) >= limit => {
+                    return Err(MultipartError::PartHeadersTooLarge {
+                        size: limit.saturating_add(1),
+                        max: limit,
+                    });
+                }
+                result => result?,
+            };
             let line = &data[pos..line_end];
             if line.is_empty() {
                 return Ok((headers, line_end + 2));
+            }
+
+            count += 1;
+            if count > self.config.max_part_headers {
+                return Err(MultipartError::TooManyPartHeaders {
+                    count,
+                    max: self.config.max_part_headers,
+                });
             }
 
             let line_str =
                 std::str::from_utf8(line).map_err(|_| MultipartError::InvalidPartHeaders {
                     detail: "invalid UTF-8 in header".to_string(),
                 })?;
-
-            if let Some((name, value)) = line_str.split_once(':') {
-                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            let (name, value) =
+                line_str
+                    .split_once(':')
+                    .ok_or_else(|| MultipartError::InvalidPartHeaders {
+                        detail: "missing header colon".into(),
+                    })?;
+            if name.is_empty()
+                || !name.bytes().all(parameter_token)
+                || value
+                    .bytes()
+                    .any(|byte| byte.is_ascii_control() && byte != b'\t')
+            {
+                return Err(MultipartError::InvalidPartHeaders {
+                    detail: "invalid header name or value".into(),
+                });
             }
+            let name = name.to_ascii_lowercase();
+            if matches!(name.as_str(), "content-disposition" | "content-type")
+                && headers.contains_key(&name)
+            {
+                return Err(MultipartError::InvalidPartHeaders {
+                    detail: format!("duplicate {name} header"),
+                });
+            }
+            headers.insert(name, value.trim_matches([' ', '\t']).to_owned());
 
             pos = line_end + 2;
         }
@@ -1053,51 +1268,458 @@ fn find_crlf(data: &[u8], start: usize) -> Result<usize, MultipartError> {
 ///
 /// Format: `form-data; name=\"field\"; filename=\"file.txt\"`
 fn parse_content_disposition(value: &str) -> Result<(String, Option<String>), MultipartError> {
+    let invalid = |detail: &str| MultipartError::InvalidContentDisposition {
+        detail: detail.to_owned(),
+    };
+    let (disposition, parameters) = parse_parameters(value).map_err(invalid)?;
+    if !disposition.eq_ignore_ascii_case("form-data") {
+        return Err(invalid("expected form-data disposition"));
+    }
     let mut name = None;
     let mut filename = None;
-
-    for part in value.split(';') {
-        let part = part.trim();
-        if part.eq_ignore_ascii_case("form-data") {
-            continue;
+    for (key, value) in parameters {
+        if key == "name" {
+            name = Some(value);
+        } else if key == "filename" {
+            if value.contains("..")
+                || value.contains('/')
+                || value.contains('\\')
+                || value.contains('\0')
+            {
+                return Err(invalid("filename contains path traversal characters"));
+            }
+            filename = Some(value);
+        } else if key == "filename*" {
+            return Err(invalid("filename* is not permitted in multipart/form-data"));
         }
+    }
+    let name = name.ok_or_else(|| invalid("missing name parameter"))?;
+    Ok((name, filename))
+}
 
-        if let Some((key, raw_value)) = part.split_once('=') {
-            let key = key.trim();
-            let value = raw_value.trim();
-            if key.eq_ignore_ascii_case("name") {
-                name = Some(unquote(value));
-            } else if key.eq_ignore_ascii_case("filename") {
-                let unquoted = unquote(value);
-                if unquoted.contains("..")
-                    || unquoted.contains('/')
-                    || unquoted.contains('\\')
-                    || unquoted.contains('\0')
-                {
-                    return Err(MultipartError::InvalidContentDisposition {
-                        detail: "filename contains path traversal characters".to_string(),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsumerPhase {
+    Preamble,
+    Headers,
+    Field,
+    Epilogue,
+    Done,
+    Failed,
+}
+
+#[derive(Debug)]
+struct FieldMetadata {
+    name: String,
+    filename: Option<String>,
+    content_type: Option<String>,
+    headers: HashMap<String, String>,
+}
+
+/// Consume multipart metadata and payload bytes as the request arrives.
+///
+/// Unlike [`MultipartForm`], this extractor does not collect or spool uploads.
+/// Extraction validates the request headers and known size without polling the
+/// body. [`Self::next_field`] then reads only through the next part's headers,
+/// and [`MultipartField::chunk`] delivers its bytes on application demand.
+/// Buffering is limited to the current source chunk, bounded part headers and
+/// delimiter lookbehind; an already buffered [`Body::Bytes`] remains owned.
+///
+/// Only one field can be borrowed at a time. Dropping an unfinished field leaves
+/// its remaining bytes for the next `next_field` call to discard under the same
+/// limits. Cancelling a pending read preserves parser progress in this owner.
+/// An actual read, framing, size or request-cancellation error is terminal and
+/// drops the body source; subsequent reads return the same typed error.
+///
+/// `next_field` returns `None` only after consuming the MIME epilogue and actual
+/// transport EOF. Call [`Self::finish`] before committing effects that require a
+/// complete valid upload. Dropping the whole extractor abandons the input; the
+/// HTTP server applies its ordinary incomplete-body connection policy.
+pub struct MultipartStream {
+    ctx: RequestContext,
+    parser: MultipartParser,
+    source: Option<RequestBodyStream>,
+    buffer: Vec<u8>,
+    position: usize,
+    phase: ConsumerPhase,
+    eof: bool,
+    discarded_preamble: bool,
+    received: usize,
+    limit: usize,
+    expected_length: Option<usize>,
+    fields: usize,
+    current_is_file: bool,
+    current_size: usize,
+    chunks_since_yield: u8,
+    operations_since_yield: u8,
+    failure: Option<MultipartExtractError>,
+}
+
+impl std::fmt::Debug for MultipartStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MultipartStream")
+            .field("phase", &self.phase)
+            .field("received", &self.received)
+            .field("limit", &self.limit)
+            .field("fields", &self.fields)
+            .field("current_size", &self.current_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MultipartStream {
+    pub(crate) fn from_body(
+        ctx: RequestContext,
+        body: Body,
+        boundary: &str,
+        config: MultipartConfig,
+    ) -> Result<Self, MultipartExtractError> {
+        let limit = config.max_total_size.min(ctx.max_body_size());
+        let (source, buffer, eof, expected_length) = match body {
+            Body::Empty => (None, Vec::new(), true, None),
+            Body::Bytes(bytes) => {
+                if bytes.len() > limit {
+                    return Err(MultipartExtractError::PayloadTooLarge {
+                        size: bytes.len(),
+                        limit,
                     });
                 }
-                filename = Some(unquoted);
+                (None, bytes, true, None)
+            }
+            Body::Stream {
+                stream,
+                content_length,
+            } => {
+                if let Some(size) = content_length
+                    && size > limit
+                {
+                    return Err(MultipartExtractError::PayloadTooLarge { size, limit });
+                }
+                let source = stream
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (Some(source), Vec::new(), false, content_length)
+            }
+        };
+        Ok(Self {
+            ctx,
+            parser: MultipartParser::new(boundary, config),
+            source,
+            received: buffer.len(),
+            buffer,
+            position: 0,
+            phase: ConsumerPhase::Preamble,
+            eof,
+            discarded_preamble: false,
+            limit,
+            expected_length,
+            fields: 0,
+            current_is_file: false,
+            current_size: 0,
+            chunks_since_yield: 0,
+            operations_since_yield: 0,
+            failure: None,
+        })
+    }
+
+    /// Read the next field's metadata before consuming its payload.
+    ///
+    /// If a previously borrowed field was dropped early, discard its remainder
+    /// first. Limits and failures still apply to skipped fields. At the closing
+    /// boundary, consume the epilogue through actual EOF before returning `None`.
+    pub async fn next_field(
+        &mut self,
+    ) -> Result<Option<MultipartField<'_>>, MultipartExtractError> {
+        match self.prepare_next_field().await {
+            Ok(Some(metadata)) => Ok(Some(MultipartField {
+                owner: self,
+                metadata,
+            })),
+            Ok(None) => Ok(None),
+            Err(error) => Err(self.fail(error)),
+        }
+    }
+
+    /// Drain all remaining parts and the epilogue, validating transport EOF.
+    pub async fn finish(&mut self) -> Result<(), MultipartExtractError> {
+        while self.next_field().await?.is_some() {}
+        Ok(())
+    }
+
+    async fn checkpoint(&mut self) -> Result<(), MultipartExtractError> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        body_read_checkpoint(&self.ctx).map_err(MultipartExtractError::from)?;
+        if self.operations_since_yield == 32 {
+            self.operations_since_yield = 0;
+            asupersync::runtime::yield_now().await;
+            body_read_checkpoint(&self.ctx).map_err(MultipartExtractError::from)?;
+        }
+        self.operations_since_yield += 1;
+        Ok(())
+    }
+
+    fn fail(&mut self, error: MultipartExtractError) -> MultipartExtractError {
+        self.phase = ConsumerPhase::Failed;
+        self.source = None;
+        self.buffer.clear();
+        self.position = 0;
+        self.failure = Some(error.clone());
+        error
+    }
+
+    async fn read_more(&mut self) -> Result<(), MultipartExtractError> {
+        let Some(source) = self.source.as_mut() else {
+            self.eof = true;
+            return Ok(());
+        };
+        let chunk = next_body_chunk(&self.ctx, source, &mut self.chunks_since_yield)
+            .await
+            .map_err(MultipartExtractError::from)?;
+        let Some(chunk) = chunk else {
+            self.source = None;
+            self.eof = true;
+            if self
+                .expected_length
+                .is_some_and(|length| length != self.received)
+            {
+                return Err(MultipartExtractError::BadRequest {
+                    message: "Multipart body size differs from its declared content length".into(),
+                });
+            }
+            return Ok(());
+        };
+        self.received = self.received.saturating_add(chunk.len());
+        if self.received > self.limit {
+            return Err(MultipartExtractError::PayloadTooLarge {
+                size: self.received,
+                limit: self.limit,
+            });
+        }
+        if self.position != 0 {
+            self.buffer.drain(..self.position);
+            self.position = 0;
+        }
+        if self.buffer.is_empty() {
+            self.buffer = chunk;
+        } else {
+            self.buffer.extend_from_slice(&chunk);
+        }
+        Ok(())
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.position += count;
+        if self.position == self.buffer.len() {
+            self.buffer.clear();
+            self.position = 0;
+        }
+    }
+
+    /// Inspect at most one output chunk plus the longest permitted delimiter.
+    /// This also keeps already-buffered large bodies linear in input size.
+    fn delimiter(&self, initial: bool) -> (DelimiterSearch, bool) {
+        let remaining = &self.buffer[self.position..];
+        let inspected = remaining
+            .len()
+            .min(DEFAULT_MULTIPART_CHUNK_SIZE + MAX_DELIMITER_LINE_LEN + 2);
+        let buffered_tail = inspected != remaining.len();
+        (
+            self.parser.find_delimiter(
+                &remaining[..inspected],
+                initial,
+                self.eof && !buffered_tail,
+            ),
+            buffered_tail,
+        )
+    }
+
+    async fn prepare_next_field(&mut self) -> Result<Option<FieldMetadata>, MultipartExtractError> {
+        if self.phase == ConsumerPhase::Done {
+            return Ok(None);
+        }
+        self.checkpoint().await?;
+        loop {
+            self.checkpoint().await?;
+            match self.phase {
+                ConsumerPhase::Preamble => {
+                    let (delimiter, buffered_tail) = self.delimiter(!self.discarded_preamble);
+                    match delimiter {
+                        DelimiterSearch::Found(delimiter) => {
+                            self.consume(delimiter.end);
+                            self.phase = if delimiter.closing {
+                                ConsumerPhase::Epilogue
+                            } else {
+                                ConsumerPhase::Headers
+                            };
+                        }
+                        DelimiterSearch::NeedMore(_) if self.eof && !buffered_tail => {
+                            return Err(MultipartError::UnexpectedEof.into());
+                        }
+                        DelimiterSearch::NeedMore(safe) => {
+                            if safe != 0 {
+                                self.discarded_preamble = true;
+                                self.consume(safe);
+                            }
+                            if !buffered_tail {
+                                self.read_more().await?;
+                            }
+                        }
+                    }
+                }
+                ConsumerPhase::Headers => {
+                    if self.fields >= self.parser.config.max_fields {
+                        return Err(MultipartError::TooManyFields {
+                            count: self.fields.saturating_add(1),
+                            max: self.parser.config.max_fields,
+                        }
+                        .into());
+                    }
+                    let (headers, end) = match self
+                        .parser
+                        .parse_part_headers(&self.buffer[self.position..], 0)
+                    {
+                        Err(MultipartError::UnexpectedEof) if !self.eof => {
+                            self.read_more().await?;
+                            continue;
+                        }
+                        result => result.map_err(MultipartExtractError::from)?,
+                    };
+                    let disposition = headers
+                        .get("content-disposition")
+                        .ok_or(MultipartError::MissingContentDisposition)?;
+                    let (name, filename) = parse_content_disposition(disposition)?;
+                    let content_type = headers.get("content-type").cloned();
+                    self.consume(end);
+                    self.fields += 1;
+                    self.current_is_file = filename.is_some();
+                    self.current_size = 0;
+                    self.phase = ConsumerPhase::Field;
+                    return Ok(Some(FieldMetadata {
+                        name,
+                        filename,
+                        content_type,
+                        headers,
+                    }));
+                }
+                ConsumerPhase::Field => while self.read_field_chunk().await?.is_some() {},
+                ConsumerPhase::Epilogue => {
+                    self.buffer.clear();
+                    self.position = 0;
+                    if self.eof {
+                        self.phase = ConsumerPhase::Done;
+                        return Ok(None);
+                    }
+                    self.read_more().await?;
+                }
+                ConsumerPhase::Done => return Ok(None),
+                ConsumerPhase::Failed => {
+                    return Err(self.failure.clone().expect("failed multipart has an error"));
+                }
             }
         }
     }
 
-    let name = name.ok_or_else(|| MultipartError::InvalidContentDisposition {
-        detail: "missing name parameter".to_string(),
-    })?;
+    fn take_chunk(&mut self, available: usize) -> Result<Vec<u8>, MultipartExtractError> {
+        let length = available.min(DEFAULT_MULTIPART_CHUNK_SIZE);
+        let size = self.current_size.saturating_add(length);
+        if self.current_is_file && size > self.parser.config.max_file_size {
+            return Err(MultipartError::FileTooLarge {
+                size,
+                max: self.parser.config.max_file_size,
+            }
+            .into());
+        }
+        self.current_size = size;
+        let chunk = self.buffer[self.position..self.position + length].to_vec();
+        self.consume(length);
+        Ok(chunk)
+    }
 
-    Ok((name, filename))
+    async fn read_field_chunk(&mut self) -> Result<Option<Vec<u8>>, MultipartExtractError> {
+        self.checkpoint().await?;
+        if self.phase != ConsumerPhase::Field {
+            return Ok(None);
+        }
+        loop {
+            let (delimiter, buffered_tail) = self.delimiter(false);
+            match delimiter {
+                DelimiterSearch::Found(delimiter) => {
+                    if delimiter.start != 0 {
+                        return self.take_chunk(delimiter.start).map(Some);
+                    }
+                    self.consume(delimiter.end);
+                    self.phase = if delimiter.closing {
+                        ConsumerPhase::Epilogue
+                    } else {
+                        ConsumerPhase::Headers
+                    };
+                    return Ok(None);
+                }
+                DelimiterSearch::NeedMore(_) if self.eof && !buffered_tail => {
+                    return Err(MultipartError::UnexpectedEof.into());
+                }
+                DelimiterSearch::NeedMore(safe) => {
+                    if safe != 0 {
+                        return self.take_chunk(safe).map(Some);
+                    }
+                    self.read_more().await?;
+                }
+            }
+        }
+    }
 }
 
-fn unquote(s: &str) -> String {
-    let s = s.trim();
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
+/// One borrowed multipart field, available before its payload is complete.
+///
+/// The borrow prevents advancing another field concurrently. `chunk()` never
+/// polls a later field, never spools data, and returns at most
+/// [`DEFAULT_MULTIPART_CHUNK_SIZE`] bytes. Metadata is untrusted client input;
+/// the filename is not a storage path and Content-Type is not content validation.
+#[derive(Debug)]
+pub struct MultipartField<'a> {
+    owner: &'a mut MultipartStream,
+    metadata: FieldMetadata,
+}
+
+impl MultipartField<'_> {
+    /// The submitted field name, with quoted pairs decoded.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.metadata.name
+    }
+
+    /// The submitted filename, if this is a file part.
+    #[must_use]
+    pub fn filename(&self) -> Option<&str> {
+        self.metadata.filename.as_deref()
+    }
+
+    /// The part's Content-Type, when explicitly provided.
+    #[must_use]
+    pub fn content_type(&self) -> Option<&str> {
+        self.metadata.content_type.as_deref()
+    }
+
+    /// Parsed part headers with lowercase names.
+    #[must_use]
+    pub fn headers(&self) -> &HashMap<String, String> {
+        &self.metadata.headers
+    }
+
+    /// Payload bytes returned so far for this field.
+    #[must_use]
+    pub fn bytes_read(&self) -> usize {
+        self.owner.current_size
+    }
+
+    /// Read the next payload chunk. Reaching the field boundary returns `None`.
+    /// Dropping this future preserves partial reads and delimiter state.
+    pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, MultipartExtractError> {
+        match self.owner.read_field_chunk().await {
+            Ok(chunk) => Ok(chunk),
+            Err(error) => Err(self.owner.fail(error)),
+        }
     }
 }
 
@@ -1326,6 +1948,519 @@ impl MultipartForm {
 }
 
 #[cfg(test)]
+mod streaming_consumer_tests {
+    use super::*;
+    use crate::{FromRequest, Method, Request, RequestBodyStreamError};
+    use asupersync::stream::Stream;
+    use futures_executor::block_on;
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    const HEADER: &[u8] = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+    const END: &[u8] = b"\r\n--b--\r\n";
+
+    #[derive(Default)]
+    struct Feed {
+        chunks: VecDeque<Result<Vec<u8>, RequestBodyStreamError>>,
+        eof: bool,
+        polls: usize,
+        drops: usize,
+        waker: Option<Waker>,
+    }
+
+    struct Input(Arc<Mutex<Feed>>);
+
+    impl Stream for Input {
+        type Item = Result<Vec<u8>, RequestBodyStreamError>;
+
+        fn poll_next(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let mut feed = self.0.lock().unwrap();
+            feed.polls += 1;
+            if let Some(chunk) = feed.chunks.pop_front() {
+                Poll::Ready(Some(chunk))
+            } else if feed.eof {
+                Poll::Ready(None)
+            } else {
+                feed.waker = Some(task.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    impl Drop for Input {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().drops += 1;
+        }
+    }
+
+    fn send(feed: &Arc<Mutex<Feed>>, chunk: &[u8], eof: bool) {
+        let waker = {
+            let mut feed = feed.lock().unwrap();
+            if !chunk.is_empty() {
+                feed.chunks.push_back(Ok(chunk.to_vec()));
+            }
+            feed.eof = eof;
+            feed.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn context() -> RequestContext {
+        RequestContext::with_body_limit(asupersync::Cx::for_testing(), 1, 8 * 1024 * 1024)
+    }
+
+    fn extract(ctx: &RequestContext, body: Body, config: MultipartConfig) -> MultipartStream {
+        let mut request = Request::new(Method::Post, "/upload");
+        request
+            .headers_mut()
+            .insert("content-type", b"multipart/form-data; boundary=b".to_vec());
+        request.insert_extension(config);
+        request.set_body(body);
+        let multipart = block_on(MultipartStream::from_request(ctx, &mut request)).unwrap();
+        assert!(matches!(request.body(), Body::Empty));
+        multipart
+    }
+
+    fn controlled(ctx: &RequestContext) -> (MultipartStream, Arc<Mutex<Feed>>) {
+        let feed = Arc::new(Mutex::new(Feed::default()));
+        let multipart = extract(
+            ctx,
+            Body::streaming(Input(Arc::clone(&feed))),
+            MultipartConfig::new(),
+        );
+        (multipart, feed)
+    }
+
+    fn collect_field(field: &mut MultipartField<'_>) -> Vec<u8> {
+        block_on(async {
+            let mut bytes = Vec::new();
+            while let Some(chunk) = field.chunk().await.unwrap() {
+                assert!(!chunk.is_empty());
+                assert!(chunk.len() <= DEFAULT_MULTIPART_CHUNK_SIZE);
+                bytes.extend(chunk);
+            }
+            bytes
+        })
+    }
+
+    #[test]
+    fn metadata_and_payload_are_delivered_before_the_file_or_request_finishes() {
+        let (mut multipart, feed) = controlled(&context());
+        assert_eq!(
+            feed.lock().unwrap().polls,
+            0,
+            "extraction must not read input"
+        );
+        send(&feed, HEADER, false);
+        let mut field = block_on(multipart.next_field()).unwrap().unwrap();
+        assert_eq!(field.name(), "file");
+        assert_eq!(field.filename(), Some("a.bin"));
+        assert_eq!(field.content_type(), Some("application/octet-stream"));
+        assert_eq!(
+            feed.lock().unwrap().polls,
+            1,
+            "headers must yield without waiting for payload"
+        );
+
+        send(&feed, b"abcdefghijkl", false);
+        let mut bytes = block_on(field.chunk()).unwrap().unwrap();
+        assert!(
+            !bytes.is_empty(),
+            "payload must arrive without its following delimiter"
+        );
+        assert_eq!(field.bytes_read(), bytes.len());
+        assert_eq!(feed.lock().unwrap().polls, 2);
+        send(&feed, END, false);
+        bytes.extend(collect_field(&mut field));
+        assert_eq!(bytes, b"abcdefghijkl");
+        drop(field);
+
+        let mut end = Box::pin(multipart.next_field());
+        assert!(
+            end.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        send(&feed, b"MIME epilogue", true);
+        assert!(block_on(end).unwrap().is_none());
+        assert_eq!(feed.lock().unwrap().drops, 1);
+    }
+
+    #[test]
+    fn dropped_metadata_and_chunk_reads_resume_without_losing_partial_bytes() {
+        let (mut multipart, feed) = controlled(&context());
+        send(&feed, b"--b\r\nContent-Dispos", false);
+        let mut metadata = Box::pin(multipart.next_field());
+        assert!(
+            metadata
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        drop(metadata);
+        assert_eq!(feed.lock().unwrap().drops, 0);
+        send(&feed, b"ition: form-data; name=\"one\"\r\n\r\nab", false);
+        let mut first = block_on(multipart.next_field()).unwrap().unwrap();
+        assert_eq!(first.name(), "one");
+        let mut read = Box::pin(first.chunk());
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        drop(read);
+        send(&feed, b"cd\r\n--", false);
+        assert_eq!(block_on(first.chunk()).unwrap().unwrap(), b"abcd");
+        let mut delimiter = Box::pin(first.chunk());
+        assert!(
+            delimiter
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        drop(delimiter);
+        send(
+            &feed,
+            b"b\r\nContent-Disposition: form-data; name=\"two\"\r\n\r\nnext\r\n--b--\r\n",
+            true,
+        );
+        assert!(block_on(first.chunk()).unwrap().is_none());
+        drop(first);
+        let mut second = block_on(multipart.next_field()).unwrap().unwrap();
+        assert_eq!(second.name(), "two");
+        assert_eq!(collect_field(&mut second), b"next");
+        drop(second);
+        block_on(multipart.finish()).unwrap();
+    }
+
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+    impl Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn request_cancellation_wakes_pending_input_and_fuses_the_consumer() {
+        let ctx = context();
+        let (mut multipart, feed) = controlled(&ctx);
+        send(&feed, HEADER, false);
+        let mut field = block_on(multipart.next_field()).unwrap().unwrap();
+        let wakes = Arc::new(Wakes::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task = Context::from_waker(&waker);
+        let mut read = Box::pin(field.chunk());
+        assert!(read.as_mut().poll(&mut task).is_pending());
+        let polls = feed.lock().unwrap().polls;
+        ctx.cx().cancel_fast(asupersync::types::CancelKind::User);
+        assert!(wakes.0.load(Ordering::SeqCst) > 0);
+        assert!(matches!(
+            read.as_mut().poll(&mut task),
+            Poll::Ready(Err(MultipartExtractError::Cancelled))
+        ));
+        drop(read);
+        assert_eq!(feed.lock().unwrap().polls, polls);
+        assert_eq!(feed.lock().unwrap().drops, 1);
+        assert!(matches!(
+            block_on(field.chunk()),
+            Err(MultipartExtractError::Cancelled)
+        ));
+        drop(field);
+        assert!(matches!(
+            block_on(multipart.finish()),
+            Err(MultipartExtractError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn abandoning_a_partial_consumer_releases_its_source_and_cancel_observer() {
+        let ctx = context();
+        let (mut multipart, feed) = controlled(&ctx);
+        send(&feed, b"--b\r\nContent-", false);
+        let wakes = Arc::new(Wakes::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut metadata = Box::pin(multipart.next_field());
+        assert!(
+            metadata
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(metadata);
+        assert_eq!(feed.lock().unwrap().drops, 0);
+        drop(multipart);
+        assert_eq!(feed.lock().unwrap().drops, 1);
+        ctx.cx().cancel_fast(asupersync::types::CancelKind::User);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn every_transport_split_preserves_fields_and_literal_boundary_like_payload() {
+        let body = b"preamble\r\n--b\r\nContent-Disposition: form-data; name=\"a;b\"; filename=\"report;2026.csv\"\r\n\r\nx\r\n--b--notes\r\ny\r\n--b\r\nContent-Disposition: form-data; name=\"empty\"\r\n\r\n\r\n--b--\r\nepilogue";
+        let expected = MultipartParser::new("b", MultipartConfig::new())
+            .parse(body)
+            .unwrap();
+        for split in 0..=body.len() {
+            let chunks: Vec<Result<Vec<u8>, RequestBodyStreamError>> =
+                vec![Ok(body[..split].to_vec()), Ok(body[split..].to_vec())];
+            let mut multipart = extract(
+                &context(),
+                Body::streaming(asupersync::stream::iter(chunks)),
+                MultipartConfig::new(),
+            );
+            for part in &expected {
+                let mut field = block_on(multipart.next_field()).unwrap().unwrap();
+                assert_eq!(field.name(), part.name);
+                assert_eq!(field.filename(), part.filename.as_deref());
+                assert_eq!(collect_field(&mut field), part.data, "split {split}");
+            }
+            assert!(block_on(multipart.next_field()).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn large_buffered_and_one_byte_sources_produce_bounded_exact_chunks() {
+        let mut body = HEADER.to_vec();
+        let payload = vec![0xa5; 3 * DEFAULT_MULTIPART_CHUNK_SIZE + 19];
+        body.extend_from_slice(&payload);
+        body.extend_from_slice(END);
+        let mut multipart = extract(
+            &context(),
+            Body::Bytes(body),
+            MultipartConfig::new().spool_threshold(0),
+        );
+        let mut field = block_on(multipart.next_field()).unwrap().unwrap();
+        assert_eq!(collect_field(&mut field), payload);
+        drop(field);
+        block_on(multipart.finish()).unwrap();
+
+        let bytes = b"--b\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\n123\r\n--b--";
+        let chunks: Vec<Result<Vec<u8>, RequestBodyStreamError>> =
+            bytes.iter().map(|byte| Ok(vec![*byte])).collect();
+        let mut multipart = extract(
+            &context(),
+            Body::streaming(asupersync::stream::iter(chunks)),
+            MultipartConfig::new(),
+        );
+        let mut field = block_on(multipart.next_field()).unwrap().unwrap();
+        assert_eq!(collect_field(&mut field), b"123");
+        drop(field);
+        block_on(multipart.finish()).unwrap();
+    }
+
+    #[test]
+    fn skipped_files_keep_limits_and_later_bad_metadata_does_not_hide_earlier_fields() {
+        let mut body = HEADER.to_vec();
+        body.extend_from_slice(
+            b"1234\r\n--b\r\nContent-Disposition: form-data; name=\"next\"\r\n\r\nok\r\n--b--\r\n",
+        );
+        let mut multipart = extract(
+            &context(),
+            Body::Bytes(body.clone()),
+            MultipartConfig::new().max_file_size(3),
+        );
+        drop(block_on(multipart.next_field()).unwrap().unwrap());
+        assert!(matches!(
+            block_on(multipart.next_field()),
+            Err(MultipartExtractError::PayloadTooLarge { size: 4, limit: 3 })
+        ));
+        assert!(matches!(
+            block_on(multipart.finish()),
+            Err(MultipartExtractError::PayloadTooLarge { .. })
+        ));
+
+        let mut multipart = extract(
+            &context(),
+            Body::Bytes(body),
+            MultipartConfig::new().max_fields(1),
+        );
+        drop(block_on(multipart.next_field()).unwrap().unwrap());
+        assert!(matches!(
+            block_on(multipart.next_field()),
+            Err(MultipartExtractError::BadRequest { .. })
+        ));
+
+        let mut body = HEADER.to_vec();
+        body.extend_from_slice(b"valid\r\n--b\r\nnot a header\r\n\r\nother\r\n--b--\r\n");
+        let mut multipart = extract(&context(), Body::Bytes(body), MultipartConfig::new());
+        let mut first = block_on(multipart.next_field()).unwrap().unwrap();
+        assert_eq!(collect_field(&mut first), b"valid");
+        drop(first);
+        assert!(matches!(
+            block_on(multipart.next_field()),
+            Err(MultipartExtractError::BadRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn epilogue_and_transport_failures_remain_terminal_after_the_last_field() {
+        let mut body = HEADER.to_vec();
+        body.extend_from_slice(b"ok");
+        body.extend_from_slice(END);
+        for late in [
+            Ok(vec![b'x'; 10]),
+            Err(RequestBodyStreamError::Io("lost after boundary".into())),
+        ] {
+            let chunks = vec![Ok(body.clone()), late];
+            let mut multipart = extract(
+                &context(),
+                Body::streaming(asupersync::stream::iter(chunks)),
+                MultipartConfig::new().max_total_size(body.len() + 5),
+            );
+            let mut field = block_on(multipart.next_field()).unwrap().unwrap();
+            assert_eq!(collect_field(&mut field), b"ok");
+            drop(field);
+            let error = block_on(multipart.next_field()).unwrap_err();
+            assert!(matches!(
+                error,
+                MultipartExtractError::PayloadTooLarge { .. }
+                    | MultipartExtractError::ReadError { .. }
+            ));
+            assert!(block_on(multipart.next_field()).is_err());
+        }
+        let mut body = HEADER.to_vec();
+        body.extend_from_slice(b"unterminated");
+        let mut multipart = extract(&context(), Body::Bytes(body), MultipartConfig::new());
+        let mut field = block_on(multipart.next_field()).unwrap().unwrap();
+        assert!(matches!(
+            block_on(field.chunk()),
+            Err(MultipartExtractError::BadRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn declared_length_is_checked_at_actual_eof_including_the_epilogue() {
+        let mut body = HEADER.to_vec();
+        body.extend_from_slice(b"ok");
+        body.extend_from_slice(END);
+        let first_length = body.len();
+        body.extend_from_slice(b"epilogue");
+        for declared in [body.len() - 1, body.len(), body.len() + 1] {
+            let chunks: Vec<Result<Vec<u8>, RequestBodyStreamError>> = vec![
+                Ok(body[..first_length].to_vec()),
+                Ok(body[first_length..].to_vec()),
+            ];
+            let mut multipart = extract(
+                &context(),
+                Body::streaming_with_size(asupersync::stream::iter(chunks), declared),
+                MultipartConfig::new(),
+            );
+            let mut field = block_on(multipart.next_field()).unwrap().unwrap();
+            assert_eq!(collect_field(&mut field), b"ok");
+            drop(field);
+            if declared == body.len() {
+                assert!(block_on(multipart.next_field()).unwrap().is_none());
+            } else {
+                assert!(matches!(
+                    block_on(multipart.next_field()),
+                    Err(MultipartExtractError::BadRequest { .. })
+                ));
+                assert!(matches!(
+                    block_on(multipart.finish()),
+                    Err(MultipartExtractError::BadRequest { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn known_oversized_body_is_rejected_before_polling_and_releases_ownership() {
+        let feed = Arc::new(Mutex::new(Feed::default()));
+        let mut request = Request::new(Method::Post, "/upload");
+        request
+            .headers_mut()
+            .insert("content-type", b"multipart/form-data; boundary=b".to_vec());
+        request.insert_extension(MultipartConfig::new().max_total_size(20));
+        request.set_body(Body::streaming_with_size(Input(Arc::clone(&feed)), 21));
+        assert!(matches!(
+            block_on(MultipartStream::from_request(&context(), &mut request)),
+            Err(MultipartExtractError::PayloadTooLarge {
+                size: 21,
+                limit: 20
+            })
+        ));
+        let feed = feed.lock().unwrap();
+        assert_eq!(feed.polls, 0);
+        assert_eq!(feed.drops, 1);
+    }
+
+    #[test]
+    fn optional_consumers_preserve_context_failure_before_ambiguous_metadata() {
+        for expired in [false, true] {
+            let ctx = if expired {
+                context().with_deadline(asupersync::Time::ZERO)
+            } else {
+                context()
+            };
+            if !expired {
+                ctx.cx().cancel_fast(asupersync::types::CancelKind::User);
+            }
+            for combined in [false, true] {
+                for streamed in [false, true] {
+                    let mut request = Request::new(Method::Post, "/upload");
+                    request
+                        .headers_mut()
+                        .append("Content-Type", b"multipart/form-data; boundary=b".to_vec());
+                    if combined {
+                        request.headers_mut().append_with_separator(
+                            "content-type",
+                            b"application/json".to_vec(),
+                            b", ",
+                        );
+                    } else {
+                        request
+                            .headers_mut()
+                            .append("content-type", b"application/json".to_vec());
+                    }
+                    let result = if streamed {
+                        block_on(MultipartStream::from_request_optional(&ctx, &mut request))
+                            .map(|value| value.is_some())
+                    } else {
+                        block_on(MultipartForm::from_request_optional(&ctx, &mut request))
+                            .map(|value| value.is_some())
+                    };
+                    if expired {
+                        assert!(matches!(
+                            result,
+                            Err(MultipartExtractError::DeadlineExceeded)
+                        ));
+                    } else {
+                        assert!(matches!(result, Err(MultipartExtractError::Cancelled)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn buffered_work_yields_and_observes_cancellation_before_finishing() {
+        let ctx = context();
+        let mut body = HEADER.to_vec();
+        body.extend(vec![b'x'; 3 * 1024 * 1024]);
+        body.extend_from_slice(END);
+        let mut multipart = extract(&ctx, Body::Bytes(body), MultipartConfig::new());
+        let mut finish = Box::pin(multipart.finish());
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(finish.as_mut().poll(&mut task).is_pending());
+        ctx.cx().cancel_fast(asupersync::types::CancelKind::User);
+        assert!(matches!(
+            finish.as_mut().poll(&mut task),
+            Poll::Ready(Err(MultipartExtractError::Cancelled))
+        ));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1390,6 +2525,124 @@ mod tests {
                 .expect("content disposition should parse");
         assert_eq!(name, "field");
         assert_eq!(filename.as_deref(), Some("upload.txt"));
+    }
+
+    #[test]
+    fn multipart_parameters_preserve_quotes_and_reject_ambiguous_metadata() {
+        assert_eq!(
+            parse_boundary("multipart/form-data; note=\"a;b\"; boundary=\"part: 1\"").unwrap(),
+            "part: 1"
+        );
+        assert_eq!(
+            parse_boundary("multipart/form-data; boundary='literal'").unwrap(),
+            "'literal'"
+        );
+        let (name, filename) =
+            parse_content_disposition(r#"form-data; name="a;b"; filename="report;\"2026\".csv""#)
+                .unwrap();
+        assert_eq!(name, "a;b");
+        assert_eq!(filename.as_deref(), Some("report;\"2026\".csv"));
+        for content_type in [
+            "multipart/form-data; boundary=b; BOUNDARY=b",
+            "multipart/form-data; boundary=\"unterminated",
+            "multipart/form-data; boundary=b trailing",
+            "multipart/form-data; boundary=\"trailing \"",
+            "multipart/form-data; boundary=\"bad;boundary\"",
+            "multipart/form-data; boundary=\"bad\r\nboundary\"",
+            "multipart/form-data; boundary=\"非ASCII\"",
+            "multipart/form-data; boundary=b; malformed",
+        ] {
+            assert!(
+                matches!(
+                    parse_boundary(content_type),
+                    Err(MultipartError::InvalidBoundary)
+                ),
+                "{content_type:?}"
+            );
+        }
+        for disposition in [
+            "attachment; name=field",
+            "name=field",
+            "form-data; name=a; NAME=b",
+            "form-data; name=a; filename=a; filename=b",
+            "form-data; name=\"a\"junk",
+            "form-data; name=\"unterminated",
+            "form-data; name=a; filename*=UTF-8''file",
+            "form-data; name=a; filename=\"../escape\"",
+        ] {
+            assert!(
+                matches!(
+                    parse_content_disposition(disposition),
+                    Err(MultipartError::InvalidContentDisposition { .. })
+                ),
+                "{disposition:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn part_headers_have_independent_limits_and_reject_duplicate_identity_fields() {
+        for header in [
+            "Content-Disposition: form-data; name=a\r\nContent-Disposition: form-data; name=b",
+            "Content-Disposition: form-data; name=a\r\nContent-Type: text/plain\r\ncontent-type: application/json",
+            "Content-Disposition : form-data; name=a",
+            "Content-Disposition: form-data; name=a\r\nmissing-colon",
+            "Content-Disposition: form-data; name=a\r\n folded: value",
+            "Content-Disposition: form-data; name=a\r\nX-Meta: bad\u{7f}",
+        ] {
+            let body = format!("--b\r\n{header}\r\n\r\ncontent\r\n--b--\r\n");
+            let parser = MultipartParser::new("b", MultipartConfig::new());
+            assert!(
+                matches!(
+                    parser.parse(body.as_bytes()),
+                    Err(MultipartError::InvalidPartHeaders { .. })
+                ),
+                "{header:?}"
+            );
+            assert!(matches!(
+                parser.parse_incremental(
+                    &mut body.into_bytes(),
+                    &mut MultipartStreamState::default(),
+                    true
+                ),
+                Err(MultipartError::InvalidPartHeaders { .. })
+            ));
+        }
+        let header = "Content-Disposition: form-data; name=a\r\n\r\n";
+        let body = format!("--b\r\n{header}value\r\n--b--\r\n");
+        let parser = MultipartParser::new(
+            "b",
+            MultipartConfig::new().max_part_headers_size(header.len()),
+        );
+        assert_eq!(parser.parse(body.as_bytes()).unwrap()[0].data, b"value");
+        let parser = MultipartParser::new(
+            "b",
+            MultipartConfig::new().max_part_headers_size(header.len() - 1),
+        );
+        assert!(matches!(
+            parser.parse(body.as_bytes()),
+            Err(MultipartError::PartHeadersTooLarge { .. })
+        ));
+        let parser = MultipartParser::new("b", MultipartConfig::new().max_part_headers(0));
+        assert!(matches!(
+            parser.parse(body.as_bytes()),
+            Err(MultipartError::TooManyPartHeaders { count: 1, max: 0 })
+        ));
+
+        let parser = MultipartParser::new("b", MultipartConfig::new().max_part_headers_size(16));
+        let mut state = MultipartStreamState::default();
+        let mut buffer = b"--b\r\nX-Long: ".to_vec();
+        assert!(
+            parser
+                .parse_incremental(&mut buffer, &mut state, false)
+                .unwrap()
+                .is_empty()
+        );
+        buffer.extend_from_slice(b"0123456789012345");
+        assert!(matches!(
+            parser.parse_incremental(&mut buffer, &mut state, false),
+            Err(MultipartError::PartHeadersTooLarge { .. })
+        ));
     }
 
     #[test]
