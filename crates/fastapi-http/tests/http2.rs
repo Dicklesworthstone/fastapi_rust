@@ -5025,6 +5025,12 @@ mod request_header_admission {
             calls.fetch_add(1, Ordering::SeqCst);
             let mut out = request.headers().get("x-proof").unwrap().to_vec();
             out.push(b'\n');
+            if let Some(trailers) = request.trailers() {
+                for proof in trailers.get_all("x-proof") {
+                    out.extend_from_slice(proof);
+                    out.push(b'\n');
+                }
+            }
             out.extend(request.take_body().into_bytes());
             Response::ok().body(ResponseBody::Bytes(out))
         }
@@ -5053,9 +5059,13 @@ mod request_header_admission {
             // Literal with incremental indexing. END_STREAM belongs to the
             // first HEADERS, while END_HEADERS follows the rest of its value.
             write_frame(&mut stream, 0x1, 0x1, 1, b"\x40\x07x-proof\x07tr");
-            write_frame(&mut stream, 0x9, 0x4, 1, b"ailer");
+            let mut tail = b"ailer".to_vec();
+            fastapi_http::http2::hpack_encode_literal_without_indexing(
+                &mut tail, b"x-proof", b"second",
+            );
+            write_frame(&mut stream, 0x9, 0x4, 1, &tail);
             let _ = read_header_block(&mut stream, 1);
-            assert_eq!(read_data_body(&mut stream, 1), b"head\nabcdef", "{mode:?}");
+            assert_eq!(read_data_body(&mut stream, 1), b"head\ntrailer\nsecond\nabcdef", "{mode:?}");
 
             // Index 62 resolves only if the preceding trailers were decoded.
             let mut next = base;
@@ -7184,6 +7194,7 @@ mod progressive_uploads {
             .parse::<u32>()
             .unwrap();
         let path = request.path().to_owned();
+        let trailers = request.trailer_handle();
         let body = request.take_body();
         let (streaming, length) = match &body {
             Body::Stream { content_length, .. } => (true, *content_length),
@@ -7253,7 +7264,14 @@ mod progressive_uploads {
                 }
             };
             events.send(Event::Finished(id, total)).unwrap();
-            Response::ok().body(ResponseBody::Bytes(total.to_string().into_bytes()))
+            let mut response = total.to_string().into_bytes();
+            if let Some(fields) = trailers.as_ref().and_then(|handle| handle.get()) {
+                for value in fields.get_all("x-proof") {
+                    response.push(b':');
+                    response.extend_from_slice(value);
+                }
+            }
+            Response::ok().body(ResponseBody::Bytes(response))
         })
     }
 
@@ -7716,7 +7734,7 @@ mod progressive_uploads {
             fixture.await_event(Event::Chunk(1, 4));
             // Literal with incremental indexing: x-proof: retained.
             write_frame(&mut client, 1, 5, 1, b"\x40\x07x-proof\x08retained");
-            assert_response(&mut client, 1, b"4");
+            assert_response(&mut client, 1, b"4:retained");
             let mut next = headers(3, "/fast", Some(0));
             next.push(0xbe); // The trailer's dynamic table entry must survive.
             write_frame(&mut client, 1, 5, 3, &next);

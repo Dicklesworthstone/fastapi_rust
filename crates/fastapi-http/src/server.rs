@@ -2564,6 +2564,8 @@ struct H2ActiveStream<'a, F> {
     receive_window: i64,
     received_since_update: u32,
     incoming: Option<H2IncomingBodyOwner>,
+    /// Keep trailer publication independent of the request once its handler owns it.
+    trailer_target: Option<Arc<std::sync::OnceLock<fastapi_core::Headers>>>,
     content_length: Option<usize>,
     received_bytes: usize,
     body_bytes: usize,
@@ -3073,16 +3075,19 @@ where
                 self.reset_stream(index);
                 return Ok(());
             }
-            if let Err(error) = validate_h2_request_trailers(end_stream, fields) {
-                if let Some(incoming) = &self.streams[index].incoming {
-                    incoming.fail(RequestBodyStreamError::InvalidFraming(error.to_string()));
+            let trailers = match decode_h2_request_trailers(end_stream, fields) {
+                Ok(trailers) => trailers,
+                Err(error) => {
+                    if let Some(incoming) = &self.streams[index].incoming {
+                        incoming.fail(RequestBodyStreamError::InvalidFraming(error.to_string()));
+                    }
+                    // Valid frames carrying invalid HTTP fields are a message
+                    // error confined to this request stream.
+                    self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
+                    self.reset_stream(index);
+                    return Ok(());
                 }
-                // RFC 9113 §8.1.1: valid frames carrying invalid HTTP fields
-                // are a message error, confined to this request stream.
-                self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
-                self.reset_stream(index);
-                return Ok(());
-            }
+            };
             if rejected_head {
                 self.streams[index].remote_closed = true;
                 return Ok(());
@@ -3105,6 +3110,13 @@ where
                 return Ok(());
             }
             self.streams[index].remote_closed = true;
+            // Publish only after the whole field section and final body length
+            // pass validation, and before the consumer can observe body EOF.
+            if let Some(target) = self.streams[index].trailer_target.take()
+                && !trailers.is_empty()
+            {
+                let _ = target.set(trailers);
+            }
             if let Some(incoming) = &self.streams[index].incoming {
                 incoming.complete();
             } else {
@@ -3168,6 +3180,8 @@ where
             && head
                 .content_length
                 .is_none_or(|length| length > self.peer.config.body_streaming_threshold);
+        let trailer_target =
+            (!end_stream && rejection.is_none()).then(|| head.request.prepare_trailers());
         let incoming = if streaming {
             let (owner, body) = H2IncomingBodyOwner::new(head.content_length);
             head.request.set_body(body);
@@ -3195,6 +3209,7 @@ where
             receive_window: i64::from(http2::DEFAULT_INITIAL_WINDOW_SIZE),
             received_since_update: 0,
             incoming,
+            trailer_target,
             content_length: head.content_length,
             received_bytes: 0,
             body_bytes: 0,
@@ -7608,13 +7623,14 @@ struct H2RequestHead {
 
 /// Validate decoded trailers independently of HPACK. Message errors reset one
 /// stream; decoding errors remain fatal to the shared compression context.
-fn validate_h2_request_trailers(
+fn decode_h2_request_trailers(
     end_stream: bool,
     fields: http2::HeaderList,
-) -> Result<(), http2::Http2Error> {
+) -> Result<fastapi_core::Headers, http2::Http2Error> {
     if !end_stream {
         return Err(http2::Http2Error::Protocol("trailers must end the stream"));
     }
+    let mut trailers = fastapi_core::Headers::default();
     for (name, value) in fields {
         // Pseudo-fields contain ':' and fail regular field-name validation.
         let name = h2_regular_field_name(name)?;
@@ -7647,8 +7663,9 @@ fn validate_h2_request_trailers(
                 "field is forbidden in request trailers",
             ));
         }
+        trailers.append(name, value);
     }
-    Ok(())
+    Ok(trailers)
 }
 
 fn request_from_h2_headers(headers: http2::HeaderList) -> Result<H2RequestHead, http2::Http2Error> {
@@ -8996,6 +9013,7 @@ mod tests {
                 receive_window: i64::from(http2::DEFAULT_INITIAL_WINDOW_SIZE),
                 received_since_update: 0,
                 incoming: Some(incoming),
+                trailer_target: None,
                 content_length: None,
                 received_bytes: 0,
                 body_bytes: 0,
