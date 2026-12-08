@@ -1459,15 +1459,29 @@ fn extract_effective_host(
     request: &Request,
     config: &ServerConfig,
 ) -> Result<String, HostValidationError> {
+    if request.headers().get_all("host").nth(1).is_some() {
+        return Err(HostValidationError::invalid("multiple Host fields"));
+    }
+    let original_host = header_value(request, "host")?;
+    if request.version() == HttpVersion::Http11 && original_host.is_none() {
+        return Err(HostValidationError::missing());
+    }
     if config.trust_x_forwarded_host
         && let Some(value) = header_value(request, "x-forwarded-host")?
     {
+        // A proxy-selected authority can replace a valid original authority,
+        // but cannot repair an invalid HTTP message (RFC 9112 section 3.2).
+        if let Some(original) = original_host.as_deref()
+            && RequestAuthority::parse(original).is_none()
+        {
+            return Err(HostValidationError::invalid("invalid original Host value"));
+        }
         let forwarded = extract_first_list_value(&value)
             .ok_or_else(|| HostValidationError::invalid("empty X-Forwarded-Host value"))?;
         return Ok(forwarded.to_string());
     }
 
-    match header_value(request, "host")? {
+    match original_host {
         Some(value) => Ok(value),
         None => Err(HostValidationError::missing()),
     }

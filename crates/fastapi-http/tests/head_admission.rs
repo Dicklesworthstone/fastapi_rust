@@ -666,6 +666,228 @@ enum Mode {
 
 const MODES: [Mode; 4] = [Mode::App, Mode::AppConcurrent, Mode::Handler, Mode::Closure];
 
+mod framing_admission {
+    use super::*;
+
+    #[test]
+    fn invalid_heads_are_refused_before_continue_and_cannot_reuse_the_connection() {
+        let cases = [
+            ("HTTP/1.1", "Content-Length: 5\r\n", "hello"),
+            ("HTTP/1.1", "Host: \t \r\nContent-Length: 5\r\n", "hello"),
+            (
+                "HTTP/1.1",
+                "Host: trusted@other.example\r\nContent-Length: 5\r\n",
+                "hello",
+            ),
+            (
+                "HTTP/1.1",
+                "Host: other.example\r\nHost: localhost\r\nContent-Length: 5\r\n",
+                "hello",
+            ),
+            (
+                "HTTP/1.1",
+                "Host: localhost\r\nhOsT: other.example\r\nContent-Length: 5\r\n",
+                "hello",
+            ),
+            (
+                "HTTP/1.1",
+                "Host: localhost\r\nHost: localhost\r\nContent-Length: 5\r\n",
+                "hello",
+            ),
+            (
+                "HTTP/1.1",
+                "Host: localhost\r\nContent-Length: +5\r\n",
+                "hello",
+            ),
+            (
+                "HTTP/1.1",
+                "Host: localhost\r\nContent-Length: \u{a0}5\r\n",
+                "hello",
+            ),
+            (
+                "HTTP/1.1",
+                "Host: localhost\r\nContent-Length: 5\r\nContent-Length: 6\r\n",
+                "hello!",
+            ),
+            (
+                "HTTP/1.1",
+                "Host: localhost\r\nContent-Length: 5, 5\r\n",
+                "hello",
+            ),
+            (
+                "HTTP/1.1",
+                "Host: localhost\r\nTransfer-Encoding: chunked\r\ntransfer-encoding: ChUnKeD\r\n",
+                "0\r\n\r\n",
+            ),
+            (
+                "HTTP/1.1",
+                "Host: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+                "0\r\n\r\n",
+            ),
+            (
+                "HTTP/1.0",
+                "Host: localhost\r\nTransfer-Encoding: chunked\r\n",
+                "0\r\n\r\n",
+            ),
+            (
+                "HTTP/1.0",
+                "Host: localhost\r\nTransfer-Encoding: gzip\r\n",
+                "hello",
+            ),
+        ];
+        for mode in MODES {
+            for threshold in [usize::MAX, 0] {
+                let validations = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::clone(&validations);
+                let settings = config()
+                    .with_body_streaming_threshold(threshold)
+                    .with_trust_x_forwarded_host(true)
+                    .with_pre_body_validator(FnValidator::new(
+                        "observe-admission",
+                        move |_: &Request| {
+                            observed.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    ));
+                let running = spawn(mode, settings);
+                for (version, fields, body) in cases {
+                    for pipeline in [false, true] {
+                        let mut client = connect(running.addr);
+                        // Even a trusted, valid forwarded authority must not
+                        // hide an invalid original Host field set.
+                        let mut wire = format!(
+                            "POST /upload {version}\r\n{fields}X-Forwarded-Host: localhost\r\nExpect: 100-continue\r\nConnection: keep-alive\r\n\r\n"
+                        );
+                        if pipeline {
+                            wire.push_str(body);
+                            wire.push_str("POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                        client.write_all(wire.as_bytes()).expect("request");
+                        if pipeline {
+                            client
+                                .shutdown(std::net::Shutdown::Write)
+                                .expect("finish pipeline");
+                        }
+
+                        // Unlike the general fixture helper, require real EOF;
+                        // a read timeout must not masquerade as connection close.
+                        let mut response = Vec::new();
+                        client.read_to_end(&mut response).unwrap_or_else(|error| {
+                            panic!("{mode:?}, threshold {threshold}, pipeline {pipeline}, {fields:?}: refusal did not close: {error}; {response:?}");
+                        });
+                        let response = String::from_utf8(response).expect("response text");
+                        assert!(
+                            response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                            "{mode:?}: {fields:?}: {response}"
+                        );
+                        assert!(
+                            response
+                                .to_ascii_lowercase()
+                                .contains("connection: close\r\n"),
+                            "{mode:?}: {response}"
+                        );
+                        assert_eq!(
+                            response.matches("HTTP/1.").count(),
+                            1,
+                            "{mode:?}: {response}"
+                        );
+                        assert!(!response.contains("100 Continue"), "{mode:?}: {response}");
+                        assert_eq!(
+                            running.calls(),
+                            0,
+                            "{mode:?}: rejected request or pipeline reached a handler"
+                        );
+                        assert_eq!(
+                            validations.load(Ordering::SeqCst),
+                            0,
+                            "{mode:?}: invalid framing reached admission validators"
+                        );
+                    }
+                }
+                running.stop();
+            }
+        }
+    }
+
+    #[test]
+    fn supported_lengths_and_chunking_still_admit_before_the_body() {
+        for mode in MODES {
+            for threshold in [usize::MAX, 0] {
+                let running = spawn(
+                    mode,
+                    config()
+                        .with_body_streaming_threshold(threshold)
+                        .with_trust_x_forwarded_host(true),
+                );
+                for (index, (framing, body)) in [
+                    ("Content-Length:\t0005 \t\r\n", "hello"),
+                    ("Content-Length: 0005\r\ncontent-length:\t5 \t\r\n", "hello"),
+                    (
+                        "Transfer-Encoding:\tChUnKeD \t\r\n",
+                        "5\r\nhello\r\n0\r\n\r\n",
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let mut client = connect(running.addr);
+                    let head = format!(
+                        "POST /upload HTTP/1.1\r\nHost: backend.example\r\nX-Forwarded-Host: localhost\r\n{framing}Expect: 100-continue\r\nConnection: close\r\n\r\n"
+                    );
+                    client.write_all(head.as_bytes()).expect("head");
+                    let mut interim = [0; 25];
+                    client
+                        .read_exact(&mut interim)
+                        .expect("admit before upload");
+                    assert_eq!(
+                        interim, *b"HTTP/1.1 100 Continue\r\n\r\n",
+                        "{mode:?}: {framing}"
+                    );
+                    client.write_all(body.as_bytes()).expect("body");
+                    client
+                        .shutdown(std::net::Shutdown::Write)
+                        .expect("finish upload");
+                    let mut response = String::new();
+                    client
+                        .read_to_string(&mut response)
+                        .expect("final response and EOF");
+                    assert!(
+                        response.starts_with("HTTP/1.1 200 "),
+                        "{mode:?}: {framing}: {response}"
+                    );
+                    assert!(response.ends_with("handled"), "{mode:?}: {response}");
+                    assert!(
+                        !response.contains("100 Continue"),
+                        "{mode:?}: duplicate interim response"
+                    );
+                    assert_eq!(running.calls(), index + 1, "{mode:?}: {framing}");
+                }
+
+                // Unlike HTTP/1.1, HTTP/1.0 does not require an original Host.
+                // Preserve the existing explicitly trusted forwarding policy.
+                let mut client = connect(running.addr);
+                client.write_all(
+                    b"POST /upload HTTP/1.0\r\nX-Forwarded-Host: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                ).expect("HTTP/1.0 upload without Host");
+                client
+                    .shutdown(std::net::Shutdown::Write)
+                    .expect("finish upload");
+                let mut response = String::new();
+                client
+                    .read_to_string(&mut response)
+                    .expect("HTTP/1.0 response and EOF");
+                assert!(
+                    response.starts_with("HTTP/1.1 200 "),
+                    "{mode:?}: {response}"
+                );
+                assert!(response.ends_with("handled"), "{mode:?}: {response}");
+                assert_eq!(running.calls(), 4, "{mode:?}: HTTP/1.0 forwarding");
+                running.stop();
+            }
+        }
+    }
+}
+
 struct Running {
     server: Arc<TcpServer>,
     addr: SocketAddr,

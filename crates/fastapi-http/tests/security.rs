@@ -77,6 +77,153 @@ fn smuggling_cl_cl_same_value_ok() {
     assert_eq!(result.unwrap().content_length(), Some(42));
 }
 
+#[test]
+fn content_length_requires_ascii_decimal_and_http_whitespace() {
+    for (value, expected) in [
+        (b"0".as_slice(), 0),
+        (b"5", 5),
+        (b"\t 0005 \t", 5),
+        (
+            b"00000000000000000000000000000000000000000000000000000005",
+            5,
+        ),
+    ] {
+        let mut headers = b"Content-Length: ".to_vec();
+        headers.extend_from_slice(value);
+        headers.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(
+            HeadersParser::parse(&headers).unwrap().content_length(),
+            Some(expected),
+            "valid decimal length {value:?}"
+        );
+    }
+
+    for value in [
+        b"".as_slice(),
+        b" \t ",
+        b"+5",
+        b"-5",
+        b"0x5",
+        b"5.0",
+        b"5e0",
+        b"5 0",
+        b"5\t0",
+        b"\xc2\xa05",
+        b"5\xc2\xa0",
+        b"\xe2\x80\x835",
+        b"\xef\xbc\x95",
+        b"\xff5",
+        b"5, 5",
+        b"5, 6",
+        b",5",
+        b"5,",
+    ] {
+        let mut headers = b"Content-Length: ".to_vec();
+        headers.extend_from_slice(value);
+        headers.extend_from_slice(b"\r\n\r\n");
+        assert!(
+            matches!(
+                HeadersParser::parse(&headers),
+                Err(ParseError::InvalidHeader)
+            ),
+            "invalid length was accepted: {value:?}"
+        );
+    }
+
+    let overflow = format!("Content-Length: {}0\r\n\r\n", usize::MAX);
+    assert!(matches!(
+        HeadersParser::parse(overflow.as_bytes()),
+        Err(ParseError::InvalidHeader)
+    ));
+}
+
+#[test]
+fn repeated_equal_lengths_preserve_body_and_pipeline_boundaries() {
+    let first = b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0005\r\ncontent-length:\t5 \t\r\n\r\nhello";
+    let next = b"GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let input = [first.as_slice(), next.as_slice()].concat();
+    let (request, consumed) = Parser::new().parse_with_consumed(&input).unwrap();
+    assert_eq!(consumed, first.len());
+    assert!(matches!(request.body(), fastapi_core::Body::Bytes(body) if body == b"hello"));
+    assert_eq!(request.headers().get_all("content-length").count(), 2);
+    assert_eq!(
+        Parser::new().parse(&input[consumed..]).unwrap().path(),
+        "/next"
+    );
+
+    let mut incremental = StatefulParser::new();
+    let ParseStatus::Complete { request, consumed } = incremental.feed(&input).unwrap() else {
+        panic!("equal lengths must complete the first request");
+    };
+    assert_eq!(consumed, first.len());
+    assert!(matches!(request.body(), fastapi_core::Body::Bytes(body) if body == b"hello"));
+    let ParseStatus::Complete { request, .. } = incremental.feed(&[]).unwrap() else {
+        panic!("the following request must remain intact");
+    };
+    assert_eq!(request.path(), "/next");
+}
+
+#[test]
+fn duplicate_host_is_invalid_even_with_identical_values_or_a_forwarded_host() {
+    for fields in [
+        "Host: allowed.example\r\nHost: allowed.example\r\n",
+        "Host: other.example\r\nhOsT: allowed.example\r\n",
+        "Host: allowed.example\r\nHOST: other.example\r\n",
+        "Host: other.example\r\nHost: allowed.example\r\nX-Forwarded-Host: allowed.example\r\n",
+    ] {
+        for version in ["HTTP/1.0", "HTTP/1.1"] {
+            let head = format!("POST /upload {version}\r\n{fields}Content-Length: 5\r\n\r\n");
+            assert!(matches!(
+                Parser::new().parse(head.as_bytes()),
+                Err(ParseError::InvalidHeader)
+            ));
+            assert!(matches!(
+                StatefulParser::new().feed(head.as_bytes()),
+                Err(ParseError::InvalidHeader)
+            ));
+        }
+    }
+}
+
+#[test]
+fn transfer_coding_is_single_and_only_available_in_http11() {
+    for field in ["chunked", "ChUnKeD", " \tchunked\t "] {
+        let wire = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: {field}\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+        );
+        let request = Parser::new().parse(wire.as_bytes()).unwrap();
+        assert!(matches!(request.body(), fastapi_core::Body::Bytes(body) if body == b"hello"));
+    }
+
+    for fields in [
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+        "Transfer-Encoding: CHUNKED\r\ntransfer-encoding:\tchunked \r\n",
+    ] {
+        let head = format!("POST / HTTP/1.1\r\nHost: localhost\r\n{fields}\r\n");
+        assert!(matches!(
+            Parser::new().parse(head.as_bytes()),
+            Err(ParseError::InvalidHeader)
+        ));
+    }
+    for field in ["chunked", "gzip", "gzip, chunked", "chunked, chunked"] {
+        let head = format!(
+            "POST / HTTP/1.0\r\nHost: localhost\r\nTransfer-Encoding: {field}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        assert!(matches!(
+            Parser::new().parse(head.as_bytes()),
+            Err(ParseError::InvalidHeader)
+        ));
+    }
+    for field in ["\u{a0}chunked", "chunked\u{a0}", "chunked, chunked"] {
+        let head =
+            format!("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: {field}\r\n\r\n");
+        assert!(matches!(
+            Parser::new().parse(head.as_bytes()),
+            Err(ParseError::InvalidTransferEncoding)
+        ));
+    }
+}
+
 /// HTTP/0.9 downgrade attempt
 #[test]
 fn smuggling_http09_downgrade() {

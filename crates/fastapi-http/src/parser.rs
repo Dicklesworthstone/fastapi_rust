@@ -306,6 +306,16 @@ fn is_valid_header_name(bytes: &[u8]) -> bool {
     is_token(bytes)
 }
 
+fn trim_ows(mut value: &[u8]) -> &[u8] {
+    while matches!(value.first(), Some(b' ' | b'\t')) {
+        value = &value[1..];
+    }
+    while matches!(value.last(), Some(b' ' | b'\t')) {
+        value = &value[..value.len() - 1];
+    }
+    value
+}
+
 fn has_invalid_header_value_bytes(value: &[u8]) -> bool {
     value
         .iter()
@@ -383,13 +393,27 @@ impl<'a> Header<'a> {
 
     /// Parses the value as Content-Length (usize).
     ///
-    /// Returns `None` if this isn't Content-Length or value isn't a valid integer.
+    /// Accepts one nonempty ASCII decimal value with optional SP/HTAB around it.
+    /// Leading zeroes are allowed. Signs, Unicode whitespace, comma lists, and
+    /// values that overflow `usize` are rejected.
+    /// Returns `None` if this isn't Content-Length or the value is invalid.
     #[must_use]
     pub fn as_content_length(&self) -> Option<usize> {
         if !self.is_content_length() {
             return None;
         }
-        self.value_str()?.trim().parse().ok()
+        let digits = trim_ows(self.value);
+        if digits.is_empty() {
+            return None;
+        }
+        digits.iter().try_fold(0usize, |length, &digit| {
+            if !digit.is_ascii_digit() {
+                return None;
+            }
+            length
+                .checked_mul(10)?
+                .checked_add(usize::from(digit - b'0'))
+        })
     }
 
     /// Returns true if Transfer-Encoding is exactly "chunked" (case-insensitive,
@@ -402,8 +426,7 @@ impl<'a> Header<'a> {
         if !self.is_transfer_encoding() {
             return false;
         }
-        self.value_str()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("chunked"))
+        trim_ows(self.value).eq_ignore_ascii_case(b"chunked")
     }
 }
 
@@ -545,8 +568,12 @@ impl<'a> HeadersParser<'a> {
 
     /// Parse all headers from a buffer with limits.
     ///
-    /// Enforces header count, line length, and total size limits. Also
-    /// rejects ambiguous body length indicators (Transfer-Encoding + Content-Length).
+    /// Enforces header count, line length, and total size limits. Host must
+    /// occur at most once, even when its repeated values would be identical.
+    /// Content-Length may repeat only when every field contains the same
+    /// ASCII decimal length; comma-list forms are rejected. The only supported
+    /// transfer coding is a single `chunked` value in one field. It cannot
+    /// coexist with Content-Length or repeat across field lines.
     pub fn parse_with_limits(buffer: &'a [u8], limits: &ParseLimits) -> Result<Self, ParseError> {
         let header_end = buffer.windows(4).position(|w| w == b"\r\n\r\n");
         let header_block_len = header_end.map_or(buffer.len(), |pos| pos + 4);
@@ -555,6 +582,7 @@ impl<'a> HeadersParser<'a> {
         }
 
         let mut content_length = None;
+        let mut saw_host = false;
         let mut saw_transfer_encoding = false;
         let mut is_chunked = false;
         let mut header_count = 0usize;
@@ -585,6 +613,13 @@ impl<'a> HeadersParser<'a> {
                 return Err(ParseError::TooManyHeaders);
             }
 
+            if header.name_eq_ignore_case("host") {
+                if saw_host {
+                    return Err(ParseError::InvalidHeader);
+                }
+                saw_host = true;
+            }
+
             if header.is_content_length() {
                 let len = header
                     .as_content_length()
@@ -596,6 +631,12 @@ impl<'a> HeadersParser<'a> {
             }
 
             if header.is_transfer_encoding() {
+                // Repeated field lines form one ordered transfer-coding list.
+                // Decoding two `chunked` occurrences as one would disagree with
+                // that list and with other HTTP recipients (RFC 9112 section 6.1).
+                if saw_transfer_encoding {
+                    return Err(ParseError::InvalidHeader);
+                }
                 saw_transfer_encoding = true;
                 if header.is_chunked_encoding() {
                     is_chunked = true;
@@ -782,7 +823,18 @@ fn parse_bounded_headers(
     } else {
         return Err(ParseError::HeadersTooLarge);
     };
-    let headers = HeadersParser::parse_with_limits(&fields[..header_len], limits)?;
+    let headers = match HeadersParser::parse_with_limits(&fields[..header_len], limits) {
+        Err(ParseError::InvalidTransferEncoding) if request.version() == HttpVersion::Http10 => {
+            return Err(ParseError::InvalidHeader);
+        }
+        result => result?,
+    };
+    // HTTP/1.0 does not support Transfer-Encoding. Refuse it before exposing a
+    // pending head or consuming any body, so `100 Continue` and connection reuse
+    // cannot depend on unsupported framing (RFC 9112 section 6.1).
+    if request.version() == HttpVersion::Http10 && headers.is_chunked() {
+        return Err(ParseError::InvalidHeader);
+    }
     for field in headers.iter() {
         let field = field?;
         request
@@ -1276,6 +1328,36 @@ fn parse_request_line(line: &[u8]) -> Result<Request, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_framing_never_exposes_a_buffered_or_streaming_head() {
+        for head in [
+            b"POST / HTTP/1.1\r\nHost: first.example\r\nhOsT: second.example\r\nContent-Length: 5\r\n\r\n".as_slice(),
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: +5\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: \xc2\xa05\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: Chunked\r\n\r\n",
+            b"POST / HTTP/1.0\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n",
+        ] {
+            for threshold in [0, usize::MAX] {
+                // Every possible two-read split must fail as soon as the head
+                // ends, before the transport can validate it or send Continue.
+                for split in 0..head.len() {
+                    let mut parser = StatefulParser::new();
+                    assert!(matches!(
+                        parser.feed_for_streaming(&head[..split], threshold),
+                        Ok(ParseStatus::Incomplete)
+                    ));
+                    assert!(parser.pending_head().is_none());
+                    assert!(matches!(
+                        parser.feed_for_streaming(&head[split..], threshold),
+                        Err(ParseError::InvalidHeader)
+                    ));
+                    assert!(parser.pending_head().is_none());
+                    assert!(parser.take_streaming_head().is_none());
+                }
+            }
+        }
+    }
 
     #[test]
     fn streaming_head_handoff_preserves_body_and_pipeline_bytes() {
@@ -2402,11 +2484,13 @@ mod tests {
 
     #[test]
     fn security_duplicate_transfer_encoding() {
-        // Multiple Transfer-Encoding headers
+        // Repeated field lines mean applying chunked twice, not one coding
+        // mentioned twice. RFC 9112 section 6.1 forbids that framing.
         let buffer = b"Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n";
-        let parser = HeadersParser::parse(buffer).unwrap();
-        // Should still recognize as chunked (parser handles duplicates)
-        assert!(parser.is_chunked());
+        assert!(matches!(
+            HeadersParser::parse(buffer),
+            Err(ParseError::InvalidHeader)
+        ));
     }
 
     // ========================================================================
