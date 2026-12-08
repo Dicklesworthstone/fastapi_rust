@@ -60,6 +60,7 @@ pub mod digest;
 pub mod docs;
 pub mod error;
 pub mod extract;
+pub mod health;
 pub mod logging;
 pub mod middleware;
 pub mod multipart;
@@ -102,6 +103,11 @@ pub use extract::{
     Query, QueryExtractError, QueryName, QueryParam, QueryParams, SessionId, State,
     StateExtractError, UserAgent, Valid, ValidExtractError, Validate, XRequestId,
     snake_to_header_case,
+};
+pub use health::{
+    DEFAULT_HEALTH_CHECK_TIMEOUT, HealthCheckError, HealthCheckRegistry, HealthCheckResult,
+    HealthReport, HealthStatus, basic_health_handler, detailed_health_handler, liveness_handler,
+    readiness_handler,
 };
 pub use middleware::{
     AddResponseHeader, BoxFuture, ControlFlow, Cors, CorsConfig, Handler, Layer, Layered,

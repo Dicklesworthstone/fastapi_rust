@@ -79,6 +79,90 @@ it to `app.serve_on_with_shutdown(listener, config, shutdown)`. The listener
 supplies the address and the configuration controls the connection limits and
 timeouts.
 
+## Health and readiness probes
+
+Use separate liveness and readiness endpoints. Liveness confirms that the
+application can answer a request. Readiness evaluates the dependencies and
+application state that you register:
+
+```rust
+use fastapi_rust::prelude::*;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::time::Duration;
+
+let initialized = Arc::new(AtomicBool::new(false));
+let initialization_check = Arc::clone(&initialized);
+let mut checks = HealthCheckRegistry::new()
+    .check_timeout(Duration::from_millis(250));
+checks.add("initialization", true, move || {
+    let ready = initialization_check.load(Ordering::Acquire);
+    async move {
+        if ready { Ok(()) } else { Err("initialization incomplete".into()) }
+    }
+});
+
+let startup_state = Arc::clone(&initialized);
+let app = App::builder()
+    .on_startup(move || {
+        // Initialize application resources before publishing readiness.
+        startup_state.store(true, Ordering::Release);
+        Ok(())
+    })
+    .get("/healthz", liveness_handler())
+    .get("/ready", readiness_handler(Arc::new(checks)))
+    .build();
+```
+
+Each check returns `Ok(())` or an error string. A critical failure produces
+`503` with status `unhealthy`. A noncritical failure produces `200` with status
+`degraded` when every critical check succeeds. A complete successful run is
+`200` with status `healthy`. Reports include named results, critical flags,
+elapsed milliseconds and supplied error messages. Probe responses disable
+caching, and each request reruns its checks so recovery becomes visible.
+
+`basic_health_handler()` and `liveness_handler()` return the small
+`{"status":"healthy"}` response without running dependency checks.
+`detailed_health_handler()` and `readiness_handler()` run the supplied registry.
+Readiness reflects the registered checks; add initialization or admission state
+as above when that state determines whether your application can accept work.
+
+Checks run in registration order and have a one-second limit each by default.
+`check_timeout` changes that limit; zero disables the per-check timer. An earlier
+HTTP request deadline or runtime budget still applies, and request cancellation
+always stops the probe. A check timeout counts as a dependency failure, allowing
+later checks to run. Request cancellation or deadline expiry drops the active
+check and stops the remaining checks with a typed `HealthCheckError`; it never
+returns a partial healthy report. Checks must cooperate with async scheduling,
+as a timeout cannot preempt synchronous blocking code.
+
+Use `add_with_context(name, critical, |ctx| async move { ... })` for dependency
+I/O that needs the owning request's `Cx`. Pass `ctx.cx()` to the dependency
+operation. No extra runtime or detached task is created. Pending bounded checks
+need an authorized timer in that context; a missing timer returns a `503` error.
+Immediately ready checks also work in timerless contexts such as `TestClient`.
+
+For typed route handlers, return `HealthReport` directly to preserve its
+computed `200` or `503` status. Its JSON schema is available to OpenAPI; declare
+the unhealthy response alongside the inferred successful report:
+
+```rust
+use fastapi_rust::prelude::*;
+use std::sync::Arc;
+
+#[get("/ready", response(503, HealthReport))]
+async fn ready(
+    ctx: &RequestContext,
+    State(checks): State<Arc<HealthCheckRegistry>>,
+) -> Result<HealthReport, HealthCheckError> {
+    checks.check_all(ctx).await
+}
+
+let app = App::builder()
+    .state(Arc::new(HealthCheckRegistry::new()))
+    .route_entry(ready_route())
+    .build();
+```
+
 ## Build Optimization
 
 ### Release Build

@@ -270,6 +270,7 @@
 
 // Re-export crates
 pub use fastapi_core as core;
+pub use fastapi_core::health;
 pub use fastapi_http as http;
 pub use fastapi_macros as macros;
 pub use fastapi_openapi as openapi;
@@ -295,14 +296,20 @@ pub use fastapi_core::{
     FromRequest, FunctionScope, HttpError, IncludeConfig, IntoResponse, IntoSseEvent, Method,
     NDJSON_CONTENT_TYPE, NdjsonResponse, NdjsonStream, NoCache, OpenApiConfig, Request,
     RequestAuthority, RequestId, RequestIdConfig, RequestIdMiddleware, RequestTrailers, Response,
-    ResponseBody,
-    ResponseContext, ResponseDef, ResponseFieldSelection, ResponseModel, ResponseModelConfig,
-    ResponseValidationError, RouterDependency, RouterRoute, Security, SecurityScopeConfig,
-    SecurityScopes, SseConfig, SseEvent, SseEventError, SseResponse, SseStream, StateContainer,
-    StaticFiles, StaticFilesConfig, StatusCode, StreamConfig, StreamError, ValidatedResponse,
-    ValidationError, ValidationErrors, WebSocket, WebSocketError, WebSocketFrame,
-    WebSocketHandshakeError, WebSocketMessage, WebSocketOpCode, WebSocketRouteEntry, ndjson_iter, ndjson_response,
-    sse_response,
+    ResponseBody, ResponseContext, ResponseDef, ResponseFieldSelection, ResponseModel,
+    ResponseModelConfig, ResponseValidationError, RouterDependency, RouterRoute, Security,
+    SecurityScopeConfig, SecurityScopes, SseConfig, SseEvent, SseEventError, SseResponse,
+    SseStream, StateContainer, StaticFiles, StaticFilesConfig, StatusCode, StreamConfig,
+    StreamError, ValidatedResponse, ValidationError, ValidationErrors, WebSocket, WebSocketError,
+    WebSocketFrame, WebSocketHandshakeError, WebSocketMessage, WebSocketOpCode,
+    WebSocketRouteEntry, ndjson_iter, ndjson_response, sse_response,
+};
+
+// Re-export operational health probes.
+pub use fastapi_core::{
+    DEFAULT_HEALTH_CHECK_TIMEOUT, HealthCheckError, HealthCheckRegistry, HealthCheckResult,
+    HealthReport, HealthStatus, basic_health_handler, detailed_health_handler, liveness_handler,
+    readiness_handler,
 };
 
 // Re-export extractors
@@ -450,6 +457,11 @@ pub mod prelude {
         FromRequest,
         FunctionScope,
         Header,
+        HealthCheckError,
+        HealthCheckRegistry,
+        HealthCheckResult,
+        HealthReport,
+        HealthStatus,
         HttpError,
         IncludeConfig,
         IntoResponse,
@@ -480,9 +492,9 @@ pub mod prelude {
         QueryParam,
         Request,
         RequestContext,
-        RequestTrailers,
         RequestId,
         RequestIdMiddleware,
+        RequestTrailers,
         Response,
         ResponseContext,
         ResponseDef,
@@ -523,16 +535,20 @@ pub mod prelude {
         WebSocketMessage,
         WebSocketOpCode,
         WebSocketRouteEntry,
+        basic_health_handler,
         delete,
         depends,
+        detailed_health_handler,
         get,
         head,
+        liveness_handler,
         ndjson_iter,
         ndjson_response,
         options,
         patch,
         post,
         put,
+        readiness_handler,
         serve,
         sse_response,
     };
