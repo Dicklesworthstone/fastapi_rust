@@ -8195,6 +8195,74 @@ impl<T: DeserializeOwned + Send + Sync + 'static> MultipartTextFields for Form<T
     }
 }
 
+type FormValueMap = std::collections::BTreeMap<String, Vec<String>>;
+
+/// The shared form text fields for a generated route. Both encodings reuse the
+/// form model parser, including its size limit and bracketed-key normalization.
+#[doc(hidden)]
+pub struct NamedFormFields {
+    values: FormValueMap,
+    file_names: std::collections::BTreeSet<String>,
+}
+
+impl NamedFormFields {
+    pub async fn read(ctx: &RequestContext, req: &mut Request) -> Result<Self, FormExtractError> {
+        let form = Form::<FormValueMap>::from_request_optional(ctx, req).await?;
+        Ok(Self {
+            values: form.map_or_else(FormValueMap::new, Form::into_inner),
+            file_names: Default::default(),
+        })
+    }
+
+    pub fn from_multipart(
+        form: &multipart::MultipartForm,
+        upload_names: &[&str],
+    ) -> Result<Self, FormExtractError> {
+        let values = Form::<FormValueMap>::from_multipart(form, upload_names)?.into_inner();
+        let file_names = form.parts().iter().filter(|part| !part.is_field())
+            .map(|part| part.name.clone()).collect();
+        Ok(Self { values, file_names })
+    }
+
+    pub fn optional<T: DeserializeOwned>(&mut self, name: &str) -> Result<Option<T>, FormExtractError> {
+        if self.file_names.contains(name) {
+            return Err(FormExtractError {
+                kind: FormExtractErrorKind::Validation(Box::new(ValidationErrors::single(
+                    ValidationError::type_error(crate::error::loc::body_field(name), "string")
+                        .with_msg("Expected a text form field, received an uploaded file"),
+                ))),
+            });
+        }
+        let Some(values) = self.values.remove(name) else {
+            return Ok(None);
+        };
+        let mut field = QueryFieldDeserializer::new(name, values.iter().map(String::as_str).collect());
+        field.form = Some(FormFieldKind::Plain);
+        T::deserialize(field).map(Some).map_err(|error| {
+            let error = match error {
+                QueryExtractError::DeserializeError { message } => QueryExtractError::InvalidValue {
+                    name: name.to_owned(),
+                    value: values.last().cloned().unwrap_or_default(),
+                    expected: std::any::type_name::<T>(),
+                    message,
+                },
+                error => error,
+            };
+            FormExtractError {
+                kind: FormExtractErrorKind::Validation(Box::new(error.into_validation_errors("body"))),
+            }
+        })
+    }
+
+    pub fn required<T: DeserializeOwned>(&mut self, name: &str) -> Result<T, FormExtractError> {
+        self.optional(name)?.ok_or_else(|| FormExtractError {
+            kind: FormExtractErrorKind::Validation(Box::new(
+                QueryExtractError::MissingParam { name: name.to_owned() }.into_validation_errors("body"),
+            )),
+        })
+    }
+}
+
 async fn optional_form_present(
     ctx: &RequestContext,
     req: &mut Request,

@@ -361,6 +361,30 @@ field is required. A route cannot mix JSON and form encodings or declare several
 form models; put form text fields in one `Form<T>` model instead. The existing
 one-form-plus-upload pattern below continues to share one multipart parser.
 
+## Named form arguments
+
+Use `#[form]` on a handler argument to read one URL-encoded form field. An
+alias selects the submitted name. Scalar arguments receive the last submitted
+value and lists receive every value in order, including `tags[]=a&tags[]=b`.
+An omitted `Option<T>` is `None`; invalid supplied values report a validation
+error at the submitted field name.
+
+```rust
+#[post("/attachments")]
+async fn attach(
+    #[form(alias = "display-name")] label: String,
+    #[form] tags: Option<Vec<String>>,
+    document: UploadFile,
+) -> String {
+    format!("{label}: {} ({} tags)", document.filename, tags.unwrap_or_default().len())
+}
+```
+
+Adding an upload changes the route's request media type to `multipart/form-data`.
+The route parses text fields and files together, and its OpenAPI request object
+includes both the text properties and binary file properties. For a reusable
+group with model-level validation, use `Valid<Form<Model>>`.
+
 ## Uploaded files
 
 A route can accept a multipart file by its parameter name. Use a vector for repeated

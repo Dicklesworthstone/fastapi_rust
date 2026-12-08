@@ -523,6 +523,107 @@ mod file_parameters {
             .send()
     }
 
+    #[post("/fields")]
+    async fn fields(
+        #[form(alias = "display-name")] name: String,
+        #[form] copies: u16,
+        #[form] tags: Option<Vec<String>>,
+    ) -> Json<Value> {
+        Json(json!([name, copies, tags]))
+    }
+
+    #[post("/upload-fields")]
+    async fn upload_fields(
+        document: UploadFile,
+        #[form(alias = "display-name")] label: String,
+        #[form] tags: Option<Vec<u16>>,
+    ) -> Json<Value> {
+        Json(json!([document.filename, document.size(), label, tags]))
+    }
+
+    #[post("/optional-field")]
+    async fn optional_field(#[form] note: Option<String>) -> Json<Option<String>> {
+        Json(note)
+    }
+
+    fn named_form_client() -> TestClient<App> {
+        TestClient::new(
+            App::builder()
+                .openapi(fastapi_rust::OpenApiConfig::new())
+                .route_entry(fields_route())
+                .route_entry(upload_fields_route())
+                .route_entry(optional_field_route())
+                .build(),
+        )
+    }
+
+    #[test]
+    fn named_form_arguments_use_wire_names_and_aggregate_field_errors() {
+        let client = named_form_client();
+        let send = |body: &str| client.post("/fields?copies=99")
+            .header_str("content-type", "application/x-www-form-urlencoded")
+            .body_str(body).send();
+        let result = send("display-name=old&copies=3&display-name=caf%C3%A9+menu&tags%5B%5D=z&tags=a");
+        assert_eq!(result.json::<Value>().unwrap(), json!(["café menu", 3, ["z", "a"]]));
+        let invalid = send("copies=bad");
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let errors = invalid.json::<Value>().unwrap();
+        let errors = errors["detail"].as_array().unwrap();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0]["loc"], json!(["body", "display-name"]));
+        assert_eq!(errors[1]["loc"], json!(["body", "copies"]));
+        assert_eq!(client.post("/fields").json(&json!({"copies": 2})).send().status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(client.post("/optional-field").send().json::<Value>().unwrap(), Value::Null);
+        assert_eq!(client.post("/optional-field").header_str("content-type", "application/x-www-form-urlencoded")
+            .body_str("note=").send().json::<String>().unwrap(), "");
+    }
+
+    #[test]
+    fn named_multipart_text_shares_file_parsing_and_checks_part_kinds() {
+        let client = named_form_client();
+        let result = send(&client, "/upload-fields", &[
+            ("tags", None, b"7"), ("document", Some("a.bin"), &[0, 255]),
+            ("display-name", None, b"sample"), ("tags", None, b"3"),
+        ]);
+        assert_eq!(result.json::<Value>().unwrap(), json!(["a.bin", 2, "sample", [7, 3]]));
+        let invalid = send(&client, "/upload-fields", &[
+            ("display-name", Some("bad.txt"), b"a"), ("tags", None, b"bad"),
+        ]);
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let errors = invalid.json::<Value>().unwrap();
+        let locations: Vec<_> = errors["detail"].as_array().unwrap().iter()
+            .map(|error| error["loc"].clone()).collect();
+        assert_eq!(locations, [json!(["body", "document"]), json!(["body", "display-name"]), json!(["body", "tags"])]);
+    }
+
+    #[test]
+    fn named_form_openapi_matches_the_forwarded_media_type_and_required_arguments() {
+        let schema = named_form_client().get("/openapi.json").send().json::<Value>().unwrap();
+        for (path, media, required) in [
+            ("/fields", "application/x-www-form-urlencoded", vec!["copies", "display-name"]),
+            ("/upload-fields", "multipart/form-data", vec!["display-name", "document"]),
+        ] {
+            let operation = &schema["paths"][path]["post"];
+            let body = &operation["requestBody"];
+            assert_eq!(body["required"], true);
+            assert_eq!(body["content"].as_object().unwrap().len(), 1);
+            let object = &body["content"][media]["schema"];
+            let mut actual = object["required"].as_array().unwrap().iter()
+                .map(|name| name.as_str().unwrap()).collect::<Vec<_>>();
+            actual.sort_unstable();
+            assert_eq!(actual, required);
+            assert_eq!(object["properties"]["display-name"]["type"], "string");
+            assert_eq!(object["properties"]["tags"]["type"], "array");
+            if media == "multipart/form-data" {
+                assert_eq!(object["properties"]["document"]["format"], "binary");
+            }
+            assert!(operation["responses"]["422"].is_object());
+            assert!(operation["parameters"].as_array().is_none_or(Vec::is_empty));
+        }
+        assert_eq!(schema["paths"]["/optional-field"]["post"]["requestBody"]["required"], false);
+    }
+
     #[test]
     fn named_file_parameters_share_one_form_and_keep_file_order_and_storage() {
         let client = client();

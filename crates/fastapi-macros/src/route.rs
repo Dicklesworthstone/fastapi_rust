@@ -386,7 +386,7 @@ fn get_extractable_types<'a>(
         .filter_map(|(arg, scalar)| {
             let ty = extract_param_type(arg)?;
             // Skip reference types (context types like &Cx, &RequestContext)
-            if scalar.is_some() || is_context_type(ty) || upload_type(ty).is_some() {
+            if has_form_source(arg) || scalar.is_some() || is_context_type(ty) || upload_type(ty).is_some() {
                 return None;
             }
             Some(ty)
@@ -412,6 +412,9 @@ fn scalar_parameters<'a>(
         .iter()
         .enumerate()
         .map(|(index, arg)| {
+            if has_form_source(arg) {
+                return Ok(None);
+            }
             let FnArg::Typed(parameter) = arg else {
                 return Ok(None);
             };
@@ -549,6 +552,50 @@ fn upload_parameters(
         }
     }
     Ok(files)
+}
+
+/// Each annotated text argument consumes one property of the shared form.
+struct FormParameter<'a> {
+    index: usize,
+    name: String,
+    value: &'a Type,
+    required: bool,
+}
+
+fn has_form_source(arg: &FnArg) -> bool {
+    matches!(arg, FnArg::Typed(arg) if arg.attrs.iter().any(|a| a.path().is_ident("form")))
+}
+
+fn form_parameters<'a>(
+    inputs: &'a Punctuated<FnArg, Token![,]>,
+    files: &[UploadParameter<'_>],
+) -> syn::Result<Vec<FormParameter<'a>>> {
+    let mut fields = Vec::<FormParameter>::new();
+    for (index, arg) in inputs.iter().enumerate() {
+        let FnArg::Typed(param) = arg else { continue };
+        let mut attrs = param.attrs.iter().filter(|a| a.path().is_ident("form"));
+        let Some(source) = attrs.next() else { continue };
+        if attrs.next().is_some() || param.attrs.iter().any(|a| is_named_input(a) || a.path().is_ident("body")) {
+            return Err(syn::Error::new_spanned(source, "choose one parameter source"));
+        }
+        if extract_body_info(&param.ty).is_some() || upload_type(&param.ty).is_some() {
+            return Err(syn::Error::new_spanned(&param.ty, "#[form] expects a text field value"));
+        }
+        let name = parameter_wire_name(param, source)?;
+        if name.ends_with("[]") {
+            return Err(syn::Error::new_spanned(source, "use the base form field name without a [] suffix"));
+        }
+        if files.iter().any(|f| f.name == name) || fields.iter().any(|f| f.name == name) {
+            return Err(syn::Error::new_spanned(param, format!("duplicate form field '{name}'")));
+        }
+        let optional = generic_types(&param.ty, "Option").and_then(|args| args.first().copied());
+        fields.push(FormParameter { index, name, value: optional.unwrap_or(&param.ty), required: optional.is_none() });
+    }
+    if !fields.is_empty() && let Some(ty) = inputs.iter().filter_map(extract_param_type)
+        .find(|ty| extract_body_info(ty).is_some()) {
+        return Err(syn::Error::new_spanned(ty, "named form fields can share a body with uploaded files; use one form declaration style"));
+    }
+    Ok(fields)
 }
 
 /// Body extractor information for OpenAPI request body generation.
@@ -870,6 +917,39 @@ fn lower_body_parameter(parameter: &mut syn::PatType) -> syn::Result<Option<Lowe
     Ok(Some(LoweredInput { marker: None, optional, validated_body: options.validate }))
 }
 
+fn parameter_wire_name(parameter: &syn::PatType, source: &syn::Attribute) -> syn::Result<String> {
+    let header = source.path().is_ident("header");
+    let mut alias = None;
+    if !matches!(source.meta, syn::Meta::Path(_)) {
+        source.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("alias") || alias.is_some() {
+                return Err(meta.error("expected one alias = \"name\""));
+            }
+            let literal = meta.value()?.parse::<LitStr>()?;
+            if literal.value().is_empty() {
+                return Err(syn::Error::new_spanned(
+                    literal,
+                    "parameter alias must not be empty",
+                ));
+            }
+            alias = Some(literal.value());
+            Ok(())
+        })?;
+    }
+    let name = if let Some(alias) = alias {
+        alias
+    } else if let syn::Pat::Ident(binding) = &*parameter.pat {
+        let name = binding.ident.unraw().to_string();
+        if header { name.replace('_', "-") } else { name }
+    } else {
+        return Err(syn::Error::new_spanned(
+            &parameter.pat,
+            "provide a binding name or a wire alias for this parameter",
+        ));
+    };
+    Ok(name)
+}
+
 /// Lower a named argument to an ordinary extractor for route analysis. The
 /// handler keeps its declared type, so direct Rust calls need no wrappers.
 fn lower_named_parameter(
@@ -901,34 +981,7 @@ fn lower_named_parameter(
         ));
     }
     let header = source.path().is_ident("header");
-    let mut alias = None;
-    if !matches!(source.meta, syn::Meta::Path(_)) {
-        source.parse_nested_meta(|meta| {
-            if !meta.path.is_ident("alias") || alias.is_some() {
-                return Err(meta.error("expected one alias = \"name\""));
-            }
-            let literal = meta.value()?.parse::<LitStr>()?;
-            if literal.value().is_empty() {
-                return Err(syn::Error::new_spanned(
-                    literal,
-                    "parameter alias must not be empty",
-                ));
-            }
-            alias = Some(literal.value());
-            Ok(())
-        })?;
-    }
-    let name = if let Some(alias) = alias {
-        alias
-    } else if let syn::Pat::Ident(binding) = &*parameter.pat {
-        let name = binding.ident.unraw().to_string();
-        if header { name.replace('_', "-") } else { name }
-    } else {
-        return Err(syn::Error::new_spanned(
-            &parameter.pat,
-            "provide a binding name or a wire alias for this parameter",
-        ));
-    };
+    let name = parameter_wire_name(parameter, source)?;
     let key = quote::format_ident!("__FastapiParam_{}_{}", handler.unraw(), index);
     let optional = generic_types(&parameter.ty, "Option").and_then(|args| args.first().copied());
     let value = optional.unwrap_or(&parameter.ty);
@@ -992,7 +1045,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         if let FnArg::Typed(parameter) = arg {
             parameter
                 .attrs
-                .retain(|attr| !attr.path().is_ident("body") && !is_named_input(attr));
+                .retain(|attr| !attr.path().is_ident("body") && !attr.path().is_ident("form") && !is_named_input(attr));
         }
     }
 
@@ -1244,6 +1297,10 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         Ok(fields) => fields,
         Err(error) => return error.to_compile_error().into(),
     };
+    let form_fields = match form_parameters(fn_inputs, &upload_fields) {
+        Ok(fields) => fields,
+        Err(error) => return error.to_compile_error().into(),
+    };
     // A multipart request has one parser and at most one text form model.
     let mut multipart_text = None;
     if !upload_fields.is_empty() {
@@ -1277,12 +1334,18 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         }
     }
     let allow_absent_form = multipart_text.is_none();
-    let first_multipart = upload_fields
-        .first()
-        .map(|file| multipart_text.map_or(file.index, |(index, _)| index.min(file.index)));
-    let upload_body_required =
-        multipart_text.is_some() || upload_fields.iter().any(|file| file.required);
-    let request_body_call = if !json_fields.is_empty() {
+    let first_text = form_fields.first().map(|field| field.index);
+    let first_multipart = upload_fields.first().map(|file| {
+        multipart_text.map(|(index, _)| index).or(first_text)
+            .map_or(file.index, |index| index.min(file.index))
+    });
+    let form_required = form_fields.iter().any(|field| field.required);
+    let upload_body_required = form_required || multipart_text.is_some() ||
+        upload_fields.iter().any(|file| file.required);
+    let form_media_type = if upload_fields.is_empty() { FORM_CONTENT_TYPE } else { MULTIPART_CONTENT_TYPE };
+    let request_body_call = if !form_fields.is_empty() {
+        Some(quote! { .request_body("Form", #form_media_type, #upload_body_required) })
+    } else if !json_fields.is_empty() {
         Some(quote! { .request_body("Body", "application/json", #json_body_required) })
     } else if upload_fields.is_empty() {
         body_info.as_ref().map(|info| {
@@ -1296,7 +1359,20 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             quote! { .request_body("MultipartForm", #MULTIPART_CONTENT_TYPE, #upload_body_required) },
         )
     };
-    let request_schema_call = if !json_fields.is_empty() {
+    let request_schema_call = if !form_fields.is_empty() {
+        let multipart = (!upload_fields.is_empty()).then(|| {
+            let files = upload_fields.iter().map(|file| {
+                let (name, multiple, required) = (&file.name, file.multiple, file.required);
+                quote! { (#name, #multiple, #required) }
+            });
+            quote! { .multipart_schema(&[#(#files),*], #upload_body_required) }
+        });
+        let props = form_fields.iter().map(|field| {
+            let (name, value, required) = (&field.name, field.value, field.required);
+            quote! { .form_field_schema::<#value>(#name, #form_media_type, #required) }
+        });
+        Some(quote! { let __entry = __entry #multipart #(#props)*; })
+    } else if !json_fields.is_empty() {
         let fields = json_fields.iter().map(|field| {
             let name = &field.name;
             let ty = &field.info.ty;
@@ -1628,6 +1704,34 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
                     };
                 });
         }
+        if !form_fields.is_empty() && first_multipart.or(first_text) == Some(i) {
+            let read = if upload_fields.is_empty() {
+                quote! { fastapi_core::extract::NamedFormFields::read(ctx, req).await }
+            } else {
+                let names = upload_fields.iter().map(|file| &file.name);
+                quote! { fastapi_core::extract::NamedFormFields::from_multipart(&__multipart, &[#(#names),*]) }
+            };
+            arg_extracts.push(quote! {
+                let mut __form_fields = match __extract_or_response(#read, ctx, req) {
+                    Ok(fields) => fields,
+                    Err(response) => return response,
+                };
+            });
+        }
+        if let Some(field) = form_fields.iter().find(|field| field.index == i) {
+            let (name, value) = (&field.name, field.value);
+            let select = if field.required { quote! {required} } else { quote! {optional} };
+            arg_extracts.push(quote! {
+                let #ident: ::core::option::Option<#ty> = match __extract_or_collect(
+                    __form_fields.#select::<#value>(#name), ctx, req, &mut __validation_errors,
+                ) {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+            });
+            call_args.push(quote! { #ident });
+            continue;
+        }
         if multipart_text.is_some_and(|(index, _)| index == i) {
             let file_names = upload_fields.iter().map(|file| &file.name);
             arg_extracts.push(quote! {
@@ -1865,6 +1969,19 @@ mod tests {
         }
         let attrs: super::RouteAttrs = syn::parse_quote! { "/items" };
         assert_eq!(attrs.status_code, None);
+    }
+
+    #[test]
+    fn form_arguments_reject_ambiguous_wire_names_and_mixed_body_owners() {
+        for inputs in [
+            syn::parse_quote!(#[form] file: String, file: UploadFile),
+            syn::parse_quote!(#[form(alias = "tag")] a: String, #[form] tag: u16),
+            syn::parse_quote!(#[form] one: u16, other: Json<Order>),
+            syn::parse_quote!(#[form] one: String, other: Form<Order>),
+            syn::parse_quote!(#[query] #[form] one: u16),
+        ] {
+            assert!(form_parameters(&inputs, &upload_parameters(&inputs).unwrap()).is_err());
+        }
     }
 
     #[test]

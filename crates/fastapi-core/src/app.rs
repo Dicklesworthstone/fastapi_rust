@@ -756,42 +756,7 @@ impl RouteEntry {
         name: &str,
         required: bool,
     ) -> Self {
-        use fastapi_openapi::{MediaType, RequestBody, Schema};
-
-        let schema = self.openapi.schema::<T>();
-        let body = self
-            .openapi
-            .request_body
-            .get_or_insert_with(|| RequestBody {
-                required: false,
-                content: HashMap::from([(
-                    "application/json".to_owned(),
-                    MediaType {
-                        schema: Some(Schema::Object(fastapi_openapi::ObjectSchema::default())),
-                        example: None,
-                    },
-                )]),
-                description: None,
-            });
-        let Some(MediaType {
-            schema: Some(Schema::Object(fields)),
-            ..
-        }) = body.content.get_mut("application/json")
-        else {
-            panic!("named JSON body fields require an object request schema");
-        };
-        assert!(
-            !fields.properties.contains_key(name),
-            "duplicate JSON body parameter '{name}'"
-        );
-        fields.properties.insert(
-            name.to_owned(),
-            if required { schema } else { schema.nullable() },
-        );
-        if required {
-            fields.required.push(name.to_owned());
-            body.required = true;
-        }
+        self.add_body_field::<T>(name, "application/json", required, !required);
 
         // Supplied optional fields can still fail. Register the exact errors
         // emitted by the shared parser and field conversions, so app exception
@@ -805,6 +770,69 @@ impl RouteEntry {
             }
         }
         self
+    }
+
+    /// Describe one named form parameter alongside other text fields or uploads.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn form_field_schema<T: fastapi_openapi::JsonSchema>(
+        mut self,
+        name: &str,
+        media_type: &str,
+        required: bool,
+    ) -> Self {
+        self.add_body_field::<T>(name, media_type, required, false);
+        let error = TypeId::of::<crate::extract::FormExtractError>();
+        if !self.openapi.validation_error_types.contains(&error) {
+            self.openapi.validation_error_types.push(error);
+        }
+        self
+    }
+
+    fn add_body_field<T: fastapi_openapi::JsonSchema>(
+        &mut self,
+        name: &str,
+        media_type: &str,
+        required: bool,
+        nullable: bool,
+    ) {
+        use fastapi_openapi::{MediaType, RequestBody, Schema};
+
+        let schema = self.openapi.schema::<T>();
+        let schema = if nullable { schema.nullable() } else { schema };
+        let body = self
+            .openapi
+            .request_body
+            .get_or_insert_with(|| RequestBody {
+                required: false,
+                content: HashMap::from([(
+                    media_type.to_owned(),
+                    MediaType {
+                        schema: Some(Schema::Object(fastapi_openapi::ObjectSchema::default())),
+                        example: None,
+                    },
+                )]),
+                description: None,
+            });
+        let Some(MediaType {
+            schema: Some(Schema::Object(fields)),
+            ..
+        }) = body.content.get_mut(media_type)
+        else {
+            panic!("named body fields require an object request schema");
+        };
+        assert!(
+            !fields.properties.contains_key(name),
+            "duplicate body parameter '{name}'"
+        );
+        fields.properties.insert(
+            name.to_owned(),
+            schema,
+        );
+        if required {
+            fields.required.push(name.to_owned());
+            body.required = true;
+        }
     }
 
     /// Describe multipart file fields by name, cardinality and requiredness.
