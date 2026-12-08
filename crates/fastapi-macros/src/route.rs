@@ -386,7 +386,7 @@ fn get_extractable_types<'a>(
         .filter_map(|(arg, scalar)| {
             let ty = extract_param_type(arg)?;
             // Skip reference types (context types like &Cx, &RequestContext)
-            if has_form_source(arg) || scalar.is_some() || is_context_type(ty) || upload_type(ty).is_some() {
+            if has_form_source(arg) || matches!(arg, FnArg::Typed(param) if param.attrs.iter().any(|a| a.path().is_ident("file"))) || scalar.is_some() || is_context_type(ty) || upload_type(ty).is_some() {
                 return None;
             }
             Some(ty)
@@ -529,27 +529,50 @@ fn upload_type(ty: &Type) -> Option<(&Type, bool, bool)> {
     ))
 }
 
+fn file_bytes_type(ty: &Type) -> Option<(&Type, bool, bool)> {
+    let optional = generic_types(ty, "Option").and_then(|types| types.first().copied());
+    let present = optional.unwrap_or(ty);
+    let item = generic_types(present, "Vec")?.first().copied()?;
+    if plain_type(item, "u8") {
+        Some((present, optional.is_none(), false))
+    } else {
+        let byte = generic_types(item, "Vec")?.first().copied()?;
+        plain_type(byte, "u8").then_some((present, optional.is_none(), true))
+    }
+}
+
 fn upload_parameters(
     inputs: &Punctuated<FnArg, Token![,]>,
 ) -> syn::Result<Vec<UploadParameter<'_>>> {
-    let mut files = Vec::new();
+    let mut files = Vec::<UploadParameter>::new();
     for (index, arg) in inputs.iter().enumerate() {
         let FnArg::Typed(param) = arg else { continue };
-        if let Some((present_ty, required, multiple)) = upload_type(&param.ty) {
-            let syn::Pat::Ident(binding) = &*param.pat else {
-                return Err(syn::Error::new_spanned(
-                    &param.pat,
-                    "give each uploaded file parameter its multipart field name",
-                ));
-            };
-            files.push(UploadParameter {
-                index,
-                name: binding.ident.unraw().to_string(),
-                present_ty,
-                required,
-                multiple,
-            });
+        let mut attrs = param.attrs.iter().filter(|a| a.path().is_ident("file"));
+        let source = attrs.next();
+        let shape = if let Some(source) = source {
+            if attrs.next().is_some() || param.attrs.iter().any(|a|
+                is_named_input(a) || a.path().is_ident("body") || a.path().is_ident("form")) {
+                return Err(syn::Error::new_spanned(source, "choose one parameter source"));
+            }
+            Some(upload_type(&param.ty).or_else(|| file_bytes_type(&param.ty))
+                .ok_or_else(|| syn::Error::new_spanned(&param.ty,
+                    "#[file] expects UploadFile or Vec<u8>, optionally repeated or wrapped in Option"))?)
+        } else {
+            upload_type(&param.ty)
+        };
+        let Some((present_ty, required, multiple)) = shape else { continue };
+        let name = if let Some(source) = source {
+            parameter_wire_name(param, source)?
+        } else if let syn::Pat::Ident(binding) = &*param.pat {
+            binding.ident.unraw().to_string()
+        } else {
+            return Err(syn::Error::new_spanned(&param.pat,
+                "give each uploaded file parameter its multipart field name"));
+        };
+        if files.iter().any(|file| file.name == name) {
+            return Err(syn::Error::new_spanned(param, format!("duplicate multipart file field '{name}'")));
         }
+        files.push(UploadParameter { index, name, present_ty, required, multiple });
     }
     Ok(files)
 }
@@ -1045,7 +1068,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         if let FnArg::Typed(parameter) = arg {
             parameter
                 .attrs
-                .retain(|attr| !attr.path().is_ident("body") && !attr.path().is_ident("form") && !is_named_input(attr));
+                .retain(|attr| !attr.path().is_ident("body") && !attr.path().is_ident("form") && !attr.path().is_ident("file") && !is_named_input(attr));
         }
     }
 
@@ -1969,6 +1992,24 @@ mod tests {
         }
         let attrs: super::RouteAttrs = syn::parse_quote! { "/items" };
         assert_eq!(attrs.status_code, None);
+    }
+
+    #[test]
+    fn byte_uploads_require_a_file_source_and_use_binary_cardinality() {
+        let args = syn::parse_quote! {
+            ordinary: Vec<u8>, #[file(alias = "data-file")] data: Option<Vec<u8>>,
+            #[file] documents: Vec<Vec<u8>>, #[file(alias = "thumbnail")] thumb: UploadFile
+        };
+        let files = upload_parameters(&args).unwrap();
+        assert_eq!(files.iter().map(|f| (f.name.as_str(), f.required, f.multiple)).collect::<Vec<_>>(),
+            [("data-file", false, false), ("documents", true, true), ("thumbnail", true, false)]);
+        for args in [
+            syn::parse_quote!(#[file] a: String),
+            syn::parse_quote!(#[file] #[query] a: Vec<u8>),
+            syn::parse_quote!(#[file(alias = "a")] b: Vec<u8>, a: UploadFile),
+        ] {
+            assert!(upload_parameters(&args).is_err());
+        }
     }
 
     #[test]

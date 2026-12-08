@@ -404,6 +404,13 @@ async fn attachments(
 }
 ```
 
+Use `#[file(alias = "client-file")] document: UploadFile` when a client's
+field name differs from the Rust binding. For a handler that needs the full
+contents in memory, `#[file] data: Vec<u8>` binds one binary file and
+`#[file] pages: Option<Vec<Vec<u8>>>` binds repeated files in submission
+order. Zero-byte files are present. The normal upload limits also apply to
+these bindings.
+
 Upload several images with repeated `images` parts. A scalar field uses the last
 part with its name. The handler receives each file with its original filename,
 content type and spool backing. Per-file and total size limits come from

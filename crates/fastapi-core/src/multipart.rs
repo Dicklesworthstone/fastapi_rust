@@ -349,6 +349,27 @@ impl UploadFile {
         }
     }
 
+    /// Consume the complete upload, moving an in-memory buffer or reading the
+    /// recorded number of bytes from the spool file. The cursor is ignored.
+    pub fn into_bytes(mut self) -> std::io::Result<Vec<u8>> {
+        self.ensure_open()?;
+        match &mut self.storage {
+            UploadStorage::InMemory(bytes) => Ok(std::mem::take(bytes)),
+            UploadStorage::SpooledTempFile { path, len } => {
+                let mut bytes = Vec::new();
+                let mut file = std::fs::File::open(path)?.take(*len);
+                file.read_to_end(&mut bytes)?;
+                if file.limit() != 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "upload spool ended before its recorded size",
+                    ));
+                }
+                Ok(bytes)
+            }
+        }
+    }
+
     /// Read from the current cursor position.
     ///
     /// - `size = Some(n)`: read up to `n` bytes
@@ -1138,6 +1159,24 @@ impl MultipartFileField for Vec<UploadFile> {
     }
 }
 
+impl MultipartFileField for Vec<u8> {
+    fn optional(form: &mut MultipartForm, name: &str) -> Result<Option<Self>, FileFieldError> {
+        UploadFile::optional(form, name)?
+            .map(UploadFile::into_bytes)
+            .transpose()
+            .map_err(|_| FileFieldError::Storage)
+    }
+}
+
+impl MultipartFileField for Vec<Vec<u8>> {
+    fn optional(form: &mut MultipartForm, name: &str) -> Result<Option<Self>, FileFieldError> {
+        Vec::<UploadFile>::optional(form, name)?
+            .map(|files| files.into_iter().map(UploadFile::into_bytes).collect())
+            .transpose()
+            .map_err(|_: std::io::Error| FileFieldError::Storage)
+    }
+}
+
 /// Parsed multipart form data.
 #[derive(Debug)]
 pub struct MultipartForm {
@@ -1289,6 +1328,17 @@ impl MultipartForm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consuming_a_spooled_upload_checks_its_length_and_removes_the_file() {
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\r\n1234\r\n--b--\r\n";
+        let parts = MultipartParser::new("b", MultipartConfig::default()).parse(body).unwrap();
+        let file = UploadFile::from_part_with_spool_threshold(parts.into_iter().next().unwrap(), 1).unwrap();
+        let path = file.spooled_path().unwrap().to_owned();
+        std::fs::write(&path, b"x").unwrap();
+        assert_eq!(file.into_bytes().unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn test_parse_boundary() {

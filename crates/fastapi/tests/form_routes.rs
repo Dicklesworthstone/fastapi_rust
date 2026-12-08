@@ -523,6 +523,48 @@ mod file_parameters {
             .send()
     }
 
+    #[post("/binary-form")]
+    async fn binary_form(
+        #[file(alias = "client-file")] data: Vec<u8>,
+        #[file] pages: Option<Vec<Vec<u8>>>,
+        #[form(alias = "file-title")] title: String,
+    ) -> Json<Value> {
+        Json(json!([title, data, pages]))
+    }
+
+    #[test]
+    fn named_binary_files_preserve_bytes_repetitions_and_absence() {
+        let client = TestClient::new(App::builder()
+            .state(MultipartConfig::new().spool_threshold(1))
+            .route_entry(binary_form_route())
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .build());
+        let result = send(&client, "/binary-form", &[
+            ("file-title", None, b"scan"), ("client-file", Some("old"), b"obsolete"),
+            ("pages", Some("a"), &[0, 255]), ("client-file", Some("new"), &[254, 0, 1]),
+            ("pages", Some("blank"), b""),
+        ]);
+        assert_eq!(result.json::<Value>().unwrap(), json!(["scan", [254, 0, 1], [[0, 255], []]]));
+        let empty = send(&client, "/binary-form", &[
+            ("file-title", None, b"x"), ("client-file", Some("empty"), b""),
+        ]);
+        assert_eq!(empty.json::<Value>().unwrap(), json!(["x", [], null]));
+        let invalid = send(&client, "/binary-form", &[
+            ("client-file", None, b"text"), ("pages", Some("p"), b"x"),
+            ("pages", None, b"text"), ("file-title", None, b"s"),
+        ]);
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let errors = invalid.json::<Value>().unwrap();
+        assert_eq!(errors["detail"][0]["loc"], json!(["body", "client-file"]));
+        assert_eq!(errors["detail"][1]["loc"], json!(["body", "pages", 1]));
+        let spec = client.get("/openapi.json").send().json::<Value>().unwrap();
+        let body = &spec["paths"]["/binary-form"]["post"]["requestBody"];
+        let fields = &body["content"]["multipart/form-data"]["schema"]["properties"];
+        assert_eq!(fields["client-file"]["format"], "binary");
+        assert_eq!(fields["pages"]["items"]["format"], "binary");
+        assert_eq!(fields["file-title"]["type"], "string");
+    }
+
     #[post("/fields")]
     async fn fields(
         #[form(alias = "display-name")] name: String,
