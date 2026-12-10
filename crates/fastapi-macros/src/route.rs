@@ -1416,8 +1416,10 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
                     let __entry = (&&::core::marker::PhantomData::<#ty>)
                         .register_form(__entry, #required);
                 }
-            } else {
+            } else if required {
                 quote! { let __entry = __entry.request_schema::<#ty>(#required); }
+            } else {
+                quote! { let __entry = __entry.optional_json_request_schema::<#ty>(); }
             }
         })
     } else {

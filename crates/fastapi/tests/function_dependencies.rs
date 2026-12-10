@@ -722,6 +722,14 @@ fn optional_body_dependencies_share_absence_null_and_present_values_without_hidi
         spec["paths"]["/optional-body-provider"]["post"]["requestBody"]["required"],
         false
     );
+    assert_eq!(
+        spec["paths"]["/optional-body-provider"]["post"]["requestBody"]["content"]["application/json"]
+            ["schema"],
+        serde_json::json!({"anyOf": [
+            {"$ref": "#/components/schemas/BodyAccount"}, {"type": "null"}
+        ]}),
+        "all optional consumers must accept null without a non-null conjunction"
+    );
     let client = TestClient::new(app);
     assert_eq!(
         client

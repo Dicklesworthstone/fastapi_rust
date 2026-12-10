@@ -144,6 +144,11 @@ deduplicated, and incompatible fixed media types are rejected when constructing
 the document. Custom providers can declare contracts through
 `register_dependency_inputs`.
 
+Generated optional JSON inputs document both an absent body and JSON `null`.
+For manual metadata, `RouteEntry::request_schema::<T>(false)` makes the body
+optional while preserving the values accepted by `T`; use a nullable model
+such as `Option<T>` when the manually declared contract also accepts `null`.
+
 Default validation-response metadata follows error types through the dependency
 graph and honors exact custom exception handlers. If a provider converts an
 extractor's error into a different error type, declare the resulting response

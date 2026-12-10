@@ -289,6 +289,7 @@ impl WebSocket {
     }
 
     /// Finish a queued frame without replaying bytes from a cancelled write.
+    /// Interrupted writes or flushes retain their progress and can be retried.
     pub async fn flush(&mut self) -> Result<(), WebSocketError> {
         poll_fn(|task| self.tx.poll_flush(&mut self.stream, task)).await
     }
@@ -597,6 +598,24 @@ fn poll_read_message<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Poll<Result<Message, WebSocketError>> {
     for _ in 0..MAX_FRAMES_PER_POLL {
         receive_checkpoint()?;
+        ready!(poll_receive_flush(stream, tx, incoming, task))?;
+        let ready_kind = match incoming.ready.as_ref() {
+            Some(Ok(Message::Text(_))) => Some(OpCode::Text),
+            Some(Ok(Message::Binary(_))) => Some(OpCode::Binary),
+            _ => None,
+        };
+        if let (Some(expected), Some(actual)) = (expected, ready_kind)
+            && expected != actual
+        {
+            // A completed message can survive a cooperative yield or cancellation.
+            // A new typed reader must enforce its contract on that retained value.
+            fail_receive(
+                tx,
+                incoming,
+                message_type_error(expected),
+                Some(CLOSE_CODE_UNSUPPORTED_DATA),
+            )?;
+        }
         if let Some(message) = ready!(poll_message_ready(stream, tx, incoming, task))? {
             return Poll::Ready(Ok(message));
         }
@@ -616,15 +635,10 @@ fn poll_read_message<S: AsyncRead + AsyncWrite + Unpin>(
         if let (Some(expected), Some(actual)) = (expected, incoming.data_kind(frame.opcode))
             && expected != actual
         {
-            let detail = if expected == OpCode::Text {
-                "expected text message, got binary message"
-            } else {
-                "expected binary message, got text message"
-            };
             fail_receive(
                 tx,
                 incoming,
-                WebSocketError::Protocol(detail),
+                message_type_error(expected),
                 Some(CLOSE_CODE_UNSUPPORTED_DATA),
             )?;
             continue;
@@ -640,6 +654,14 @@ fn poll_read_message<S: AsyncRead + AsyncWrite + Unpin>(
     }
     task.waker().wake_by_ref();
     Poll::Pending
+}
+
+fn message_type_error(expected: OpCode) -> WebSocketError {
+    WebSocketError::Protocol(if expected == OpCode::Text {
+        "expected text message, got binary message"
+    } else {
+        "expected binary message, got text message"
+    })
 }
 
 fn fail_receive(
@@ -666,24 +688,39 @@ fn poll_message_ready<W: AsyncWrite + Unpin>(
     incoming: &mut IncomingMessages,
     task: &mut Context<'_>,
 ) -> Poll<Result<Option<Message>, WebSocketError>> {
-    match tx.poll_flush(stream, task) {
-        Poll::Pending => return Poll::Pending,
-        Poll::Ready(Err(error)) => {
-            incoming.fragment = None;
-            incoming.closed = true;
-            return Poll::Ready(Err(match incoming.ready.take() {
-                Some(Err(original)) => original,
-                _ => error,
-            }));
-        }
-        Poll::Ready(Ok(())) => {}
-    }
+    ready!(poll_receive_flush(stream, tx, incoming, task))?;
     if let Some(message) = incoming.ready.take() {
         Poll::Ready(message.map(Some))
     } else if incoming.closed {
         Poll::Ready(Err(WebSocketError::Protocol("websocket closed")))
     } else {
         Poll::Ready(Ok(None))
+    }
+}
+
+/// Preserve receive state on interruption, but terminate it after failed output.
+fn poll_receive_flush<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    tx: &mut PendingFrame,
+    incoming: &mut IncomingMessages,
+    task: &mut Context<'_>,
+) -> Poll<Result<(), WebSocketError>> {
+    match tx.poll_flush(stream, task) {
+        Poll::Pending => Poll::Pending,
+        Poll::Ready(Err(WebSocketError::Io(error)))
+            if error.kind() == io::ErrorKind::Interrupted =>
+        {
+            Poll::Ready(Err(error.into()))
+        }
+        Poll::Ready(Err(error)) => {
+            incoming.fragment = None;
+            incoming.closed = true;
+            Poll::Ready(Err(match incoming.ready.take() {
+                Some(Err(original)) => original,
+                _ => error,
+            }))
+        }
+        Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
     }
 }
 
@@ -849,7 +886,9 @@ impl PendingFrame {
                     .into()));
                 }
                 Poll::Ready(Err(error)) => {
-                    self.failed = true;
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        self.failed = true;
+                    }
                     return Poll::Ready(Err(error.into()));
                 }
                 Poll::Ready(Ok(written)) => self.offset += written,
@@ -859,7 +898,9 @@ impl PendingFrame {
         match Pin::new(stream).poll_flush(task) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => {
-                self.failed = true;
+                if error.kind() != io::ErrorKind::Interrupted {
+                    self.failed = true;
+                }
                 Poll::Ready(Err(error.into()))
             }
             Poll::Ready(Ok(())) => {
@@ -1190,8 +1231,15 @@ mod tests {
         assert!(offers.selection(std::iter::empty(), Some("a")).is_err());
         assert!(offers.selection([&b"a"[..], b"b"].into_iter(), None).is_err());
         assert!(offers.selection([&b"a,b"[..]].into_iter(), None).is_err());
-        assert!(offers.selection([&b"a"[..]].into_iter(), Some("b")).is_err());
-        assert_eq!(offers.selection([&b" b\t"[..]].into_iter(), Some("b")), Ok(Some("b".into())));
+        assert!(
+            offers
+                .selection([&b"a"[..]].into_iter(), Some("b"))
+                .is_err()
+        );
+        assert_eq!(
+            offers.selection([&b" b\t"[..]].into_iter(), Some("b")),
+            Ok(Some("b".into()))
+        );
     }
 
     #[derive(Default)]
@@ -1201,7 +1249,19 @@ mod tests {
         max_write: Option<usize>,
         flush_blocked: bool,
         failure: Option<io::ErrorKind>,
+        flush_failure: Option<io::ErrorKind>,
+        cancel_on_failure: Option<asupersync::Cx>,
         write_zero: bool,
+    }
+
+    impl AsyncRead for ShortWriter {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _task: &mut Context<'_>,
+            _buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            panic!("scripted writer has no unbuffered input");
+        }
     }
 
     impl AsyncWrite for ShortWriter {
@@ -1212,6 +1272,9 @@ mod tests {
         ) -> Poll<io::Result<usize>> {
             let writer = self.get_mut();
             if let Some(kind) = writer.failure {
+                if let Some(cx) = writer.cancel_on_failure.take() {
+                    cx.cancel_fast(asupersync::types::CancelKind::User);
+                }
                 return Poll::Ready(Err(io::Error::new(kind, "scripted write failure")));
             }
             if writer.write_zero {
@@ -1230,7 +1293,13 @@ mod tests {
         }
 
         fn poll_flush(self: Pin<&mut Self>, _task: &mut Context<'_>) -> Poll<io::Result<()>> {
-            if self.flush_blocked {
+            let writer = self.get_mut();
+            if let Some(kind) = writer.flush_failure {
+                if let Some(cx) = writer.cancel_on_failure.take() {
+                    cx.cancel_fast(asupersync::types::CancelKind::User);
+                }
+                Poll::Ready(Err(io::Error::new(kind, "scripted flush failure")))
+            } else if writer.flush_blocked {
                 Poll::Pending
             } else {
                 Poll::Ready(Ok(()))
@@ -1320,6 +1389,54 @@ mod tests {
             Message::Binary(vec![0, 0xff])
         );
         assert!(ws.rx.is_empty());
+    }
+
+    #[test]
+    fn typed_reader_rejects_opposite_message_retained_at_frame_budget() {
+        for opcode in [OpCode::Text, OpCode::Binary] {
+            let mut buffered =
+                masked_frame(true, OpCode::Pong, b"").repeat(MAX_FRAMES_PER_POLL - 1);
+            buffered.extend(masked_frame(true, opcode, b"ready"));
+            let (mut ws, mut client) = buffered_websocket(buffered);
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(poll_once(ws.read_message(), &mut task).is_pending());
+            assert!(ws.rx.is_empty());
+            assert!(
+                ws.incoming.ready.is_some(),
+                "last frame completed before the yield"
+            );
+            // A cancelled outgoing write may also leave a queued frame between
+            // the two receive futures. It must finish before the rejection close.
+            ws.tx
+                .queue(&Frame {
+                    fin: true,
+                    opcode: OpCode::Pong,
+                    payload: b"queued".to_vec(),
+                })
+                .unwrap();
+
+            let result = if opcode == OpCode::Binary {
+                poll_once(ws.read_text(), &mut task).map_ok(|_| ())
+            } else {
+                poll_once(ws.read_bytes(), &mut task).map_ok(|_| ())
+            };
+            assert!(matches!(
+                result,
+                Poll::Ready(Err(WebSocketError::Protocol(_)))
+            ));
+            let mut output = [0u8; 12];
+            client.read_exact(&mut output).unwrap();
+            assert_eq!(
+                output, *b"\x8a\x06queued\x88\x02\x03\xeb",
+                "typed rejection must finish pending output then send close 1003"
+            );
+            assert!(ws.incoming.closed);
+            assert!(ws.incoming.ready.is_none());
+            assert!(matches!(
+                poll_once(ws.read_message(), &mut task),
+                Poll::Ready(Err(WebSocketError::Protocol("websocket closed")))
+            ));
+        }
     }
 
     #[test]
@@ -1468,6 +1585,165 @@ mod tests {
                     &[]
                 }
             );
+        }
+    }
+
+    #[test]
+    fn interrupted_control_writes_and_flushes_preserve_receive_progress() {
+        #[derive(Clone, Copy)]
+        enum PendingOutcome {
+            Pong,
+            Close,
+            ProtocolError,
+        }
+
+        for outcome in [
+            PendingOutcome::Pong,
+            PendingOutcome::Close,
+            PendingOutcome::ProtocolError,
+        ] {
+            for interrupt_flush in [false, true] {
+                let mut incoming = IncomingMessages::default();
+                let mut tx = PendingFrame::default();
+                let mut rx = Vec::new();
+                let expected = match outcome {
+                    PendingOutcome::Pong => {
+                        incoming
+                            .accept(Frame {
+                                fin: false,
+                                opcode: OpCode::Text,
+                                payload: b"before ".to_vec(),
+                            })
+                            .unwrap();
+                        let reply = incoming
+                            .accept(Frame {
+                                fin: true,
+                                opcode: OpCode::Ping,
+                                payload: b"alive".to_vec(),
+                            })
+                            .unwrap()
+                            .unwrap();
+                        tx.queue(&reply).unwrap();
+                        rx = masked_frame(true, OpCode::Continuation, b"after");
+                        b"\x8a\x05alive".to_vec()
+                    }
+                    PendingOutcome::Close => {
+                        let reply = incoming
+                            .accept(Frame {
+                                fin: true,
+                                opcode: OpCode::Close,
+                                payload: b"\x03\xe8done".to_vec(),
+                            })
+                            .unwrap()
+                            .unwrap();
+                        tx.queue(&reply).unwrap();
+                        b"\x88\x06\x03\xe8done".to_vec()
+                    }
+                    PendingOutcome::ProtocolError => {
+                        fail_receive(
+                            &mut tx,
+                            &mut incoming,
+                            WebSocketError::Protocol("original protocol failure"),
+                            Some(CLOSE_CODE_PROTOCOL_ERROR),
+                        )
+                        .unwrap();
+                        b"\x88\x02\x03\xea".to_vec()
+                    }
+                };
+                let remaining = rx.clone();
+                let mut output = ShortWriter {
+                    credit: if interrupt_flush { usize::MAX } else { 3 },
+                    flush_blocked: interrupt_flush,
+                    ..ShortWriter::default()
+                };
+                let cx = asupersync::Cx::for_testing();
+                let mut task = Context::from_waker(Waker::noop());
+                {
+                    let _current = asupersync::Cx::set_current(Some(cx.clone()));
+                    assert!(
+                        poll_once(
+                            poll_fn(|task| {
+                                poll_read_message(
+                                    &mut output,
+                                    &mut rx,
+                                    &mut tx,
+                                    &mut incoming,
+                                    None,
+                                    task,
+                                )
+                            }),
+                            &mut task
+                        )
+                        .is_pending()
+                    );
+                    let offset = tx.offset;
+                    assert_eq!(offset, if interrupt_flush { expected.len() } else { 3 });
+                    assert_eq!(output.bytes, expected[..offset]);
+                    output.cancel_on_failure = Some(cx.clone());
+                    if interrupt_flush {
+                        output.flush_failure = Some(io::ErrorKind::Interrupted);
+                    } else {
+                        output.failure = Some(io::ErrorKind::Interrupted);
+                    }
+                    assert!(matches!(
+                        poll_once(poll_fn(|task| {
+                            poll_read_message(&mut output, &mut rx, &mut tx, &mut incoming, None, task)
+                        }), &mut task),
+                        Poll::Ready(Err(WebSocketError::Io(error)))
+                            if error.kind() == io::ErrorKind::Interrupted
+                    ));
+                    assert!(
+                        cx.checkpoint().is_err(),
+                        "cancellation arrived inside the I/O poll"
+                    );
+                    assert!(!tx.failed);
+                    assert_eq!(tx.offset, offset);
+                    assert_eq!(output.bytes, expected[..offset]);
+                    assert_eq!(rx, remaining);
+                    assert_eq!(incoming.closed, !matches!(outcome, PendingOutcome::Pong));
+                    assert_eq!(
+                        incoming.fragment.is_some(),
+                        matches!(outcome, PendingOutcome::Pong)
+                    );
+                    assert_eq!(
+                        incoming.ready.is_some(),
+                        !matches!(outcome, PendingOutcome::Pong)
+                    );
+                }
+
+                output.failure = None;
+                output.flush_failure = None;
+                output.flush_blocked = false;
+                output.credit = usize::MAX;
+                let result = poll_read_message(
+                    &mut output,
+                    &mut rx,
+                    &mut tx,
+                    &mut incoming,
+                    None,
+                    &mut task,
+                );
+                match outcome {
+                    PendingOutcome::Pong => assert!(matches!(result,
+                        Poll::Ready(Ok(Message::Text(text))) if text == "before after")),
+                    PendingOutcome::Close => assert!(matches!(result,
+                        Poll::Ready(Ok(Message::Close(Some(1000), Some(reason)))) if reason == "done")),
+                    PendingOutcome::ProtocolError => assert!(matches!(
+                        result,
+                        Poll::Ready(Err(WebSocketError::Protocol("original protocol failure")))
+                    )),
+                }
+                assert_eq!(output.bytes, expected);
+                assert!(tx.bytes.is_empty());
+                assert!(matches!(
+                    tx.poll_flush(&mut output, &mut task),
+                    Poll::Ready(Ok(()))
+                ));
+                assert_eq!(
+                    output.bytes, expected,
+                    "resuming must not replay control bytes"
+                );
+            }
         }
     }
 

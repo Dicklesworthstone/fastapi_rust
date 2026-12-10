@@ -920,11 +920,19 @@ impl RouteEntry {
     }
 
     /// Describe a typed JSON request body and register its named model, if any.
+    /// Requiredness controls body presence without changing the model's accepted values.
     #[must_use]
     pub fn request_schema<T: fastapi_openapi::JsonSchema>(mut self, required: bool) -> Self {
         let schema = self.openapi.schema::<T>();
-        let schema = if required { schema } else { schema.nullable() };
         self.with_body_schema(schema, "application/json", required)
+    }
+
+    /// Describe an optional JSON extractor, which accepts absence and JSON null.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn optional_json_request_schema<T: fastapi_openapi::JsonSchema>(mut self) -> Self {
+        let schema = self.openapi.schema::<T>().nullable();
+        self.with_body_schema(schema, "application/json", false)
     }
 
     fn provider_body_schema<T: fastapi_openapi::JsonSchema>(
@@ -4178,6 +4186,50 @@ mod tests {
         fn schema_name() -> Option<&'static str> {
             Some("SharedAlias")
         }
+    }
+
+    #[test]
+    fn manual_body_requiredness_does_not_change_model_nullability() {
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(
+                RouteEntry::new(Method::Post, "/manual", test_handler)
+                    .request_schema::<ComponentAlias<false>>(false),
+            )
+            .route_entry(
+                RouteEntry::new(Method::Post, "/optional-json", test_handler)
+                    .optional_json_request_schema::<ComponentAlias<false>>(),
+            )
+            .route_entry(
+                RouteEntry::new(Method::Post, "/nullable-model", test_handler)
+                    .request_schema::<Option<u32>>(true),
+            )
+            .build();
+        let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+        let manual = &spec["paths"]["/manual"]["post"]["requestBody"];
+        assert_eq!(manual["required"], false);
+        assert_eq!(
+            manual["content"]["application/json"]["schema"],
+            serde_json::json!({"$ref": "#/components/schemas/SharedAlias"}),
+        );
+        let optional = &spec["paths"]["/optional-json"]["post"]["requestBody"];
+        assert_eq!(optional["required"], false);
+        assert_eq!(
+            optional["content"]["application/json"]["schema"],
+            serde_json::json!({"anyOf": [
+                {"$ref": "#/components/schemas/SharedAlias"}, {"type": "null"}
+            ]}),
+        );
+        assert_eq!(
+            spec["components"]["schemas"]["SharedAlias"]["type"],
+            "integer"
+        );
+        let nullable = &spec["paths"]["/nullable-model"]["post"]["requestBody"];
+        assert_eq!(nullable["required"], true);
+        assert_eq!(
+            nullable["content"]["application/json"]["schema"]["type"],
+            serde_json::json!(["integer", "null"]),
+        );
     }
 
     #[test]

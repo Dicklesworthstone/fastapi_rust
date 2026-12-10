@@ -961,6 +961,43 @@ mod body_read_tests {
     }
 
     #[test]
+    fn optional_form_rechecks_cancellation_after_dropping_an_eof_stream() {
+        struct CancelOnDrop(asupersync::Cx);
+
+        impl asupersync::stream::Stream for CancelOnDrop {
+            type Item = Result<Vec<u8>, RequestBodyStreamError>;
+
+            fn poll_next(
+                self: Pin<&mut Self>,
+                _task: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                Poll::Ready(None)
+            }
+        }
+
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel_fast(asupersync::types::CancelKind::User);
+            }
+        }
+
+        let ctx = context();
+        let mut request = request(FORM_TYPE, Body::streaming(CancelOnDrop(ctx.cx().clone())));
+        let error =
+            futures_executor::block_on(Option::<Form<Input>>::from_request(&ctx, &mut request))
+                .unwrap_err();
+        assert!(matches!(error.kind, FormExtractErrorKind::Cancelled));
+
+        // The failed read must not leave cached absence for a healthy context.
+        let error = futures_executor::block_on(Option::<Form<Input>>::from_request(
+            &context(),
+            &mut request,
+        ))
+        .unwrap_err();
+        assert!(matches!(error.kind, FormExtractErrorKind::ReadError(_)));
+    }
+
+    #[test]
     fn optional_form_probe_failures_and_drops_remain_errors_on_reuse() {
         let ctx = context();
         let mut failed = request(
@@ -8957,6 +8994,8 @@ async fn optional_form_present(
             }
             other => FormExtractError::from(other),
         })?;
+    // An EOF stream can trigger cancellation while its owned reader is dropped.
+    body_read_checkpoint(ctx).map_err(FormExtractError::from)?;
     if !present {
         req.complete_buffering_body(Vec::new());
     }
