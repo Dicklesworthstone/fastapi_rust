@@ -1148,14 +1148,21 @@ mod tests {
         let mut bytes = vec![(if fin { 0x80 } else { 0 }) | opcode as u8];
         bytes.push(0x80 | u8::try_from(payload.len()).unwrap());
         bytes.extend_from_slice(&[1, 2, 3, 4]);
-        bytes.extend(payload.iter().enumerate().map(|(i, b)| b ^ [1, 2, 3, 4][i & 3]));
+        bytes.extend(
+            payload
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ [1, 2, 3, 4][i & 3]),
+        );
         bytes
     }
 
     fn buffered_websocket(buffered: Vec<u8>) -> (WebSocket, std::net::TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let (server, _) = listener.accept().unwrap();
         let server = TcpStream::try_from(server).unwrap();
         (WebSocket::new(server, buffered), client)
@@ -1296,17 +1303,33 @@ mod tests {
 
         assert!(poll_once(ws.read_message(), &mut task).is_pending());
         assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
-        assert!(ws.rx.len() > next.len(), "the frame burst must not drain in one poll");
-        assert_eq!(resume_message(&mut ws, &mut task), Message::Text("ready".into()));
-        assert_eq!(ws.rx, next, "the next application message must remain unread");
-        assert_eq!(resume_message(&mut ws, &mut task), Message::Binary(vec![0, 0xff]));
+        assert!(
+            ws.rx.len() > next.len(),
+            "the frame burst must not drain in one poll"
+        );
+        assert_eq!(
+            resume_message(&mut ws, &mut task),
+            Message::Text("ready".into())
+        );
+        assert_eq!(
+            ws.rx, next,
+            "the next application message must remain unread"
+        );
+        assert_eq!(
+            resume_message(&mut ws, &mut task),
+            Message::Binary(vec![0, 0xff])
+        );
         assert!(ws.rx.is_empty());
     }
 
     #[test]
     fn empty_continuations_yield_and_preserve_messages_pongs_and_close() {
         for binary in [false, true] {
-            let payload = if binary { vec![0, 0xff, 0x80, 1] } else { "💾".as_bytes().to_vec() };
+            let payload = if binary {
+                vec![0, 0xff, 0x80, 1]
+            } else {
+                "💾".as_bytes().to_vec()
+            };
             let opcode = if binary { OpCode::Binary } else { OpCode::Text };
             let mut buffered = masked_frame(false, opcode, &payload[..2]);
             let mut expected_pongs = Vec::new();
@@ -1331,11 +1354,17 @@ mod tests {
                 Message::Text(String::from_utf8(payload).unwrap())
             };
             assert_eq!(resume_message(&mut ws, &mut task), expected);
-            assert_eq!(resume_message(&mut ws, &mut task), Message::Close(Some(1000), None));
+            assert_eq!(
+                resume_message(&mut ws, &mut task),
+                Message::Close(Some(1000), None)
+            );
             expected_pongs.extend_from_slice(b"\x88\x02\x03\xe8");
             let mut actual = vec![0; expected_pongs.len()];
             client.read_exact(&mut actual).unwrap();
-            assert_eq!(actual, expected_pongs, "control replies must not be lost or replayed");
+            assert_eq!(
+                actual, expected_pongs,
+                "control replies must not be lost or replayed"
+            );
             assert!(matches!(
                 poll_once(ws.read_message(), &mut task),
                 Poll::Ready(Err(WebSocketError::Protocol("websocket closed")))
@@ -1361,13 +1390,17 @@ mod tests {
             }
             assert_eq!(ws.rx, buffered);
         }
-        assert_eq!(resume_message(&mut ws, &mut task), Message::Text("retained".into()));
+        assert_eq!(
+            resume_message(&mut ws, &mut task),
+            Message::Text("retained".into())
+        );
     }
 
     #[test]
     fn cancellation_after_cooperative_yield_keeps_fragment_progress() {
         let mut buffered = masked_frame(false, OpCode::Text, b"before ");
-        buffered.extend(masked_frame(false, OpCode::Continuation, b"").repeat(MAX_FRAMES_PER_POLL * 2));
+        buffered
+            .extend(masked_frame(false, OpCode::Continuation, b"").repeat(MAX_FRAMES_PER_POLL * 2));
         buffered.extend(masked_frame(true, OpCode::Continuation, b"after"));
         let (mut ws, _client) = buffered_websocket(buffered);
         let cx = asupersync::Cx::for_testing();
@@ -1386,7 +1419,10 @@ mod tests {
             assert_eq!(ws.rx, remaining);
             assert_eq!(ws.incoming.fragment.as_ref().unwrap().1, b"before ");
         }
-        assert_eq!(resume_message(&mut ws, &mut task), Message::Text("before after".into()));
+        assert_eq!(
+            resume_message(&mut ws, &mut task),
+            Message::Text("before after".into())
+        );
     }
 
     #[test]
@@ -1415,13 +1451,23 @@ mod tests {
                 assert!(!incoming.closed);
                 assert_eq!(incoming.fragment.as_ref().unwrap().1, b"before ");
                 assert_eq!(rx, remaining);
-                assert!(input.written.is_empty(), "cancelled reads must retain queued replies");
+                assert!(
+                    input.written.is_empty(),
+                    "cancelled reads must retain queued replies"
+                );
             }
             assert!(matches!(
                 poll_read_message(&mut input, &mut rx, &mut tx, &mut incoming, None, &mut task),
                 Poll::Ready(Ok(Message::Text(text))) if text == "before after"
             ));
-            assert_eq!(input.written, if opcode == OpCode::Ping { &b"\x8a\x05alive"[..] } else { &[] });
+            assert_eq!(
+                input.written,
+                if opcode == OpCode::Ping {
+                    &b"\x8a\x05alive"[..]
+                } else {
+                    &[]
+                }
+            );
         }
     }
 
@@ -1442,7 +1488,13 @@ mod tests {
         let waker = Waker::from(Arc::clone(&wakes));
         let mut task = Context::from_waker(&waker);
 
-        assert!(poll_once(poll_fn(|task| poll_wire_frame(&mut input, &mut rx, task)), &mut task).is_pending());
+        assert!(
+            poll_once(
+                poll_fn(|task| poll_wire_frame(&mut input, &mut rx, task)),
+                &mut task
+            )
+            .is_pending()
+        );
         assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
         assert!(input.offset > 0 && input.offset < wire.len());
         assert_eq!(rx, wire[..input.offset]);
@@ -1456,7 +1508,14 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(received, Some(Frame { fin: true, opcode: OpCode::Binary, payload }));
+        assert_eq!(
+            received,
+            Some(Frame {
+                fin: true,
+                opcode: OpCode::Binary,
+                payload
+            })
+        );
         assert_eq!(input.offset, wire.len());
         assert!(rx.is_empty());
         assert!(matches!(
@@ -1471,26 +1530,45 @@ mod tests {
         let mut expected = vec![0x82, u8::try_from(payload.len()).unwrap()];
         expected.extend_from_slice(&payload);
         let mut tx = PendingFrame::default();
-        tx.queue(&Frame { fin: true, opcode: OpCode::Binary, payload }).unwrap();
-        let mut output = ShortWriter { credit: usize::MAX, max_write: Some(1), ..ShortWriter::default() };
+        tx.queue(&Frame {
+            fin: true,
+            opcode: OpCode::Binary,
+            payload,
+        })
+        .unwrap();
+        let mut output = ShortWriter {
+            credit: usize::MAX,
+            max_write: Some(1),
+            ..ShortWriter::default()
+        };
         let wakes = Arc::new(WakeCount::default());
         let waker = Waker::from(Arc::clone(&wakes));
         let mut task = Context::from_waker(&waker);
 
-        assert!(poll_once(poll_fn(|task| tx.poll_flush(&mut output, task)), &mut task).is_pending());
+        assert!(
+            poll_once(poll_fn(|task| tx.poll_flush(&mut output, task)), &mut task).is_pending()
+        );
         assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
         assert!(tx.offset > 0 && tx.offset < expected.len());
         assert_eq!(output.bytes, expected[..tx.offset]);
         for _ in 0..8 {
-            if let Poll::Ready(result) = poll_once(poll_fn(|task| tx.poll_flush(&mut output, task)), &mut task) {
+            if let Poll::Ready(result) =
+                poll_once(poll_fn(|task| tx.poll_flush(&mut output, task)), &mut task)
+            {
                 result.unwrap();
                 break;
             }
         }
         assert!(tx.bytes.is_empty());
         assert_eq!(output.bytes, expected);
-        assert!(matches!(tx.poll_flush(&mut output, &mut task), Poll::Ready(Ok(()))));
-        assert_eq!(output.bytes, expected, "a resumed flush must not send the frame twice");
+        assert!(matches!(
+            tx.poll_flush(&mut output, &mut task),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(
+            output.bytes, expected,
+            "a resumed flush must not send the frame twice"
+        );
     }
 
     #[test]

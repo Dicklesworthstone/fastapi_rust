@@ -778,9 +778,29 @@ pub struct Request {
     admitted_authority: Option<RequestAuthority>,
     headers: Headers,
     body: Body,
+    /// Completed JSON/form input is shared by dependency and handler extractors.
+    /// An unfinished read is distinct from an originally absent body.
+    buffered_body: Option<BufferedBody>,
     // Extensions for middleware/extractors
     #[allow(dead_code)] // Used in future implementation
     extensions: HashMap<std::any::TypeId, Box<dyn std::any::Any + Send + Sync>>,
+}
+
+enum BufferedBody {
+    Reading,
+    Complete(Vec<u8>),
+}
+
+impl fmt::Debug for BufferedBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reading => f.debug_tuple("Reading").finish(),
+            Self::Complete(bytes) => f
+                .debug_struct("Complete")
+                .field("len", &bytes.len())
+                .finish(),
+        }
+    }
 }
 
 impl Request {
@@ -801,6 +821,7 @@ impl Request {
             admitted_authority: None,
             headers: Headers::new(),
             body: Body::Empty,
+            buffered_body: None,
             extensions: HashMap::new(),
         }
     }
@@ -969,8 +990,31 @@ impl Request {
     }
 
     /// Take the body, replacing with Empty.
+    ///
+    /// Explicit consumption also discards buffered JSON/form input retained by
+    /// earlier extractors. Subsequent extractors cannot replay that old input.
     pub fn take_body(&mut self) -> Body {
+        self.buffered_body = None;
         std::mem::replace(&mut self.body, Body::Empty)
+    }
+
+    /// A failed or abandoned buffered read must not become optional absence.
+    pub(crate) fn buffered_body(&self) -> Result<Option<&[u8]>, ()> {
+        match &self.buffered_body {
+            None => Ok(None),
+            Some(BufferedBody::Reading) => Err(()),
+            Some(BufferedBody::Complete(bytes)) => Ok(Some(bytes)),
+        }
+    }
+
+    pub(crate) fn begin_buffering_body(&mut self) -> Body {
+        let body = self.take_body();
+        self.buffered_body = Some(BufferedBody::Reading);
+        body
+    }
+
+    pub(crate) fn complete_buffering_body(&mut self, bytes: Vec<u8>) {
+        self.buffered_body = Some(BufferedBody::Complete(bytes));
     }
 
     /// Trailing fields validated by the transport, separate from the initial headers.
@@ -996,11 +1040,14 @@ impl Request {
 
     /// Set the body.
     pub fn set_body(&mut self, body: Body) {
+        self.buffered_body = None;
         self.body = body;
     }
 
     pub(crate) fn restrict_body_limit(&mut self, max: usize) {
-        self.body = match self.take_body() {
+        // Changing the transport's limit does not replace its content. Keep a
+        // completed buffer; each extractor checks the new request limit again.
+        self.body = match std::mem::replace(&mut self.body, Body::Empty) {
             Body::Stream {
                 stream,
                 content_length,

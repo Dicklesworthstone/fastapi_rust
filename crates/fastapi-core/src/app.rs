@@ -385,6 +385,18 @@ pub trait ProviderParameter {
     fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry;
 }
 
+impl<T: fastapi_openapi::JsonSchema> ProviderParameter for crate::extract::Json<T> {
+    fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
+        entry.provider_body_schema::<T>("application/json", required, !required)
+    }
+}
+
+impl<T: fastapi_openapi::JsonSchema> ProviderParameter for crate::extract::Form<T> {
+    fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
+        entry.provider_body_schema::<T>("application/x-www-form-urlencoded", required, false)
+    }
+}
+
 impl<T: fastapi_openapi::JsonSchema> ProviderParameter for crate::extract::Query<T> {
     fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
         entry.query_schema::<T>(required)
@@ -442,15 +454,24 @@ pub trait ProviderParameterSchema {
     fn register_provider_parameter(self, entry: RouteEntry) -> RouteEntry;
 }
 
-impl<T: ProviderParameter> ProviderParameterSchema for &&std::marker::PhantomData<T> {
+impl<T: ProviderParameter + crate::FromRequest> ProviderParameterSchema
+    for &&std::marker::PhantomData<T>
+where
+    T::Error: 'static,
+{
     fn register_provider_parameter(self, entry: RouteEntry) -> RouteEntry {
-        T::register_parameter(entry, true)
+        // Preserve the outer extractor's exact error type, including Valid and
+        // Option wrappers, so exception handlers override the correct response.
+        T::register_parameter(entry.validation_error_schema::<T>(), true)
     }
 }
 
-impl<T> ProviderParameterSchema for &std::marker::PhantomData<T> {
+impl<T: crate::FromRequest> ProviderParameterSchema for &std::marker::PhantomData<T>
+where
+    T::Error: 'static,
+{
     fn register_provider_parameter(self, entry: RouteEntry) -> RouteEntry {
-        entry
+        entry.validation_error_schema::<T>()
     }
 }
 
@@ -459,10 +480,16 @@ struct RouteOpenApi {
     success_response: Option<(StatusCode, fastapi_openapi::Response)>,
     schemas: HashMap<String, fastapi_openapi::Schema>,
     request_body: Option<fastapi_openapi::RequestBody>,
+    /// Whole-body provider inputs constrain the same bytes as the handler.
+    /// Store them separately so later handler metadata cannot overwrite them.
+    provider_bodies: Vec<fastapi_openapi::RequestBody>,
     responses: HashMap<String, fastapi_openapi::Response>,
     validation_error_types: Vec<TypeId>,
     parameters: Vec<fastapi_openapi::Parameter>,
-    visited_providers: HashSet<TypeId>,
+    visited_providers: HashSet<(TypeId, bool)>,
+    /// Error type currently propagated through the provider graph, and whether
+    /// every conversion from that point to the route preserves its identity.
+    provider_error: Option<(TypeId, bool)>,
     path_schemas: HashMap<String, fastapi_openapi::Schema>,
     security: Vec<fn(&StateContainer) -> Option<fastapi_openapi::SecurityMetadata>>,
     security_schemes: HashMap<String, fastapi_openapi::SecurityScheme>,
@@ -486,6 +513,70 @@ fn insert_openapi_schema(
 }
 
 impl RouteOpenApi {
+    fn request_body_with_providers(
+        &self,
+        declared: Option<&fastapi_openapi::RequestBody>,
+    ) -> Option<fastapi_openapi::RequestBody> {
+        use fastapi_openapi::Schema;
+
+        let mut bodies = self
+            .request_body
+            .as_ref()
+            .or(declared)
+            .into_iter()
+            .chain(&self.provider_bodies);
+        let mut combined = bodies.next()?.clone();
+        let mut seen_schemas: HashMap<_, Vec<_>> = combined
+            .content
+            .iter()
+            .map(|(media_type, media)| {
+                let schemas = media
+                    .schema
+                    .as_ref()
+                    .map(|schema| {
+                        serde_json::to_value(schema).expect("OpenAPI schema must serialize")
+                    })
+                    .into_iter()
+                    .collect();
+                (media_type.clone(), schemas)
+            })
+            .collect();
+        for body in bodies {
+            combined.required |= body.required;
+            // Every extractor must accept the selected encoding. Advertising a
+            // union of disjoint encodings would promise requests that none of
+            // the handlers can consume successfully.
+            combined
+                .content
+                .retain(|media_type, _| body.content.contains_key(media_type));
+            assert!(
+                !combined.content.is_empty(),
+                "handler and dependency body extractors require incompatible media types"
+            );
+            for (media_type, media) in &mut combined.content {
+                let Some(additional) = &body.content[media_type].schema else {
+                    continue;
+                };
+                let value =
+                    serde_json::to_value(additional).expect("OpenAPI schema must serialize");
+                let seen = seen_schemas.entry(media_type.clone()).or_default();
+                if seen.contains(&value) {
+                    continue;
+                }
+                seen.push(value);
+                let Some(existing) = media.schema.take() else {
+                    media.schema = Some(additional.clone());
+                    continue;
+                };
+                // Compare complete schemas, including custom keywords and
+                // resource scopes. Never flatten away allOf constraints or
+                // merge object properties as an approximation of conjunction.
+                media.schema = Some(Schema::all_of(vec![existing, additional.clone()]));
+            }
+        }
+        Some(combined)
+    }
+
     /// URL parameters are text; absence-only schema null unions do not apply.
     fn parameter_schema(mut schema: fastapi_openapi::Schema) -> fastapi_openapi::Schema {
         while let fastapi_openapi::Schema::AnyOf(union) = &schema {
@@ -556,9 +647,7 @@ impl RouteOpenApi {
     }
 
     fn apply(&self, operation: &mut fastapi_openapi::Operation, handlers: &ExceptionHandlers) {
-        if let Some(body) = &self.request_body {
-            operation.request_body = Some(body.clone());
-        }
+        operation.request_body = self.request_body_with_providers(operation.request_body.as_ref());
         operation.responses.extend(self.responses.clone());
         if self
             .validation_error_types
@@ -834,7 +923,32 @@ impl RouteEntry {
     #[must_use]
     pub fn request_schema<T: fastapi_openapi::JsonSchema>(mut self, required: bool) -> Self {
         let schema = self.openapi.schema::<T>();
+        let schema = if required { schema } else { schema.nullable() };
         self.with_body_schema(schema, "application/json", required)
+    }
+
+    fn provider_body_schema<T: fastapi_openapi::JsonSchema>(
+        mut self,
+        media_type: &str,
+        required: bool,
+        nullable: bool,
+    ) -> Self {
+        let schema = self.openapi.schema::<T>();
+        let schema = if nullable { schema.nullable() } else { schema };
+        self.openapi
+            .provider_bodies
+            .push(fastapi_openapi::RequestBody {
+                required,
+                content: HashMap::from([(
+                    media_type.to_owned(),
+                    fastapi_openapi::MediaType {
+                        schema: Some(schema),
+                        example: None,
+                    },
+                )]),
+                description: None,
+            });
+        self
     }
 
     /// Add a named parameter to a combined JSON request body.
@@ -1104,16 +1218,48 @@ impl RouteEntry {
 
     /// Include authentication and transitive dependency parameter metadata for an extractor.
     #[must_use]
-    pub fn extractor_schema<T: crate::FromRequest>(self) -> Self {
-        T::register_dependency_inputs(self.security_schema::<T>())
+    pub fn extractor_schema<T: crate::FromRequest>(self) -> Self
+    where
+        T::Error: 'static,
+    {
+        self.security_schema::<T>().dependency_input_schema::<T>()
     }
 
-    pub(crate) fn visit_provider<T: 'static>(
+    /// Follow one input's dependency metadata without mistaking an inner error
+    /// for the outer extractor's response after an error-type conversion.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dependency_input_schema<T: crate::FromRequest>(mut self) -> Self
+    where
+        T::Error: 'static,
+    {
+        let previous = self.openapi.provider_error;
+        let error = TypeId::of::<T::Error>();
+        let visible = previous.is_none_or(|(outer, visible)| visible && outer == error);
+        self.openapi.provider_error = Some((error, visible));
+        let mut entry = T::register_dependency_inputs(self);
+        entry.openapi.provider_error = previous;
+        entry
+    }
+
+    pub(crate) fn visit_provider<T: 'static, E: 'static>(
         mut self,
         register: fn(Self) -> Self,
     ) -> Self {
-        if self.openapi.visited_providers.insert(TypeId::of::<T>()) {
-            register(self)
+        let previous = self.openapi.provider_error;
+        let error = TypeId::of::<E>();
+        let visible = previous.is_none_or(|(outer, visible)| visible && outer == error);
+        // A provider reached through a converted error still contributes its
+        // input shapes. A later identity path must also visit its error contract.
+        if self
+            .openapi
+            .visited_providers
+            .insert((TypeId::of::<T>(), visible))
+        {
+            self.openapi.provider_error = Some((error, visible));
+            let mut entry = register(self);
+            entry.openapi.provider_error = previous;
+            entry
         } else {
             self
         }
@@ -1135,10 +1281,14 @@ impl RouteEntry {
     where
         T::Error: 'static,
     {
-        if T::HAS_VALIDATION_RESPONSE {
-            self.openapi
-                .validation_error_types
-                .push(TypeId::of::<T::Error>());
+        let error = TypeId::of::<T::Error>();
+        if T::HAS_VALIDATION_RESPONSE
+            && self
+                .openapi
+                .provider_error
+                .is_none_or(|(outer, visible)| visible && outer == error)
+        {
+            self.openapi.validation_error_types.push(error);
         }
         self
     }
@@ -4028,6 +4178,304 @@ mod tests {
         fn schema_name() -> Option<&'static str> {
             Some("SharedAlias")
         }
+    }
+
+    #[test]
+    fn provider_bodies_preserve_complete_schema_constraints_and_reference_scopes() {
+        use fastapi_openapi::{JsonSchema, Schema};
+
+        struct Scoped;
+        impl JsonSchema for Scoped {
+            fn schema() -> Schema {
+                serde_json::from_value(serde_json::json!({
+                    "$id": "https://example.test/input",
+                    "$defs": {"Number": {"type": "integer", "minimum": 1}},
+                    "allOf": [{"properties": {"count": {"$ref": "#/$defs/Number"}}}],
+                    "type": "object",
+                    "minProperties": 1,
+                    "unevaluatedProperties": false,
+                    "x-contract": "retain all siblings"
+                }))
+                .unwrap()
+            }
+        }
+        struct Anonymous;
+        impl JsonSchema for Anonymous {
+            fn schema() -> Schema {
+                serde_json::from_value(serde_json::json!({
+                    "$defs": {"Label": {"type": "string", "minLength": 2}},
+                    "type": "object",
+                    "properties": {"label": {"$ref": "#/$defs/Label"}},
+                    "required": ["label"]
+                }))
+                .unwrap()
+            }
+        }
+
+        let entry =
+            RouteEntry::new(Method::Post, "/shared", test_handler).request_schema::<Scoped>(true);
+        let entry = <crate::Json<Anonymous> as ProviderParameter>::register_parameter(entry, true);
+        let entry = <crate::Json<Scoped> as ProviderParameter>::register_parameter(entry, true);
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(entry)
+            .build();
+        let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+        let body = &spec["paths"]["/shared"]["post"]["requestBody"];
+        let schema = &body["content"]["application/json"]["schema"];
+        assert_eq!(body["required"], true);
+        assert_eq!(schema["allOf"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            schema["allOf"][0],
+            serde_json::to_value(Scoped::schema()).unwrap()
+        );
+        assert_eq!(schema["allOf"][1]["required"], serde_json::json!(["label"]));
+        let reference = schema["allOf"][1]["properties"]["label"]["$ref"]
+            .as_str()
+            .unwrap();
+        let definition = spec.pointer(reference.strip_prefix('#').unwrap()).unwrap();
+        assert_eq!(definition["type"], "string");
+        assert_eq!(definition["minLength"], 2);
+        assert_eq!(
+            spec,
+            serde_json::to_value(app.openapi_builder().build()).unwrap()
+        );
+    }
+
+    #[test]
+    fn provider_body_validation_responses_respect_exact_exception_handlers() {
+        for custom_json in [false, true] {
+            let json = (&&std::marker::PhantomData::<Option<crate::Json<u32>>>)
+                .register_provider_parameter(RouteEntry::new(Method::Post, "/json", test_handler));
+            let form = (&&std::marker::PhantomData::<crate::Form<HashMap<String, String>>>)
+                .register_provider_parameter(RouteEntry::new(Method::Post, "/form", test_handler));
+            let mut builder = App::builder()
+                .openapi(OpenApiConfig::new())
+                .route_entry(json)
+                .route_entry(form);
+            if custom_json {
+                builder = builder.exception_handler(|_, _: crate::extract::JsonExtractError| {
+                    Response::with_status(crate::StatusCode::BAD_REQUEST)
+                });
+            }
+            let app = builder.build();
+            let spec: serde_json::Value =
+                serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+            let json = &spec["paths"]["/json"]["post"];
+            assert_eq!(json["responses"].get("422").is_some(), !custom_json);
+            assert!(
+                spec["paths"]["/form"]["post"]["responses"]
+                    .get("422")
+                    .is_some()
+            );
+            assert_eq!(json["requestBody"]["required"], false);
+            assert_eq!(
+                json["requestBody"]["content"]["application/json"]["schema"]["type"],
+                serde_json::json!(["integer", "null"])
+            );
+        }
+    }
+
+    #[test]
+    fn validated_provider_bodies_register_the_wrapped_error_type() {
+        #[derive(serde::Deserialize)]
+        struct ValidatedInput {}
+
+        impl crate::validation::Validate for ValidatedInput {
+            fn validate(&self) -> Result<(), Box<crate::ValidationErrors>> {
+                Ok(())
+            }
+        }
+        impl fastapi_openapi::JsonSchema for ValidatedInput {
+            fn schema() -> fastapi_openapi::Schema {
+                fastapi_openapi::Schema::object(HashMap::new(), Vec::new())
+            }
+        }
+        type JsonInput = crate::extract::Valid<crate::Json<ValidatedInput>>;
+        type FormInput = crate::extract::Valid<crate::Form<ValidatedInput>>;
+        type JsonError = crate::extract::ValidExtractError<crate::extract::JsonExtractError>;
+        type FormError = crate::extract::ValidExtractError<crate::extract::FormExtractError>;
+        for wrapped_handler in [false, true] {
+            let json = (&&std::marker::PhantomData::<Option<JsonInput>>)
+                .register_provider_parameter(RouteEntry::new(Method::Post, "/json", test_handler));
+            let form = (&&std::marker::PhantomData::<FormInput>)
+                .register_provider_parameter(RouteEntry::new(Method::Post, "/form", test_handler));
+            let mut builder = App::builder()
+                .openapi(OpenApiConfig::new())
+                .route_entry(json)
+                .route_entry(form)
+                .exception_handler(|_, _: crate::extract::JsonExtractError| Response::ok())
+                .exception_handler(|_, _: crate::extract::FormExtractError| Response::ok());
+            if wrapped_handler {
+                builder = builder
+                    .exception_handler(|_, _: JsonError| Response::ok())
+                    .exception_handler(|_, _: FormError| Response::ok());
+            }
+            let app = builder.build();
+            let spec: serde_json::Value =
+                serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+            for path in ["/json", "/form"] {
+                assert_eq!(
+                    spec["paths"][path]["post"]["responses"]
+                        .get("422")
+                        .is_some(),
+                    !wrapped_handler
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn converted_provider_paths_do_not_hide_later_identity_paths_or_duplicate_inputs() {
+        struct Child;
+        struct Intermediate;
+        struct Converted;
+        struct SharedQuery;
+        impl crate::extract::QueryName for SharedQuery {
+            const NAME: &'static str = "shared";
+        }
+        fn child(entry: RouteEntry) -> RouteEntry {
+            (&&std::marker::PhantomData::<crate::Json<u32>>)
+                .register_provider_parameter(entry)
+                .query_param_schema::<u32, SharedQuery>(true)
+        }
+        fn intermediate(entry: RouteEntry) -> RouteEntry {
+            entry.visit_provider::<Child, crate::extract::JsonExtractError>(child)
+        }
+        fn converted(entry: RouteEntry) -> RouteEntry {
+            entry.visit_provider::<Intermediate, crate::extract::JsonExtractError>(intermediate)
+        }
+        for direct in [None, Some(false), Some(true)] {
+            for custom in [false, true] {
+                let mut entry = RouteEntry::new(Method::Post, "/body", test_handler);
+                if direct == Some(true) {
+                    entry = entry.visit_provider::<Intermediate, crate::extract::JsonExtractError>(
+                        intermediate,
+                    );
+                }
+                entry = entry.visit_provider::<Converted, crate::HttpError>(converted);
+                if direct == Some(false) {
+                    entry = entry.visit_provider::<Intermediate, crate::extract::JsonExtractError>(
+                        intermediate,
+                    );
+                }
+                assert!(entry.openapi.provider_error.is_none());
+                let mut builder = App::builder()
+                    .openapi(OpenApiConfig::new())
+                    .route_entry(entry);
+                if custom {
+                    builder = builder
+                        .exception_handler(|_, _: crate::extract::JsonExtractError| Response::ok());
+                }
+                let app = builder.build();
+                let spec: serde_json::Value =
+                    serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+                let operation = &spec["paths"]["/body"]["post"];
+                assert_eq!(
+                    operation["responses"].get("422").is_some(),
+                    direct.is_some() && !custom
+                );
+                assert_eq!(operation["parameters"].as_array().unwrap().len(), 1);
+                assert_eq!(operation["parameters"][0]["name"], "shared");
+                assert_eq!(
+                    operation["requestBody"]["content"]["application/json"]["schema"]["type"],
+                    "integer"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn provider_error_visibility_respects_wrappers_before_nested_dependencies() {
+        use crate::{FromDependency, FromRequest};
+
+        #[derive(Clone)]
+        struct Child(u32);
+        impl FromDependency for Child {
+            type Error = crate::extract::JsonExtractError;
+            fn register_dependency_inputs(entry: RouteEntry) -> RouteEntry {
+                (&&std::marker::PhantomData::<crate::Json<u32>>).register_provider_parameter(entry)
+            }
+            async fn from_dependency(
+                ctx: &RequestContext,
+                req: &mut Request,
+            ) -> Result<Self, Self::Error> {
+                crate::Json::<u32>::from_request(ctx, req)
+                    .await
+                    .map(|value| Self(value.0))
+            }
+        }
+        impl crate::validation::Validate for Child {
+            fn validate(&self) -> Result<(), Box<crate::ValidationErrors>> {
+                if self.0 > 0 {
+                    Ok(())
+                } else {
+                    Err(Box::new(crate::ValidationErrors::single(
+                        crate::ValidationError::new("greater_than", crate::error::loc::body()),
+                    )))
+                }
+            }
+        }
+        type Wrapped = crate::extract::Valid<crate::Depends<Child>>;
+        type WrappedError = crate::extract::ValidExtractError<crate::extract::JsonExtractError>;
+        struct Converted;
+        fn converted(entry: RouteEntry) -> RouteEntry {
+            (&&std::marker::PhantomData::<Wrapped>)
+                .register_provider_parameter(entry)
+                .dependency_input_schema::<Wrapped>()
+        }
+        for custom in [false, true] {
+            let direct = RouteEntry::new(Method::Post, "/direct", test_handler)
+                .extractor_schema::<Wrapped>()
+                .validation_error_schema::<Wrapped>();
+            let converted =
+                RouteEntry::new(Method::Post, "/converted", test_handler)
+                    .visit_provider::<Converted, crate::extract::JsonExtractError>(converted);
+            let mut builder = App::builder()
+                .openapi(OpenApiConfig::new())
+                .route_entry(direct)
+                .route_entry(converted);
+            if custom {
+                builder = builder.exception_handler(|_, _: WrappedError| Response::ok());
+            }
+            let app = builder.build();
+            let spec: serde_json::Value =
+                serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+            assert_eq!(
+                spec["paths"]["/direct"]["post"]["responses"]
+                    .get("422")
+                    .is_some(),
+                !custom
+            );
+            assert!(
+                spec["paths"]["/converted"]["post"]["responses"]
+                    .get("422")
+                    .is_none()
+            );
+            for path in ["/direct", "/converted"] {
+                assert_eq!(
+                    spec["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]
+                        ["type"],
+                    "integer"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "handler and dependency body extractors require incompatible media types"
+    )]
+    fn provider_body_contract_rejects_incompatible_encodings() {
+        let entry = RouteEntry::new(Method::Post, "/incompatible", test_handler)
+            .request_schema::<u32>(true);
+        let entry = <crate::Form<HashMap<String, String>> as ProviderParameter>::register_parameter(
+            entry, true,
+        );
+        let _ = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(entry)
+            .build();
     }
 
     #[test]

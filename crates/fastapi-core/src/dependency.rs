@@ -414,7 +414,7 @@ where
     type Error = T::Error;
 
     fn register_dependency_inputs(entry: crate::RouteEntry) -> crate::RouteEntry {
-        entry.visit_provider::<CleanupProvider<T>>(T::register_dependency_inputs)
+        entry.visit_provider::<CleanupProvider<T>, T::Error>(T::register_dependency_inputs)
     }
 
     fn is_missing(error: &Self::Error) -> bool {
@@ -1046,7 +1046,7 @@ where
     type Error = T::Error;
 
     fn register_dependency_inputs(entry: crate::RouteEntry) -> crate::RouteEntry {
-        entry.visit_provider::<T>(T::register_dependency_inputs)
+        entry.visit_provider::<T, T::Error>(T::register_dependency_inputs)
     }
 
     fn is_missing(error: &Self::Error) -> bool {

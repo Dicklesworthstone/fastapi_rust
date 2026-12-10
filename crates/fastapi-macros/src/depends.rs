@@ -235,7 +235,7 @@ pub(crate) fn expand(options: Options, mut function: ItemFn) -> syn::Result<Toke
             #(
                 let __entry = (&&::core::marker::PhantomData::<#provider_inputs>)
                     .register_provider_parameter(__entry);
-                let __entry = <#provider_inputs as fastapi_core::FromRequest>::register_dependency_inputs(__entry);
+                let __entry = __entry.dependency_input_schema::<#provider_inputs>();
             )*
             __entry
         }
@@ -253,6 +253,18 @@ pub(crate) fn expand(options: Options, mut function: ItemFn) -> syn::Result<Toke
             <#ty as fastapi_core::FromRequest>::security_metadata_with_state(state)
         }
     });
+    // Metadata compares exact outward error types. Keep this bound on the
+    // generated dependency implementation so generic provider functions remain
+    // callable independently of registration and exception-handler metadata.
+    let mut dependency_generics = signature.generics.clone();
+    for input in &provider_inputs {
+        dependency_generics
+            .make_where_clause()
+            .predicates
+            .push(syn::parse_quote!(<#input as fastapi_core::FromRequest>::Error: 'static));
+    }
+    let (dependency_impl_generics, _, dependency_where_clause) =
+        dependency_generics.split_for_impl();
     Ok(quote! {
         #function
         #declaration
@@ -261,7 +273,7 @@ pub(crate) fn expand(options: Options, mut function: ItemFn) -> syn::Result<Toke
         const _: () = {
             #(#markers)*
 
-            impl #impl_generics #provider_trait for #provider_type #where_clause {
+            impl #dependency_impl_generics #provider_trait for #provider_type #dependency_where_clause {
                 #associated
                 type Error = #error;
                 #inputs

@@ -137,6 +137,63 @@ async fn collect_body_limited(
     }
 }
 
+fn unfinished_buffered_body() -> BodyReadError {
+    BodyReadError::Stream(RequestBodyStreamError::Io(
+        "request body was consumed by an unfinished buffered read".to_owned(),
+    ))
+}
+
+/// JSON and URL-encoded form readers share the original bytes, not decoded
+/// values. Each reader keeps its own type, media policy and size limit. Store a
+/// buffer only after EOF and a final checkpoint; a failed or dropped read must
+/// never make a later optional extractor report absent input.
+async fn shared_body_limited<'a>(
+    ctx: &RequestContext,
+    req: &'a mut Request,
+    limit: usize,
+) -> Result<&'a [u8], BodyReadError> {
+    body_read_checkpoint(ctx)?;
+    if req
+        .buffered_body()
+        .map_err(|()| unfinished_buffered_body())?
+        .is_none()
+    {
+        let declared_length = match req.body() {
+            // Zero is also used as an untrusted empty hint by custom streams.
+            // Read their actual input; a positive declared size must match EOF.
+            Body::Stream { content_length, .. } => content_length.filter(|length| *length > 0),
+            Body::Empty | Body::Bytes(_) => None,
+        };
+        let bytes = collect_body_limited(ctx, req.begin_buffering_body(), limit).await?;
+        body_read_checkpoint(ctx)?;
+        if declared_length.is_some_and(|length| bytes.len() < length) {
+            return Err(BodyReadError::Stream(
+                RequestBodyStreamError::ConnectionClosed,
+            ));
+        }
+        if declared_length.is_some_and(|length| bytes.len() > length) {
+            return Err(BodyReadError::Stream(
+                RequestBodyStreamError::InvalidFraming(
+                    "request body exceeded its declared length".to_owned(),
+                ),
+            ));
+        }
+        req.complete_buffering_body(bytes);
+    }
+    body_read_checkpoint(ctx)?;
+    let bytes = req
+        .buffered_body()
+        .map_err(|()| unfinished_buffered_body())?
+        .expect("a successful buffered read retains its bytes");
+    if bytes.len() > limit {
+        return Err(BodyReadError::Stream(RequestBodyStreamError::TooLarge {
+            received: bytes.len(),
+            max: limit,
+        }));
+    }
+    Ok(bytes)
+}
+
 /// Put a probed chunk back before the remaining request stream. Optional
 /// multipart extraction must preserve incremental parsing and spool-backed files.
 struct PrefixedBodyStream {
@@ -168,7 +225,18 @@ async fn optional_body_present(
     limit: usize,
 ) -> Result<bool, BodyReadError> {
     body_read_checkpoint(ctx)?;
-    match req.take_body() {
+    let body = req.take_body();
+    probe_body_present(ctx, req, body, limit).await
+}
+
+async fn probe_body_present(
+    ctx: &RequestContext,
+    req: &mut Request,
+    body: Body,
+    limit: usize,
+) -> Result<bool, BodyReadError> {
+    body_read_checkpoint(ctx)?;
+    match body {
         Body::Empty => Ok(false),
         Body::Bytes(bytes) => {
             if bytes.len() > limit {
@@ -654,6 +722,302 @@ mod body_read_tests {
                 Err(JsonExtractError::Cancelled)
             ));
             assert_eq!(reads.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn shared_json_keeps_original_numbers_for_each_model_and_named_field() {
+        #[derive(Debug, serde::Deserialize)]
+        struct WideInput {
+            value: u128,
+        }
+
+        let ctx = context();
+        let body = format!(r#"{{"value":{}}}"#, u128::MAX);
+        let (mut request, reads) = ready_request("application/json", b"", body.as_bytes());
+        let first = futures_executor::block_on(Json::<WideInput>::from_request(&ctx, &mut request))
+            .unwrap();
+        assert_eq!(first.value, u128::MAX);
+        let second =
+            futures_executor::block_on(Option::<Json<WideInput>>::from_request(&ctx, &mut request))
+                .unwrap()
+                .unwrap();
+        assert_eq!(second.value, u128::MAX);
+        let mut fields =
+            futures_executor::block_on(JsonBodyFields::from_request(&ctx, &mut request, true))
+                .unwrap();
+        assert_eq!(fields.take::<Json<u128>>("value").unwrap().0, u128::MAX);
+        assert_eq!(reads.load(Ordering::SeqCst), READY_PREFIX_LEN);
+        assert!(matches!(request.body(), Body::Empty));
+        let debug = format!("{request:?}");
+        assert!(debug.contains("Complete { len:"));
+        assert!(!debug.contains(&format!("{:?}", body.as_bytes())));
+    }
+
+    #[test]
+    fn shared_form_keeps_repeated_fields_for_models_and_named_parameters() {
+        #[derive(Debug, serde::Deserialize)]
+        struct RepeatedInput {
+            value: Vec<u32>,
+        }
+
+        let ctx = context();
+        let (mut request, reads) = ready_request(FORM_TYPE, b"", b"value=1&value=2");
+        let first =
+            futures_executor::block_on(Form::<Input>::from_request(&ctx, &mut request)).unwrap();
+        assert_eq!(first.value, 2);
+        let second = futures_executor::block_on(Option::<Form<RepeatedInput>>::from_request(
+            &ctx,
+            &mut request,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(second.value, [1, 2]);
+        let mut fields =
+            futures_executor::block_on(NamedFormFields::read(&ctx, &mut request)).unwrap();
+        assert_eq!(fields.required::<Vec<u32>>("value").unwrap(), [1, 2]);
+        assert_eq!(reads.load(Ordering::SeqCst), READY_PREFIX_LEN);
+
+        let restricted = RequestContext::with_body_limit(asupersync::Cx::for_testing(), 2, 4);
+        let error = futures_executor::block_on(Option::<Form<Input>>::from_request(
+            &restricted,
+            &mut request,
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            error.kind,
+            FormExtractErrorKind::PayloadTooLarge { size: 15, limit: 4 }
+        ));
+        request
+            .headers_mut()
+            .insert("content-type", b"text/plain".to_vec());
+        let error = futures_executor::block_on(Form::<Input>::from_request(&ctx, &mut request))
+            .unwrap_err();
+        assert!(matches!(
+            error.kind,
+            FormExtractErrorKind::WrongContentType { .. }
+        ));
+    }
+
+    #[test]
+    fn shared_json_rechecks_policy_and_explicit_body_changes_invalidate_it() {
+        let ctx = context();
+        let mut request = request("application/json", Body::Bytes(b"42".to_vec()));
+        assert_eq!(
+            futures_executor::block_on(Json::<u32>::from_request(&ctx, &mut request))
+                .unwrap()
+                .0,
+            42
+        );
+
+        request.insert_extension(JsonConfig::new().limit(1));
+        assert!(matches!(
+            futures_executor::block_on(Json::<u32>::from_request(&ctx, &mut request)),
+            Err(JsonExtractError::PayloadTooLarge { size: 2, limit: 1 })
+        ));
+        request.insert_extension(JsonConfig::new().content_type("application/vnd.test+json"));
+        assert!(matches!(
+            futures_executor::block_on(Json::<u32>::from_request(&ctx, &mut request)),
+            Err(JsonExtractError::UnsupportedMediaType { .. })
+        ));
+        request.insert_extension(JsonConfig::new());
+
+        request.restrict_body_limit(1);
+        let restricted = RequestContext::with_body_limit(asupersync::Cx::for_testing(), 2, 1);
+        assert!(matches!(
+            futures_executor::block_on(Json::<u32>::from_request(&restricted, &mut request)),
+            Err(JsonExtractError::PayloadTooLarge { size: 2, limit: 1 })
+        ));
+        assert_eq!(
+            futures_executor::block_on(Json::<u32>::from_request(&ctx, &mut request))
+                .unwrap()
+                .0,
+            42
+        );
+
+        request.set_body(Body::Bytes(b"7".to_vec()));
+        assert_eq!(
+            futures_executor::block_on(Json::<u32>::from_request(&ctx, &mut request))
+                .unwrap()
+                .0,
+            7
+        );
+        assert!(matches!(request.take_body(), Body::Empty));
+        assert!(
+            futures_executor::block_on(Option::<Json<u32>>::from_request(&ctx, &mut request),)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn shared_body_rechecks_cancellation_and_deadlines_before_reuse() {
+        let ctx = context();
+        let mut json = request("application/json", Body::Bytes(b"42".to_vec()));
+        futures_executor::block_on(Json::<u32>::from_request(&ctx, &mut json)).unwrap();
+        let mut form = request(FORM_TYPE, Body::Bytes(b"value=42".to_vec()));
+        futures_executor::block_on(Form::<Input>::from_request(&ctx, &mut form)).unwrap();
+
+        let expired = context().with_deadline(asupersync::Time::ZERO);
+        assert!(matches!(
+            futures_executor::block_on(Option::<Json<u32>>::from_request(&expired, &mut json),),
+            Err(JsonExtractError::DeadlineExceeded)
+        ));
+        let error =
+            futures_executor::block_on(Option::<Form<Input>>::from_request(&expired, &mut form))
+                .unwrap_err();
+        assert!(matches!(error.kind, FormExtractErrorKind::DeadlineExceeded));
+
+        ctx.cx().cancel_fast(asupersync::types::CancelKind::User);
+        assert!(matches!(
+            futures_executor::block_on(Json::<u32>::from_request(&ctx, &mut json),),
+            Err(JsonExtractError::Cancelled)
+        ));
+        let error =
+            futures_executor::block_on(Form::<Input>::from_request(&ctx, &mut form)).unwrap_err();
+        assert!(matches!(error.kind, FormExtractErrorKind::Cancelled));
+    }
+
+    #[test]
+    fn shared_body_does_not_turn_incomplete_reads_into_optional_absence() {
+        let ctx = context();
+        for length in [1, 3] {
+            let body =
+                Body::streaming_with_size(asupersync::stream::iter([Ok(b"42".to_vec())]), length);
+            let mut json = request("application/json", body);
+            assert!(matches!(
+                futures_executor::block_on(Json::<u32>::from_request(&ctx, &mut json),),
+                Err(JsonExtractError::ReadError { .. })
+            ));
+            assert!(matches!(
+                futures_executor::block_on(Option::<Json<u32>>::from_request(&ctx, &mut json),),
+                Err(JsonExtractError::ReadError { .. })
+            ));
+        }
+
+        let chunks = [
+            Ok(b"value=42".to_vec()),
+            Err(RequestBodyStreamError::ConnectionClosed),
+        ];
+        let mut form = request(FORM_TYPE, Body::streaming(asupersync::stream::iter(chunks)));
+        let error =
+            futures_executor::block_on(Form::<Input>::from_request(&ctx, &mut form)).unwrap_err();
+        assert!(matches!(error.kind, FormExtractErrorKind::ReadError(_)));
+        let error =
+            futures_executor::block_on(Option::<Form<Input>>::from_request(&ctx, &mut form))
+                .unwrap_err();
+        assert!(matches!(error.kind, FormExtractErrorKind::ReadError(_)));
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let body = PendingBody {
+            polls: Arc::new(AtomicUsize::new(0)),
+            dropped: Arc::clone(&dropped),
+        };
+        let mut json = request("application/json", Body::streaming(body));
+        let mut extraction = Box::pin(Json::<u32>::from_request(&ctx, &mut json));
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(extraction.as_mut().poll(&mut task).is_pending());
+        drop(extraction);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(matches!(
+            futures_executor::block_on(Option::<Json<u32>>::from_request(&ctx, &mut json),),
+            Err(JsonExtractError::ReadError { .. })
+        ));
+        json.set_body(Body::Bytes(b"7".to_vec()));
+        assert_eq!(
+            futures_executor::block_on(Json::<u32>::from_request(&ctx, &mut json))
+                .unwrap()
+                .0,
+            7
+        );
+    }
+
+    #[test]
+    fn shared_json_reparses_each_type_and_preserves_optional_null() {
+        let ctx = context();
+        let mut request = request("application/json", Body::Bytes(br#""hello""#.to_vec()));
+        assert!(matches!(
+            futures_executor::block_on(Json::<u32>::from_request(&ctx, &mut request),),
+            Err(JsonExtractError::DeserializeError { .. })
+        ));
+        assert_eq!(
+            futures_executor::block_on(Json::<String>::from_request(&ctx, &mut request))
+                .unwrap()
+                .0,
+            "hello"
+        );
+        request.set_body(Body::Bytes(b"null".to_vec()));
+        for _ in 0..2 {
+            assert!(
+                futures_executor::block_on(Option::<Json<u32>>::from_request(&ctx, &mut request),)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(matches!(
+            futures_executor::block_on(Json::<u32>::from_request(&ctx, &mut request),),
+            Err(JsonExtractError::DeserializeError { .. })
+        ));
+    }
+
+    #[test]
+    fn optional_form_probe_failures_and_drops_remain_errors_on_reuse() {
+        let ctx = context();
+        let mut failed = request(
+            FORM_TYPE,
+            Body::streaming(asupersync::stream::iter([Err(
+                RequestBodyStreamError::ConnectionClosed,
+            )])),
+        );
+        for _ in 0..2 {
+            let error =
+                futures_executor::block_on(Option::<Form<Input>>::from_request(&ctx, &mut failed))
+                    .unwrap_err();
+            assert!(matches!(error.kind, FormExtractErrorKind::ReadError(_)));
+        }
+
+        let restricted = RequestContext::with_body_limit(asupersync::Cx::for_testing(), 2, 4);
+        let mut oversized = request(FORM_TYPE, Body::Bytes(b"value=42".to_vec()));
+        let error = futures_executor::block_on(Option::<Form<Input>>::from_request(
+            &restricted,
+            &mut oversized,
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            error.kind,
+            FormExtractErrorKind::PayloadTooLarge { .. }
+        ));
+        let error =
+            futures_executor::block_on(Option::<Form<Input>>::from_request(&ctx, &mut oversized))
+                .unwrap_err();
+        assert!(matches!(error.kind, FormExtractErrorKind::ReadError(_)));
+
+        for cancel in [false, true] {
+            let ctx = context();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let body = PendingBody {
+                polls: Arc::new(AtomicUsize::new(0)),
+                dropped: Arc::clone(&dropped),
+            };
+            let mut request = request(FORM_TYPE, Body::streaming(body));
+            let mut extraction = Box::pin(Option::<Form<Input>>::from_request(&ctx, &mut request));
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(extraction.as_mut().poll(&mut task).is_pending());
+            if cancel {
+                ctx.cx().cancel_fast(asupersync::types::CancelKind::User);
+                let Poll::Ready(Err(error)) = extraction.as_mut().poll(&mut task) else {
+                    panic!("cancelled optional form extraction must stop");
+                };
+                assert!(matches!(error.kind, FormExtractErrorKind::Cancelled));
+            }
+            drop(extraction);
+            assert!(dropped.load(Ordering::SeqCst));
+            let error = futures_executor::block_on(Option::<Form<Input>>::from_request(
+                &context(),
+                &mut request,
+            ))
+            .unwrap_err();
+            assert!(matches!(error.kind, FormExtractErrorKind::ReadError(_)));
         }
     }
 }
@@ -1634,7 +1998,7 @@ impl<T: DeserializeOwned> FromRequest for Json<T> {
         if bytes.is_empty() {
             return Ok(None);
         }
-        serde_json::from_slice::<Option<T>>(&bytes)
+        serde_json::from_slice::<Option<T>>(bytes)
             .map(|value| value.map(Json))
             .map_err(|error| JsonExtractError::DeserializeError {
                 message: error.to_string(),
@@ -1645,7 +2009,7 @@ impl<T: DeserializeOwned> FromRequest for Json<T> {
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         let bytes = read_json_body(ctx, req, false).await?;
-        serde_json::from_slice(&bytes)
+        serde_json::from_slice(bytes)
             .map(Json)
             .map_err(|e| JsonExtractError::DeserializeError {
                 message: e.to_string(),
@@ -1657,11 +2021,11 @@ impl<T: DeserializeOwned> FromRequest for Json<T> {
 
 /// Share the content-type and body-limit policy between whole-model and named
 /// JSON extraction. Only an optional, empty body may omit its content type.
-async fn read_json_body(
+async fn read_json_body<'a>(
     ctx: &RequestContext,
-    req: &mut Request,
+    req: &'a mut Request,
     allow_empty: bool,
-) -> Result<Vec<u8>, JsonExtractError> {
+) -> Result<&'a [u8], JsonExtractError> {
     body_read_checkpoint(ctx).map_err(JsonExtractError::from)?;
     let content_type =
         content_type_header(req).map_err(|error| JsonExtractError::InvalidContentType {
@@ -1688,11 +2052,7 @@ async fn read_json_body(
     }
 
     let limit = config.limit.min(ctx.max_body_size());
-    let declared_nonempty = matches!(
-        req.body(),
-        Body::Stream { content_length: Some(length), .. } if *length > 0
-    );
-    let bytes = collect_body_limited(ctx, req.take_body(), limit)
+    let bytes = shared_body_limited(ctx, req, limit)
         .await
         .map_err(|error| match error {
             BodyReadError::Stream(RequestBodyStreamError::TooLarge { received, .. }) => {
@@ -1704,11 +2064,6 @@ async fn read_json_body(
             other => JsonExtractError::from(other),
         })?;
     body_read_checkpoint(ctx).map_err(JsonExtractError::from)?;
-    if allow_empty && bytes.is_empty() && declared_nonempty {
-        return Err(JsonExtractError::ReadError {
-            message: RequestBodyStreamError::ConnectionClosed.to_string(),
-        });
-    }
     if !bytes.is_empty()
         && let Some(error) = content_type_error
     {
@@ -1737,7 +2092,7 @@ impl JsonBodyFields {
         if !required && bytes.is_empty() {
             return Ok(Self(std::collections::HashMap::new()));
         }
-        serde_json::from_slice(&bytes).map(Self).map_err(|error| {
+        serde_json::from_slice(bytes).map(Self).map_err(|error| {
             JsonExtractError::DeserializeError {
                 message: error.to_string(),
                 line: Some(error.line()),
@@ -8581,14 +8936,31 @@ async fn optional_form_present(
         kind: FormExtractErrorKind::InvalidContentType(error.to_string()),
     })?;
     let limit = DEFAULT_JSON_LIMIT.min(ctx.max_body_size());
-    optional_body_present(ctx, req, limit)
+    if let Some(bytes) = req
+        .buffered_body()
+        .map_err(|()| FormExtractError::from(unfinished_buffered_body()))?
+    {
+        if bytes.len() > limit {
+            return Err(FormExtractError::payload_too_large(bytes.len(), limit));
+        }
+        return Ok(!bytes.is_empty());
+    }
+    // Preserve the unfinished state while probing optional form input, too.
+    // A nonempty prefix restores the stream before normal form extraction;
+    // only successful EOF can mark absent input as reusable.
+    let body = req.begin_buffering_body();
+    let present = probe_body_present(ctx, req, body, limit)
         .await
         .map_err(|error| match error {
             BodyReadError::Stream(RequestBodyStreamError::TooLarge { received, .. }) => {
                 FormExtractError::payload_too_large(received, limit)
             }
             other => FormExtractError::from(other),
-        })
+        })?;
+    if !present {
+        req.complete_buffering_body(Vec::new());
+    }
+    Ok(present)
 }
 
 impl<T> FromRequest for Form<T>
@@ -8628,7 +9000,7 @@ where
 
         // Read body
         let limit = DEFAULT_JSON_LIMIT.min(ctx.max_body_size());
-        let body = collect_body_limited(ctx, req.take_body(), limit)
+        let body = shared_body_limited(ctx, req, limit)
             .await
             .map_err(|e| match e {
                 BodyReadError::Stream(RequestBodyStreamError::TooLarge { received, .. }) => {
@@ -8637,7 +9009,7 @@ where
                 other => FormExtractError::from(other),
             })?;
         body_read_checkpoint(ctx).map_err(FormExtractError::from)?;
-        let body_str = std::str::from_utf8(&body)
+        let body_str = std::str::from_utf8(body)
             .map_err(|e| FormExtractError::read_error(format!("Invalid UTF-8: {}", e)))?;
 
         deserialize_form(body_str).map(Form)
@@ -11052,6 +11424,11 @@ mod optional_tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(input.value, 42);
+        let replay =
+            futures_executor::block_on(Option::<Form<Input>>::from_request(&ctx, &mut present))
+                .unwrap()
+                .unwrap();
+        assert_eq!(replay.value, 42);
 
         for (body, too_large) in [
             (

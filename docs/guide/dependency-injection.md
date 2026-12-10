@@ -95,6 +95,69 @@ extractors and provider code reading raw request data can supply
 `register_dependency_inputs` explicitly. Runtime overrides retain the
 registered provider's published contract.
 
+### JSON and form bodies shared with handlers
+
+`Json<T>` and URL-encoded `Form<T>` providers can read the same body as other
+providers and the route handler. The framework buffers a successful body read
+once, then deserializes each consumer's own type from those original bytes. This
+also works through nested dependencies, application/router guards, cleanup
+providers, and `NoCache` resolutions. `NoCache` still runs the provider again;
+it does not reread the transport stream.
+
+```rust
+use fastapi_rust::prelude::*;
+use fastapi_rust::JsonExtractError;
+
+#[derive(Deserialize, JsonSchema)]
+struct TenantInput {
+    tenant: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CreateInput {
+    name: String,
+}
+
+#[depends(provider = Tenant)]
+fn tenant(input: Json<TenantInput>) -> Result<String, JsonExtractError> {
+    Ok(input.0.tenant)
+}
+
+#[post("/items")]
+async fn create(tenant: Depends<Tenant>, input: Json<CreateInput>) -> Json<String> {
+    Json(format!("{}:{}", tenant.into_inner().0, input.0.name))
+}
+```
+
+This route accepts `{"tenant":"team-a","name":"item"}`. Each whole-body
+consumer sees that same document; adding a provider does not wrap the document
+in another object. Named handler body fields keep their existing embedding
+rules. A whole-body dependency used with those fields sees their complete outer
+object. This is shared whole-body extraction, not automatic flattening of named
+body parameters throughout the dependency graph.
+
+When the provider's model implements `JsonSchema`, its body contract appears in
+OpenAPI even if the handler has no body argument. Contracts for the same media
+type combine with `allOf`, so every consumer's constraints are retained. A body
+is required if any consumer requires it. Identical repeated contracts are
+deduplicated, and incompatible fixed media types are rejected when constructing
+the document. Custom providers can declare contracts through
+`register_dependency_inputs`.
+
+Default validation-response metadata follows error types through the dependency
+graph and honors exact custom exception handlers. If a provider converts an
+extractor's error into a different error type, declare the resulting response
+contract explicitly; the framework does not assume that conversion still
+returns a validation response. A shared provider reached through another path
+keeps that path's error contract.
+
+Reusing bytes still checks the current extractor limit, request limit,
+Content-Type, cancellation, and deadline. Optional consumers preserve genuine
+absence; malformed input and interrupted reads do not become `None`. Explicit
+`Request::set_body` and `Request::take_body` invalidate the shared buffered data.
+Raw streams and multipart uploads retain their existing ownership and
+consumption behavior.
+
 ### Scopes and Caching
 
 Dependency caching and resource lifetime are independent. By default, a provider
@@ -143,9 +206,11 @@ a cached provider used by both resolves once. Typed failures use the application
 exception handler for the exact rejection type, just as handler extractors do.
 The constructor also carries the extractor's authentication requirements and
 default validation-response metadata into every affected OpenAPI operation.
-It does not inspect provider implementations to infer their query or body inputs.
-A body-consuming extractor still consumes the body; share its value through a
-cached provider when later handler extraction needs it.
+Generated function providers also carry their declared query/header/cookie and
+schema-capable JSON/form inputs through nested providers. The framework does
+not inspect arbitrary provider function bodies. JSON and URL-encoded form
+extractors share completed buffered input as described above; other body
+consumers retain their ordinary ownership rules.
 
 The same `RouterDependency` values work with `APIRouter::dependency` and
 `IncludeConfig::dependency`. Custom asynchronous guards can use

@@ -441,3 +441,607 @@ fn plain_provider_arguments_share_route_input_rules_and_metadata() {
         .header("x-score", "bad").send().status_code(), 422);
     assert_eq!(client.get("/provider-inputs?id=1").send().status_code(), 422);
 }
+
+#[derive(Deserialize, JsonSchema)]
+struct BodyAccount {
+    tenant: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct BodyCommand {
+    value: u32,
+}
+
+#[depends(provider = BodyTenant)]
+fn body_tenant(body: Json<BodyAccount>) -> Result<String, fastapi_core::JsonExtractError> {
+    Ok(body.0.tenant)
+}
+
+#[depends(provider = RepeatedBodyTenant)]
+fn repeated_body_tenant(
+    first: Depends<BodyTenant>,
+    fresh: Depends<BodyTenant, NoCache>,
+) -> Result<[String; 2], fastapi_core::JsonExtractError> {
+    Ok([first.into_inner().0, fresh.into_inner().0])
+}
+
+#[post("/body-provider-first")]
+async fn body_provider_first(
+    tenants: Depends<RepeatedBodyTenant>,
+    command: Json<BodyCommand>,
+) -> Json<([String; 2], u32)> {
+    Json((tenants.into_inner().0, command.0.value))
+}
+
+#[post("/body-handler-first")]
+async fn body_handler_first(
+    command: Json<BodyCommand>,
+    tenants: Depends<RepeatedBodyTenant>,
+) -> Json<([String; 2], u32)> {
+    Json((tenants.into_inner().0, command.0.value))
+}
+
+#[post("/body-provider-only")]
+async fn body_provider_only(tenant: Depends<BodyTenant>) -> Json<String> {
+    Json(tenant.into_inner().0)
+}
+
+#[post("/body-command")]
+async fn body_command(command: Json<BodyCommand>) -> Json<u32> {
+    Json(command.0.value)
+}
+
+fn input_schema<'a>(
+    spec: &'a serde_json::Value,
+    schema: &'a serde_json::Value,
+) -> &'a serde_json::Value {
+    schema["$ref"].as_str().map_or(schema, |reference| {
+        spec.pointer(reference.strip_prefix('#').unwrap()).unwrap()
+    })
+}
+
+fn json_dependency_app() -> App {
+    App::builder()
+        .openapi(OpenApiConfig::new())
+        .route_entry(body_provider_first_route())
+        .route_entry(body_handler_first_route())
+        .route_entry(body_provider_only_route())
+        .build()
+}
+
+#[test]
+fn dependency_body_openapi_retains_every_distinct_consumer_contract() {
+    let app = json_dependency_app();
+    let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+    for path in ["/body-provider-first", "/body-handler-first"] {
+        let body = &spec["paths"][path]["post"]["requestBody"];
+        assert_eq!(body["required"], true);
+        let contracts = body["content"]["application/json"]["schema"]["allOf"]
+            .as_array()
+            .expect("provider and handler must both constrain the same JSON document");
+        assert_eq!(
+            contracts.len(),
+            2,
+            "repeated providers must not duplicate contracts"
+        );
+        for (field, ty) in [("tenant", "string"), ("value", "integer")] {
+            let contract = contracts
+                .iter()
+                .map(|schema| input_schema(&spec, schema))
+                .find(|schema| schema["properties"][field].is_object())
+                .unwrap();
+            assert_eq!(contract["properties"][field]["type"], ty);
+            assert!(
+                contract["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(field))
+            );
+        }
+    }
+    let provider_body = &spec["paths"]["/body-provider-only"]["post"]["requestBody"];
+    assert_eq!(provider_body["required"], true);
+    assert!(spec["paths"]["/body-provider-only"]["post"]["responses"]["422"].is_object());
+    assert_eq!(
+        input_schema(
+            &spec,
+            &provider_body["content"]["application/json"]["schema"]
+        )["properties"]["tenant"]["type"],
+        "string"
+    );
+}
+
+#[test]
+fn json_dependencies_and_handler_share_the_body_in_both_extraction_orders() {
+    let client = TestClient::new(json_dependency_app());
+    for path in ["/body-provider-first", "/body-handler-first"] {
+        for (tenant, value) in [("first", 3u32), ("second", 9)] {
+            let response = client
+                .post(path)
+                .json(&serde_json::json!({"tenant": tenant, "value": value}))
+                .send();
+            assert_eq!(response.status_code(), 200, "{path}");
+            assert_eq!(
+                response.json::<([String; 2], u32)>().unwrap(),
+                ([tenant.to_owned(), tenant.to_owned()], value)
+            );
+        }
+        assert_eq!(
+            client
+                .post(path)
+                .json(&serde_json::json!({"tenant": "t", "value": "bad"}))
+                .send()
+                .status_code(),
+            422
+        );
+        assert_eq!(
+            client
+                .post(path)
+                .json(&serde_json::json!({"value": 2}))
+                .send()
+                .status_code(),
+            422
+        );
+    }
+    assert_eq!(
+        client
+            .post("/body-provider-only")
+            .json(&serde_json::json!({"tenant": "solo"}))
+            .send()
+            .json::<String>()
+            .unwrap(),
+        "solo"
+    );
+}
+
+#[test]
+fn streamed_body_reaches_nested_dependencies_and_handler_after_one_transport_read() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    for path in ["/body-provider-first", "/body-handler-first"] {
+        let app = json_dependency_app();
+        let bytes = br#"{"tenant":"streamed","value":17}"#;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&reads);
+        let chunks = [
+            bytes[..8].to_vec(),
+            bytes[8..21].to_vec(),
+            bytes[21..].to_vec(),
+        ]
+        .into_iter()
+        .inspect(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+        })
+        .map(Ok::<_, fastapi_core::RequestBodyStreamError>);
+        let mut request = Request::new(Method::Post, path);
+        request
+            .headers_mut()
+            .insert("content-type", b"application/json".to_vec());
+        request.set_body(fastapi_core::Body::streaming(asupersync::stream::iter(
+            chunks,
+        )));
+        let ctx = RequestContext::new(Cx::for_testing(), 1);
+        let response = match std::pin::pin!(app.handle(&ctx, &mut request))
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(response) => response,
+            Poll::Pending => {
+                panic!("three ready chunks must finish without waiting for more input")
+            }
+        };
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let fastapi_core::ResponseBody::Bytes(body) = response.into_parts().2 else {
+            panic!("typed JSON must return serialized bytes");
+        };
+        assert_eq!(
+            serde_json::from_slice::<([String; 2], u32)>(&body).unwrap(),
+            (["streamed".into(), "streamed".into()], 17)
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            3,
+            "every source chunk is consumed once"
+        );
+    }
+}
+
+#[test]
+fn inherited_body_dependencies_preserve_handler_input_and_publish_both_contracts() {
+    for global in [false, true] {
+        let dependency = || RouterDependency::from_extractor::<Depends<BodyTenant>>();
+        let builder = App::builder().openapi(OpenApiConfig::new());
+        let app = if global {
+            builder
+                .dependency(dependency())
+                .route_entry(body_command_route())
+                .build()
+        } else {
+            builder
+                .include_router(
+                    APIRouter::new()
+                        .dependency(dependency())
+                        .route_entry(body_command_route()),
+                )
+                .build()
+        };
+        let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+        let schemas = spec["paths"]["/body-command"]["post"]["requestBody"]
+            ["content"]["application/json"]["schema"]["allOf"].as_array().unwrap();
+        assert_eq!(schemas.len(), 2);
+        let client = TestClient::new(app);
+        assert_eq!(
+            client
+                .post("/body-command")
+                .json(&serde_json::json!({"tenant":"global", "value":11}))
+                .send()
+                .json::<u32>()
+                .unwrap(),
+            11
+        );
+        assert_eq!(
+            client
+                .post("/body-command")
+                .json(&serde_json::json!({"value":11}))
+                .send()
+                .status_code(),
+            422
+        );
+    }
+}
+
+#[depends(provider = OptionalBodyTenant)]
+fn optional_body_tenant(
+    body: Option<Json<BodyAccount>>,
+) -> Result<Option<String>, fastapi_core::JsonExtractError> {
+    Ok(body.map(|body| body.0.tenant))
+}
+
+#[post("/optional-body-provider")]
+async fn optional_body_provider(
+    first: Depends<OptionalBodyTenant>,
+    fresh: Depends<OptionalBodyTenant, NoCache>,
+    body: Option<Json<BodyAccount>>,
+) -> Json<[Option<String>; 3]> {
+    Json([
+        first.into_inner().0,
+        fresh.into_inner().0,
+        body.map(|body| body.0.tenant),
+    ])
+}
+
+#[test]
+fn optional_body_dependencies_share_absence_null_and_present_values_without_hiding_errors() {
+    let app = App::builder()
+        .openapi(OpenApiConfig::new())
+        .route_entry(optional_body_provider_route())
+        .build();
+    let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+    assert_eq!(
+        spec["paths"]["/optional-body-provider"]["post"]["requestBody"]["required"],
+        false
+    );
+    let client = TestClient::new(app);
+    assert_eq!(
+        client
+            .post("/optional-body-provider")
+            .send()
+            .json::<[Option<String>; 3]>()
+            .unwrap(),
+        [None, None, None]
+    );
+    assert_eq!(
+        client
+            .post("/optional-body-provider")
+            .json(&serde_json::Value::Null)
+            .send()
+            .json::<[Option<String>; 3]>()
+            .unwrap(),
+        [None, None, None]
+    );
+    assert_eq!(
+        client
+            .post("/optional-body-provider")
+            .json(&serde_json::json!({"tenant":"present"}))
+            .send()
+            .json::<[Option<String>; 3]>()
+            .unwrap(),
+        [
+            Some("present".into()),
+            Some("present".into()),
+            Some("present".into())
+        ]
+    );
+    assert_eq!(
+        client
+            .post("/optional-body-provider")
+            .header("content-type", "application/json")
+            .body_str("{")
+            .send()
+            .status_code(),
+        422
+    );
+    assert_eq!(
+        client
+            .post("/optional-body-provider")
+            .json(&serde_json::json!({"tenant": 42}))
+            .send()
+            .status_code(),
+        422
+    );
+}
+
+#[depends(provider = FormTenant)]
+fn form_tenant(body: Form<BodyAccount>) -> Result<String, fastapi_core::FormExtractError> {
+    Ok(body.0.tenant)
+}
+
+#[post("/form-provider")]
+async fn form_provider(
+    first: Depends<FormTenant>,
+    body: Form<BodyCommand>,
+    fresh: Depends<FormTenant, NoCache>,
+) -> Json<(String, u32, String)> {
+    Json((first.into_inner().0, body.0.value, fresh.into_inner().0))
+}
+
+#[post("/form-provider-only")]
+async fn form_provider_only(tenant: Depends<FormTenant>) -> Json<String> {
+    Json(tenant.into_inner().0)
+}
+
+#[test]
+fn form_dependencies_reuse_decoded_inputs_and_document_dependency_only_bodies() {
+    let app = App::builder()
+        .openapi(OpenApiConfig::new())
+        .route_entry(form_provider_route())
+        .route_entry(form_provider_only_route())
+        .build();
+    let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+    let body = &spec["paths"]["/form-provider-only"]["post"]["requestBody"];
+    assert_eq!(body["required"], true);
+    assert!(spec["paths"]["/form-provider-only"]["post"]["responses"]["422"].is_object());
+    assert_eq!(
+        input_schema(
+            &spec,
+            &body["content"]["application/x-www-form-urlencoded"]["schema"]
+        )["properties"]["tenant"]["type"],
+        "string"
+    );
+    let contracts = spec["paths"]["/form-provider"]["post"]["requestBody"]
+        ["content"]["application/x-www-form-urlencoded"]["schema"]["allOf"].as_array().unwrap();
+    assert_eq!(contracts.len(), 2);
+    let client = TestClient::new(app);
+    let response = client
+        .post("/form-provider")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body_str("tenant=first&tenant=space+and%2Bplus&value=23")
+        .send();
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(
+        response.json::<(String, u32, String)>().unwrap(),
+        ("space and+plus".into(), 23, "space and+plus".into())
+    );
+    assert_eq!(
+        client
+            .post("/form-provider-only")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body_str("tenant=single")
+            .send()
+            .json::<String>()
+            .unwrap(),
+        "single"
+    );
+}
+
+#[post("/named-body-provider")]
+async fn named_body_provider(
+    tenant: Depends<BodyTenant>,
+    #[body] value: u32,
+    #[body] note: String,
+) -> Json<(String, u32, String)> {
+    Json((tenant.into_inner().0, value, note))
+}
+
+#[test]
+fn whole_body_dependency_and_named_handler_fields_keep_one_wire_document() {
+    let app = App::builder()
+        .openapi(OpenApiConfig::new())
+        .route_entry(named_body_provider_route())
+        .build();
+    let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+    let contracts =
+        spec["paths"]["/named-body-provider"]["post"]["requestBody"]["content"]["application/json"]
+            ["schema"]["allOf"]
+            .as_array()
+            .unwrap();
+    assert_eq!(contracts.len(), 2);
+    assert!(
+        contracts
+            .iter()
+            .any(|schema| schema["properties"]["value"]["type"] == "integer"
+                && schema["properties"]["note"]["type"] == "string")
+    );
+    let client = TestClient::new(app);
+    let response = client
+        .post("/named-body-provider")
+        .json(&serde_json::json!({"tenant":"owner", "value":6, "note":"shared"}))
+        .send();
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(
+        response.json::<(String, u32, String)>().unwrap(),
+        ("owner".into(), 6, "shared".into())
+    );
+    let invalid = client
+        .post("/named-body-provider")
+        .json(&serde_json::json!({"tenant":"owner", "value":"wrong"}))
+        .send();
+    assert_eq!(invalid.status_code(), 422);
+    let detail: serde_json::Value = invalid.json().unwrap();
+    let locations: Vec<_> = detail["detail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|error| error["loc"].clone())
+        .collect();
+    assert_eq!(
+        locations,
+        [
+            serde_json::json!(["body", "value"]),
+            serde_json::json!(["body", "note"])
+        ]
+    );
+}
+
+struct InvalidTenantInput;
+
+impl From<fastapi_core::JsonExtractError> for InvalidTenantInput {
+    fn from(_: fastapi_core::JsonExtractError) -> Self {
+        Self
+    }
+}
+
+impl IntoResponse for InvalidTenantInput {
+    fn into_response(self) -> Response {
+        Response::with_status(StatusCode::BAD_REQUEST).body_text("invalid tenant input")
+    }
+}
+
+#[depends(provider = RemappedBodyTenant)]
+fn remapped_body_tenant(tenant: Depends<BodyTenant>) -> Result<String, InvalidTenantInput> {
+    Ok(tenant.into_inner().0)
+}
+
+#[post("/remapped-body-only")]
+async fn remapped_body_only(tenant: Depends<RemappedBodyTenant>) -> Json<String> {
+    Json(tenant.into_inner().0)
+}
+
+#[post("/remapped-body-first")]
+async fn remapped_body_first(
+    mapped: Depends<RemappedBodyTenant>,
+    original: Depends<BodyTenant>,
+) -> Json<[String; 2]> {
+    Json([mapped.into_inner().0, original.into_inner().0])
+}
+
+#[post("/remapped-body-last")]
+async fn remapped_body_last(
+    original: Depends<BodyTenant>,
+    mapped: Depends<RemappedBodyTenant>,
+) -> Json<[String; 2]> {
+    Json([mapped.into_inner().0, original.into_inner().0])
+}
+
+#[test]
+fn body_provider_error_conversion_preserves_contracts_without_inventing_validation_responses() {
+    for custom_original_error in [false, true] {
+        let mut builder = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(remapped_body_only_route())
+            .route_entry(remapped_body_first_route())
+            .route_entry(remapped_body_last_route());
+        if custom_original_error {
+            builder = builder.exception_handler(|_, _: fastapi_core::JsonExtractError| {
+                Response::with_status(StatusCode::CONFLICT)
+            });
+        }
+        let app = builder.build();
+        let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+        assert!(
+            spec["paths"]["/remapped-body-only"]["post"]["responses"]
+                .get("422")
+                .is_none()
+        );
+        for path in ["/remapped-body-first", "/remapped-body-last"] {
+            let operation = &spec["paths"][path]["post"];
+            assert_eq!(
+                operation["responses"].get("422").is_some(),
+                !custom_original_error
+            );
+            let schema = &operation["requestBody"]["content"]["application/json"]["schema"];
+            assert_eq!(
+                input_schema(&spec, schema)["properties"]["tenant"]["type"],
+                "string"
+            );
+            assert!(
+                schema.get("allOf").is_none(),
+                "one model keeps one body contract"
+            );
+        }
+        let client = TestClient::new(app);
+        let invalid = client
+            .post("/remapped-body-only")
+            .json(&serde_json::json!({}))
+            .send();
+        assert_eq!(invalid.status_code(), 400);
+        assert_eq!(invalid.text(), "invalid tenant input");
+        for path in ["/remapped-body-first", "/remapped-body-last"] {
+            let response = client
+                .post(path)
+                .json(&serde_json::json!({"tenant":"shared"}))
+                .send();
+            assert_eq!(response.status_code(), 200);
+            assert_eq!(
+                response.json::<[String; 2]>().unwrap(),
+                ["shared", "shared"]
+            );
+        }
+        assert_eq!(
+            client
+                .post("/remapped-body-first")
+                .json(&serde_json::json!({}))
+                .send()
+                .status_code(),
+            400
+        );
+        // Exact custom handlers are terminal. Without one, the original
+        // validation error is collected before the remapped terminal response.
+        assert_eq!(
+            client
+                .post("/remapped-body-last")
+                .json(&serde_json::json!({}))
+                .send()
+                .status_code(),
+            if custom_original_error { 409 } else { 400 }
+        );
+    }
+}
+
+#[depends(provider = GenericBody)]
+fn generic_body<T>(input: T) -> Result<T, fastapi_core::JsonExtractError>
+where
+    T: FromRequest + Clone + Send + Sync + 'static,
+    fastapi_core::JsonExtractError: From<T::Error>,
+{
+    Ok(input)
+}
+
+#[post("/generic-body-provider")]
+async fn generic_body_provider(
+    provider: Depends<GenericBody<Json<u32>>>,
+    body: Json<u32>,
+) -> Json<[u32; 2]> {
+    Json([provider.into_inner().0.0, body.0])
+}
+
+#[test]
+fn generic_provider_keeps_function_bounds_and_shares_the_body() {
+    let app = App::builder()
+        .openapi(OpenApiConfig::new())
+        .route_entry(generic_body_provider_route())
+        .build();
+    let client = TestClient::new(app);
+    let response = client.post("/generic-body-provider").json(&17_u32).send();
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(response.json::<[u32; 2]>().unwrap(), [17, 17]);
+    assert_eq!(
+        client
+            .post("/generic-body-provider")
+            .json(&"invalid")
+            .send()
+            .status_code(),
+        422
+    );
+}
