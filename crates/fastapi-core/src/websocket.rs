@@ -14,13 +14,15 @@ use asupersync::net::TcpStream;
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 /// The GUID used for computing `Sec-WebSocket-Accept`.
 pub const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_TEXT_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONTROL_PAYLOAD_BYTES: usize = 125;
 const MAX_CLOSE_REASON_BYTES: usize = 123;
+const MAX_FRAMES_PER_POLL: usize = 32;
+const MAX_IO_OPERATIONS_PER_POLL: usize = 32;
 const CLOSE_CODE_PROTOCOL_ERROR: u16 = 1002;
 const CLOSE_CODE_UNSUPPORTED_DATA: u16 = 1003;
 const CLOSE_CODE_INVALID_PAYLOAD: u16 = 1007;
@@ -268,20 +270,7 @@ impl WebSocket {
 
     async fn read_wire_frame(&mut self) -> Result<Frame, WebSocketError> {
         self.flush().await?;
-        loop {
-            if let Some((frame, consumed)) = decode_frame(&self.rx)? {
-                // Commit the read only once the complete frame can be returned.
-                // Header, mask, and payload otherwise remain owned by the socket.
-                self.rx.drain(..consumed);
-                return Ok(frame);
-            }
-            let mut buffer = [0u8; 8192];
-            let read = read_once(&mut self.stream, &mut buffer).await?;
-            if read == 0 {
-                return Err(WebSocketError::Protocol("unexpected EOF"));
-            }
-            self.rx.extend_from_slice(&buffer[..read]);
-        }
+        poll_fn(|task| poll_wire_frame(&mut self.stream, &mut self.rx, task)).await
     }
 
     /// Write a frame to the peer (server-side, unmasked).
@@ -311,6 +300,8 @@ impl WebSocket {
     /// read resumes that work. Messages are limited to 64 MiB in aggregate.
     /// The peer's close is acknowledged once and returned as [`Message::Close`];
     /// later reads return a closed-connection error.
+    /// Runs of control frames or fragments periodically yield to let cancellation
+    /// and other connections make progress, even when input is already buffered.
     pub async fn read_message(&mut self) -> Result<Message, WebSocketError> {
         self.read_message_as(None).await
     }
@@ -358,62 +349,17 @@ impl WebSocket {
         &mut self,
         expected: Option<OpCode>,
     ) -> Result<Message, WebSocketError> {
-        loop {
-            if let Some(message) = poll_fn(|task| {
-                poll_message_ready(&mut self.stream, &mut self.tx, &mut self.incoming, task)
-            })
-            .await?
-            {
-                return Ok(message);
-            }
-            let frame = match self.read_wire_frame().await {
-                Ok(frame) => frame,
-                Err(error) => {
-                    let code = receive_error_close_code(&error);
-                    self.fail_receive(error, code)?;
-                    continue;
-                }
-            };
-            if let (Some(expected), Some(actual)) =
-                (expected, self.incoming.data_kind(frame.opcode))
-                && expected != actual
-            {
-                let detail = if expected == OpCode::Text {
-                    "expected text message, got binary message"
-                } else {
-                    "expected binary message, got text message"
-                };
-                self.fail_receive(
-                    WebSocketError::Protocol(detail),
-                    Some(CLOSE_CODE_UNSUPPORTED_DATA),
-                )?;
-                continue;
-            }
-            match self.incoming.accept(frame) {
-                Ok(Some(reply)) => self.tx.queue(&reply)?,
-                Ok(None) => {}
-                Err(error) => {
-                    let code = receive_error_close_code(&error);
-                    self.fail_receive(error, code)?;
-                }
-            }
-        }
-    }
-
-    fn fail_receive(
-        &mut self,
-        error: WebSocketError,
-        close_code: Option<u16>,
-    ) -> Result<(), WebSocketError> {
-        self.incoming.reject(error);
-        if let Some(code) = close_code {
-            self.tx.queue(&Frame {
-                fin: true,
-                opcode: OpCode::Close,
-                payload: code.to_be_bytes().to_vec(),
-            })?;
-        }
-        Ok(())
+        poll_fn(|task| {
+            poll_read_message(
+                &mut self.stream,
+                &mut self.rx,
+                &mut self.tx,
+                &mut self.incoming,
+                expected,
+                task,
+            )
+        })
+        .await
     }
 
     /// Send a `Pong` control frame (server-side, unmasked).
@@ -603,6 +549,116 @@ fn receive_error_close_code(error: &WebSocketError) -> Option<u16> {
     }
 }
 
+/// Buffered frames need the same cancellation checkpoint as a TCP read.
+fn receive_checkpoint() -> Result<(), WebSocketError> {
+    if asupersync::Cx::with_current(|cx| cx.checkpoint().is_err()).unwrap_or(false) {
+        Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled").into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Retain every byte until a complete frame can be returned, including at a yield.
+fn poll_wire_frame<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    rx: &mut Vec<u8>,
+    task: &mut Context<'_>,
+) -> Poll<Result<Frame, WebSocketError>> {
+    receive_checkpoint()?;
+    let mut reads = 0;
+    loop {
+        if let Some((frame, consumed)) = decode_frame(rx)? {
+            rx.drain(..consumed);
+            return Poll::Ready(Ok(frame));
+        }
+        if reads == MAX_IO_OPERATIONS_PER_POLL {
+            task.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let mut buffer = [0u8; 8192];
+        let mut read_buf = ReadBuf::new(&mut buffer);
+        ready!(Pin::new(&mut *stream).poll_read(task, &mut read_buf))?;
+        if read_buf.filled().is_empty() {
+            return Poll::Ready(Err(WebSocketError::Protocol("unexpected EOF")));
+        }
+        rx.extend_from_slice(read_buf.filled());
+        reads += 1;
+    }
+}
+
+/// Bound work even when control frames and empty fragments are continuously ready.
+fn poll_read_message<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    rx: &mut Vec<u8>,
+    tx: &mut PendingFrame,
+    incoming: &mut IncomingMessages,
+    expected: Option<OpCode>,
+    task: &mut Context<'_>,
+) -> Poll<Result<Message, WebSocketError>> {
+    for _ in 0..MAX_FRAMES_PER_POLL {
+        receive_checkpoint()?;
+        if let Some(message) = ready!(poll_message_ready(stream, tx, incoming, task))? {
+            return Poll::Ready(Ok(message));
+        }
+        let frame = match ready!(poll_wire_frame(stream, rx, task)) {
+            Ok(frame) => frame,
+            // Cancellation can arrive between ready frames or during a socket
+            // read. Preserve the same resumable state as cancellation at entry.
+            Err(WebSocketError::Io(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                return Poll::Ready(Err(error.into()));
+            }
+            Err(error) => {
+                let code = receive_error_close_code(&error);
+                fail_receive(tx, incoming, error, code)?;
+                continue;
+            }
+        };
+        if let (Some(expected), Some(actual)) = (expected, incoming.data_kind(frame.opcode))
+            && expected != actual
+        {
+            let detail = if expected == OpCode::Text {
+                "expected text message, got binary message"
+            } else {
+                "expected binary message, got text message"
+            };
+            fail_receive(
+                tx,
+                incoming,
+                WebSocketError::Protocol(detail),
+                Some(CLOSE_CODE_UNSUPPORTED_DATA),
+            )?;
+            continue;
+        }
+        match incoming.accept(frame) {
+            Ok(Some(reply)) => tx.queue(&reply)?,
+            Ok(None) => {}
+            Err(error) => {
+                let code = receive_error_close_code(&error);
+                fail_receive(tx, incoming, error, code)?;
+            }
+        }
+    }
+    task.waker().wake_by_ref();
+    Poll::Pending
+}
+
+fn fail_receive(
+    tx: &mut PendingFrame,
+    incoming: &mut IncomingMessages,
+    error: WebSocketError,
+    close_code: Option<u16>,
+) -> Result<(), WebSocketError> {
+    incoming.reject(error);
+    if let Some(code) = close_code {
+        tx.queue(&Frame {
+            fin: true,
+            opcode: OpCode::Close,
+            payload: code.to_be_bytes().to_vec(),
+        })?;
+    }
+    Ok(())
+}
+
 /// A close or error is delivered only after its queued control frame is flushed.
 fn poll_message_ready<W: AsyncWrite + Unpin>(
     stream: &mut W,
@@ -776,7 +832,12 @@ impl PendingFrame {
         if self.bytes.is_empty() {
             return Poll::Ready(Ok(()));
         }
+        let mut writes = 0;
         while self.offset < self.bytes.len() {
+            if writes == MAX_IO_OPERATIONS_PER_POLL {
+                task.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             match Pin::new(&mut *stream).poll_write(task, &self.bytes[self.offset..]) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(0)) => {
@@ -793,6 +854,7 @@ impl PendingFrame {
                 }
                 Poll::Ready(Ok(written)) => self.offset += written,
             }
+            writes += 1;
         }
         match Pin::new(stream).poll_flush(task) {
             Poll::Pending => Poll::Pending,
@@ -807,18 +869,6 @@ impl PendingFrame {
             }
         }
     }
-}
-
-async fn read_once(stream: &mut TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
-    poll_fn(|cx| {
-        let mut read_buf = ReadBuf::new(buffer);
-        match Pin::new(&mut *stream).poll_read(cx, &mut read_buf) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
-        }
-    })
-    .await
 }
 
 // =============================================================================
@@ -1070,7 +1120,56 @@ fn validate_outgoing_frame(frame: &Frame) -> Result<(), WebSocketError> {
 mod tests {
     use super::*;
     use std::future::Future;
-    use std::task::Waker;
+    use std::io::Read;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn poll_once<F: Future>(future: F, task: &mut Context<'_>) -> Poll<F::Output> {
+        std::pin::pin!(future).as_mut().poll(task)
+    }
+
+    fn masked_frame(fin: bool, opcode: OpCode, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() <= 125);
+        let mut bytes = vec![(if fin { 0x80 } else { 0 }) | opcode as u8];
+        bytes.push(0x80 | u8::try_from(payload.len()).unwrap());
+        bytes.extend_from_slice(&[1, 2, 3, 4]);
+        bytes.extend(payload.iter().enumerate().map(|(i, b)| b ^ [1, 2, 3, 4][i & 3]));
+        bytes
+    }
+
+    fn buffered_websocket(buffered: Vec<u8>) -> (WebSocket, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let server = TcpStream::try_from(server).unwrap();
+        (WebSocket::new(server, buffered), client)
+    }
+
+    fn resume_message(ws: &mut WebSocket, task: &mut Context<'_>) -> Message {
+        for _ in 0..16 {
+            // Drop and recreate the receive future at each cooperative yield.
+            if let Poll::Ready(result) = poll_once(ws.read_message(), task) {
+                return result.unwrap();
+            }
+        }
+        panic!("buffered message did not finish within the bounded poll count");
+    }
 
     #[test]
     fn subprotocol_offer_and_response_fields_preserve_exactly_one_negotiation() {
@@ -1092,6 +1191,7 @@ mod tests {
     struct ShortWriter {
         bytes: Vec<u8>,
         credit: usize,
+        max_write: Option<usize>,
         flush_blocked: bool,
         failure: Option<io::ErrorKind>,
         write_zero: bool,
@@ -1110,7 +1210,10 @@ mod tests {
             if writer.write_zero {
                 return Poll::Ready(Ok(0));
             }
-            let count = writer.credit.min(bytes.len());
+            let count = writer
+                .credit
+                .min(bytes.len())
+                .min(writer.max_write.unwrap_or(usize::MAX));
             if count == 0 {
                 return Poll::Pending;
             }
@@ -1130,6 +1233,264 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.poll_flush(task)
         }
+    }
+
+    struct ReadyReader {
+        bytes: Vec<u8>,
+        offset: usize,
+        chunk_size: usize,
+        cancel_after_read: Option<asupersync::Cx>,
+        written: Vec<u8>,
+    }
+
+    impl AsyncRead for ReadyReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _task: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let reader = self.get_mut();
+            let count = (reader.bytes.len() - reader.offset)
+                .min(buffer.remaining())
+                .min(reader.chunk_size);
+            if count > 0 {
+                buffer.put_slice(&reader.bytes[reader.offset..reader.offset + count]);
+                reader.offset += count;
+                if let Some(cx) = reader.cancel_after_read.take() {
+                    cx.cancel_fast(asupersync::types::CancelKind::User);
+                }
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for ReadyReader {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _task: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.get_mut().written.extend_from_slice(bytes);
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn buffered_pongs_yield_and_resume_without_losing_messages() {
+        let mut buffered = masked_frame(true, OpCode::Pong, b"").repeat(MAX_FRAMES_PER_POLL * 3);
+        buffered.extend(masked_frame(true, OpCode::Text, b"ready"));
+        let next = masked_frame(true, OpCode::Binary, &[0, 0xff]);
+        buffered.extend_from_slice(&next);
+        let (mut ws, _client) = buffered_websocket(buffered);
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task = Context::from_waker(&waker);
+
+        assert!(poll_once(ws.read_message(), &mut task).is_pending());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert!(ws.rx.len() > next.len(), "the frame burst must not drain in one poll");
+        assert_eq!(resume_message(&mut ws, &mut task), Message::Text("ready".into()));
+        assert_eq!(ws.rx, next, "the next application message must remain unread");
+        assert_eq!(resume_message(&mut ws, &mut task), Message::Binary(vec![0, 0xff]));
+        assert!(ws.rx.is_empty());
+    }
+
+    #[test]
+    fn empty_continuations_yield_and_preserve_messages_pongs_and_close() {
+        for binary in [false, true] {
+            let payload = if binary { vec![0, 0xff, 0x80, 1] } else { "💾".as_bytes().to_vec() };
+            let opcode = if binary { OpCode::Binary } else { OpCode::Text };
+            let mut buffered = masked_frame(false, opcode, &payload[..2]);
+            let mut expected_pongs = Vec::new();
+            for _ in 0..MAX_FRAMES_PER_POLL * 3 {
+                buffered.extend(masked_frame(false, OpCode::Continuation, b""));
+                buffered.extend(masked_frame(true, OpCode::Ping, b"alive"));
+                expected_pongs.extend_from_slice(b"\x8a\x05alive");
+            }
+            buffered.extend(masked_frame(true, OpCode::Continuation, &payload[2..]));
+            buffered.extend(masked_frame(true, OpCode::Close, &1000_u16.to_be_bytes()));
+            let (mut ws, mut client) = buffered_websocket(buffered);
+            let wakes = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut task = Context::from_waker(&waker);
+
+            assert!(poll_once(ws.read_message(), &mut task).is_pending());
+            assert!(wakes.0.load(Ordering::SeqCst) > 0);
+            assert_eq!(ws.incoming.fragment.as_ref().unwrap().1, payload[..2]);
+            let expected = if binary {
+                Message::Binary(payload)
+            } else {
+                Message::Text(String::from_utf8(payload).unwrap())
+            };
+            assert_eq!(resume_message(&mut ws, &mut task), expected);
+            assert_eq!(resume_message(&mut ws, &mut task), Message::Close(Some(1000), None));
+            expected_pongs.extend_from_slice(b"\x88\x02\x03\xe8");
+            let mut actual = vec![0; expected_pongs.len()];
+            client.read_exact(&mut actual).unwrap();
+            assert_eq!(actual, expected_pongs, "control replies must not be lost or replayed");
+            assert!(matches!(
+                poll_once(ws.read_message(), &mut task),
+                Poll::Ready(Err(WebSocketError::Protocol("websocket closed")))
+            ));
+        }
+    }
+
+    #[test]
+    fn buffered_reads_observe_cancellation_before_consuming_input() {
+        let buffered = masked_frame(true, OpCode::Text, b"retained");
+        let (mut ws, _client) = buffered_websocket(buffered.clone());
+        let cx = asupersync::Cx::for_testing();
+        cx.cancel_fast(asupersync::types::CancelKind::User);
+        let mut task = Context::from_waker(Waker::noop());
+        {
+            let _current = asupersync::Cx::set_current(Some(cx));
+            for result in [
+                poll_once(ws.read_frame(), &mut task).map_ok(|_| ()),
+                poll_once(ws.read_message(), &mut task).map_ok(|_| ()),
+            ] {
+                assert!(matches!(result, Poll::Ready(Err(WebSocketError::Io(error)))
+                    if error.kind() == io::ErrorKind::Interrupted));
+            }
+            assert_eq!(ws.rx, buffered);
+        }
+        assert_eq!(resume_message(&mut ws, &mut task), Message::Text("retained".into()));
+    }
+
+    #[test]
+    fn cancellation_after_cooperative_yield_keeps_fragment_progress() {
+        let mut buffered = masked_frame(false, OpCode::Text, b"before ");
+        buffered.extend(masked_frame(false, OpCode::Continuation, b"").repeat(MAX_FRAMES_PER_POLL * 2));
+        buffered.extend(masked_frame(true, OpCode::Continuation, b"after"));
+        let (mut ws, _client) = buffered_websocket(buffered);
+        let cx = asupersync::Cx::for_testing();
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task = Context::from_waker(&waker);
+        {
+            let _current = asupersync::Cx::set_current(Some(cx.clone()));
+            assert!(poll_once(ws.read_text(), &mut task).is_pending());
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+            let remaining = ws.rx.clone();
+            cx.cancel_fast(asupersync::types::CancelKind::User);
+            assert!(matches!(poll_once(ws.read_message(), &mut task),
+                Poll::Ready(Err(WebSocketError::Io(error)))
+                if error.kind() == io::ErrorKind::Interrupted));
+            assert_eq!(ws.rx, remaining);
+            assert_eq!(ws.incoming.fragment.as_ref().unwrap().1, b"before ");
+        }
+        assert_eq!(resume_message(&mut ws, &mut task), Message::Text("before after".into()));
+    }
+
+    #[test]
+    fn cancellation_between_ready_frames_keeps_fragment_progress() {
+        for opcode in [OpCode::Ping, OpCode::Pong] {
+            let cx = asupersync::Cx::for_testing();
+            let remaining = masked_frame(true, OpCode::Continuation, b"after");
+            let mut input = ReadyReader {
+                bytes: [masked_frame(true, opcode, b"alive"), remaining.clone()].concat(),
+                offset: 0,
+                chunk_size: usize::MAX,
+                cancel_after_read: Some(cx.clone()),
+                written: Vec::new(),
+            };
+            let mut rx = masked_frame(false, OpCode::Text, b"before ");
+            let mut tx = PendingFrame::default();
+            let mut incoming = IncomingMessages::default();
+            let mut task = Context::from_waker(Waker::noop());
+            {
+                let _current = asupersync::Cx::set_current(Some(cx));
+                assert!(matches!(
+                    poll_read_message(&mut input, &mut rx, &mut tx, &mut incoming, None, &mut task),
+                    Poll::Ready(Err(WebSocketError::Io(error)))
+                        if error.kind() == io::ErrorKind::Interrupted
+                ));
+                assert!(!incoming.closed);
+                assert_eq!(incoming.fragment.as_ref().unwrap().1, b"before ");
+                assert_eq!(rx, remaining);
+                assert!(input.written.is_empty(), "cancelled reads must retain queued replies");
+            }
+            assert!(matches!(
+                poll_read_message(&mut input, &mut rx, &mut tx, &mut incoming, None, &mut task),
+                Poll::Ready(Ok(Message::Text(text))) if text == "before after"
+            ));
+            assert_eq!(input.written, if opcode == OpCode::Ping { &b"\x8a\x05alive"[..] } else { &[] });
+        }
+    }
+
+    #[test]
+    fn continuously_ready_short_reads_yield_without_losing_frame_bytes() {
+        let payload = vec![0x5a; MAX_IO_OPERATIONS_PER_POLL * 3];
+        let wire = masked_frame(true, OpCode::Binary, &payload);
+        let next = masked_frame(true, OpCode::Text, b"next");
+        let mut input = ReadyReader {
+            bytes: [wire.as_slice(), &next].concat(),
+            offset: 0,
+            chunk_size: 1,
+            cancel_after_read: None,
+            written: Vec::new(),
+        };
+        let mut rx = Vec::new();
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task = Context::from_waker(&waker);
+
+        assert!(poll_once(poll_fn(|task| poll_wire_frame(&mut input, &mut rx, task)), &mut task).is_pending());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert!(input.offset > 0 && input.offset < wire.len());
+        assert_eq!(rx, wire[..input.offset]);
+        let mut received = None;
+        for _ in 0..8 {
+            if let Poll::Ready(result) = poll_once(
+                poll_fn(|task| poll_wire_frame(&mut input, &mut rx, task)),
+                &mut task,
+            ) {
+                received = Some(result.unwrap());
+                break;
+            }
+        }
+        assert_eq!(received, Some(Frame { fin: true, opcode: OpCode::Binary, payload }));
+        assert_eq!(input.offset, wire.len());
+        assert!(rx.is_empty());
+        assert!(matches!(
+            poll_wire_frame(&mut input, &mut rx, &mut task),
+            Poll::Ready(Ok(frame)) if frame.payload == b"next"
+        ));
+    }
+
+    #[test]
+    fn continuously_ready_short_writes_yield_without_replaying_frame_bytes() {
+        let payload = vec![0x5a; MAX_IO_OPERATIONS_PER_POLL * 3];
+        let mut expected = vec![0x82, u8::try_from(payload.len()).unwrap()];
+        expected.extend_from_slice(&payload);
+        let mut tx = PendingFrame::default();
+        tx.queue(&Frame { fin: true, opcode: OpCode::Binary, payload }).unwrap();
+        let mut output = ShortWriter { credit: usize::MAX, max_write: Some(1), ..ShortWriter::default() };
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task = Context::from_waker(&waker);
+
+        assert!(poll_once(poll_fn(|task| tx.poll_flush(&mut output, task)), &mut task).is_pending());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert!(tx.offset > 0 && tx.offset < expected.len());
+        assert_eq!(output.bytes, expected[..tx.offset]);
+        for _ in 0..8 {
+            if let Poll::Ready(result) = poll_once(poll_fn(|task| tx.poll_flush(&mut output, task)), &mut task) {
+                result.unwrap();
+                break;
+            }
+        }
+        assert!(tx.bytes.is_empty());
+        assert_eq!(output.bytes, expected);
+        assert!(matches!(tx.poll_flush(&mut output, &mut task), Poll::Ready(Ok(()))));
+        assert_eq!(output.bytes, expected, "a resumed flush must not send the frame twice");
     }
 
     #[test]
