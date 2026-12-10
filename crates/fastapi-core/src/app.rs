@@ -517,64 +517,13 @@ impl RouteOpenApi {
         &self,
         declared: Option<&fastapi_openapi::RequestBody>,
     ) -> Option<fastapi_openapi::RequestBody> {
-        use fastapi_openapi::Schema;
-
-        let mut bodies = self
-            .request_body
-            .as_ref()
-            .or(declared)
-            .into_iter()
-            .chain(&self.provider_bodies);
-        let mut combined = bodies.next()?.clone();
-        let mut seen_schemas: HashMap<_, Vec<_>> = combined
-            .content
-            .iter()
-            .map(|(media_type, media)| {
-                let schemas = media
-                    .schema
-                    .as_ref()
-                    .map(|schema| {
-                        serde_json::to_value(schema).expect("OpenAPI schema must serialize")
-                    })
-                    .into_iter()
-                    .collect();
-                (media_type.clone(), schemas)
-            })
-            .collect();
-        for body in bodies {
-            combined.required |= body.required;
-            // Every extractor must accept the selected encoding. Advertising a
-            // union of disjoint encodings would promise requests that none of
-            // the handlers can consume successfully.
-            combined
-                .content
-                .retain(|media_type, _| body.content.contains_key(media_type));
-            assert!(
-                !combined.content.is_empty(),
-                "handler and dependency body extractors require incompatible media types"
-            );
-            for (media_type, media) in &mut combined.content {
-                let Some(additional) = &body.content[media_type].schema else {
-                    continue;
-                };
-                let value =
-                    serde_json::to_value(additional).expect("OpenAPI schema must serialize");
-                let seen = seen_schemas.entry(media_type.clone()).or_default();
-                if seen.contains(&value) {
-                    continue;
-                }
-                seen.push(value);
-                let Some(existing) = media.schema.take() else {
-                    media.schema = Some(additional.clone());
-                    continue;
-                };
-                // Compare complete schemas, including custom keywords and
-                // resource scopes. Never flatten away allOf constraints or
-                // merge object properties as an approximation of conjunction.
-                media.schema = Some(Schema::all_of(vec![existing, additional.clone()]));
-            }
-        }
-        Some(combined)
+        fastapi_openapi::combine_request_body_constraints(
+            self.request_body
+                .as_ref()
+                .or(declared)
+                .into_iter()
+                .chain(&self.provider_bodies),
+        )
     }
 
     /// URL parameters are text; absence-only schema null unions do not apply.

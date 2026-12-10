@@ -37,6 +37,9 @@
 mod schema;
 mod spec;
 
+#[doc(hidden)]
+pub use spec::combine_request_body_constraints;
+
 pub use schema::{
     AllOfSchema, AnyOfSchema, ArraySchema, DefinitionsSchema, EnumSchema, JsonSchema, ObjectSchema,
     OneOfSchema, PrimitiveSchema, RefSchema, Schema, SchemaConstraints, SchemaGenerator,

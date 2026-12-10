@@ -434,6 +434,70 @@ pub struct RequestBody {
     pub description: Option<String>,
 }
 
+/// Combine consumers of the same wire body without weakening their contracts.
+///
+/// Every consumer must accept the chosen media type. The first body's
+/// description and media examples are retained; requiredness is combined across
+/// all consumers. Complete, distinct schemas are conjoined without flattening
+/// their constraints or changing reference scopes.
+///
+/// # Panics
+///
+/// Panics when the consumers have no shared media type.
+#[doc(hidden)]
+pub fn combine_request_body_constraints<'a>(
+    bodies: impl IntoIterator<Item = &'a RequestBody>,
+) -> Option<RequestBody> {
+    let mut bodies = bodies.into_iter();
+    let mut combined = bodies.next()?.clone();
+    let mut seen_schemas: HashMap<_, Vec<_>> = combined
+        .content
+        .iter()
+        .map(|(media_type, media)| {
+            let schemas = media
+                .schema
+                .as_ref()
+                .map(|schema| serde_json::to_value(schema).expect("OpenAPI schema must serialize"))
+                .into_iter()
+                .collect();
+            (media_type.clone(), schemas)
+        })
+        .collect();
+    for body in bodies {
+        combined.required |= body.required;
+        // Every extractor must accept the selected encoding. Advertising a
+        // union of disjoint encodings would promise requests that none of
+        // the handlers can consume successfully.
+        combined
+            .content
+            .retain(|media_type, _| body.content.contains_key(media_type));
+        assert!(
+            !combined.content.is_empty(),
+            "handler and dependency body extractors require incompatible media types"
+        );
+        for (media_type, media) in &mut combined.content {
+            let Some(additional) = &body.content[media_type].schema else {
+                continue;
+            };
+            let value = serde_json::to_value(additional).expect("OpenAPI schema must serialize");
+            let seen = seen_schemas.entry(media_type.clone()).or_default();
+            if seen.contains(&value) {
+                continue;
+            }
+            seen.push(value);
+            let Some(existing) = media.schema.take() else {
+                media.schema = Some(additional.clone());
+                continue;
+            };
+            // Compare complete schemas, including custom keywords and
+            // resource scopes. Never flatten away allOf constraints or
+            // merge object properties as an approximation of conjunction.
+            media.schema = Some(Schema::all_of(vec![existing, additional.clone()]));
+        }
+    }
+    Some(combined)
+}
+
 /// Media type content.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaType {
@@ -823,6 +887,168 @@ pub struct Tag {
     /// Tag description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+#[cfg(test)]
+mod request_body_constraint_tests {
+    use super::*;
+    use crate::{AllOfSchema, SchemaConstraints};
+
+    fn body(media_type: &str, schema: Option<Schema>, required: bool) -> RequestBody {
+        RequestBody {
+            required,
+            content: HashMap::from([(
+                media_type.to_owned(),
+                MediaType {
+                    schema,
+                    example: None,
+                },
+            )]),
+            description: None,
+        }
+    }
+
+    #[test]
+    fn contracts_intersect_media_and_requiredness_without_replacing_first_metadata() {
+        assert!(combine_request_body_constraints(std::iter::empty::<&RequestBody>()).is_none());
+        let single = body("application/json", Some(Schema::Boolean(false)), true);
+        assert_eq!(
+            serde_json::to_value(combine_request_body_constraints([&single]).unwrap()).unwrap(),
+            serde_json::to_value(&single).unwrap(),
+        );
+
+        for (first_required, second_required) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut first = body("application/json", None, first_required);
+            first.description = Some("handler input".to_owned());
+            first.content.get_mut("application/json").unwrap().example =
+                Some(serde_json::json!(42));
+            first.content.insert(
+                "application/x-www-form-urlencoded".to_owned(),
+                MediaType {
+                    schema: Some(Schema::string()),
+                    example: None,
+                },
+            );
+            let mut second = body(
+                "application/json",
+                Some(Schema::integer(None)),
+                second_required,
+            );
+            second.description = Some("provider input".to_owned());
+            second.content.get_mut("application/json").unwrap().example =
+                Some(serde_json::json!(7));
+            second.content.insert(
+                "application/cbor".to_owned(),
+                MediaType {
+                    schema: Some(Schema::Boolean(true)),
+                    example: None,
+                },
+            );
+            let third = body("application/json", None, false);
+            let combined = combine_request_body_constraints([&first, &second, &third]).unwrap();
+            assert_eq!(combined.required, first_required || second_required);
+            assert_eq!(combined.description, first.description);
+            assert_eq!(combined.content.len(), 1);
+            let media = &combined.content["application/json"];
+            assert_eq!(media.example, Some(serde_json::json!(42)));
+            assert_eq!(
+                serde_json::to_value(media.schema.as_ref().unwrap()).unwrap(),
+                serde_json::to_value(Schema::integer(None)).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn conjunction_preserves_complete_keywords_identified_resources_and_nested_all_of() {
+        let scoped: Schema = serde_json::from_value(serde_json::json!({
+            "$id": "https://example.test/input",
+            "$anchor": "payload",
+            "$defs": {"Small": {"type": "integer", "minimum": 1, "maximum": 3}},
+            "type": "object",
+            "properties": {"number": {"$ref": "#/$defs/Small"}},
+            "required": ["number"],
+            "allOf": [{"maxProperties": 3}],
+            "unevaluatedProperties": false,
+            "dependentRequired": {"strict": ["number"]},
+            "x-contract": {"policy": "retain every sibling"}
+        }))
+        .unwrap();
+        let constrained = Schema::AllOf(AllOfSchema {
+            all_of: vec![Schema::reference("SharedInput")],
+            constraints: SchemaConstraints {
+                min_properties: Some(2),
+                ..SchemaConstraints::default()
+            },
+        });
+        let scoped_value = serde_json::to_value(&scoped).unwrap();
+        let constrained_value = serde_json::to_value(&constrained).unwrap();
+        let first = body("application/json", Some(scoped), true);
+        let second = body("application/json", Some(constrained), true);
+        let combined = combine_request_body_constraints([&first, &second]).unwrap();
+        assert_eq!(
+            serde_json::to_value(
+                combined.content["application/json"]
+                    .schema
+                    .as_ref()
+                    .unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({"allOf": [scoped_value, constrained_value]}),
+        );
+    }
+
+    #[test]
+    fn non_adjacent_duplicates_keep_distinct_reference_constraints_and_boolean_schemas() {
+        let first_schema: Schema = serde_json::from_value(serde_json::json!({
+            "$ref": "#/components/schemas/Shared", "minimum": 1
+        }))
+        .unwrap();
+        let second_schema: Schema = serde_json::from_value(serde_json::json!({
+            "$ref": "#/components/schemas/Shared", "minimum": 2
+        }))
+        .unwrap();
+        let first_value = serde_json::to_value(&first_schema).unwrap();
+        let second_value = serde_json::to_value(&second_schema).unwrap();
+        let first = body("application/json", Some(first_schema), false);
+        let second = body("application/json", Some(second_schema), false);
+        let mut repeated = first.clone();
+        repeated.required = true;
+        let denied = body("application/json", Some(Schema::Boolean(false)), false);
+        let combined = combine_request_body_constraints([
+            &first, &second, &repeated, &denied, &second, &denied,
+        ])
+        .unwrap();
+        assert!(
+            combined.required,
+            "a duplicate schema can still require body presence"
+        );
+        assert_eq!(
+            serde_json::to_value(
+                combined.content["application/json"]
+                    .schema
+                    .as_ref()
+                    .unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({"allOf": [{"allOf": [first_value, second_value]}, false]}),
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "handler and dependency body extractors require incompatible media types"
+    )]
+    fn incompatible_encodings_are_rejected_even_when_consumers_are_optional() {
+        let json = body("application/json", Some(Schema::Boolean(true)), false);
+        let form = body(
+            "application/x-www-form-urlencoded",
+            Some(Schema::Boolean(true)),
+            false,
+        );
+        let _ = combine_request_body_constraints([&json, &form]);
+    }
 }
 
 // ============================================================================
