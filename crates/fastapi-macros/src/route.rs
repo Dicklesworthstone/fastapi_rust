@@ -510,8 +510,8 @@ fn plain_type(ty: &Type, name: &str) -> bool {
 }
 
 /// File bindings use the Rust parameter name as their multipart field name.
-struct UploadParameter<'a> {
-    index: usize,
+pub(super) struct UploadParameter<'a> {
+    pub(super) index: usize,
     name: String,
     present_ty: &'a Type,
     required: bool,
@@ -541,7 +541,7 @@ fn file_bytes_type(ty: &Type) -> Option<(&Type, bool, bool)> {
     }
 }
 
-fn upload_parameters(
+pub(super) fn upload_parameters(
     inputs: &Punctuated<FnArg, Token![,]>,
 ) -> syn::Result<Vec<UploadParameter<'_>>> {
     let mut files = Vec::<UploadParameter>::new();
@@ -578,18 +578,18 @@ fn upload_parameters(
 }
 
 /// Each annotated text argument consumes one property of the shared form.
-struct FormParameter<'a> {
-    index: usize,
-    name: String,
-    value: &'a Type,
-    required: bool,
+pub(super) struct FormParameter<'a> {
+    pub(super) index: usize,
+    pub(super) name: String,
+    pub(super) value: &'a Type,
+    pub(super) required: bool,
 }
 
 fn has_form_source(arg: &FnArg) -> bool {
     matches!(arg, FnArg::Typed(arg) if arg.attrs.iter().any(|a| a.path().is_ident("form")))
 }
 
-fn form_parameters<'a>(
+pub(super) fn form_parameters<'a>(
     inputs: &'a Punctuated<FnArg, Token![,]>,
     files: &[UploadParameter<'_>],
 ) -> syn::Result<Vec<FormParameter<'a>>> {
@@ -622,15 +622,15 @@ fn form_parameters<'a>(
 }
 
 /// Body extractor information for OpenAPI request body generation.
-struct BodyExtractorInfo {
+pub(super) struct BodyExtractorInfo {
     /// The inner type name (e.g., "CreateUser" from Json<CreateUser>).
     type_name: String,
     /// The complete inner type, preserving generic arguments and qualification.
-    ty: Type,
+    pub(super) ty: Type,
     /// The content type (e.g., "application/json").
     content_type: &'static str,
     /// Whether the body is required (not Option<Json<T>>).
-    required: bool,
+    pub(super) required: bool,
 }
 
 const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
@@ -722,10 +722,10 @@ fn find_body_extractor(
 }
 
 /// One field in the JSON object shared by multiple body parameters.
-struct JsonBodyParameter {
-    index: usize,
-    name: String,
-    info: BodyExtractorInfo,
+pub(super) struct JsonBodyParameter {
+    pub(super) index: usize,
+    pub(super) name: String,
+    pub(super) info: BodyExtractorInfo,
 }
 
 /// Preserve the usual `Json(value)`/`Valid(Json(value))` handler patterns while
@@ -783,7 +783,7 @@ fn body_options(attribute: &syn::Attribute) -> syn::Result<BodyOptions> {
 
 /// Multiple JSON parameters share an object. With one JSON parameter the
 /// envelope is opt-in, preserving whole-body extraction by default.
-fn json_body_parameters(
+pub(super) fn json_body_parameters(
     inputs: &Punctuated<FnArg, Token![,]>,
 ) -> syn::Result<Vec<JsonBodyParameter>> {
     let mut bodies = Vec::new();
@@ -852,6 +852,22 @@ fn json_body_parameters(
     Ok(fields)
 }
 
+/// Existing whole-form providers may read the same URL-encoded document more
+/// than once. Apply the shared JSON envelope rules only when JSON is declared.
+pub(super) fn provider_json_body_parameters(
+    inputs: &Punctuated<FnArg, Token![,]>,
+) -> syn::Result<Vec<JsonBodyParameter>> {
+    if inputs
+        .iter()
+        .filter_map(extract_param_type)
+        .any(|ty| extract_body_info(ty).is_some_and(|info| info.content_type == "application/json"))
+    {
+        json_body_parameters(inputs)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 /// Opaque types can occur inside a Result or another return type. Such types
 /// cannot name a generic argument in the generated standalone route factory.
 fn has_opaque_type(tokens: proc_macro2::TokenStream) -> bool {
@@ -880,6 +896,21 @@ pub(super) fn is_named_input(attr: &syn::Attribute) -> bool {
     ["query", "header", "cookie"]
         .iter()
         .any(|name| attr.path().is_ident(*name))
+}
+
+/// Parameter source attributes belong to macro analysis, not the emitted Rust
+/// function. Routes and function providers keep the same direct-call signature.
+pub(super) fn strip_parameter_sources(inputs: &mut Punctuated<FnArg, Token![,]>) {
+    for argument in inputs {
+        if let FnArg::Typed(parameter) = argument {
+            parameter.attrs.retain(|attribute| {
+                !is_named_input(attribute)
+                    && !["body", "form", "file"]
+                        .iter()
+                        .any(|name| attribute.path().is_ident(*name))
+            });
+        }
+    }
 }
 
 /// The handler accepts the inner value while all registration and extraction
@@ -1065,13 +1096,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         Ok(fields) => fields,
         Err(error) => return error.to_compile_error().into(),
     };
-    for arg in &mut input_fn.sig.inputs {
-        if let FnArg::Typed(parameter) = arg {
-            parameter
-                .attrs
-                .retain(|attr| !attr.path().is_ident("body") && !attr.path().is_ident("form") && !attr.path().is_ident("file") && !is_named_input(attr));
-        }
-    }
+    strip_parameter_sources(&mut input_fn.sig.inputs);
 
     let fn_name = &input_fn.sig.ident;
     let fn_vis = &input_fn.vis;

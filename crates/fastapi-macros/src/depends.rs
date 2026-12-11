@@ -69,13 +69,124 @@ fn borrowed_argument(reference: &syn::TypeReference) -> syn::Result<TokenStream>
     ))
 }
 
+#[derive(Default)]
+struct ProviderInputs {
+    extraction: Vec<TokenStream>,
+    metadata: Vec<TokenStream>,
+    arguments: Vec<TokenStream>,
+    markers: Vec<TokenStream>,
+    extractors: Vec<Type>,
+    parameter_schema: bool,
+    field_schema: bool,
+}
+
+/// Providers and routes share source lowering, aliases, embedding and conflict
+/// diagnostics. Providers retain their declared error type through ordinary `?`.
+fn provider_inputs(
+    inputs: &mut syn::punctuated::Punctuated<FnArg, Token![,]>,
+    name: &syn::Ident,
+) -> syn::Result<ProviderInputs> {
+    let lowered = inputs
+        .iter_mut()
+        .enumerate()
+        .map(|(index, argument)| crate::route::lower_named_parameter(argument, name, index))
+        .collect::<syn::Result<Vec<_>>>()?;
+    let uploads = crate::route::upload_parameters(inputs)?;
+    if let Some(upload) = uploads.first() {
+        return Err(syn::Error::new_spanned(
+            &inputs[upload.index],
+            "named file arguments are supported on routes; use MultipartForm in a dependency provider",
+        ));
+    }
+    let json_fields = crate::route::provider_json_body_parameters(inputs)?;
+    let form_fields = crate::route::form_parameters(inputs, &uploads)?;
+    let json_required = json_fields.iter().any(|field| field.info.required);
+    let mut plan = ProviderInputs::default();
+    for (index, argument) in inputs.iter().enumerate() {
+        let FnArg::Typed(argument) = argument else {
+            return Err(syn::Error::new_spanned(
+                argument,
+                "expected a free function",
+            ));
+        };
+        let ty = argument.ty.as_ref();
+        let local = format_ident!("__input_{index}");
+        if let Some(field) = form_fields.iter().find(|field| field.index == index) {
+            plan.field_schema = true;
+            if form_fields
+                .first()
+                .is_some_and(|first| first.index == index)
+            {
+                plan.extraction.push(quote! {
+                    let mut __form_fields = fastapi_core::extract::NamedFormFields::read(__ctx, __req).await?;
+                });
+            }
+            let (name, value, required) = (&field.name, field.value, field.required);
+            let select = if required {
+                quote! { required }
+            } else {
+                quote! { optional }
+            };
+            plan.extraction.push(quote! {
+                let #local: #ty = __form_fields.#select::<#value>(#name)?;
+            });
+            plan.metadata.push(quote! {
+                let __entry = (&&::core::marker::PhantomData::<#value>)
+                    .register_provider_form_field(__entry, #name, #required);
+            });
+            plan.arguments.push(quote! { #local });
+            continue;
+        }
+        if let Type::Reference(reference) = ty {
+            plan.arguments.push(borrowed_argument(reference)?);
+            continue;
+        }
+        plan.extractors.push(ty.clone());
+        if let Some(field) = json_fields.iter().find(|field| field.index == index) {
+            plan.field_schema = true;
+            if json_fields
+                .first()
+                .is_some_and(|first| first.index == index)
+            {
+                plan.extraction.push(quote! {
+                    let mut __json_fields = fastapi_core::extract::JsonBodyFields::from_request(
+                        __ctx, __req, #json_required,
+                    ).await?;
+                });
+            }
+            let (name, model, required) = (&field.name, &field.info.ty, field.info.required);
+            plan.extraction.push(quote! {
+                let #local: #ty = __json_fields.take::<#ty>(#name)?;
+            });
+            plan.metadata.push(quote! {
+                let __entry = (&&::core::marker::PhantomData::<#model>)
+                    .register_provider_json_field(__entry, #name, #required);
+            });
+        } else {
+            plan.parameter_schema = true;
+            plan.extraction.push(quote! {
+                let #local = <#ty as fastapi_core::FromRequest>::from_request(__ctx, __req).await?;
+            });
+            plan.metadata.push(quote! {
+                let __entry = (&&::core::marker::PhantomData::<#ty>)
+                    .register_provider_parameter(__entry);
+                let __entry = __entry.dependency_input_schema::<#ty>();
+            });
+        }
+        let argument = if let Some(lowered) = &lowered[index] {
+            plan.markers.extend(lowered.marker.clone());
+            lowered.argument(&local)
+        } else {
+            quote! { #local }
+        };
+        plan.arguments.push(argument);
+    }
+    Ok(plan)
+}
+
 pub(crate) fn expand(options: Options, mut function: ItemFn) -> syn::Result<TokenStream> {
     let mut provider_args = function.sig.inputs.clone();
-    for argument in &mut function.sig.inputs {
-        if let FnArg::Typed(parameter) = argument {
-            parameter.attrs.retain(|attr| !crate::route::is_named_input(attr));
-        }
-    }
+    crate::route::strip_parameter_sources(&mut function.sig.inputs);
     let signature = &function.sig;
     let result_error = || {
         syn::Error::new_spanned(
@@ -117,43 +228,15 @@ pub(crate) fn expand(options: Options, mut function: ItemFn) -> syn::Result<Toke
         value
     };
 
-    let mut extraction = Vec::new();
-    let mut provider_inputs = Vec::new();
-    let mut arguments = Vec::new();
-    let mut markers = Vec::new();
-    for (index, argument) in provider_args.iter_mut().enumerate() {
-        let named = if matches!(argument, FnArg::Typed(parameter)
-            if parameter.attrs.iter().any(crate::route::is_named_input))
-        {
-            crate::route::lower_named_parameter(argument, &signature.ident, index)?
-        } else {
-            None
-        };
-        let FnArg::Typed(argument) = argument else {
-            return Err(syn::Error::new_spanned(
-                argument,
-                "expected a free function",
-            ));
-        };
-        let ty = &argument.ty;
-        let expression = if let Type::Reference(reference) = ty.as_ref() {
-            borrowed_argument(reference)?
-        } else {
-            provider_inputs.push(ty);
-            let local = format_ident!("__input_{index}");
-            extraction.push(quote! {
-                let #local = <#ty as fastapi_core::FromRequest>::from_request(__ctx, __req).await?;
-            });
-            if let Some(named) = named {
-                let expression = named.argument(&local);
-                markers.extend(named.marker);
-                expression
-            } else {
-                quote! { #local }
-            }
-        };
-        arguments.push(expression);
-    }
+    let ProviderInputs {
+        extraction,
+        metadata,
+        arguments,
+        markers,
+        extractors,
+        parameter_schema,
+        field_schema,
+    } = provider_inputs(&mut provider_args, &signature.ident)?;
 
     let name = &signature.ident;
     let await_call = signature.asyncness.map(|_| quote!(.await));
@@ -229,14 +312,21 @@ pub(crate) fn expand(options: Options, mut function: ItemFn) -> syn::Result<Toke
             },
         )
     };
-    let inputs = (!provider_inputs.is_empty()).then(|| quote! {
-        fn register_dependency_inputs(__entry: fastapi_core::RouteEntry) -> fastapi_core::RouteEntry {
+    let parameter_schema = parameter_schema.then(|| {
+        quote! {
             use fastapi_core::app::ProviderParameterSchema as _;
-            #(
-                let __entry = (&&::core::marker::PhantomData::<#provider_inputs>)
-                    .register_provider_parameter(__entry);
-                let __entry = __entry.dependency_input_schema::<#provider_inputs>();
-            )*
+        }
+    });
+    let field_schema = field_schema.then(|| {
+        quote! {
+            use fastapi_core::app::ProviderBodyFieldSchema as _;
+        }
+    });
+    let inputs = (!metadata.is_empty()).then(|| quote! {
+        fn register_dependency_inputs(__entry: fastapi_core::RouteEntry) -> fastapi_core::RouteEntry {
+            #parameter_schema
+            #field_schema
+            #(#metadata)*
             __entry
         }
     });
@@ -257,7 +347,7 @@ pub(crate) fn expand(options: Options, mut function: ItemFn) -> syn::Result<Toke
     // generated dependency implementation so generic provider functions remain
     // callable independently of registration and exception-handler metadata.
     let mut dependency_generics = signature.generics.clone();
-    for input in &provider_inputs {
+    for input in &extractors {
         dependency_generics
             .make_where_clause()
             .predicates
@@ -296,6 +386,116 @@ mod tests {
         };
         let error = expand(syn::parse_str("provider = Choice").unwrap(), function).unwrap_err();
         assert!(error.to_string().contains("choose one parameter source"));
+    }
+
+    #[test]
+    fn body_provider_annotations_preserve_direct_calls_and_share_json_fields() {
+        let function = syn::parse_quote! {
+            fn choose(
+                #[body(alias = "payload", validate)] item: Option<Model>,
+                Json(count): Json<u128>,
+            ) -> Result<String, InputError> { unreachable!() }
+        };
+        let expanded = expand(syn::parse_str("provider = Choice").unwrap(), function).unwrap();
+        let syntax = syn::parse2::<syn::File>(expanded.clone()).unwrap();
+        let syn::Item::Fn(original) = &syntax.items[0] else {
+            panic!("original function")
+        };
+        let FnArg::Typed(first) = &original.sig.inputs[0] else {
+            panic!("named input")
+        };
+        assert!(first.attrs.is_empty());
+        assert_eq!(quote!(#first).to_string(), "item : Option < Model >");
+        let expansion = expanded.to_string();
+        assert!(expansion.contains("JsonBodyFields :: from_request"));
+        assert!(
+            expansion.contains(
+                "take :: < :: core :: option :: Option < fastapi_core :: extract :: Valid"
+            )
+        );
+        assert!(expansion.contains("PhantomData :: < Model >"));
+        assert!(expansion.contains("register_provider_json_field (__entry , \"payload\" , false)"));
+        assert!(expansion.contains("register_provider_json_field (__entry , \"count\" , true)"));
+        assert!(!expansion.contains("ProviderParameterSchema"));
+    }
+
+    #[test]
+    fn single_json_and_existing_form_providers_keep_whole_body_extraction() {
+        for function in [
+            syn::parse_quote! {
+                fn value(#[body] input: Option<u32>) -> Result<Option<u32>, JsonExtractError> { Ok(input) }
+            },
+            syn::parse_quote! {
+                fn value(first: Form<First>, second: Form<Second>) -> Result<String, FormExtractError> { unreachable!() }
+            },
+        ] {
+            let expansion = expand(syn::parse_str("provider = Value").unwrap(), function)
+                .unwrap()
+                .to_string();
+            assert!(expansion.contains("FromRequest > :: from_request"));
+            assert!(expansion.contains("register_provider_parameter"));
+            assert!(!expansion.contains("JsonBodyFields"));
+            assert!(!expansion.contains("NamedFormFields"));
+        }
+    }
+
+    #[test]
+    fn named_form_providers_select_fields_without_requiring_scalar_extractors() {
+        let function = syn::parse_quote! {
+            async fn value(
+                #[form(alias = "tag")] tags: Vec<String>,
+                #[form] count: Option<u32>,
+            ) -> Result<String, FormExtractError> { unreachable!() }
+        };
+        let expanded = expand(syn::parse_str("provider = Value, cleanup").unwrap(), syn::parse_quote! {
+            async fn value(#[form] count: u32) -> Result<(u32, CleanupFn), FormExtractError> { unreachable!() }
+        }).unwrap();
+        syn::parse2::<syn::File>(expanded).unwrap();
+        let expansion = expand(syn::parse_str("provider = Value").unwrap(), function)
+            .unwrap()
+            .to_string();
+        assert!(expansion.contains("NamedFormFields :: read"));
+        assert!(expansion.contains("required :: < Vec < String > > (\"tag\")"));
+        assert!(expansion.contains("optional :: < u32 > (\"count\")"));
+        assert!(expansion.contains("register_provider_form_field (__entry , \"count\" , false)"));
+        assert!(!expansion.contains("FromRequest"));
+        assert!(!expansion.contains("ProviderParameterSchema"));
+    }
+
+    #[test]
+    fn dependency_bodies_share_route_conflict_diagnostics() {
+        for (inputs, message) in [
+            (
+                syn::parse_quote! { #[body(alias = "same")] a: u32, #[body] same: String },
+                "declared more than once",
+            ),
+            (
+                syn::parse_quote! { first: Json<u32>, second: Form<Model> },
+                "multiple body parameters",
+            ),
+            (
+                syn::parse_quote! { #[form] first: u32, second: Json<Model> },
+                "one form declaration style",
+            ),
+            (
+                syn::parse_quote! { #[query] #[form] first: u32 },
+                "choose one parameter source",
+            ),
+            (
+                syn::parse_quote! { #[form(alias = "same")] first: String, #[form] same: u32 },
+                "duplicate form field",
+            ),
+            (
+                syn::parse_quote! { #[file] upload: Vec<u8> },
+                "use MultipartForm",
+            ),
+        ] {
+            let mut inputs = inputs;
+            let error = provider_inputs(&mut inputs, &syn::parse_quote!(provider))
+                .err()
+                .expect("invalid provider inputs");
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
 
     #[test]

@@ -397,6 +397,18 @@ impl<T: fastapi_openapi::JsonSchema> ProviderParameter for crate::extract::Form<
     }
 }
 
+impl ProviderParameter for crate::multipart::MultipartForm {
+    fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
+        entry.provider_multipart_schema(required)
+    }
+}
+
+impl ProviderParameter for crate::multipart::MultipartStream {
+    fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
+        entry.provider_multipart_schema(required)
+    }
+}
+
 impl<T: fastapi_openapi::JsonSchema> ProviderParameter for crate::extract::Query<T> {
     fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
         entry.query_schema::<T>(required)
@@ -472,6 +484,73 @@ where
 {
     fn register_provider_parameter(self, entry: RouteEntry) -> RouteEntry {
         entry.validation_error_schema::<T>()
+    }
+}
+
+/// Named provider values can deserialize without implementing JsonSchema.
+/// Retain their wire presence contract while selecting a concrete model schema
+/// only when the expansion site has the corresponding bound.
+#[doc(hidden)]
+pub trait ProviderBodyFieldSchema {
+    fn register_provider_json_field(
+        self,
+        entry: RouteEntry,
+        name: &str,
+        required: bool,
+    ) -> RouteEntry;
+    fn register_provider_form_field(
+        self,
+        entry: RouteEntry,
+        name: &str,
+        required: bool,
+    ) -> RouteEntry;
+}
+
+impl<T: fastapi_openapi::JsonSchema> ProviderBodyFieldSchema for &&std::marker::PhantomData<T> {
+    fn register_provider_json_field(
+        self,
+        entry: RouteEntry,
+        name: &str,
+        required: bool,
+    ) -> RouteEntry {
+        entry.provider_json_body_field_schema::<T>(name, required)
+    }
+
+    fn register_provider_form_field(
+        self,
+        entry: RouteEntry,
+        name: &str,
+        required: bool,
+    ) -> RouteEntry {
+        entry.provider_form_field_schema::<T>(name, required)
+    }
+}
+
+impl<T> ProviderBodyFieldSchema for &std::marker::PhantomData<T> {
+    fn register_provider_json_field(
+        self,
+        entry: RouteEntry,
+        name: &str,
+        required: bool,
+    ) -> RouteEntry {
+        entry.with_provider_json_field_schema(
+            fastapi_openapi::Schema::Boolean(true),
+            name,
+            required,
+        )
+    }
+
+    fn register_provider_form_field(
+        self,
+        entry: RouteEntry,
+        name: &str,
+        required: bool,
+    ) -> RouteEntry {
+        entry.with_provider_form_field_schema(
+            fastapi_openapi::Schema::Boolean(true),
+            name,
+            required,
+        )
     }
 }
 
@@ -892,6 +971,15 @@ impl RouteEntry {
     ) -> Self {
         let schema = self.openapi.schema::<T>();
         let schema = if nullable { schema.nullable() } else { schema };
+        self.with_provider_body_schema(schema, media_type, required)
+    }
+
+    fn with_provider_body_schema(
+        mut self,
+        schema: fastapi_openapi::Schema,
+        media_type: &str,
+        required: bool,
+    ) -> Self {
         self.openapi
             .provider_bodies
             .push(fastapi_openapi::RequestBody {
@@ -906,6 +994,86 @@ impl RouteEntry {
                 description: None,
             });
         self
+    }
+
+    fn provider_multipart_schema(self, required: bool) -> Self {
+        self.with_provider_body_schema(
+            fastapi_openapi::Schema::object(HashMap::new(), Vec::new()),
+            "multipart/form-data",
+            required,
+        )
+    }
+
+    /// Describe a named JSON field consumed by a generated function provider.
+    /// Its object constraint composes with every other consumer of the body.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn provider_json_body_field_schema<T: fastapi_openapi::JsonSchema>(
+        mut self,
+        name: &str,
+        required: bool,
+    ) -> Self {
+        let schema = self.openapi.schema::<T>();
+        self.with_provider_json_field_schema(schema, name, required)
+    }
+
+    fn with_provider_json_field_schema(
+        mut self,
+        schema: fastapi_openapi::Schema,
+        name: &str,
+        required: bool,
+    ) -> Self {
+        self.record_validation_error(TypeId::of::<crate::extract::JsonExtractError>());
+        self.record_validation_error(TypeId::of::<crate::ValidationErrors>());
+        let schema = if required { schema } else { schema.nullable() };
+        self.with_provider_body_field_schema(schema, name, "application/json", required)
+    }
+
+    /// Describe a named URL-encoded field consumed by a function provider.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn provider_form_field_schema<T: fastapi_openapi::JsonSchema>(
+        mut self,
+        name: &str,
+        required: bool,
+    ) -> Self {
+        let schema = self.openapi.schema::<T>();
+        self.with_provider_form_field_schema(schema, name, required)
+    }
+
+    fn with_provider_form_field_schema(
+        mut self,
+        schema: fastapi_openapi::Schema,
+        name: &str,
+        required: bool,
+    ) -> Self {
+        self.record_validation_error(TypeId::of::<crate::extract::FormExtractError>());
+        self.with_provider_body_field_schema(
+            schema,
+            name,
+            "application/x-www-form-urlencoded",
+            required,
+        )
+    }
+
+    fn with_provider_body_field_schema(
+        self,
+        schema: fastapi_openapi::Schema,
+        name: &str,
+        media_type: &str,
+        required: bool,
+    ) -> Self {
+        let properties = HashMap::from([(name.to_owned(), schema)]);
+        let required_fields = if required {
+            vec![name.to_owned()]
+        } else {
+            Vec::new()
+        };
+        self.with_provider_body_schema(
+            fastapi_openapi::Schema::object(properties, required_fields),
+            media_type,
+            required,
+        )
     }
 
     /// Add a named parameter to a combined JSON request body.
@@ -1238,16 +1406,21 @@ impl RouteEntry {
     where
         T::Error: 'static,
     {
-        let error = TypeId::of::<T::Error>();
-        if T::HAS_VALIDATION_RESPONSE
-            && self
-                .openapi
-                .provider_error
-                .is_none_or(|(outer, visible)| visible && outer == error)
+        if T::HAS_VALIDATION_RESPONSE {
+            self.record_validation_error(TypeId::of::<T::Error>());
+        }
+        self
+    }
+
+    fn record_validation_error(&mut self, error: TypeId) {
+        if self
+            .openapi
+            .provider_error
+            .is_none_or(|(outer, visible)| visible && outer == error)
+            && !self.openapi.validation_error_types.contains(&error)
         {
             self.openapi.validation_error_types.push(error);
         }
-        self
     }
 
     /// Register an explicit scheme definition for this route's security metadata.

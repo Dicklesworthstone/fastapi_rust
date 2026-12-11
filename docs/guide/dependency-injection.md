@@ -95,6 +95,60 @@ extractors and provider code reading raw request data can supply
 `register_dependency_inputs` explicitly. Runtime overrides retain the
 registered provider's published contract.
 
+### Named body arguments in providers
+
+Function providers also accept `#[body]` and `#[form]` arguments. A single JSON
+argument reads the whole document. Use `#[body(embed)]` to select a property
+with the parameter's name, or `#[body(alias = "wire-name")]` to select another
+property. Multiple JSON arguments in one provider use the same object envelope
+as multiple JSON arguments in a route, including explicit `Json<T>` extractors.
+The envelope belongs to that provider's declaration; adding a dependency does
+not implicitly wrap another consumer's whole-body input.
+
+```rust
+use fastapi_rust::prelude::*;
+use fastapi_rust::FormExtractError;
+
+#[depends(provider = SearchOptions)]
+async fn search_options(
+    #[form(alias = "tag")] tags: Vec<String>,
+    #[form] page: Option<u32>,
+) -> Result<(Vec<String>, Option<u32>), FormExtractError> {
+    Ok((tags, page))
+}
+
+#[post("/search")]
+async fn search(options: Depends<SearchOptions>) -> Json<(Vec<String>, Option<u32>)> {
+    Json(options.into_inner().0)
+}
+```
+
+This accepts URL-encoded values such as `tag=rust&tag=web&page=2`. Form aliases,
+repeated fields, optional presence, and decoding match named route fields.
+`#[body(validate)] value: Model` validates a model after deserialization, with
+errors located under its body field when embedded. Optional JSON fields accept
+absence or `null`; an object containing only optional fields remains an object,
+so a top-level JSON `null` is not an empty envelope. Optional form fields accept
+absence and still reject malformed supplied values.
+
+The original provider function keeps its ordinary Rust signature. Generated
+resolution uses the declared `Result` error type and its normal `From`
+conversions. Named JSON envelopes can produce `JsonExtractError` while reading
+the document and `ValidationErrors` while selecting or validating fields; the
+declared error must accept both. A single whole-body JSON value keeps its usual
+extractor error type, and named form fields produce `FormExtractError`.
+Conversions and exact exception handlers retain control of the response.
+Automatic 422 metadata is inferred only when the actual error type is preserved;
+declare a converted error's response contract explicitly.
+
+Named provider fields contribute their own object constraints to OpenAPI, so
+their aliases, required fields, optional nulls, and model definitions compose
+with nested providers and handler inputs. Repeated consumers may require the
+same property without overwriting each other's schema. Models without a
+`JsonSchema` implementation remain usable; their property names and requiredness
+are documented with an unconstrained value schema. Named `#[file]`
+arguments remain a route feature; providers can consume `MultipartForm`.
+
 ### JSON and form bodies shared with handlers
 
 `Json<T>` and URL-encoded `Form<T>` providers can read the same body as other
@@ -133,8 +187,8 @@ This route accepts `{"tenant":"team-a","name":"item"}`. Each whole-body
 consumer sees that same document; adding a provider does not wrap the document
 in another object. Named handler body fields keep their existing embedding
 rules. A whole-body dependency used with those fields sees their complete outer
-object. This is shared whole-body extraction, not automatic flattening of named
-body parameters throughout the dependency graph.
+object. Explicit named provider fields select properties from that same outer
+object according to the provider's own declaration.
 
 When the provider's model implements `JsonSchema`, its body contract appears in
 OpenAPI even if the handler has no body argument. Contracts for the same media
@@ -160,8 +214,12 @@ Reusing bytes still checks the current extractor limit, request limit,
 Content-Type, cancellation, and deadline. Optional consumers preserve genuine
 absence; malformed input and interrupted reads do not become `None`. Explicit
 `Request::set_body` and `Request::take_body` invalidate the shared buffered data.
-Raw streams and multipart uploads retain their existing ownership and
-consumption behavior.
+Completed `MultipartForm` parsing is also shared across providers and handlers,
+with each reader's current multipart policy checked before reuse. Raw streams
+and `MultipartStream` retain single-consumer ownership; a progressive upload is
+not converted into a buffered form. Raw multipart provider inputs contribute
+their media type and requiredness to OpenAPI, while named route uploads add the
+individual file contracts.
 
 ### Scopes and Caching
 
