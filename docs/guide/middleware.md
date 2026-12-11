@@ -130,8 +130,8 @@ application decisions.
 
 ### CompressionMiddleware
 
-Enable the `compression` feature on `fastapi-core` to compress buffered responses
-with gzip:
+Enable the `compression` feature on `fastapi-core` to compress buffered responses,
+file downloads, and streaming responses with gzip:
 
 ```rust
 use fastapi_core::{App, middleware::{CompressionConfig, CompressionMiddleware}};
@@ -162,22 +162,43 @@ An explicit identity preference outranks a lower gzip weight. Otherwise,
 implicit identity is the fallback. Compression remains an optional optimization
 and does not introduce 406 responses.
 
-Bodies below the configured size, excluded content types, existing content
-encodings, partial responses, `Content-Range`, and response
-`Cache-Control: no-transform` bypass compression. Streaming bodies remain
-streaming. A buffered body is compressed only when doing so reduces its size.
+Buffered bodies and streams with a valid declared `Content-Length` below the
+configured size bypass compression. Unknown-length streams, including NDJSON
+exports, are eligible regardless of `min_size`: the middleware does not collect
+a prefix or wait for additional records before returning the response. A
+buffered body is compressed only when doing so reduces its size. Streaming
+compression cannot predict the final savings and may increase a small response.
+
+Excluded content types, existing content encodings, partial responses,
+`Content-Range`, and response `Cache-Control: no-transform` bypass compression.
+`text/event-stream` always bypasses compression to preserve SSE event and
+heartbeat delivery.
+
+Streaming gzip reads only when the response owner requests another chunk. It
+retains at most one producer chunk and compresses at most 16 KiB of that chunk
+per poll, using a capped 64 KiB output buffer plus the encoder's bounded working
+storage. Each slice is sync-flushed, so clients can decode an NDJSON record
+without waiting for another record or the end of the export. Empty producer
+chunks yield cooperatively. Request cancellation wakes a pending source and
+drops it; source errors and invalid declared lengths terminate the stream
+without a gzip footer or a successful HTTP response terminator.
 
 Eligible gzip and identity variants both include `Vary: Accept-Encoding`.
 Existing variance, including `Vary: *`, is preserved without duplicate encoding
-tokens. Compressed responses receive their encoded length, weak ETags, and no
-stale digests or range advertisement for the original bytes. Generate integrity
-headers after compression if they are required.
+tokens. Compressed responses receive weak ETags and no stale digests or range
+advertisement for the original bytes. Buffered responses receive their encoded
+length; streaming responses omit `Content-Length` and let the transport frame
+the compressed chunks. A declared source length is still checked before
+compression, so removing the wire length does not hide truncation or excess
+data. Generate integrity headers after compression if they are required.
 
 A gzip-selected 304 response retains safe cache variance and weak validators,
 and omits identity representation lengths and digests, including legacy
 `Content-MD5`. `Content-Digest` still describes its unchanged empty message
 content and remains intact. Buffered HEAD responses retain the encoded GET
-length when the transport suppresses their body.
+length when the transport suppresses their body. Streaming HEAD responses
+select the same coding without polling the producer and omit an encoded length
+that cannot be known without consuming the stream.
 
 ### RateLimitMiddleware
 

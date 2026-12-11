@@ -315,7 +315,7 @@ impl Stream for ContentLengthStream {
 
 /// Accept repeated lengths only when every decimal value agrees. Do not pass
 /// malformed, conflicting, or overflowing lengths to a protocol encoder.
-fn response_content_length(headers: &[(String, Vec<u8>)]) -> io::Result<Option<u64>> {
+pub(crate) fn response_content_length(headers: &[(String, Vec<u8>)]) -> io::Result<Option<u64>> {
     let mut length = None;
     for (_, value) in headers
         .iter()
@@ -355,6 +355,12 @@ fn response_content_length(headers: &[(String, Vec<u8>)]) -> io::Result<Option<u
         }
     }
     Ok(length)
+}
+
+/// Preserve source integrity when compression replaces its wire length.
+#[cfg(feature = "compression")]
+pub(crate) fn enforce_stream_content_length(stream: BodyStream, length: u64) -> BodyStream {
+    Box::pin(ContentLengthStream::new(stream, Ok(length)))
 }
 
 /// Response body.

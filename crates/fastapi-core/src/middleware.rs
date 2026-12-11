@@ -62,6 +62,14 @@ use crate::dependency::DependencyOverrides;
 use crate::logging::{LogConfig, RequestLogger};
 use crate::request::{Body, Request};
 use crate::response::Response;
+#[cfg(feature = "compression")]
+use crate::response::{BodyStream, StreamError};
+#[cfg(feature = "compression")]
+use asupersync::stream::Stream;
+#[cfg(feature = "compression")]
+use std::io::{self, Write};
+#[cfg(feature = "compression")]
+use std::task::{Context, Poll};
 
 /// A boxed future for async middleware operations.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -2801,7 +2809,9 @@ impl Middleware for CsrfMiddleware {
 #[derive(Debug, Clone)]
 pub struct CompressionConfig {
     /// Minimum response size in bytes to compress.
-    /// Responses smaller than this are not compressed.
+    /// Buffered responses and streams with a valid declared Content-Length
+    /// smaller than this are not compressed. Unknown-length streams compress
+    /// lazily without collecting a prefix or waiting for more input.
     /// Default: 1024 bytes (1 KB)
     pub min_size: usize,
     /// Compression level (1-9).
@@ -2857,8 +2867,10 @@ impl CompressionConfig {
 
     /// Sets the minimum response size to compress.
     ///
-    /// Responses smaller than this threshold will not be compressed,
-    /// as compression overhead may exceed the savings.
+    /// Buffered bodies and streams with a known length below this threshold
+    /// are not compressed, as overhead may exceed the savings. Unknown-length
+    /// streams cannot be measured without delaying delivery and are eligible
+    /// regardless of this threshold.
     #[must_use]
     pub fn min_size(mut self, size: usize) -> Self {
         self.min_size = size;
@@ -2911,8 +2923,9 @@ impl CompressionConfig {
 ///
 /// This middleware inspects the `Accept-Encoding` header and compresses
 /// eligible responses with gzip. Compression is skipped for:
-/// - Responses smaller than `min_size`
+/// - Buffered bodies and known-length streams smaller than `min_size`
 /// - Responses with already-compressed content types
+/// - Server-sent events (`text/event-stream`), preserving event/heartbeat latency
 /// - Responses that already have a `Content-Encoding` header
 /// - Partial responses and responses marked `Cache-Control: no-transform`
 /// - Clients that exclude gzip or explicitly prefer identity
@@ -2944,17 +2957,200 @@ impl CompressionConfig {
 ///
 /// When compression is applied:
 /// - `Content-Encoding: gzip` is added
-/// - `Content-Length` is updated to reflect compressed size
+/// - `Content-Length` is updated for buffered bodies and removed for streams
 /// - Strong `ETag` validators become weak; existing weak validators are retained
 /// - Byte-specific digest and range metadata for the original body is removed
 ///
 /// Eligible identity responses also include `Vary: Accept-Encoding`, preserving
 /// existing `Vary` fields. A negotiated 304 response preserves that variance and
 /// cannot restore a strong validator or byte metadata for the identity variant.
+///
+/// Streaming compression is lazy and retains at most one producer chunk, plus
+/// bounded encoder/output buffers. It sync-flushes each bounded input slice so
+/// clients can decode data before the producer finishes. Unknown-length streams
+/// are eligible without prefetching; compression may increase their size.
 #[cfg(feature = "compression")]
 #[derive(Debug, Clone)]
 pub struct CompressionMiddleware {
     config: CompressionConfig,
+}
+
+/// Bound synchronous compression work even when a producer returns a huge chunk.
+#[cfg(feature = "compression")]
+const GZIP_INPUT_SLICE: usize = 16 * 1024;
+#[cfg(feature = "compression")]
+const GZIP_OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// The encoder writes only to this private buffer, never directly to a transport.
+/// In particular, its Drop implementation cannot publish a footer after failure.
+#[cfg(feature = "compression")]
+#[derive(Debug, Default)]
+struct GzipOutput {
+    bytes: Vec<u8>,
+}
+
+#[cfg(feature = "compression")]
+impl Write for GzipOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > GZIP_OUTPUT_LIMIT.saturating_sub(self.bytes.len()) {
+            return Err(io::Error::other("gzip output buffer limit exceeded"));
+        }
+        self.bytes
+            .try_reserve_exact(bytes.len())
+            .map_err(io::Error::other)?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "compression")]
+struct GzipBodyStream {
+    inner: Option<BodyStream>,
+    encoder: Option<flate2::write::GzEncoder<GzipOutput>>,
+    chunk: Option<Vec<u8>>,
+    offset: usize,
+    level: u32,
+    context: asupersync::Cx,
+    cancellation: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    finished: bool,
+}
+
+#[cfg(feature = "compression")]
+impl GzipBodyStream {
+    fn new(inner: BodyStream, context: asupersync::Cx, level: u32) -> Self {
+        Self {
+            inner: Some(inner),
+            encoder: None,
+            chunk: None,
+            offset: 0,
+            level,
+            context,
+            cancellation: None,
+            finished: false,
+        }
+    }
+
+    fn fail(&mut self, error: StreamError) -> Poll<Option<Result<Vec<u8>, StreamError>>> {
+        self.finished = true;
+        self.cancellation = None;
+        self.chunk = None;
+        drop(self.inner.take());
+        // GzEncoder::drop may finish its private buffer. Discard that buffer:
+        // source failure and cancellation must never become successful gzip EOF.
+        drop(self.encoder.take());
+        Poll::Ready(Some(Err(error)))
+    }
+
+    fn encoder(&mut self) -> &mut flate2::write::GzEncoder<GzipOutput> {
+        self.encoder.get_or_insert_with(|| {
+            flate2::write::GzEncoder::new(
+                GzipOutput::default(),
+                flate2::Compression::new(self.level),
+            )
+        })
+    }
+
+    fn encode_slice(&mut self) -> io::Result<Vec<u8>> {
+        self.encoder();
+        let chunk = self.chunk.as_ref().expect("active gzip input");
+        let end = self.offset + (chunk.len() - self.offset).min(GZIP_INPUT_SLICE);
+        let encoder = self.encoder.as_mut().expect("active gzip encoder");
+        encoder.write_all(&chunk[self.offset..end])?;
+        // Without a sync flush, a small NDJSON record may remain undecodable
+        // while its producer waits indefinitely for another record.
+        encoder.flush()?;
+        let output = std::mem::take(&mut encoder.get_mut().bytes);
+        self.offset = end;
+        if end == chunk.len() {
+            self.chunk = None;
+            self.offset = 0;
+        }
+        Ok(output)
+    }
+
+    fn finish_gzip(&mut self) -> io::Result<Vec<u8>> {
+        self.encoder();
+        self.finished = true;
+        self.cancellation = None;
+        drop(self.inner.take());
+        self.encoder
+            .take()
+            .expect("active gzip encoder")
+            .finish()
+            .map(|output| output.bytes)
+    }
+}
+
+#[cfg(feature = "compression")]
+impl Stream for GzipBodyStream {
+    type Item = Result<Vec<u8>, StreamError>;
+
+    fn poll_next(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.finished {
+            return Poll::Ready(None);
+        }
+        if this.context.checkpoint().is_err() || this.context.is_cancel_requested() {
+            return this.fail(StreamError::Cancelled);
+        }
+        if this.cancellation.is_none() {
+            let context = this.context.clone();
+            this.cancellation = Some(Box::pin(async move { context.cancelled().await }));
+        }
+        if this
+            .cancellation
+            .as_mut()
+            .expect("active gzip cancellation observer")
+            .as_mut()
+            .poll(task)
+            .is_ready()
+        {
+            return this.fail(StreamError::Cancelled);
+        }
+
+        if this.chunk.is_none() {
+            let next = crate::response::poll_body_chunk(
+                this.inner.as_mut().expect("active gzip source"),
+                task,
+            );
+            if this.context.is_cancel_requested() {
+                return this.fail(StreamError::Cancelled);
+            }
+            match next {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Err(error))) => return this.fail(error),
+                Poll::Ready(Some(Ok(chunk))) => this.chunk = Some(chunk),
+                Poll::Ready(None) => {
+                    let output = this.finish_gzip();
+                    if this.context.is_cancel_requested() {
+                        return this.fail(StreamError::Cancelled);
+                    }
+                    return match output {
+                        Ok(bytes) if bytes.is_empty() => Poll::Ready(None),
+                        Ok(bytes) => Poll::Ready(Some(Ok(bytes))),
+                        Err(error) => this.fail(error.into()),
+                    };
+                }
+            }
+        }
+
+        let output = this.encode_slice();
+        if this.context.is_cancel_requested() {
+            return this.fail(StreamError::Cancelled);
+        }
+        match output {
+            Ok(bytes) if bytes.is_empty() => {
+                task.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Ok(bytes) => Poll::Ready(Some(Ok(bytes))),
+            Err(error) => this.fail(error.into()),
+        }
+    }
 }
 
 #[cfg(feature = "compression")]
@@ -3132,13 +3328,40 @@ impl CompressionMiddleware {
         encoder.write_all(data)?;
         encoder.finish()
     }
+
+    fn encoded_response(
+        status: StatusCode,
+        headers: Vec<(String, Vec<u8>)>,
+        body: crate::response::ResponseBody,
+        length: Option<usize>,
+    ) -> Response {
+        let mut response = Response::with_status(status).body(body);
+        for (name, value) in headers {
+            if Self::is_identity_representation_metadata(&name)
+                || name.eq_ignore_ascii_case("content-digest")
+            {
+                continue;
+            }
+            let value = if name.eq_ignore_ascii_case("etag") {
+                Self::weaken_etag(value)
+            } else {
+                value
+            };
+            response = response.header(name, value);
+        }
+        response = response.header("Content-Encoding", b"gzip".to_vec());
+        if let Some(length) = length {
+            response = response.header("Content-Length", length.to_string().into_bytes());
+        }
+        response
+    }
 }
 
 #[cfg(feature = "compression")]
 impl Middleware for CompressionMiddleware {
     fn after<'a>(
         &'a self,
-        _ctx: &'a RequestContext,
+        ctx: &'a RequestContext,
         req: &'a Request,
         response: Response,
     ) -> BoxFuture<'a, Response> {
@@ -3156,8 +3379,12 @@ impl Middleware for CompressionMiddleware {
                 || headers
                     .iter()
                     .any(|(name, _)| name.eq_ignore_ascii_case("content-range"))
-                || Self::get_content_type(headers)
-                    .is_some_and(|content_type| config.should_skip_content_type(content_type))
+                || Self::get_content_type(headers).is_some_and(|content_type| {
+                    config.should_skip_content_type(content_type)
+                        || content_type.split(';').next().is_some_and(|media_type| {
+                            media_type.trim().eq_ignore_ascii_case("text/event-stream")
+                        })
+                })
             {
                 return response;
             }
@@ -3186,13 +3413,24 @@ impl Middleware for CompressionMiddleware {
                 return result;
             }
 
-            // Streaming bodies are deliberately left to streaming compression.
-            let crate::response::ResponseBody::Bytes(bytes) = response.body_ref() else {
-                return response;
+            let stream_length = match response.body_ref() {
+                crate::response::ResponseBody::Bytes(bytes) => {
+                    if bytes.len() < config.min_size {
+                        return response;
+                    }
+                    None
+                }
+                crate::response::ResponseBody::Stream(_) => {
+                    match crate::response::response_content_length(headers) {
+                        Ok(Some(length)) if length < config.min_size as u64 => return response,
+                        Ok(length) => length,
+                        // Preserve malformed declarations for the normal response
+                        // owner to reject; compression must not erase the error.
+                        Err(_) => return response,
+                    }
+                }
+                crate::response::ResponseBody::Empty => return response,
             };
-            if bytes.len() < config.min_size {
-                return response;
-            }
 
             // Identity variants need the same cache key as compressed variants,
             // including when Accept-Encoding is absent, empty, or excludes gzip.
@@ -3204,6 +3442,18 @@ impl Middleware for CompressionMiddleware {
             let (status, headers, body) = response.into_parts();
             let body_bytes = match body {
                 crate::response::ResponseBody::Bytes(bytes) => bytes,
+                crate::response::ResponseBody::Stream(stream) => {
+                    let stream = match stream_length {
+                        Some(length) => {
+                            crate::response::enforce_stream_content_length(stream, length)
+                        }
+                        None => stream,
+                    };
+                    let body = crate::response::ResponseBody::Stream(Box::pin(
+                        GzipBodyStream::new(stream, ctx.cx().clone(), config.level),
+                    ));
+                    return Self::encoded_response(status, headers, body, None);
+                }
                 other => {
                     return Response::with_status(status)
                         .body(other)
@@ -3221,32 +3471,13 @@ impl Middleware for CompressionMiddleware {
                             .rebuild_with_headers(headers);
                     }
 
-                    // Build response with compression headers
-                    let content_length = compressed.len().to_string();
-                    let mut resp = Response::with_status(status)
-                        .body(crate::response::ResponseBody::Bytes(compressed));
-
-                    // Keep semantic metadata, but invalidate byte-specific
-                    // metadata and strong validators of the identity variant.
-                    for (name, value) in headers {
-                        if Self::is_identity_representation_metadata(&name)
-                            || name.eq_ignore_ascii_case("content-digest")
-                        {
-                            continue;
-                        }
-                        let value = if name.eq_ignore_ascii_case("etag") {
-                            Self::weaken_etag(value)
-                        } else {
-                            value
-                        };
-                        resp = resp.header(name, value);
-                    }
-
-                    // Add compression headers
-                    resp = resp.header("Content-Encoding", b"gzip".to_vec());
-                    resp = resp.header("Content-Length", content_length.into_bytes());
-
-                    resp
+                    let content_length = compressed.len();
+                    Self::encoded_response(
+                        status,
+                        headers,
+                        crate::response::ResponseBody::Bytes(compressed),
+                        Some(content_length),
+                    )
                 }
                 Err(_) => {
                     // Compression failed, return original
@@ -13578,7 +13809,10 @@ mod compression_tests {
     use super::*;
     use crate::request::Method;
     use crate::response::ResponseBody;
+    use asupersync::stream::StreamExt;
     use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
 
     fn test_context() -> RequestContext {
         RequestContext::new(asupersync::Cx::for_testing(), 1)
@@ -13596,6 +13830,103 @@ mod compression_tests {
         match response.body_ref() {
             ResponseBody::Bytes(bytes) => bytes,
             other => panic!("expected buffered response, got {other:?}"),
+        }
+    }
+
+    fn streaming_body(response: Response) -> BodyStream {
+        let (_, _, ResponseBody::Stream(stream)) = response.into_parts() else {
+            panic!("expected streaming response");
+        };
+        stream
+    }
+
+    fn gzip_request(method: Method) -> Request {
+        let mut request = Request::new(method, "/stream");
+        request
+            .headers_mut()
+            .insert_from_slice("accept-encoding", b"gzip");
+        request
+    }
+
+    fn collect_stream(mut stream: BodyStream) -> Vec<u8> {
+        futures_executor::block_on(async move {
+            let mut result = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.expect("stream should succeed");
+                assert!(chunk.len() <= GZIP_OUTPUT_LIMIT);
+                result.extend(chunk);
+            }
+            result
+        })
+    }
+
+    fn decode_gzip(encoded: &[u8]) -> Vec<u8> {
+        let mut decoder = flate2::bufread::GzDecoder::new(encoded);
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert!(
+            decoder.get_ref().is_empty(),
+            "exactly one complete gzip member"
+        );
+        decoded
+    }
+
+    struct TrackedSource<S> {
+        inner: Pin<Box<S>>,
+        polls: Arc<AtomicUsize>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl<S: Stream> Stream for TrackedSource<S> {
+        type Item = S::Item;
+
+        fn poll_next(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let this = self.get_mut();
+            this.polls.fetch_add(1, Ordering::SeqCst);
+            this.inner.as_mut().poll_next(task)
+        }
+    }
+
+    impl<S> Drop for TrackedSource<S> {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn tracked<S>(source: S) -> (TrackedSource<S>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        (
+            TrackedSource {
+                inner: Box::pin(source),
+                polls: Arc::clone(&polls),
+                drops: Arc::clone(&drops),
+            },
+            polls,
+            drops,
+        )
+    }
+
+    struct PendingBytes;
+
+    impl Stream for PendingBytes {
+        type Item = Result<Vec<u8>, StreamError>;
+
+        fn poll_next(self: Pin<&mut Self>, _task: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -14212,34 +14543,391 @@ mod compression_tests {
     }
 
     #[test]
-    fn compression_keeps_streamed_bodies_unconsumed() {
-        use asupersync::stream::StreamExt;
-
+    fn streaming_gzip_is_lazy_bounded_and_finishes_one_member() {
         let middleware = CompressionMiddleware::new();
         let ctx = test_context();
-        let mut req = Request::new(Method::Get, "/");
-        req.headers_mut()
-            .insert_from_slice("accept-encoding", b"gzip");
-        let bytes = b"streamed representation ".repeat(100);
+        let req = gzip_request(Method::Get);
+        let mut seed = 0x1234_5678_u32;
+        let bytes: Vec<_> = (0..GZIP_INPUT_SLICE * 5 + 117)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed.to_le_bytes()[0]
+            })
+            .collect();
+        let (source, polls, drops) = tracked(asupersync::stream::iter([bytes.clone()]));
         let response = Response::ok()
             .header("ETag", b"\"streamed\"".to_vec())
-            .body(ResponseBody::stream(asupersync::stream::iter([
-                bytes.clone()
-            ])));
+            .header("Content-Length", bytes.len().to_string().into_bytes())
+            .header("Content-Digest", b"sha-256=:old:".to_vec())
+            .header("Repr-Digest", b"sha-256=:old:".to_vec())
+            .header("Accept-Ranges", b"bytes".to_vec())
+            .header("Vary", b"Origin".to_vec())
+            .body(ResponseBody::stream(source));
         let result = futures_executor::block_on(middleware.after(&ctx, &req, response));
-        assert!(response_header(&result, "content-encoding").is_none());
+        assert_eq!(polls.load(Ordering::SeqCst), 0, "headers must not prefetch");
+        assert_eq!(
+            response_header(&result, "content-encoding"),
+            Some(b"gzip".as_slice())
+        );
         assert_eq!(
             response_header(&result, "etag"),
-            Some(b"\"streamed\"".as_slice())
+            Some(b"W/\"streamed\"".as_slice())
         );
-        let (_, _, ResponseBody::Stream(mut stream)) = result.into_parts() else {
-            panic!("stream must remain streaming");
-        };
+        for header in [
+            "content-length",
+            "content-digest",
+            "repr-digest",
+            "accept-ranges",
+        ] {
+            assert!(response_header(&result, header).is_none(), "{header}");
+        }
+        assert_eq!(response_header(&result, "vary"), Some(b"Origin".as_slice()));
+        let mut stream = streaming_body(result);
+        let mut encoded = futures_executor::block_on(stream.next()).unwrap().unwrap();
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        encoded.extend(collect_stream(stream));
+        assert_eq!(decode_gzip(&encoded), bytes);
         assert_eq!(
-            futures_executor::block_on(stream.next()).unwrap().unwrap(),
-            bytes
+            polls.load(Ordering::SeqCst),
+            2,
+            "no read-ahead while slicing a chunk"
         );
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn streaming_gzip_flushes_ndjson_before_the_next_record_is_polled() {
+        let middleware = CompressionMiddleware::new();
+        let ctx = test_context();
+        let req = gzip_request(Method::Get);
+        let (source, polls, _) = tracked(asupersync::stream::iter([7_u8, 8]));
+        let response = crate::ndjson::NdjsonResponse::new(source).into_response();
+        let response = futures_executor::block_on(middleware.after(&ctx, &req, response));
+        assert_eq!(
+            response_header(&response, "content-type"),
+            Some(b"application/x-ndjson".as_slice())
+        );
+        let mut stream = streaming_body(response);
+        let first = futures_executor::block_on(stream.next()).unwrap().unwrap();
+        let mut decoded = Vec::new();
+        let error = flate2::read::GzDecoder::new(first.as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(decoded, b"7\n", "first record is already decodable");
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        let mut encoded = first;
+        encoded.extend(collect_stream(stream));
+        assert_eq!(decode_gzip(&encoded), b"7\n8\n");
+    }
+
+    #[test]
+    fn streaming_gzip_supports_file_responses_and_empty_unknown_length_bodies() {
+        let middleware = CompressionMiddleware::new();
+        let ctx = test_context();
+        let req = gzip_request(Method::Get);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/response.rs");
+        let expected = std::fs::read(&path).unwrap();
+        let response = crate::response::FileResponse::new(path).into_response_sync();
+        let response = futures_executor::block_on(middleware.after(&ctx, &req, response));
+        assert_eq!(
+            response_header(&response, "content-encoding"),
+            Some(b"gzip".as_slice())
+        );
+        assert_eq!(
+            decode_gzip(&collect_stream(streaming_body(response))),
+            expected
+        );
+
+        let response = Response::ok().body(ResponseBody::stream(asupersync::stream::iter(
+            std::iter::empty::<Vec<u8>>(),
+        )));
+        let response = futures_executor::block_on(middleware.after(&ctx, &req, response));
+        assert!(decode_gzip(&collect_stream(streaming_body(response))).is_empty());
+    }
+
+    #[test]
+    fn streaming_gzip_preserves_threshold_negotiation_and_head_laziness() {
+        let middleware = CompressionMiddleware::with_config(CompressionConfig::new().min_size(4));
+        let ctx = test_context();
+        for (length, encoding, gzip, vary) in [
+            (Some("3"), "gzip", false, false),
+            (Some("4"), "gzip", true, true),
+            (None, "gzip", true, true),
+            (Some("4"), "gzip;q=0", false, true),
+            (None, "identity;q=1, gzip;q=0.5", false, true),
+            (Some("invalid"), "gzip", false, false),
+            (Some("4, 5"), "gzip", false, false),
+        ] {
+            for method in [Method::Get, Method::Head] {
+                let mut req = Request::new(method, "/stream");
+                req.headers_mut()
+                    .insert_from_slice("accept-encoding", encoding.as_bytes());
+                let (source, polls, drops) = tracked(asupersync::stream::iter([b"data".to_vec()]));
+                let mut response = Response::ok().body(ResponseBody::stream(source));
+                if let Some(length) = length {
+                    response = response.header("content-length", length.as_bytes().to_vec());
+                }
+                let result = futures_executor::block_on(middleware.after(&ctx, &req, response));
+                assert_eq!(response_header(&result, "content-encoding").is_some(), gzip);
+                assert_eq!(response_header(&result, "vary").is_some(), vary);
+                assert_eq!(polls.load(Ordering::SeqCst), 0);
+                if method == Method::Head {
+                    let (_, headers, body) = result.into_parts_for_method(method);
+                    assert!(body.is_none());
+                    if gzip {
+                        assert!(
+                            !headers
+                                .iter()
+                                .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        );
+                    }
+                    assert_eq!(drops.load(Ordering::SeqCst), 1);
+                    assert_eq!(polls.load(Ordering::SeqCst), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_gzip_bypasses_sse_ranges_encodings_and_no_transform() {
+        let middleware = CompressionMiddleware::with_config(CompressionConfig::new().min_size(1));
+        let ctx = test_context();
+        let req = gzip_request(Method::Get);
+        for (status, name, value) in [
+            (
+                StatusCode::OK,
+                "Content-Type",
+                " Text/Event-Stream ; charset=utf-8",
+            ),
+            (StatusCode::PARTIAL_CONTENT, "Content-Type", "text/plain"),
+            (StatusCode::OK, "Content-Range", "bytes 0-3/8"),
+            (StatusCode::OK, "Content-Encoding", "br"),
+            (StatusCode::OK, "Cache-Control", "public, no-transform"),
+        ] {
+            let (source, polls, _) = tracked(asupersync::stream::iter([b"data".to_vec()]));
+            let response = Response::with_status(status)
+                .header(name, value.as_bytes().to_vec())
+                .header("ETag", b"\"original\"".to_vec())
+                .body(ResponseBody::stream(source));
+            let result = futures_executor::block_on(middleware.after(&ctx, &req, response));
+            assert_eq!(polls.load(Ordering::SeqCst), 0);
+            assert_ne!(
+                response_header(&result, "content-encoding"),
+                Some(b"gzip".as_slice())
+            );
+            assert_eq!(
+                response_header(&result, "etag"),
+                Some(b"\"original\"".as_slice())
+            );
+            assert_eq!(collect_stream(streaming_body(result)), b"data");
+        }
+    }
+
+    #[test]
+    fn streaming_gzip_propagates_source_failure_without_finishing() {
+        let middleware = CompressionMiddleware::with_config(CompressionConfig::new().min_size(1));
+        let ctx = test_context();
+        let req = gzip_request(Method::Get);
+        for declared_length in [None, Some("5")] {
+            let (source, polls, drops) = tracked(asupersync::stream::iter([
+                Ok(b"first".to_vec()),
+                Err(StreamError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "source failed",
+                ))),
+                Ok(b"must not be polled".to_vec()),
+            ]));
+            let mut response = Response::ok().body(ResponseBody::try_stream(source));
+            if let Some(length) = declared_length {
+                response = response.header("content-length", length.as_bytes().to_vec());
+            }
+            let result = futures_executor::block_on(middleware.after(&ctx, &req, response));
+            let mut stream = streaming_body(result);
+            let prefix = futures_executor::block_on(stream.next()).unwrap().unwrap();
+            assert!(matches!(
+                futures_executor::block_on(stream.next()),
+                Some(Err(StreamError::Io(error))) if error.kind() == io::ErrorKind::BrokenPipe
+            ));
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert!(futures_executor::block_on(stream.next()).is_none());
+            assert_eq!(polls.load(Ordering::SeqCst), 2);
+            let mut decoded = Vec::new();
+            assert_eq!(
+                flate2::read::GzDecoder::new(prefix.as_slice())
+                    .read_to_end(&mut decoded)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+            assert_eq!(decoded, b"first");
+        }
+    }
+
+    #[test]
+    fn streaming_gzip_enforces_source_length_after_removing_wire_length() {
+        let middleware = CompressionMiddleware::with_config(CompressionConfig::new().min_size(1));
+        let ctx = test_context();
+        let req = gzip_request(Method::Get);
+        for (bytes, expected) in [
+            (b"ab".to_vec(), io::ErrorKind::UnexpectedEof),
+            (b"abcd".to_vec(), io::ErrorKind::InvalidData),
+        ] {
+            let response = Response::ok()
+                .header("Content-Length", b"3, 03".to_vec())
+                .body(ResponseBody::stream(asupersync::stream::iter([bytes])));
+            let result = futures_executor::block_on(middleware.after(&ctx, &req, response));
+            assert!(response_header(&result, "content-length").is_none());
+            let mut stream = streaming_body(result);
+            let mut encoded = Vec::new();
+            let error = futures_executor::block_on(async {
+                loop {
+                    match stream.next().await {
+                        Some(Ok(chunk)) => encoded.extend(chunk),
+                        Some(Err(StreamError::Io(error))) => break error,
+                        other => panic!("expected source length failure, got {other:?}"),
+                    }
+                }
+            });
+            assert_eq!(error.kind(), expected);
+            assert!(futures_executor::block_on(stream.next()).is_none());
+            assert!(
+                flate2::read::GzDecoder::new(encoded.as_slice())
+                    .read_to_end(&mut Vec::new())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_gzip_cancellation_wakes_quiet_source_and_unregisters_on_drop() {
+        let foreign = asupersync::Cx::for_testing();
+        foreign.cancel_fast(asupersync::types::CancelKind::User);
+        let _foreign = asupersync::Cx::set_current(Some(foreign));
+        for cancel in [false, true] {
+            let middleware = CompressionMiddleware::new();
+            let ctx = test_context();
+            let req = gzip_request(Method::Get);
+            let (source, polls, drops) = tracked(PendingBytes);
+            let result = futures_executor::block_on(middleware.after(
+                &ctx,
+                &req,
+                Response::ok().body(ResponseBody::try_stream(source)),
+            ));
+            let mut stream = streaming_body(result);
+            let wakes = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut task = Context::from_waker(&waker);
+            assert!(stream.as_mut().poll_next(&mut task).is_pending());
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
+            if cancel {
+                ctx.cx().cancel_fast(asupersync::types::CancelKind::User);
+                assert!(wakes.0.load(Ordering::SeqCst) > 0);
+                assert!(matches!(
+                    stream.as_mut().poll_next(&mut task),
+                    Poll::Ready(Some(Err(StreamError::Cancelled)))
+                ));
+                assert_eq!(drops.load(Ordering::SeqCst), 1);
+                assert!(stream.as_mut().poll_next(&mut task).is_ready());
+            } else {
+                drop(stream);
+                ctx.cx().cancel_fast(asupersync::types::CancelKind::User);
+                assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+                assert_eq!(drops.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_gzip_cannot_publish_data_or_eof_after_producer_cancellation() {
+        struct CancellingSource {
+            context: asupersync::Cx,
+            eof: bool,
+            _pinned: std::marker::PhantomPinned,
+        }
+        impl Stream for CancellingSource {
+            type Item = Vec<u8>;
+
+            fn poll_next(self: Pin<&mut Self>, _task: &mut Context<'_>) -> Poll<Option<Vec<u8>>> {
+                self.context
+                    .cancel_fast(asupersync::types::CancelKind::User);
+                Poll::Ready((!self.eof).then(|| b"must not escape".to_vec()))
+            }
+        }
+        for eof in [false, true] {
+            let middleware = CompressionMiddleware::new();
+            let ctx = test_context();
+            let req = gzip_request(Method::Get);
+            let (source, polls, drops) = tracked(CancellingSource {
+                context: ctx.cx().clone(),
+                eof,
+                _pinned: std::marker::PhantomPinned,
+            });
+            let response = Response::ok().body(ResponseBody::stream(source));
+            let result = futures_executor::block_on(middleware.after(&ctx, &req, response));
+            let mut stream = streaming_body(result);
+            assert!(matches!(
+                futures_executor::block_on(stream.next()),
+                Some(Err(StreamError::Cancelled))
+            ));
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert!(futures_executor::block_on(stream.next()).is_none());
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn streaming_gzip_yields_on_empty_chunks_and_honors_budget_exhaustion() {
+        let middleware = CompressionMiddleware::new();
+        let ctx = test_context();
+        let req = gzip_request(Method::Get);
+        let (source, polls, _) = tracked(asupersync::stream::iter(std::iter::repeat_with(
+            Vec::<u8>::new,
+        )));
+        let result = futures_executor::block_on(middleware.after(
+            &ctx,
+            &req,
+            Response::ok().body(ResponseBody::stream(source)),
+        ));
+        let mut stream = streaming_body(result);
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task = Context::from_waker(&waker);
+        assert!(stream.as_mut().poll_next(&mut task).is_pending());
+        assert!(polls.load(Ordering::SeqCst) <= 32);
+        assert!(wakes.0.load(Ordering::SeqCst) > 0);
+        ctx.cx().cancel_fast(asupersync::types::CancelKind::User);
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut task),
+            Poll::Ready(Some(Err(StreamError::Cancelled)))
+        ));
+
+        let ctx = RequestContext::new(
+            asupersync::Cx::for_testing_with_budget(asupersync::Budget::new().with_poll_quota(0)),
+            2,
+        );
+        let (source, polls, drops) = tracked(asupersync::stream::iter([b"data".to_vec()]));
+        let result = futures_executor::block_on(middleware.after(
+            &ctx,
+            &req,
+            Response::ok().body(ResponseBody::stream(source)),
+        ));
+        let mut stream = streaming_body(result);
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "budget is checked lazily with the body"
+        );
+        assert!(matches!(
+            futures_executor::block_on(stream.next()),
+            Some(Err(StreamError::Cancelled))
+        ));
         assert!(futures_executor::block_on(stream.next()).is_none());
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     #[test]
