@@ -442,6 +442,50 @@ contain literal UTF-8, including any plus signs and percent escapes. A field
 name shared by the model and a file is rejected at route registration. Use
 `MultipartForm` for unstructured text and file parts.
 
+### Inspecting uploads in dependencies
+
+A `MultipartForm` dependency can inspect an upload before the handler receives
+its named files or form fields. Completed parsing is shared across nested,
+application-wide, router, and `NoCache` dependencies and the handler:
+
+```rust
+use fastapi_rust::prelude::*;
+use fastapi_rust::core::MultipartExtractError;
+
+#[derive(Clone)]
+struct UploadCount(usize);
+
+#[depends]
+fn inspect_uploads(form: MultipartForm) -> Result<UploadCount, MultipartExtractError> {
+    let count = form.parts().iter().filter(|part| part.is_file()).count();
+    Ok(UploadCount(count))
+}
+
+#[post("/checked-upload")]
+async fn checked_upload(checked: Depends<UploadCount>, file: UploadFile) -> String {
+    format!("{}: {} uploaded files", file.filename, checked.into_inner().0)
+}
+```
+
+Read-only forms share their immutable parsed parts, and streamed files retain
+their spool backing. Removing a part or converting it into a mutable
+`UploadFile` preserves the original input for other consumers. Writing or
+closing a provider's upload therefore does not alter the handler's copy.
+Temporary files remain owned until their final form, upload, or request owner
+is released.
+
+Each extraction rechecks its current media type, boundary, cancellation state,
+application body limit, and `MultipartConfig`. Reused input retains the original
+wire byte count and per-part header byte and occurrence counts, so stricter
+limits also apply after parsing. A failed or abandoned read stays an error for
+later optional consumers. `Option<MultipartForm>` distinguishes an absent body
+from a present multipart document with no fields. Explicit `Request::set_body`
+or `Request::take_body` discards the retained input.
+
+Provider-only multipart inputs publish their media type and requiredness in
+OpenAPI. Use `MultipartForm` to share completed input; `MultipartStream` retains
+exclusive ownership of progressive input as described below.
+
 ## Processing multipart fields as they arrive
 
 `MultipartStream` gives the handler each field's metadata and payload chunks

@@ -939,3 +939,258 @@ mod file_parameters {
         assert!(std::panic::catch_unwind(collision_route).is_err());
     }
 }
+
+mod dependency_uploads {
+    use super::*;
+    use fastapi_rust::OpenApiConfig;
+    use fastapi_rust::core::{Body, MultipartExtractError, MultipartStream};
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    const BODY: &str = concat!(
+        "--b\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\npolicy\r\n",
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n",
+        "Content-Type: application/octet-stream\r\n\r\noriginal\r\n--b--\r\n",
+    );
+
+    #[derive(Clone)]
+    struct Examined(usize);
+
+    #[depends]
+    async fn examine(mut form: MultipartForm) -> Result<Examined, MultipartExtractError> {
+        assert_eq!(form.get_field("title"), Some("policy"));
+        let mut file = form
+            .take_file("file")
+            .ok_or_else(|| MultipartExtractError::BadRequest {
+                message: "missing upload".into(),
+            })?;
+        assert_eq!(file.bytes().unwrap(), b"original");
+        let size = file.size();
+        file.write(b"modified").await.unwrap();
+        file.close().await.unwrap();
+        Ok(Examined(size))
+    }
+
+    #[derive(Clone)]
+    struct CheckedTwice(usize);
+
+    #[depends]
+    fn check_twice(
+        first: Depends<Examined>,
+        fresh: Depends<Examined, NoCache>,
+    ) -> Result<CheckedTwice, MultipartExtractError> {
+        Ok(CheckedTwice(first.into_inner().0 + fresh.into_inner().0))
+    }
+
+    #[post("/provider-upload-first")]
+    async fn provider_first(
+        policy: Depends<CheckedTwice>,
+        #[form] title: String,
+        #[file] file: UploadFile,
+    ) -> String {
+        format!(
+            "{title}:{}:{}",
+            String::from_utf8(file.into_bytes().unwrap()).unwrap(),
+            policy.into_inner().0
+        )
+    }
+
+    #[post("/handler-upload-first")]
+    async fn handler_first(
+        #[file] file: UploadFile,
+        #[form] title: String,
+        policy: Depends<CheckedTwice>,
+    ) -> String {
+        format!(
+            "{title}:{}:{}",
+            String::from_utf8(file.into_bytes().unwrap()).unwrap(),
+            policy.into_inner().0
+        )
+    }
+
+    #[post("/provider-upload-only")]
+    async fn provider_only(policy: Depends<Examined>) -> String {
+        policy.into_inner().0.to_string()
+    }
+
+    #[derive(Clone)]
+    struct OptionalExamined(bool);
+
+    #[depends]
+    fn examine_optional(
+        form: Option<MultipartForm>,
+    ) -> Result<OptionalExamined, MultipartExtractError> {
+        Ok(OptionalExamined(form.is_some()))
+    }
+
+    #[post("/provider-upload-optional")]
+    async fn optional_provider(policy: Depends<OptionalExamined>) -> Json<bool> {
+        Json(policy.into_inner().0)
+    }
+
+    #[derive(Clone)]
+    struct ProgressivePresence(bool);
+
+    #[depends]
+    fn progressive_presence(
+        input: Option<MultipartStream>,
+    ) -> Result<ProgressivePresence, MultipartExtractError> {
+        Ok(ProgressivePresence(input.is_some()))
+    }
+
+    #[post("/provider-upload-stream")]
+    async fn progressive_provider(policy: Depends<ProgressivePresence>) -> Json<bool> {
+        Json(policy.into_inner().0)
+    }
+
+    fn app() -> App {
+        App::builder()
+            .openapi(OpenApiConfig::new())
+            .state(MultipartConfig::new().spool_threshold(1))
+            .route_entry(provider_first_route())
+            .route_entry(handler_first_route())
+            .route_entry(provider_only_route())
+            .route_entry(optional_provider_route())
+            .route_entry(progressive_provider_route())
+            .build()
+    }
+
+    #[test]
+    fn named_uploads_survive_nested_nocache_providers_in_both_orders() {
+        for path in ["/provider-upload-first", "/handler-upload-first"] {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&reads);
+            let chunks = BODY.as_bytes().chunks(17).map(move |chunk| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(chunk.to_vec())
+            });
+            let mut request = Request::new(Method::Post, path);
+            request
+                .headers_mut()
+                .insert("content-type", b"multipart/form-data; boundary=b".to_vec());
+            request.set_body(Body::streaming(asupersync::stream::iter(chunks)));
+            let application = app();
+            let ctx = RequestContext::new(Cx::for_testing(), 1);
+            let Poll::Ready(response) = std::pin::pin!(application.handle(&ctx, &mut request))
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("this bounded ready input must finish without waiting");
+            };
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let fastapi_core::ResponseBody::Bytes(body) = response.into_parts().2 else {
+                panic!("expected response bytes");
+            };
+            assert_eq!(body, b"policy:original:16", "{path}");
+            assert_eq!(reads.load(Ordering::SeqCst), BODY.len().div_ceil(17));
+        }
+    }
+
+    #[test]
+    fn inherited_upload_policy_preserves_handler_files() {
+        for global in [false, true] {
+            let dependency = || RouterDependency::from_extractor::<Depends<Examined>>();
+            let builder = App::builder().state(MultipartConfig::new().spool_threshold(1));
+            let application = if global {
+                builder
+                    .dependency(dependency())
+                    .route_entry(handler_first_route())
+                    .build()
+            } else {
+                builder
+                    .include_router(
+                        APIRouter::new()
+                            .dependency(dependency())
+                            .route_entry(handler_first_route()),
+                    )
+                    .build()
+            };
+            let response = TestClient::new(application)
+                .post("/handler-upload-first")
+                .header_str("content-type", "multipart/form-data; boundary=b")
+                .body_str(BODY)
+                .send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.text(), "policy:original:16");
+        }
+    }
+
+    #[test]
+    fn provider_only_multipart_presence_and_openapi_contracts_remain_exact() {
+        let client = TestClient::new(app());
+        let document: serde_json::Value = client.get("/openapi.json").send().json().unwrap();
+        for (path, required) in [
+            ("/provider-upload-only", true),
+            ("/provider-upload-optional", false),
+            ("/provider-upload-stream", false),
+        ] {
+            let body = &document["paths"][path]["post"]["requestBody"];
+            assert_eq!(body["required"], required, "{path}");
+            assert_eq!(
+                body["content"]["multipart/form-data"]["schema"]["type"],
+                "object"
+            );
+        }
+        assert_eq!(
+            client
+                .post("/provider-upload-only")
+                .header_str("content-type", "multipart/form-data; boundary=b")
+                .body_str(BODY)
+                .send()
+                .text(),
+            "8"
+        );
+        assert_eq!(
+            client.post("/provider-upload-only").send().status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        assert!(
+            !client
+                .post("/provider-upload-optional")
+                .send()
+                .json::<bool>()
+                .unwrap()
+        );
+        assert!(
+            client
+                .post("/provider-upload-optional")
+                .header_str("content-type", "multipart/form-data; boundary=b")
+                .body_str("--b--\r\n")
+                .send()
+                .json::<bool>()
+                .unwrap()
+        );
+        assert_eq!(
+            client
+                .post("/provider-upload-optional")
+                .header_str("content-type", "multipart/form-data; boundary=b")
+                .body_str("--broken")
+                .send()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn provider_upload_errors_keep_exact_exception_handler_dispatch() {
+        let client = TestClient::new(
+            App::builder()
+                .route_entry(provider_only_route())
+                .exception_handler(|_, _: MultipartExtractError| {
+                    Response::with_status(StatusCode::CONFLICT)
+                })
+                .build(),
+        );
+        assert_eq!(
+            client
+                .post("/provider-upload-only")
+                .header_str("content-type", "multipart/form-data; boundary=b")
+                .body_str("--broken")
+                .send()
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
+}

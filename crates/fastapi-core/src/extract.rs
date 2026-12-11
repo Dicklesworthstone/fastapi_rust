@@ -225,8 +225,25 @@ async fn optional_body_present(
     limit: usize,
 ) -> Result<bool, BodyReadError> {
     body_read_checkpoint(ctx)?;
-    let body = req.take_body();
-    probe_body_present(ctx, req, body, limit).await
+    if let Some(bytes) = req
+        .buffered_body()
+        .map_err(|()| unfinished_buffered_body())?
+    {
+        // Completed multipart input is handled by its extractor before this
+        // streaming probe. Other retained input must not be silently consumed.
+        return if bytes.is_empty() {
+            Ok(false)
+        } else {
+            Err(unfinished_buffered_body())
+        };
+    }
+    let body = req.begin_buffering_body();
+    let present = probe_body_present(ctx, req, body, limit).await?;
+    body_read_checkpoint(ctx)?;
+    if !present {
+        req.complete_buffering_body(Vec::new());
+    }
+    Ok(present)
 }
 
 async fn probe_body_present(
@@ -304,10 +321,13 @@ async fn parse_multipart_limited(
     body: Body,
     limit: usize,
     parser: &multipart::MultipartParser,
-) -> Result<Vec<multipart::Part>, MultipartExtractError> {
+) -> Result<(Vec<multipart::Part>, usize, multipart::MultipartHeaderStats), MultipartExtractError> {
     body_read_checkpoint(ctx).map_err(MultipartExtractError::from)?;
     match body {
-        Body::Empty => parser.parse(&[]).map_err(MultipartExtractError::from),
+        Body::Empty => parser
+            .parse_with_header_stats(&[])
+            .map(|(parts, headers)| (parts, 0, headers))
+            .map_err(MultipartExtractError::from),
         Body::Bytes(bytes) => {
             if bytes.len() > limit {
                 return Err(MultipartExtractError::PayloadTooLarge {
@@ -315,7 +335,10 @@ async fn parse_multipart_limited(
                     limit,
                 });
             }
-            parser.parse(&bytes).map_err(MultipartExtractError::from)
+            parser
+                .parse_with_header_stats(&bytes)
+                .map(|(parts, headers)| (parts, bytes.len(), headers))
+                .map_err(MultipartExtractError::from)
         }
         Body::Stream {
             stream,
@@ -351,6 +374,12 @@ async fn parse_multipart_limited(
                 parts.append(&mut newly_parsed);
             }
 
+            if content_length.is_some_and(|length| length > 0 && length != seen) {
+                return Err(MultipartExtractError::BadRequest {
+                    message: "Multipart body size differs from its declared content length".into(),
+                });
+            }
+
             let mut tail = parser
                 .parse_incremental(&mut buffer, &mut state, true)
                 .map_err(MultipartExtractError::from)?;
@@ -362,7 +391,7 @@ async fn parse_multipart_limited(
                 });
             }
 
-            Ok(parts)
+            Ok((parts, seen, state.header_stats()))
         }
     }
 }
@@ -1482,7 +1511,16 @@ impl FromRequest for multipart::MultipartStream {
         let config = extractor_config::<multipart::MultipartConfig>(req)
             .cloned()
             .unwrap_or_default();
-        Self::from_body(ctx.clone(), req.take_body(), &boundary, config)
+        if req
+            .buffered_body()
+            .map_err(|()| MultipartExtractError::from(unfinished_buffered_body()))?
+            .is_some_and(|bytes| !bytes.is_empty())
+        {
+            return Err(unfinished_buffered_body().into());
+        }
+        // Progressive consumers own the source. Mark it consumed so a later
+        // optional parser cannot mistake an unfinished stream for absent input.
+        Self::from_body(ctx.clone(), req.begin_buffering_body(), &boundary, config)
     }
 }
 
@@ -1496,6 +1534,13 @@ impl FromRequest for multipart::MultipartForm {
         body_read_checkpoint(ctx).map_err(MultipartExtractError::from)?;
         if req.headers().get_all("content-type").nth(1).is_some() {
             multipart_boundary(req)?;
+        }
+        if req
+            .buffered_multipart()
+            .map_err(|()| MultipartExtractError::from(unfinished_buffered_body()))?
+            .is_some()
+        {
+            return Self::from_request(ctx, req).await.map(Some);
         }
         let limit = extractor_config::<multipart::MultipartConfig>(req)
             .map_or(
@@ -1522,14 +1567,29 @@ impl FromRequest for multipart::MultipartForm {
         let limit = multipart_config
             .get_max_total_size()
             .min(ctx.max_body_size());
-        let spool_threshold = multipart_config.get_spool_threshold();
-        let parser = multipart::MultipartParser::new(&boundary, multipart_config);
-        let parts = parse_multipart_limited(ctx, req.take_body(), limit, &parser).await?;
-
-        Ok(multipart::MultipartForm::from_parts_with_spool_threshold(
-            parts,
-            spool_threshold,
-        ))
+        if req
+            .buffered_multipart()
+            .map_err(|()| MultipartExtractError::from(unfinished_buffered_body()))?
+            .is_none()
+        {
+            let parser = multipart::MultipartParser::new(&boundary, multipart_config.clone());
+            let (parts, wire_size, header_stats) =
+                parse_multipart_limited(ctx, req.begin_buffering_body(), limit, &parser).await?;
+            // Includes cancellation triggered by dropping a completed source.
+            body_read_checkpoint(ctx).map_err(MultipartExtractError::from)?;
+            req.complete_buffering_multipart(multipart::CachedMultipart::new(
+                boundary.clone(),
+                parts,
+                wire_size,
+                header_stats,
+            ));
+        }
+        body_read_checkpoint(ctx).map_err(MultipartExtractError::from)?;
+        req.buffered_multipart()
+            .map_err(|()| MultipartExtractError::from(unfinished_buffered_body()))?
+            .expect("a successful multipart read retains its parsed input")
+            .replay(&boundary, &multipart_config, ctx.max_body_size())
+            .map_err(MultipartExtractError::from)
     }
 }
 
@@ -1704,6 +1764,309 @@ mod multipart_extractor_tests {
         if let MultipartExtractError::PayloadTooLarge { size, limit } = err {
             assert!(size > limit);
             assert_eq!(limit, multipart::DEFAULT_MAX_FILE_SIZE);
+        }
+    }
+}
+
+#[cfg(test)]
+mod multipart_reuse_tests {
+    use super::*;
+    use crate::multipart::{MultipartConfig, MultipartForm};
+    use crate::{Method, StatusCode};
+    use futures_executor::block_on;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const FILE_HEADERS: &str = concat!(
+        "Content-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n",
+        "Content-Type: application/octet-stream\r\n",
+        "X-Tag: first\r\n",
+        "X-Tag: \tsecond \t\r\n\r\n",
+    );
+    const BODY: &str = concat!(
+        "--b\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\npolicy\r\n",
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n",
+        "Content-Type: application/octet-stream\r\n",
+        "X-Tag: first\r\nX-Tag: \tsecond \t\r\n\r\noriginal\r\n--b--\r\n",
+    );
+
+    fn context() -> RequestContext {
+        RequestContext::new(asupersync::Cx::for_testing(), 1)
+    }
+
+    fn request(body: Body) -> Request {
+        let mut req = Request::new(Method::Post, "/multipart-reuse");
+        req.headers_mut()
+            .insert("content-type", b"multipart/form-data; boundary=b".to_vec());
+        req.set_body(body);
+        req
+    }
+
+    #[test]
+    fn shared_multipart_spools_are_read_once_and_mutable_uploads_are_isolated() {
+        let ctx = context();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reads);
+        let chunks = BODY.as_bytes().chunks(17).map(move |chunk| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(chunk.to_vec())
+        });
+        let mut req = request(Body::streaming(asupersync::stream::iter(chunks)));
+        req.insert_extension(MultipartConfig::new().spool_threshold(1));
+        let mut first = block_on(MultipartForm::from_request(&ctx, &mut req)).unwrap();
+        let second = block_on(MultipartForm::from_request(&ctx, &mut req)).unwrap();
+        let third = block_on(Option::<MultipartForm>::from_request(&ctx, &mut req))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), BODY.len().div_ceil(17));
+        assert!(std::ptr::eq(first.parts(), second.parts()));
+        assert!(std::ptr::eq(second.parts(), third.parts()));
+        let spool = first.parts()[1].spooled_path().unwrap().to_path_buf();
+        let mut upload = first.take_file("file").unwrap();
+        assert_ne!(upload.spooled_path(), Some(spool.as_path()));
+        block_on(upload.write(b"modified")).unwrap();
+        assert_eq!(upload.bytes().unwrap(), b"modified");
+        block_on(upload.close()).unwrap();
+        assert_eq!(
+            second.get_file("file").unwrap().bytes().unwrap(),
+            b"original"
+        );
+        assert_eq!(third.get_field("title"), Some("policy"));
+        drop((first, second, third));
+        assert!(spool.exists(), "the request still owns the shared input");
+        req.set_body(Body::Empty);
+        assert!(
+            !spool.exists(),
+            "replacing input releases its last spool owner"
+        );
+    }
+
+    #[test]
+    fn shared_multipart_rechecks_wire_file_field_and_original_header_limits() {
+        let ctx = context();
+        let mut req = request(Body::Bytes(BODY.as_bytes().to_vec()));
+        block_on(MultipartForm::from_request(&ctx, &mut req)).unwrap();
+        for (config, status) in [
+            (
+                MultipartConfig::new().max_total_size(BODY.len() - 1),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                MultipartConfig::new().max_file_size(7),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                MultipartConfig::new().max_fields(1),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                MultipartConfig::new().max_part_headers(3),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                MultipartConfig::new().max_part_headers_size(FILE_HEADERS.len() - 1),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            req.insert_extension(config);
+            let error =
+                block_on(Option::<MultipartForm>::from_request(&ctx, &mut req)).unwrap_err();
+            assert_eq!(error.into_response().status(), status);
+        }
+        req.insert_extension(
+            MultipartConfig::new()
+                .max_total_size(BODY.len())
+                .max_file_size(8)
+                .max_fields(2)
+                .max_part_headers(4)
+                .max_part_headers_size(FILE_HEADERS.len()),
+        );
+        assert_eq!(
+            block_on(MultipartForm::from_request(&ctx, &mut req))
+                .unwrap()
+                .len(),
+            2
+        );
+        let strict =
+            RequestContext::with_body_limit(asupersync::Cx::for_testing(), 2, BODY.len() - 1);
+        assert!(matches!(
+            block_on(MultipartForm::from_request(&strict, &mut req)),
+            Err(MultipartExtractError::PayloadTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn shared_multipart_rechecks_media_boundary_and_cancellation() {
+        let ctx = context();
+        let mut req = request(Body::Bytes(BODY.as_bytes().to_vec()));
+        block_on(MultipartForm::from_request(&ctx, &mut req)).unwrap();
+        req.headers_mut().insert(
+            "content-type",
+            b"multipart/form-data; boundary=different".to_vec(),
+        );
+        assert!(matches!(
+            block_on(Option::<MultipartForm>::from_request(&ctx, &mut req)),
+            Err(MultipartExtractError::BadRequest { .. })
+        ));
+        req.headers_mut()
+            .insert("content-type", b"application/json".to_vec());
+        assert!(matches!(
+            block_on(MultipartForm::from_request(&ctx, &mut req)),
+            Err(MultipartExtractError::UnsupportedMediaType { .. })
+        ));
+        req.headers_mut()
+            .insert("content-type", b"multipart/form-data; boundary=b".to_vec());
+        ctx.cx().cancel_fast(asupersync::types::CancelKind::User);
+        assert!(matches!(
+            block_on(MultipartForm::from_request(&ctx, &mut req)),
+            Err(MultipartExtractError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn shared_multipart_replacement_and_explicit_consumption_discard_old_input() {
+        let ctx = context();
+        let mut req = request(Body::Bytes(BODY.as_bytes().to_vec()));
+        let mut original = block_on(MultipartForm::from_request(&ctx, &mut req)).unwrap();
+        let mut changed = original.clone();
+        block_on(changed.take_file("file").unwrap().write(b"modified")).unwrap();
+        assert_eq!(
+            original.take_file("file").unwrap().bytes().unwrap(),
+            b"original"
+        );
+        req.set_body(Body::Bytes(
+            BODY.replace("original", "updated").into_bytes(),
+        ));
+        let replaced = block_on(MultipartForm::from_request(&ctx, &mut req)).unwrap();
+        assert_eq!(
+            replaced.get_file("file").unwrap().bytes().unwrap(),
+            b"updated"
+        );
+        assert!(matches!(req.take_body(), Body::Empty));
+        assert!(
+            block_on(Option::<MultipartForm>::from_request(&ctx, &mut req))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn multipart_eof_must_match_positive_declared_length_before_publication() {
+        for declared in [BODY.len() - 1, BODY.len() + 1] {
+            let ctx = context();
+            let input = asupersync::stream::iter([Ok(BODY.as_bytes().to_vec())]);
+            let mut req = request(Body::streaming_with_size(input, declared));
+            assert!(matches!(
+                block_on(MultipartForm::from_request(&ctx, &mut req)),
+                Err(MultipartExtractError::BadRequest { .. })
+            ));
+            assert!(matches!(
+                block_on(Option::<MultipartForm>::from_request(&ctx, &mut req)),
+                Err(MultipartExtractError::BadRequest { .. })
+            ));
+        }
+        for declared in [0, BODY.len()] {
+            let input = asupersync::stream::iter([Ok(BODY.as_bytes().to_vec())]);
+            let mut req = request(Body::streaming_with_size(input, declared));
+            assert_eq!(
+                block_on(MultipartForm::from_request(&context(), &mut req))
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+    }
+
+    struct PendingInput;
+
+    impl asupersync::stream::Stream for PendingInput {
+        type Item = Result<Vec<u8>, RequestBodyStreamError>;
+
+        fn poll_next(self: Pin<&mut Self>, _task: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+
+    #[test]
+    fn failed_or_abandoned_multipart_reads_do_not_become_optional_absence() {
+        let ctx = context();
+        let input = asupersync::stream::iter([
+            Ok(BODY.as_bytes().to_vec()),
+            Err(RequestBodyStreamError::ConnectionClosed),
+        ]);
+        let mut req = request(Body::streaming(input));
+        assert!(block_on(MultipartForm::from_request(&ctx, &mut req)).is_err());
+        assert!(block_on(Option::<MultipartForm>::from_request(&ctx, &mut req)).is_err());
+
+        req.set_body(Body::streaming(PendingInput));
+        let mut future = Box::pin(Option::<MultipartForm>::from_request(&ctx, &mut req));
+        let mut task = Context::from_waker(std::task::Waker::noop());
+        assert!(future.as_mut().poll(&mut task).is_pending());
+        drop(future);
+        assert!(block_on(Option::<MultipartForm>::from_request(&ctx, &mut req)).is_err());
+
+        req.set_body(Body::Bytes(BODY.as_bytes().to_vec()));
+        let stream = block_on(multipart::MultipartStream::from_request(&ctx, &mut req)).unwrap();
+        drop(stream);
+        assert!(block_on(Option::<MultipartForm>::from_request(&ctx, &mut req)).is_err());
+    }
+
+    struct CancelOnDrop {
+        cx: asupersync::Cx,
+        chunk: Option<Vec<u8>>,
+    }
+
+    impl asupersync::stream::Stream for CancelOnDrop {
+        type Item = Result<Vec<u8>, RequestBodyStreamError>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            _task: &mut Context<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.chunk.take().map(Ok))
+        }
+    }
+
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.cx.cancel_fast(asupersync::types::CancelKind::User);
+        }
+    }
+
+    #[test]
+    fn multipart_source_drop_cancellation_prevents_cached_success_or_absence() {
+        for chunk in [None, Some(BODY.as_bytes().to_vec())] {
+            let ctx = context();
+            let mut req = request(Body::streaming(CancelOnDrop {
+                cx: ctx.cx().clone(),
+                chunk,
+            }));
+            assert!(matches!(
+                block_on(Option::<MultipartForm>::from_request(&ctx, &mut req)),
+                Err(MultipartExtractError::Cancelled)
+            ));
+            assert!(block_on(Option::<MultipartForm>::from_request(&context(), &mut req)).is_err());
+        }
+    }
+
+    #[test]
+    fn empty_multipart_document_remains_present_across_optional_readers() {
+        let ctx = context();
+        let mut req = request(Body::Bytes(b"--b--\r\n".to_vec()));
+        for _ in 0..2 {
+            let parsed = block_on(Option::<MultipartForm>::from_request(&ctx, &mut req))
+                .unwrap()
+                .unwrap();
+            assert!(parsed.is_empty());
+        }
+        req.set_body(Body::Empty);
+        for _ in 0..2 {
+            assert!(
+                block_on(Option::<MultipartForm>::from_request(&ctx, &mut req))
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 }

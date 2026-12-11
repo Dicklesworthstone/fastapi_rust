@@ -778,7 +778,7 @@ pub struct Request {
     admitted_authority: Option<RequestAuthority>,
     headers: Headers,
     body: Body,
-    /// Completed JSON/form input is shared by dependency and handler extractors.
+    /// Completed JSON/form/multipart input is shared by dependency and handler extractors.
     /// An unfinished read is distinct from an originally absent body.
     buffered_body: Option<BufferedBody>,
     // Extensions for middleware/extractors
@@ -789,6 +789,7 @@ pub struct Request {
 enum BufferedBody {
     Reading,
     Complete(Vec<u8>),
+    Multipart(crate::multipart::CachedMultipart),
 }
 
 impl fmt::Debug for BufferedBody {
@@ -799,6 +800,7 @@ impl fmt::Debug for BufferedBody {
                 .debug_struct("Complete")
                 .field("len", &bytes.len())
                 .finish(),
+            Self::Multipart(_) => f.debug_tuple("Multipart").finish_non_exhaustive(),
         }
     }
 }
@@ -991,7 +993,7 @@ impl Request {
 
     /// Take the body, replacing with Empty.
     ///
-    /// Explicit consumption also discards buffered JSON/form input retained by
+    /// Explicit consumption also discards buffered JSON/form/multipart input retained by
     /// earlier extractors. Subsequent extractors cannot replay that old input.
     pub fn take_body(&mut self) -> Body {
         self.buffered_body = None;
@@ -1002,8 +1004,20 @@ impl Request {
     pub(crate) fn buffered_body(&self) -> Result<Option<&[u8]>, ()> {
         match &self.buffered_body {
             None => Ok(None),
-            Some(BufferedBody::Reading) => Err(()),
+            Some(BufferedBody::Reading | BufferedBody::Multipart(_)) => Err(()),
             Some(BufferedBody::Complete(bytes)) => Ok(Some(bytes)),
+        }
+    }
+
+    pub(crate) fn buffered_multipart(
+        &self,
+    ) -> Result<Option<&crate::multipart::CachedMultipart>, ()> {
+        match &self.buffered_body {
+            None => Ok(None),
+            Some(BufferedBody::Multipart(parsed)) => Ok(Some(parsed)),
+            // An optional body probe may have already established actual EOF.
+            Some(BufferedBody::Complete(bytes)) if bytes.is_empty() => Ok(None),
+            Some(BufferedBody::Reading | BufferedBody::Complete(_)) => Err(()),
         }
     }
 
@@ -1015,6 +1029,13 @@ impl Request {
 
     pub(crate) fn complete_buffering_body(&mut self, bytes: Vec<u8>) {
         self.buffered_body = Some(BufferedBody::Complete(bytes));
+    }
+
+    pub(crate) fn complete_buffering_multipart(
+        &mut self,
+        parsed: crate::multipart::CachedMultipart,
+    ) {
+        self.buffered_body = Some(BufferedBody::Multipart(parsed));
     }
 
     /// Trailing fields validated by the transport, separate from the initial headers.

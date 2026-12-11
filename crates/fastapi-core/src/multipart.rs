@@ -839,7 +839,39 @@ pub struct MultipartStreamState {
     done: bool,
     part_count: usize,
     total_size: usize,
+    header_stats: MultipartHeaderStats,
     current_part: Option<StreamingPartState>,
+}
+
+/// Keep the original header measurements: normalized maps lose whitespace and
+/// repeated non-semantic fields, so they cannot enforce a later reader's limits.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct MultipartHeaderStats {
+    max_bytes: usize,
+    max_count: usize,
+}
+
+impl MultipartHeaderStats {
+    fn record(&mut self, bytes: usize, count: usize) {
+        self.max_bytes = self.max_bytes.max(bytes);
+        self.max_count = self.max_count.max(count);
+    }
+
+    fn validate(self, config: &MultipartConfig) -> Result<(), MultipartError> {
+        if self.max_bytes > config.max_part_headers_size {
+            return Err(MultipartError::PartHeadersTooLarge {
+                size: self.max_bytes,
+                max: config.max_part_headers_size,
+            });
+        }
+        if self.max_count > config.max_part_headers {
+            return Err(MultipartError::TooManyPartHeaders {
+                count: self.max_count,
+                max: config.max_part_headers,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Offsets relative to the unconsumed input. The CRLF introducing a delimiter
@@ -984,6 +1016,10 @@ impl MultipartStreamState {
     pub fn is_done(&self) -> bool {
         self.done
     }
+
+    pub(crate) fn header_stats(&self) -> MultipartHeaderStats {
+        self.header_stats
+    }
 }
 
 impl MultipartParser {
@@ -998,8 +1034,16 @@ impl MultipartParser {
 
     /// Parse all parts from the body.
     pub fn parse(&self, body: &[u8]) -> Result<Vec<Part>, MultipartError> {
+        self.parse_with_header_stats(body).map(|(parts, _)| parts)
+    }
+
+    pub(crate) fn parse_with_header_stats(
+        &self,
+        body: &[u8],
+    ) -> Result<(Vec<Part>, MultipartHeaderStats), MultipartError> {
         let mut parts = Vec::new();
         let mut total_size = 0usize;
+        let mut header_stats = MultipartHeaderStats::default();
         let DelimiterSearch::Found(mut delimiter) = self.find_delimiter(body, true, true) else {
             return Err(MultipartError::UnexpectedEof);
         };
@@ -1012,7 +1056,9 @@ impl MultipartParser {
                     max: self.config.max_fields,
                 });
             }
-            let (headers, data_start) = self.parse_part_headers(remaining, delimiter.end)?;
+            let (headers, data_start, header_count) =
+                self.parse_part_headers(remaining, delimiter.end)?;
+            header_stats.record(data_start - delimiter.end, header_count);
             let content_disp = headers
                 .get("content-disposition")
                 .ok_or(MultipartError::MissingContentDisposition)?;
@@ -1053,7 +1099,7 @@ impl MultipartParser {
             delimiter = next;
         }
 
-        Ok(parts)
+        Ok((parts, header_stats))
     }
 
     /// Parse any newly-available parts from a streamed multipart buffer.
@@ -1084,11 +1130,12 @@ impl MultipartParser {
                         max: self.config.max_fields,
                     });
                 }
-                let (headers, data_start) = match self.parse_part_headers(buffer, 0) {
+                let (headers, data_start, header_count) = match self.parse_part_headers(buffer, 0) {
                     Ok(headers) => headers,
                     Err(MultipartError::UnexpectedEof) if !eof => return Ok(parsed),
                     Err(error) => return Err(error),
                 };
+                state.header_stats.record(data_start, header_count);
                 let content_disp = headers
                     .get("content-disposition")
                     .ok_or(MultipartError::MissingContentDisposition)?;
@@ -1189,7 +1236,7 @@ impl MultipartParser {
         &self,
         data: &[u8],
         start: usize,
-    ) -> Result<(HashMap<String, String>, usize), MultipartError> {
+    ) -> Result<(HashMap<String, String>, usize, usize), MultipartError> {
         let mut headers = HashMap::new();
         let mut pos = start;
         let mut count = 0usize;
@@ -1208,7 +1255,7 @@ impl MultipartParser {
             };
             let line = &data[pos..line_end];
             if line.is_empty() {
-                return Ok((headers, line_end + 2));
+                return Ok((headers, line_end + 2, count));
             }
 
             count += 1;
@@ -1578,7 +1625,7 @@ impl MultipartStream {
                         }
                         .into());
                     }
-                    let (headers, end) = match self
+                    let (headers, end, _) = match self
                         .parser
                         .parse_part_headers(&self.buffer[self.position..], 0)
                     {
@@ -1803,10 +1850,78 @@ impl MultipartFileField for Vec<Vec<u8>> {
 }
 
 /// Parsed multipart form data.
-#[derive(Debug)]
+///
+/// Clones share immutable parsed input, including spooled files. Removing parts
+/// or converting them to mutable uploads preserves other readers' original
+/// input. Request extraction reuses this parsed data across dependencies and
+/// handlers without reading the request stream again.
+#[derive(Debug, Clone)]
 pub struct MultipartForm {
-    parts: Vec<Part>,
+    parts: Arc<Vec<Part>>,
     spool_threshold: usize,
+}
+
+/// A completed request parse retains its wire measurements as well as its
+/// immutable parts. Each consumer still applies its own effective limits.
+#[derive(Debug)]
+pub(crate) struct CachedMultipart {
+    boundary: String,
+    parts: Arc<Vec<Part>>,
+    wire_size: usize,
+    header_stats: MultipartHeaderStats,
+}
+
+impl CachedMultipart {
+    pub(crate) fn new(
+        boundary: String,
+        parts: Vec<Part>,
+        wire_size: usize,
+        header_stats: MultipartHeaderStats,
+    ) -> Self {
+        Self {
+            boundary,
+            parts: Arc::new(parts),
+            wire_size,
+            header_stats,
+        }
+    }
+
+    pub(crate) fn replay(
+        &self,
+        boundary: &str,
+        config: &MultipartConfig,
+        body_limit: usize,
+    ) -> Result<MultipartForm, MultipartError> {
+        if self.boundary != boundary {
+            return Err(MultipartError::InvalidBoundary);
+        }
+        let limit = config.max_total_size.min(body_limit);
+        if self.wire_size > limit {
+            return Err(MultipartError::TotalTooLarge {
+                size: self.wire_size,
+                max: limit,
+            });
+        }
+        if self.parts.len() > config.max_fields {
+            return Err(MultipartError::TooManyFields {
+                count: self.parts.len(),
+                max: config.max_fields,
+            });
+        }
+        self.header_stats.validate(config)?;
+        for part in self.parts.iter().filter(|part| part.is_file()) {
+            if part.size() > config.max_file_size {
+                return Err(MultipartError::FileTooLarge {
+                    size: part.size(),
+                    max: config.max_file_size,
+                });
+            }
+        }
+        Ok(MultipartForm {
+            parts: Arc::clone(&self.parts),
+            spool_threshold: config.spool_threshold,
+        })
+    }
 }
 
 impl Default for MultipartForm {
@@ -1820,7 +1935,7 @@ impl MultipartForm {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            parts: Vec::new(),
+            parts: Arc::new(Vec::new()),
             spool_threshold: DEFAULT_SPOOL_THRESHOLD,
         }
     }
@@ -1829,7 +1944,7 @@ impl MultipartForm {
     #[must_use]
     pub fn from_parts(parts: Vec<Part>) -> Self {
         Self {
-            parts,
+            parts: Arc::new(parts),
             spool_threshold: DEFAULT_SPOOL_THRESHOLD,
         }
     }
@@ -1838,13 +1953,13 @@ impl MultipartForm {
     #[must_use]
     pub fn from_parts_with_spool_threshold(parts: Vec<Part>, spool_threshold: usize) -> Self {
         Self {
-            parts,
+            parts: Arc::new(parts),
             spool_threshold,
         }
     }
 
     fn take_named_parts<'a>(&'a mut self, name: &'a str) -> impl Iterator<Item = Part> + 'a {
-        self.parts.extract_if(.., move |part| part.name == name)
+        Arc::make_mut(&mut self.parts).extract_if(.., move |part| part.name == name)
     }
 
     /// Get all parts.
@@ -1856,7 +1971,7 @@ impl MultipartForm {
     /// Consume the form and return all parsed parts.
     #[must_use]
     pub fn into_parts(self) -> Vec<Part> {
-        self.parts
+        Arc::unwrap_or_clone(self.parts)
     }
 
     /// Get a form field value by name.
@@ -1883,7 +1998,7 @@ impl MultipartForm {
             .parts
             .iter()
             .position(|p| p.name == name && p.filename.is_some())?;
-        let part = self.parts.swap_remove(index);
+        let part = Arc::make_mut(&mut self.parts).swap_remove(index);
         UploadFile::from_part_with_spool_threshold(part, self.spool_threshold)
     }
 
@@ -1901,7 +2016,7 @@ impl MultipartForm {
     #[must_use]
     pub fn into_files(self) -> Vec<UploadFile> {
         let spool_threshold = self.spool_threshold;
-        self.parts
+        self.into_parts()
             .into_iter()
             .filter_map(|part| UploadFile::from_part_with_spool_threshold(part, spool_threshold))
             .collect()
