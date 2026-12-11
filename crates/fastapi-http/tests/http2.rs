@@ -2766,7 +2766,7 @@ mod receive_limits {
 
     #[test]
     fn declared_oversize_is_rejected_before_waiting_for_data() {
-        for (mode, app_limit, transport_limit) in [
+        for (mode, app_limit, transport_body_budget) in [
             (0, 3, 512),
             (1, 3, 512),
             (0, 512, 3),
@@ -2776,7 +2776,9 @@ mod receive_limits {
             let calls = Arc::new(AtomicUsize::new(0));
             let mut config =
                 ServerConfig::new("127.0.0.1:0").with_request_read_timeout(Duration::from_secs(10));
-            config.parse_limits.max_request_size = transport_limit;
+            // POST / with authority, Content-Length: 4 and Expect: 100-continue
+            // costs 272 decoded field-list bytes before its body begins.
+            config.parse_limits.max_request_size = 272 + transport_body_budget;
             let (server, addr, thread) = spawn(mode, config, app_limit, Arc::clone(&calls));
             let mut stream = handshake(addr);
             // No DATA and no END_STREAM: only declared-length admission can
@@ -2802,7 +2804,11 @@ mod receive_limits {
 
             let mut stream = handshake(addr);
             write_frame(&mut stream, 0x1, 0x4, 1, &headers(None));
-            write_frame(&mut stream, 0x0, 0x1, 1, b"abcd");
+            // Without the length and expectation fields this head costs 175
+            // bytes. Exceed the same total budget, or the tighter App policy,
+            // by one byte; every dispatch mode must still refuse before echo.
+            let body_budget = (97 + transport_body_budget).min(app_limit);
+            write_frame(&mut stream, 0x0, 0x1, 1, &vec![b'x'; body_budget + 1]);
             assert_reset(&mut stream, 1, 0x1);
             assert_eq!(
                 calls.load(Ordering::SeqCst),
@@ -7564,6 +7570,136 @@ mod multiplexed_streams {
     }
 
     #[test]
+    fn configured_head_limits_preserve_siblings_hpack_and_exact_boundaries() {
+        for mode in 0..3 {
+            for limit in ["path", "count", "line", "headers", "request"] {
+                let mut config = output_timeout_config(Duration::from_secs(3));
+                // The accepted POST /echo has six fields, a five-byte target,
+                // a longest line of 21 bytes (:authority: localhost), and a
+                // 265-byte decoded HTTP/2 field list including x-proof: shared.
+                match limit {
+                    "path" => config.parse_limits.max_request_line_len = 5,
+                    "count" => config.parse_limits.max_header_count = 6,
+                    "line" => config.parse_limits.max_header_line_len = 21,
+                    "headers" => config.parse_limits.max_headers_size = 265,
+                    "request" => config.parse_limits.max_request_size = 265,
+                    _ => unreachable!(),
+                }
+                let mut fixture = Fixture::spawn_config(mode, config);
+                let mut client = fixture.connect(65_535);
+                write_frame(&mut client, 1, 5, 1, &headers(1, "/slow"));
+                fixture.await_event((1, "started"));
+
+                let path = if limit == "path" { "/echo?x" } else { "/echo" };
+                let mut bad = headers(3, path);
+                if limit != "path" {
+                    let value = if limit == "line" {
+                        b"1234567890123".as_slice()
+                    } else {
+                        b"x"
+                    };
+                    fastapi_http::http2::hpack_encode_literal_without_indexing(
+                        &mut bad, b"x-limit", value,
+                    );
+                }
+                // This dynamic insertion follows the offending field and is
+                // fragmented across CONTINUATION. Refusal must still decode it.
+                bad.extend_from_slice(b"\x40\x07x-proof\x06shared");
+                let split = bad.len() - 3;
+                write_frame(&mut client, 1, 1, 3, &bad[..split]);
+                write_frame(&mut client, 9, 4, 3, &bad[split..]);
+                receive_reset(&mut client, 3, 0xb);
+
+                let mut accepted = headers(5, "/echo");
+                accepted.push(0xbe); // The entry inserted by the refused stream.
+                write_frame(&mut client, 1, 5, 5, &accepted);
+                let mut replies = BTreeMap::new();
+                receive_until(&mut client, &mut replies, &[5]);
+                assert_eq!(replies[&5].status, "200", "mode {mode}, {limit}");
+                assert_eq!(replies[&5].body, b"shared:", "mode {mode}, {limit}");
+                fixture.seen.extend(fixture.events.try_iter());
+                assert!(!fixture.seen.contains(&(3, "started")), "{limit}");
+                assert!(!fixture.seen.contains(&(1, "dropped")), "{limit}");
+
+                fixture.gate.shutdown();
+                receive_until(&mut client, &mut replies, &[1]);
+                assert_eq!(replies[&1].body, b"released");
+                fixture.await_event((1, "cleanup"));
+            }
+        }
+    }
+
+    #[test]
+    fn configured_trailer_limits_preserve_siblings_and_compression_state() {
+        for mode in 0..3 {
+            for limit in ["count", "line", "headers", "request"] {
+                let mut config = output_timeout_config(Duration::from_secs(3));
+                match limit {
+                    "count" => config.parse_limits.max_header_count = 6,
+                    "line" => config.parse_limits.max_header_line_len = 21,
+                    "headers" => config.parse_limits.max_headers_size = 265,
+                    // POST /echo: 220; DATA: 4; x-proof: shared trailer: 45.
+                    "request" => config.parse_limits.max_request_size = 268,
+                    _ => unreachable!(),
+                }
+                let mut fixture = Fixture::spawn_config(mode, config);
+                let mut client = fixture.connect(65_535);
+                write_frame(&mut client, 1, 5, 1, &headers(1, "/slow"));
+                fixture.await_event((1, "started"));
+                write_frame(&mut client, 1, 4, 3, &headers(3, "/echo"));
+                write_frame(&mut client, 0, 0, 3, b"data");
+
+                let mut trailers = Vec::new();
+                let repeated = match limit {
+                    "count" => 6,
+                    "headers" => 7,
+                    _ => 0,
+                };
+                for _ in 0..repeated {
+                    fastapi_http::http2::hpack_encode_literal_without_indexing(
+                        &mut trailers,
+                        b"x-a",
+                        b"",
+                    );
+                }
+                if limit == "line" {
+                    fastapi_http::http2::hpack_encode_literal_without_indexing(
+                        &mut trailers,
+                        b"x-limit",
+                        b"1234567890123",
+                    );
+                }
+                trailers.extend_from_slice(b"\x40\x07x-proof\x06shared");
+                let split = trailers.len() - 3;
+                write_frame(&mut client, 1, 1, 3, &trailers[..split]);
+                write_frame(&mut client, 9, 4, 3, &trailers[split..]);
+                receive_reset(&mut client, 3, 0xb);
+
+                let mut accepted = headers(5, "/echo");
+                accepted.push(0xbe);
+                write_frame(&mut client, 1, 5, 5, &accepted);
+                let mut replies = BTreeMap::new();
+                receive_until(&mut client, &mut replies, &[5]);
+                assert_eq!(replies[&5].body, b"shared:", "mode {mode}, {limit}");
+                fixture.seen.extend(fixture.events.try_iter());
+                assert!(!fixture.seen.contains(&(3, "started")), "{limit}");
+                assert!(!fixture.seen.contains(&(1, "dropped")), "{limit}");
+
+                // One fewer DATA byte puts the complete request exactly on
+                // the total budget: 220-byte head + 3 DATA + 45 trailers.
+                write_frame(&mut client, 1, 4, 7, &headers(7, "/echo"));
+                write_frame(&mut client, 0, 0, 7, b"abc");
+                write_frame(&mut client, 1, 5, 7, &[0xbe]);
+                receive_until(&mut client, &mut replies, &[7]);
+                assert_eq!(replies[&7].body, b"-:abc");
+                fixture.gate.shutdown();
+                receive_until(&mut client, &mut replies, &[1]);
+                assert_eq!(replies[&1].body, b"released");
+            }
+        }
+    }
+
+    #[test]
     fn malformed_request_trailers_reset_only_their_stream_and_preserve_hpack() {
         for mode in 0..3 {
             let mut fixture = Fixture::spawn(mode, Duration::from_secs(10));
@@ -8197,7 +8333,8 @@ mod progressive_uploads {
     fn padding_returns_receive_credit_without_consuming_the_application_budget() {
         for mode in 0..3 {
             let mut settings = config().with_http2_max_buffered_request_bytes(8);
-            settings.parse_limits.max_request_size = 8;
+            // POST /gated has 221 decoded field-list bytes, leaving eight for DATA.
+            settings.parse_limits.max_request_size = 221 + 8;
             let mut fixture = Fixture::spawn(mode, settings, 8);
             let mut client = fixture.connect();
             write_frame(&mut client, 1, 4, 1, &headers(1, "/gated", None));
@@ -8243,7 +8380,10 @@ mod progressive_uploads {
                 (None, b"123456789".as_slice(), 1),
             ] {
                 let mut settings = config().with_body_streaming_threshold(0);
-                settings.parse_limits.max_request_size = 8;
+                // POST /consume costs 223 bytes; a single-digit Content-Length
+                // field adds 47. Keep the original eight-byte upload budget.
+                settings.parse_limits.max_request_size =
+                    223 + usize::from(length.is_some()) * 47 + 8;
                 let mut fixture = Fixture::spawn(mode, settings, 8);
                 let mut client = fixture.connect();
                 write_frame(&mut client, 1, 4, 1, &headers(1, "/consume", length));
@@ -8251,9 +8391,39 @@ mod progressive_uploads {
                 write_frame(&mut client, 0, 1, 1, payload);
                 assert_reset(&mut client, 1, code);
                 fixture.assert_cancelled(1, false);
-                write_frame(&mut client, 1, 5, 3, &headers(3, "/fast", Some(0)));
+                write_frame(&mut client, 1, 5, 3, &headers(3, "/fast", None));
                 assert_response(&mut client, 3, b"0");
             }
+        }
+    }
+
+    #[test]
+    fn total_request_budget_includes_trailers_after_progressive_consumption() {
+        for mode in 0..3 {
+            let mut settings = config().with_body_streaming_threshold(0);
+            // POST /consume: 223; four DATA bytes; x-proof: shared: 45.
+            settings.parse_limits.max_request_size = 272;
+            let mut fixture = Fixture::spawn(mode, settings, 128);
+            let mut client = fixture.connect();
+            write_frame(&mut client, 1, 4, 1, &headers(1, "/consume", None));
+            fixture.await_event(Event::Started(1, true, None));
+            write_frame(&mut client, 0, 0, 1, b"data");
+            fixture.await_event(Event::Chunk(1, 4));
+            // The one-byte longer trailer exceeds the complete request budget
+            // even though all DATA has left the connection's retained queue.
+            write_frame(&mut client, 1, 5, 1, b"\x40\x07x-proof\x07shared!");
+            assert_reset(&mut client, 1, 0xb);
+            fixture.assert_cancelled(1, false);
+
+            write_frame(&mut client, 1, 5, 3, &headers(3, "/fast", Some(0)));
+            assert_response(&mut client, 3, b"0");
+            write_frame(&mut client, 1, 4, 5, &headers(5, "/consume", None));
+            fixture.await_event(Event::Started(5, true, None));
+            write_frame(&mut client, 0, 0, 5, b"data");
+            fixture.await_event(Event::Chunk(5, 4));
+            write_frame(&mut client, 1, 5, 5, b"\x40\x07x-proof\x06shared");
+            assert_response(&mut client, 5, b"4:shared");
+            fixture.await_event(Event::Finished(5, 4));
         }
     }
 

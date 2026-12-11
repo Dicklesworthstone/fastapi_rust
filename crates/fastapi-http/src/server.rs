@@ -243,6 +243,16 @@ pub struct ServerConfig {
     /// HTTP/1 wire limits and the decoded application body limit still apply.
     pub body_streaming_threshold: usize,
     /// HTTP parse limits.
+    ///
+    /// HTTP/2 applies the request-line limit to the encoded `:path`, including
+    /// its query. Header counts include every received field, including pseudo
+    /// fields; a field's line length is its name and value plus two bytes for
+    /// `: `. Header-section sizes use the HTTP/2 field-list accounting of name
+    /// and value lengths plus 32 bytes per field. The total request limit counts
+    /// the initial field section, unpadded DATA, and the trailer field section.
+    /// Independent connection limits still cap compressed sections at 128 KiB
+    /// and decoded field lists at 64 KiB. A smaller configured limit rejects
+    /// only the affected stream after its HPACK state has been synchronized.
     pub parse_limits: ParseLimits,
     /// Allowed hostnames for Host header validation (empty = allow all).
     pub allowed_hosts: Vec<String>,
@@ -1214,6 +1224,8 @@ impl<'a> H2PeerStreams<'a> {
         let stream_id = frame.header.stream_id;
         self.admit(stream_id)?;
         let (end_stream, fields) = self.headers(frame)?;
+        let head_bytes = h2_request_head_size(&fields, &self.config.parse_limits)?;
+        let body_limit = body_limit.min(self.config.parse_limits.max_request_size - head_bytes);
         let mut head = request_from_h2_headers(fields)?;
         let config = self.config;
         let admission = if let Some(length) = head.content_length.filter(|&n| n > body_limit) {
@@ -2581,6 +2593,10 @@ struct H2ActiveStream<'a, F> {
     /// Keep trailer publication independent of the request once its handler owns it.
     trailer_target: Option<Arc<std::sync::OnceLock<fastapi_core::Headers>>>,
     content_length: Option<usize>,
+    /// Decoded initial field-list bytes charged against the total request limit.
+    head_bytes: usize,
+    /// Application body policy intersected with the request's remaining budget.
+    body_limit: usize,
     received_bytes: usize,
     body_bytes: usize,
     read_started: u64,
@@ -2885,7 +2901,7 @@ where
             request_cx_from_parent(self.cx, Budget::new().with_deadline(deadline)),
             self.counter.fetch_add(1, Ordering::Relaxed),
             Arc::clone(&self.overrides),
-            self.body_limit,
+            self.streams[index].body_limit,
         )
         .with_deadline(deadline);
         if let Some(state) = self.state {
@@ -3089,6 +3105,26 @@ where
                 self.reset_stream(index);
                 return Ok(());
             }
+            let trailer_size = h2_field_section_size(&fields, &self.peer.config.parse_limits);
+            let request_size = trailer_size.as_ref().ok().and_then(|&size| {
+                self.streams[index]
+                    .head_bytes
+                    .checked_add(self.streams[index].received_bytes)?
+                    .checked_add(size)
+            });
+            if trailer_size.is_err()
+                || request_size
+                    .is_none_or(|size| size > self.peer.config.parse_limits.max_request_size)
+            {
+                if let Some(incoming) = &self.streams[index].incoming {
+                    incoming.fail(RequestBodyStreamError::InvalidFraming(
+                        "HTTP/2 trailers exceed configured request limits".to_owned(),
+                    ));
+                }
+                self.reset_wire(id, h2_error_code::ENHANCE_YOUR_CALM, Some(started))?;
+                self.reset_stream(index);
+                return Ok(());
+            }
             let trailers = match decode_h2_request_trailers(end_stream, fields) {
                 Ok(trailers) => trailers,
                 Err(error) => {
@@ -3109,7 +3145,7 @@ where
             if check_h2_body_length(
                 self.streams[index].content_length,
                 self.streams[index].received_bytes,
-                self.body_limit,
+                self.streams[index].body_limit,
                 true,
             )
             .is_err()
@@ -3160,21 +3196,31 @@ where
             self.reset_wire(id, h2_error_code::REFUSED_STREAM, Some(started))?;
             return Ok(());
         }
+        let Ok(head_bytes) = h2_request_head_size(&fields, &self.peer.config.parse_limits) else {
+            // Limits are message policy, not a compression failure. Decode the
+            // entire section before refusing so dynamic entries after an
+            // oversized field remain usable by independent sibling streams.
+            self.reset_wire(id, h2_error_code::ENHANCE_YOUR_CALM, Some(started))?;
+            return Ok(());
+        };
         let Ok(mut head) = request_from_h2_headers(fields) else {
             self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
             return Ok(());
         };
         head.request.insert_extension(self.remote_addr);
+        let body_limit = self
+            .body_limit
+            .min(self.peer.config.parse_limits.max_request_size - head_bytes);
         let rejection = if head
             .content_length
-            .is_some_and(|length| length > self.body_limit)
+            .is_some_and(|length| length > body_limit)
         {
             Some(ExpectHandler::payload_too_large(format!(
                 "request body exceeds maximum {}",
-                self.body_limit
+                body_limit
             )))
         } else {
-            if check_h2_body_length(head.content_length, 0, self.body_limit, end_stream).is_err() {
+            if check_h2_body_length(head.content_length, 0, body_limit, end_stream).is_err() {
                 self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
                 return Ok(());
             }
@@ -3225,6 +3271,8 @@ where
             incoming,
             trailer_target,
             content_length: head.content_length,
+            head_bytes,
+            body_limit,
             received_bytes: 0,
             body_bytes: 0,
             read_started: started,
@@ -3298,11 +3346,12 @@ where
                     return Ok(());
                 }
                 let received = self.streams[index].received_bytes.checked_add(data.len());
-                if received.is_none_or(|length| length > self.body_limit) {
+                let body_limit = self.streams[index].body_limit;
+                if received.is_none_or(|length| length > body_limit) {
                     if let Some(incoming) = &self.streams[index].incoming {
                         incoming.fail(RequestBodyStreamError::TooLarge {
                             received: received.unwrap_or(usize::MAX),
-                            max: self.body_limit,
+                            max: body_limit,
                         });
                     }
                     self.reset_wire(id, h2_error_code::PROTOCOL_ERROR, Some(started))?;
@@ -3313,7 +3362,7 @@ where
                 if check_h2_body_length(
                     self.streams[index].content_length,
                     received,
-                    self.body_limit,
+                    body_limit,
                     end_stream,
                 )
                 .is_err()
@@ -7635,6 +7684,56 @@ struct H2RequestHead {
     content_length: Option<usize>,
 }
 
+/// Apply local HTTP field policy after the complete section has updated HPACK.
+/// The decoder's independent hard limit bounds temporary allocation, including
+/// indexed fields and Huffman expansion, before these stream-local checks run.
+/// Initial fields and trailers each have their own count/section limit, as in
+/// HTTP/1; their combined size is charged to the total request budget separately.
+fn h2_field_section_size(
+    fields: &http2::HeaderList,
+    limits: &ParseLimits,
+) -> Result<usize, ParseError> {
+    if fields.len() > limits.max_header_count {
+        return Err(ParseError::TooManyHeaders);
+    }
+    let mut total = 0usize;
+    for (name, value) in fields {
+        let bytes = name
+            .len()
+            .checked_add(value.len())
+            .ok_or(ParseError::HeaderLineTooLong)?;
+        if bytes
+            .checked_add(2)
+            .is_none_or(|line| line > limits.max_header_line_len)
+        {
+            return Err(ParseError::HeaderLineTooLong);
+        }
+        total = total
+            .checked_add(bytes)
+            .and_then(|size| size.checked_add(32))
+            .filter(|&size| size <= limits.max_headers_size)
+            .ok_or(ParseError::HeadersTooLarge)?;
+    }
+    Ok(total)
+}
+
+fn h2_request_head_size(
+    fields: &http2::HeaderList,
+    limits: &ParseLimits,
+) -> Result<usize, ParseError> {
+    let bytes = h2_field_section_size(fields, limits)?;
+    if fields
+        .iter()
+        .any(|(name, value)| name == b":path" && value.len() > limits.max_request_line_len)
+    {
+        return Err(ParseError::RequestLineTooLong);
+    }
+    if bytes > limits.max_request_size {
+        return Err(ParseError::TooLarge);
+    }
+    Ok(bytes)
+}
+
 /// Validate decoded trailers independently of HPACK. Message errors reset one
 /// stream; decoding errors remain fatal to the shared compression context.
 fn decode_h2_request_trailers(
@@ -9029,6 +9128,8 @@ mod tests {
                 incoming: Some(incoming),
                 trailer_target: None,
                 content_length: None,
+                head_bytes: 0,
+                body_limit: 1024,
                 received_bytes: 0,
                 body_bytes: 0,
                 read_started: Time::from_secs(10).as_nanos(),
@@ -9321,6 +9422,7 @@ mod tests {
             // resulting stream-credit frames has reached the wire yet.
             connection.body_limit = 32_768;
             for stream in &mut connection.streams {
+                stream.body_limit = 32_768;
                 stream.received_since_update = 32_768;
                 stream.received_bytes = 32_768;
                 stream.receive_window -= 32_768;
