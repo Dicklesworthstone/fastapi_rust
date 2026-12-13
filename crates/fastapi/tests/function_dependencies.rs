@@ -1053,3 +1053,237 @@ fn generic_provider_keeps_function_bounds_and_shares_the_body() {
         422
     );
 }
+
+mod upload_providers {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::io::Write as _;
+
+    #[depends(provider = Scan)]
+    fn scan(
+        #[form(alias = "batch-id")] batch: u16,
+        #[file(alias = "image-data")] data: Vec<u8>,
+        pages: Option<Vec<UploadFile>>,
+    ) -> Result<Value, MultipartInputError> {
+        let names = pages.as_ref().map(|files| {
+            files
+                .iter()
+                .map(|file| file.filename.as_str())
+                .collect::<Vec<_>>()
+        });
+        Ok(json!([batch, data, names]))
+    }
+
+    #[post("/scan")]
+    async fn scan_only(scan: Depends<Scan>) -> Json<Value> {
+        Json(scan.into_inner().0)
+    }
+
+    #[post("/shared-scan")]
+    async fn shared_scan(
+        first: Depends<Scan>,
+        #[file(alias = "image-data")] original: UploadFile,
+        fresh: Depends<Scan, NoCache>,
+    ) -> Json<Value> {
+        Json(json!([
+            first.into_inner().0,
+            original.into_bytes().unwrap(),
+            fresh.into_inner().0
+        ]))
+    }
+
+    #[derive(Deserialize, JsonSchema, Validate)]
+    #[serde(deny_unknown_fields)]
+    struct Caption {
+        #[serde(rename = "display-name")]
+        #[validate(length(min = 2))]
+        name: String,
+    }
+
+    #[depends(provider = Captioned)]
+    async fn captioned(
+        document: UploadFile,
+        caption: Valid<Form<Caption>>,
+    ) -> Result<Value, MultipartInputError> {
+        Ok(json!([caption.name, document.filename, document.size()]))
+    }
+
+    #[post("/caption")]
+    async fn with_caption(value: Depends<Captioned>) -> Json<Value> {
+        Json(value.into_inner().0)
+    }
+
+    #[depends(provider = Thumbnail)]
+    fn thumbnail(#[file] preview: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, MultipartInputError> {
+        Ok(preview)
+    }
+
+    #[post("/thumbnail")]
+    async fn thumbnail_only(value: Depends<Thumbnail>) -> Json<Option<Vec<u8>>> {
+        Json(value.into_inner().0)
+    }
+
+    fn client() -> TestClient<App> {
+        TestClient::new(
+            App::builder()
+                .state(MultipartConfig::new().spool_threshold(1))
+                .openapi(OpenApiConfig::new())
+                .route_entry(scan_only_route())
+                .route_entry(shared_scan_route())
+                .route_entry(with_caption_route())
+                .route_entry(thumbnail_only_route())
+                .build(),
+        )
+    }
+
+    type Part<'a> = (&'a str, Option<&'a str>, &'a [u8]);
+
+    fn send(
+        client: &TestClient<App>,
+        path: &str,
+        parts: &[Part<'_>],
+    ) -> fastapi_rust::TestResponse {
+        let mut body = Vec::new();
+        for &(name, filename, data) in parts {
+            write!(
+                body,
+                "--b\r\nContent-Disposition: form-data; name=\"{name}\""
+            )
+            .unwrap();
+            if let Some(filename) = filename {
+                write!(body, "; filename=\"{filename}\"").unwrap();
+            }
+            body.extend_from_slice(b"\r\n\r\n");
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"--b--\r\n");
+        client
+            .post(path)
+            .header_str("content-type", "multipart/form-data; boundary=b")
+            .body(body)
+            .send()
+    }
+
+    #[test]
+    fn file_arguments_share_spooled_input_with_the_handler_and_uncached_providers() {
+        let client = client();
+        let parts: &[Part<'_>] = &[
+            ("batch-id", None, b"7"),
+            ("image-data", Some("scan"), &[0, 255, 1]),
+            ("pages", Some("second"), b"two"),
+            ("pages", Some("first"), b"one"),
+        ];
+        let expected = json!([7, [0, 255, 1], ["second", "first"]]);
+        let shared = send(&client, "/shared-scan", parts);
+        assert_eq!(shared.status_code(), 200);
+        assert_eq!(
+            shared.json::<Value>().unwrap(),
+            json!([expected, [0, 255, 1], expected])
+        );
+        assert_eq!(
+            send(&client, "/scan", &parts[..2]).json::<Value>().unwrap(),
+            json!([7, [0, 255, 1], null])
+        );
+        let missing = send(&client, "/scan", &parts[..1]);
+        assert_eq!(missing.status_code(), 422);
+        assert_eq!(
+            missing.json::<Value>().unwrap()["detail"][0]["loc"],
+            json!(["body", "image-data"])
+        );
+        let mut invalid = parts[..3].to_vec();
+        invalid.push(("pages", None, b"text"));
+        let error = send(&client, "/scan", &invalid);
+        assert_eq!(error.status_code(), 422);
+        assert_eq!(
+            error.json::<Value>().unwrap()["detail"][0]["loc"],
+            json!(["body", "pages", 1])
+        );
+    }
+
+    #[test]
+    fn optional_files_distinguish_absent_empty_and_malformed_input() {
+        let client = client();
+        assert_eq!(
+            client.post("/thumbnail").send().json::<Value>().unwrap(),
+            Value::Null
+        );
+        let empty = send(&client, "/thumbnail", &[("preview", Some("blank"), b"")]);
+        assert_eq!(empty.json::<Value>().unwrap(), json!([]));
+        let wrong_kind = send(&client, "/thumbnail", &[("preview", None, b"text")]);
+        assert_eq!(wrong_kind.status_code(), 422);
+        assert_eq!(
+            wrong_kind.json::<Value>().unwrap()["detail"][0]["loc"],
+            json!(["body", "preview"])
+        );
+        let malformed = client
+            .post("/thumbnail")
+            .header_str("content-type", "multipart/form-data; boundary=b")
+            .body_str("--broken")
+            .send();
+        assert_eq!(malformed.status_code(), 400);
+    }
+
+    #[test]
+    fn validated_provider_form_reads_only_text_and_preserves_wire_error_locations() {
+        let client = client();
+        let upload = |name: &[u8]| {
+            send(
+                &client,
+                "/caption",
+                &[
+                    ("document", Some("cover"), &[255, 0]),
+                    ("display-name", None, name),
+                ],
+            )
+        };
+        assert_eq!(
+            upload(b"A+B").json::<Value>().unwrap(),
+            json!(["A+B", "cover", 2])
+        );
+        let invalid = upload(b"x");
+        assert_eq!(invalid.status_code(), 422);
+        assert_eq!(
+            invalid.json::<Value>().unwrap()["detail"][0]["loc"],
+            json!(["body", "display-name"])
+        );
+    }
+
+    #[test]
+    fn provider_only_uploads_publish_multipart_contracts_with_file_cardinality() {
+        let spec: Value = client().get("/openapi.json").send().json().unwrap();
+        for path in ["/scan", "/caption", "/thumbnail"] {
+            let operation = &spec["paths"][path]["post"];
+            let body = &operation["requestBody"];
+            assert_eq!(body["required"], path != "/thumbnail");
+            assert_eq!(body["content"].as_object().unwrap().len(), 1);
+            assert!(operation["responses"]["422"].is_object());
+            let schema = &body["content"]["multipart/form-data"]["schema"];
+            match path {
+                "/scan" => {
+                    let constraints = schema["allOf"].as_array().unwrap();
+                    assert_eq!(constraints.len(), 2);
+                    let files = constraints
+                        .iter()
+                        .find(|part| part["properties"]["pages"].is_object())
+                        .unwrap();
+                    assert_eq!(files["required"], json!(["image-data"]));
+                    assert_eq!(files["properties"]["image-data"]["format"], "binary");
+                    assert_eq!(files["properties"]["pages"]["items"]["format"], "binary");
+                    assert!(constraints.iter().any(|part| {
+                        part["properties"]["batch-id"]["type"] == "integer"
+                            && part["required"] == json!(["batch-id"])
+                    }));
+                }
+                "/caption" => {
+                    assert_eq!(schema["properties"]["display-name"]["type"], "string");
+                    assert_eq!(schema["properties"]["document"]["format"], "binary");
+                    let required = schema["required"].as_array().unwrap();
+                    assert!(required.contains(&json!("display-name")));
+                    assert!(required.contains(&json!("document")));
+                }
+                _ => assert_eq!(schema["properties"]["preview"]["format"], "binary"),
+            }
+        }
+    }
+}

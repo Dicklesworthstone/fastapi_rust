@@ -80,6 +80,74 @@ struct ProviderInputs {
     field_schema: bool,
 }
 
+impl ProviderInputs {
+    /// Shared form parsing must follow earlier extractors in signature order.
+    /// Each file argument consumes only its own parts of the provider's copy.
+    fn add_form_input(
+        &mut self,
+        form: &crate::route::FormInputs<'_>,
+        index: usize,
+        local: &syn::Ident,
+        ty: &Type,
+    ) -> bool {
+        if form.first == Some(index) {
+            if !form.files.is_empty() {
+                let read = form.read_multipart(&quote! { __ctx, __req });
+                self.extraction
+                    .push(quote! { let mut __multipart = #read?; });
+                if form.model.is_none() {
+                    let files = form.file_schema();
+                    let required = form.required;
+                    self.metadata.push(quote! {
+                        let __entry = __entry.provider_files_schema(#files, #required);
+                    });
+                }
+            }
+            if !form.fields.is_empty() {
+                let read = form.read_fields(&quote! { __ctx, __req });
+                self.extraction
+                    .push(quote! { let mut __form_fields = #read?; });
+            }
+        }
+        let read = if let Some(file) = form.files.iter().find(|file| file.index == index) {
+            file.extract()
+        } else if let Some(field) = form.fields.iter().find(|field| field.index == index) {
+            self.field_schema = true;
+            let (name, value, required) = (&field.name, field.value, field.required);
+            let select = if required {
+                quote! { required }
+            } else {
+                quote! { optional }
+            };
+            let register = if form.files.is_empty() {
+                quote! { register_provider_form_field }
+            } else {
+                quote! { register_provider_multipart_field }
+            };
+            self.metadata.push(quote! {
+                let __entry = (&&::core::marker::PhantomData::<#value>)
+                    .#register(__entry, #name, #required);
+            });
+            quote! { __form_fields.#select::<#value>(#name) }
+        } else if let Some((_, model)) = form.model.filter(|(i, _)| *i == index) {
+            self.field_schema = true;
+            self.extractors.push(ty.clone());
+            let files = form.file_schema();
+            self.metadata.push(quote! {
+                let __entry = __entry.validation_error_schema::<#ty>();
+                let __entry = (&&::core::marker::PhantomData::<#model>)
+                    .register_provider_multipart_model(__entry, #files);
+            });
+            form.read_model(ty)
+        } else {
+            return false;
+        };
+        self.extraction.push(quote! { let #local: #ty = #read?; });
+        self.arguments.push(quote! { #local });
+        true
+    }
+}
+
 /// Providers and routes share source lowering, aliases, embedding and conflict
 /// diagnostics. Providers retain their declared error type through ordinary `?`.
 fn provider_inputs(
@@ -91,15 +159,8 @@ fn provider_inputs(
         .enumerate()
         .map(|(index, argument)| crate::route::lower_named_parameter(argument, name, index))
         .collect::<syn::Result<Vec<_>>>()?;
-    let uploads = crate::route::upload_parameters(inputs)?;
-    if let Some(upload) = uploads.first() {
-        return Err(syn::Error::new_spanned(
-            &inputs[upload.index],
-            "named file arguments are supported on routes; use MultipartForm in a dependency provider",
-        ));
-    }
     let json_fields = crate::route::provider_json_body_parameters(inputs)?;
-    let form_fields = crate::route::form_parameters(inputs, &uploads)?;
+    let form = crate::route::form_inputs(inputs)?;
     let json_required = json_fields.iter().any(|field| field.info.required);
     let mut plan = ProviderInputs::default();
     for (index, argument) in inputs.iter().enumerate() {
@@ -111,30 +172,7 @@ fn provider_inputs(
         };
         let ty = argument.ty.as_ref();
         let local = format_ident!("__input_{index}");
-        if let Some(field) = form_fields.iter().find(|field| field.index == index) {
-            plan.field_schema = true;
-            if form_fields
-                .first()
-                .is_some_and(|first| first.index == index)
-            {
-                plan.extraction.push(quote! {
-                    let mut __form_fields = fastapi_core::extract::NamedFormFields::read(__ctx, __req).await?;
-                });
-            }
-            let (name, value, required) = (&field.name, field.value, field.required);
-            let select = if required {
-                quote! { required }
-            } else {
-                quote! { optional }
-            };
-            plan.extraction.push(quote! {
-                let #local: #ty = __form_fields.#select::<#value>(#name)?;
-            });
-            plan.metadata.push(quote! {
-                let __entry = (&&::core::marker::PhantomData::<#value>)
-                    .register_provider_form_field(__entry, #name, #required);
-            });
-            plan.arguments.push(quote! { #local });
+        if plan.add_form_input(&form, index, &local, ty) {
             continue;
         }
         if let Type::Reference(reference) = ty {
@@ -463,6 +501,80 @@ mod tests {
     }
 
     #[test]
+    fn multipart_provider_reads_once_before_selecting_named_files_and_text() {
+        let function = syn::parse_quote! {
+            async fn gather(
+                #[file(alias = "docs")] documents: Option<Vec<Vec<u8>>>,
+                #[form(alias = "tag")] tags: Vec<String>,
+                thumbnail: Option<UploadFile>,
+            ) -> Result<(usize, CleanupFn), InputError> { unreachable!() }
+        };
+        let expanded = expand(
+            syn::parse_str("provider = Gather, cleanup").unwrap(),
+            function,
+        )
+        .unwrap();
+        let syntax = syn::parse2::<syn::File>(expanded.clone()).unwrap();
+        let syn::Item::Fn(original) = &syntax.items[0] else {
+            panic!("original provider")
+        };
+        assert!(
+            original
+                .sig
+                .inputs
+                .iter()
+                .all(|arg| { matches!(arg, FnArg::Typed(param) if param.attrs.is_empty()) })
+        );
+        let output = expanded.to_string();
+        assert_eq!(output.matches("from_request_optional").count(), 1);
+        assert_eq!(output.matches("provider_files_schema").count(), 1);
+        assert!(output.contains(
+            &quote! { provider_files_schema(&[("docs", true, false), ("thumbnail", false, false)], true) }
+                .to_string()
+        ));
+        assert!(output.contains("register_provider_multipart_field (__entry , \"tag\" , true)"));
+        let text = output.find("NamedFormFields :: from_multipart").unwrap();
+        let file = output.find("MultipartFileField").unwrap();
+        assert!(text < file);
+        assert_eq!(output.matches("optional (& mut __multipart").count(), 2);
+        assert!(!output.contains("register_provider_form_field"));
+        assert!(!output.contains("ProviderParameterSchema"));
+    }
+
+    #[test]
+    fn multipart_model_providers_preserve_wrapped_validation_and_register_files_once() {
+        let models: [Type; 2] = [
+            syn::parse_quote!(Form<Meta>),
+            syn::parse_quote!(Valid<Form<Meta>>),
+        ];
+        for ty in models {
+            let function = syn::parse_quote! {
+                fn gather(fields: #ty, files: Vec<UploadFile>) -> Result<usize, InputError> {
+                    unreachable!()
+                }
+            };
+            let expanded = expand(syn::parse_str("provider = Gather").unwrap(), function).unwrap();
+            syn::parse2::<syn::File>(expanded.clone()).unwrap();
+            let output = expanded.to_string();
+            assert!(output.contains("from_request (__ctx , __req)"));
+            assert!(
+                output.contains(
+                    &quote! { <#ty as fastapi_core::extract::MultipartTextFields>::from_multipart }
+                        .to_string()
+                )
+            );
+            assert!(output.contains(&quote! { validation_error_schema::<#ty>() }.to_string()));
+            assert!(output.contains("PhantomData :: < Meta >"));
+            assert!(output.contains(
+                &quote! { register_provider_multipart_model(__entry, &[("files", true, true)]) }
+                    .to_string()
+            ));
+            assert!(!output.contains("provider_files_schema"));
+            assert!(!output.contains("register_provider_parameter"));
+        }
+    }
+
+    #[test]
     fn dependency_bodies_share_route_conflict_diagnostics() {
         for (inputs, message) in [
             (
@@ -486,8 +598,24 @@ mod tests {
                 "duplicate form field",
             ),
             (
-                syn::parse_quote! { #[file] upload: Vec<u8> },
-                "use MultipartForm",
+                syn::parse_quote! { #[file] upload: String },
+                "#[file] expects UploadFile or Vec<u8>",
+            ),
+            (
+                syn::parse_quote! { #[file] upload: Vec<u8>, #[form(alias = "upload")] label: String },
+                "duplicate form field",
+            ),
+            (
+                syn::parse_quote! { upload: UploadFile, data: Json<Model> },
+                "named uploads can share",
+            ),
+            (
+                syn::parse_quote! { stream: MultipartStream, files: Vec<UploadFile> },
+                "named uploads can share",
+            ),
+            (
+                syn::parse_quote! { first: Form<A>, files: Vec<UploadFile>, second: Valid<Form<B>> },
+                "use one Form model",
             ),
         ] {
             let mut inputs = inputs;

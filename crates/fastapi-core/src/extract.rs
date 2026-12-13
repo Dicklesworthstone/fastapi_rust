@@ -1450,6 +1450,60 @@ impl IntoResponse for multipart::FileFieldError {
     }
 }
 
+/// A function dependency can return this error to propagate both multipart
+/// parsing failures and field validation without losing the original response.
+#[derive(Debug)]
+pub enum MultipartInputError {
+    /// Reading or decoding the multipart body failed.
+    Body(MultipartExtractError),
+    /// A named file could not be selected or read.
+    File(multipart::FileFieldError),
+    /// A text field or form model could not be decoded or validated.
+    Form(ValidExtractError<FormExtractError>),
+}
+
+impl From<MultipartExtractError> for MultipartInputError {
+    fn from(error: MultipartExtractError) -> Self {
+        Self::Body(error)
+    }
+}
+
+impl From<multipart::FileFieldError> for MultipartInputError {
+    fn from(error: multipart::FileFieldError) -> Self {
+        Self::File(error)
+    }
+}
+
+impl From<FormExtractError> for MultipartInputError {
+    fn from(error: FormExtractError) -> Self {
+        Self::Form(ValidExtractError::Extract(error))
+    }
+}
+
+impl From<ValidExtractError<FormExtractError>> for MultipartInputError {
+    fn from(error: ValidExtractError<FormExtractError>) -> Self {
+        Self::Form(error)
+    }
+}
+
+impl IntoResponse for MultipartInputError {
+    fn into_validation_errors(self) -> Result<ValidationErrors, Self> {
+        match self {
+            Self::Body(_) => Err(self),
+            Self::File(error) => error.into_validation_errors().map_err(Self::File),
+            Self::Form(error) => error.into_validation_errors().map_err(Self::Form),
+        }
+    }
+
+    fn into_response(self) -> crate::Response {
+        match self {
+            Self::Body(error) => error.into_response(),
+            Self::File(error) => error.into_response(),
+            Self::Form(error) => error.into_response(),
+        }
+    }
+}
+
 fn multipart_boundary(req: &Request) -> Result<String, MultipartExtractError> {
     let mut fields = req.headers().get_all("content-type");
     let first = fields.next();

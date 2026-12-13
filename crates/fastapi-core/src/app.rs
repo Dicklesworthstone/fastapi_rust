@@ -504,6 +504,19 @@ pub trait ProviderBodyFieldSchema {
         name: &str,
         required: bool,
     ) -> RouteEntry;
+
+    fn register_provider_multipart_field(
+        self,
+        entry: RouteEntry,
+        name: &str,
+        required: bool,
+    ) -> RouteEntry;
+
+    fn register_provider_multipart_model(
+        self,
+        entry: RouteEntry,
+        files: &[(&str, bool, bool)],
+    ) -> RouteEntry;
 }
 
 impl<T: fastapi_openapi::JsonSchema> ProviderBodyFieldSchema for &&std::marker::PhantomData<T> {
@@ -523,6 +536,25 @@ impl<T: fastapi_openapi::JsonSchema> ProviderBodyFieldSchema for &&std::marker::
         required: bool,
     ) -> RouteEntry {
         entry.provider_form_field_schema::<T>(name, required)
+    }
+
+    fn register_provider_multipart_field(
+        self,
+        mut entry: RouteEntry,
+        name: &str,
+        required: bool,
+    ) -> RouteEntry {
+        let schema = entry.openapi.schema::<T>();
+        entry.with_provider_multipart_field(schema, name, required)
+    }
+
+    fn register_provider_multipart_model(
+        self,
+        mut entry: RouteEntry,
+        files: &[(&str, bool, bool)],
+    ) -> RouteEntry {
+        let model = entry.multipart_text_model::<T>();
+        entry.with_provider_files(model, files, true)
     }
 }
 
@@ -551,6 +583,24 @@ impl<T> ProviderBodyFieldSchema for &std::marker::PhantomData<T> {
             name,
             required,
         )
+    }
+
+    fn register_provider_multipart_field(
+        self,
+        entry: RouteEntry,
+        name: &str,
+        required: bool,
+    ) -> RouteEntry {
+        entry.with_provider_multipart_field(fastapi_openapi::Schema::Boolean(true), name, required)
+    }
+
+    fn register_provider_multipart_model(
+        self,
+        entry: RouteEntry,
+        files: &[(&str, bool, bool)],
+    ) -> RouteEntry {
+        // A deserializable model may not expose its text properties.
+        entry.provider_files_schema(files, true)
     }
 }
 
@@ -1017,6 +1067,36 @@ impl RouteEntry {
         )
     }
 
+    /// Describe files consumed by a provider without replacing handler fields.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn provider_files_schema(self, files: &[(&str, bool, bool)], required: bool) -> Self {
+        self.with_provider_files(fastapi_openapi::ObjectSchema::default(), files, required)
+    }
+
+    fn with_provider_files(
+        mut self,
+        model: fastapi_openapi::ObjectSchema,
+        files: &[(&str, bool, bool)],
+        required: bool,
+    ) -> Self {
+        let schema = self.multipart_object(model, files);
+        // A provider can convert rejections. Advertise a validation response
+        // only when its error survives the entire dependency graph.
+        self.record_validation_error(TypeId::of::<crate::MultipartInputError>());
+        self.with_provider_body_schema(schema, "multipart/form-data", required)
+    }
+
+    fn with_provider_multipart_field(
+        mut self,
+        schema: fastapi_openapi::Schema,
+        name: &str,
+        required: bool,
+    ) -> Self {
+        self.record_validation_error(TypeId::of::<crate::FormExtractError>());
+        self.with_provider_body_field_schema(schema, name, "multipart/form-data", required)
+    }
+
     /// Describe a named JSON field consumed by a generated function provider.
     /// Its object constraint composes with every other consumer of the body.
     #[doc(hidden)]
@@ -1196,18 +1276,34 @@ impl RouteEntry {
         mut self,
         files: &[(&str, bool, bool)],
     ) -> Self {
+        let model = self.multipart_text_model::<T>();
+        self.multipart_object_schema(model, files, true)
+    }
+
+    fn multipart_text_model<T: fastapi_openapi::JsonSchema>(
+        &mut self,
+    ) -> fastapi_openapi::ObjectSchema {
         let fastapi_openapi::Schema::Object(model) = self.openapi.inline_schema::<T>() else {
             panic!("a multipart Form model must have an object input schema");
         };
-        self.multipart_object_schema(model, files, true)
+        model
     }
 
     fn multipart_object_schema(
         mut self,
-        mut model: fastapi_openapi::ObjectSchema,
+        model: fastapi_openapi::ObjectSchema,
         fields: &[(&str, bool, bool)],
         body_required: bool,
     ) -> Self {
+        let schema = self.multipart_object(model, fields);
+        self.with_body_schema(schema, "multipart/form-data", body_required)
+    }
+
+    fn multipart_object(
+        &mut self,
+        mut model: fastapi_openapi::ObjectSchema,
+        fields: &[(&str, bool, bool)],
+    ) -> fastapi_openapi::Schema {
         use fastapi_openapi::Schema;
         for &(name, multiple, mandatory) in fields {
             assert!(
@@ -1224,11 +1320,9 @@ impl RouteEntry {
             }
         }
         if !fields.is_empty() {
-            self.openapi
-                .validation_error_types
-                .push(TypeId::of::<crate::multipart::FileFieldError>());
+            self.record_validation_error(TypeId::of::<crate::multipart::FileFieldError>());
         }
-        self.with_body_schema(Schema::Object(model), "multipart/form-data", body_required)
+        Schema::Object(model)
     }
 
     fn with_body_schema(

@@ -96,7 +96,7 @@ pub use extract::{
     CookieName, CsrfToken, CsrfTokenCookie, DEFAULT_JSON_LIMIT, DEFAULT_PAGE, DEFAULT_PER_PAGE,
     Form, FormExtractError, FormExtractErrorKind, FromHeaderValue, FromRequest, Header,
     HeaderExtractError, HeaderName, HeaderValues, HeaderValuesExtractError, Host, Json, JsonConfig,
-    JsonExtractError, MAX_PER_PAGE, MultipartExtractError, NamedHeader,
+    JsonExtractError, MAX_PER_PAGE, MultipartExtractError, MultipartInputError, NamedHeader,
     OAuth2AuthorizationCodeBearer, OAuth2AuthorizationCodeBearerConfig, OAuth2BearerError,
     OAuth2BearerErrorKind, OAuth2PasswordBearer, OAuth2PasswordBearerConfig,
     OAuth2PasswordRequestForm, OAuth2PasswordRequestFormStrict, OpenIdConnect, OpenIdConnectConfig,
