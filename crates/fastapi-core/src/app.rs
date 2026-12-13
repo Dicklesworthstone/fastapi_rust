@@ -379,7 +379,7 @@ impl<T> JsonResponseSchema for &std::marker::PhantomData<T> {
     }
 }
 
-/// Schema-capable request inputs used by generated function dependencies.
+/// Schema-capable inputs shared by providers and aliased route extractors.
 #[doc(hidden)]
 pub trait ProviderParameter {
     fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry;
@@ -394,6 +394,18 @@ impl<T: fastapi_openapi::JsonSchema> ProviderParameter for crate::extract::Json<
 impl<T: fastapi_openapi::JsonSchema> ProviderParameter for crate::extract::Form<T> {
     fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
         entry.provider_body_schema::<T>("application/x-www-form-urlencoded", required, false)
+    }
+}
+
+impl ProviderParameter for crate::OAuth2PasswordRequestForm {
+    fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
+        entry.provider_body_schema::<Self>("application/x-www-form-urlencoded", required, false)
+    }
+}
+
+impl ProviderParameter for crate::OAuth2PasswordRequestFormStrict {
+    fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
+        entry.provider_body_schema::<Self>("application/x-www-form-urlencoded", required, false)
     }
 }
 

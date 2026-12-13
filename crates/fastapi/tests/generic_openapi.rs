@@ -106,6 +106,120 @@ mod built_in_pagination {
     }
 }
 
+mod request_aliases {
+    use super::*;
+    use fastapi_rust::HeaderValues;
+    use fastapi_rust::core::{CookieName, HeaderName};
+
+    #[derive(Deserialize, JsonSchema)]
+    struct Input {
+        #[serde(rename = "itemCount")]
+        count: u32,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    struct Filters {
+        offset: u64,
+    }
+
+    struct Revision;
+    impl HeaderName for Revision {
+        const NAME: &'static str = "X-Revision";
+    }
+
+    struct Tenant;
+    impl CookieName for Tenant {
+        const NAME: &'static str = "tenant";
+    }
+
+    type Body<T> = Json<T>;
+    type Payload = Body<Input>;
+    type Search = Query<Filters>;
+    type Revisions = Option<HeaderValues<u32, Revision>>;
+    type Account = Cookie<u32, Tenant>;
+    type FormBody = Form<Input>;
+
+    #[post("/input-alias")]
+    async fn aliased(
+        body: Payload,
+        filter: Search,
+        revisions: Revisions,
+        tenant: Account,
+    ) -> Json<Value> {
+        Json(json!([
+            body.0.count,
+            filter.offset,
+            revisions.map(HeaderValues::into_inner),
+            *tenant
+        ]))
+    }
+
+    #[post("/input-direct")]
+    async fn direct(
+        body: Json<Input>,
+        filter: Query<Filters>,
+        revisions: Option<HeaderValues<u32, Revision>>,
+        tenant: Cookie<u32, Tenant>,
+    ) -> Json<Value> {
+        aliased(body, filter, revisions, tenant).await
+    }
+
+    #[post("/optional-alias")]
+    async fn optional(body: Option<Payload>) -> Json<Option<u32>> {
+        Json(body.map(|input| input.0.count))
+    }
+
+    #[post("/form-alias")]
+    async fn form_alias(body: FormBody) -> Json<u32> {
+        Json(body.0.count)
+    }
+
+    #[test]
+    fn aliased_inputs_keep_their_wire_contracts_and_rejections() {
+        let app = App::builder()
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .route_entry(aliased_route())
+            .route_entry(direct_route())
+            .route_entry(optional_route())
+            .route_entry(form_alias_route())
+            .build();
+        let client = TestClient::new(app);
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        let alias = &spec["paths"]["/input-alias"]["post"];
+        let direct = &spec["paths"]["/input-direct"]["post"];
+        assert_eq!(alias["parameters"].as_array().unwrap().len(), 3);
+        assert_eq!(alias["parameters"], direct["parameters"]);
+        assert_eq!(alias["requestBody"], direct["requestBody"]);
+        assert_eq!(alias["requestBody"]["required"], true);
+        assert!(alias["responses"]["422"].is_object());
+        let optional = &spec["paths"]["/optional-alias"]["post"]["requestBody"];
+        assert_eq!(optional["required"], false);
+        assert!(optional["content"]["application/json"]["schema"]["anyOf"].is_array());
+        let form = &spec["paths"]["/form-alias"]["post"]["requestBody"];
+        assert!(form["content"]["application/x-www-form-urlencoded"]["schema"].is_object());
+        for path in ["/input-direct?offset=3", "/input-alias?offset=3"] {
+            let response = client
+                .post(path)
+                .header_str("x-revision", "4")
+                .header_str("x-revision", "5")
+                .cookie("tenant", "7")
+                .json(&json!({"itemCount": 2}))
+                .send();
+            assert_eq!(response.json::<Value>().unwrap(), json!([2, 3, [4, 5], 7]));
+        }
+        assert_eq!(
+            client
+                .post("/optional-alias")
+                .send()
+                .json::<Value>()
+                .unwrap(),
+            Value::Null
+        );
+        let invalid = client.post("/optional-alias").json(&json!({})).send();
+        assert_eq!(invalid.status_code(), 422);
+    }
+}
+
 mod response_aliases {
     use super::*;
 

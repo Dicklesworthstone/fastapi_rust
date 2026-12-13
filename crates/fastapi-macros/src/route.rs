@@ -1379,6 +1379,33 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         })
         .collect();
 
+    // A type alias hides the extractor's spelling, but rustc can still resolve
+    // its trait implementation. Do not register a second whole-body schema
+    // for inputs already lowered into a shared JSON or multipart object.
+    let alias_metadata = extractable_types.iter().filter_map(|ty| {
+        let (extractor, _) = unwrap_extractor(ty);
+        if extract_body_info(ty).is_some()
+            || [
+                "Path",
+                "Query",
+                "QueryParam",
+                "NamedHeader",
+                "HeaderValues",
+                "Cookie",
+            ]
+            .iter()
+            .any(|name| generic_types(extractor, name).is_some())
+        {
+            return None;
+        }
+        Some(quote! {
+            let __entry = {
+                use fastapi_core::app::ProviderParameterSchema as _;
+                (&&::core::marker::PhantomData::<#ty>).register_provider_parameter(__entry)
+            };
+        })
+    });
+
     // Generate compile-time assertions for FromRequest
     // These assertions will fail to compile if a type doesn't implement FromRequest
     let from_request_checks: Vec<proc_macro2::TokenStream> = extractable_types
@@ -2031,6 +2058,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             #(#typed_response_calls)*
             #(#parameter_calls)*
             #(#extractor_metadata_calls)*;
+            #(#alias_metadata)*
             #inferred_response_schema
             __entry
         }
