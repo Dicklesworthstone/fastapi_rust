@@ -565,6 +565,7 @@ struct RouteOpenApi {
     responses: HashMap<String, fastapi_openapi::Response>,
     validation_error_types: Vec<TypeId>,
     parameters: Vec<fastapi_openapi::Parameter>,
+    pagination: bool,
     visited_providers: HashSet<(TypeId, bool)>,
     /// Error type currently propagated through the provider graph, and whether
     /// every conversion from that point to the route preserves its identity.
@@ -674,7 +675,12 @@ impl RouteOpenApi {
         }
     }
 
-    fn apply(&self, operation: &mut fastapi_openapi::Operation, handlers: &ExceptionHandlers) {
+    fn apply(
+        &self,
+        operation: &mut fastapi_openapi::Operation,
+        handlers: &ExceptionHandlers,
+        state: &StateContainer,
+    ) {
         operation.request_body = self.request_body_with_providers(operation.request_body.as_ref());
         operation.responses.extend(self.responses.clone());
         if self
@@ -709,7 +715,14 @@ impl RouteOpenApi {
         }
         // A route and several providers may read the same wire value. OpenAPI
         // identifies parameters by (name, location); header names ignore case.
-        for parameter in &self.parameters {
+        let pagination = self.pagination.then(|| {
+            state
+                .get_ref::<crate::PaginationConfig>()
+                .copied()
+                .unwrap_or_default()
+                .parameters()
+        });
+        for parameter in pagination.iter().flatten().chain(&self.parameters) {
             let previous = operation.parameters.iter_mut().find(|existing| {
                 std::mem::discriminant(&existing.location) == std::mem::discriminant(&parameter.location)
                     && if matches!(parameter.location, fastapi_openapi::ParameterLocation::Header) {
@@ -1435,6 +1448,12 @@ impl RouteEntry {
         scheme: fastapi_openapi::SecurityScheme,
     ) -> Self {
         self.openapi.security_schemes.insert(name.into(), scheme);
+        self
+    }
+
+    /// Resolve defaults after router inclusion, when application state is final.
+    pub(crate) fn pagination_schema(mut self) -> Self {
+        self.openapi.pagination = true;
         self
     }
 
@@ -3424,7 +3443,7 @@ impl AppBuilder {
                         .entry(status.as_u16().to_string())
                         .or_insert_with(|| response.clone());
                 }
-                entry.openapi.apply(operation, exception_handlers);
+                entry.openapi.apply(operation, exception_handlers, state);
                 RouteOpenApi::apply_security(&security, operation);
             }
         }

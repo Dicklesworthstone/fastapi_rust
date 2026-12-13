@@ -5,6 +5,107 @@ use fastapi_rust::prelude::*;
 use fastapi_rust::testing::TestClient;
 use serde_json::{Value, json};
 
+mod built_in_pagination {
+    use super::*;
+    use fastapi_rust::{Page, PaginationConfig, QueryExtractError};
+
+    #[derive(Serialize, JsonSchema)]
+    struct Row {
+        #[serde(rename(serialize = "rowId"))]
+        id: u64,
+    }
+
+    #[get("/pages")]
+    async fn pages(page: Pagination) -> Json<Page<Row>> {
+        Json(Page::new(
+            vec![Row { id: page.offset() }],
+            13,
+            page.page(),
+            page.limit(),
+        ))
+    }
+
+    #[depends(provider = Window)]
+    fn window(page: Pagination) -> Result<Pagination, QueryExtractError> {
+        Ok(page)
+    }
+
+    type Numbers = Result<Json<Page<u64>>, HttpError>;
+
+    #[get("/numbers")]
+    async fn numbers(window: Depends<Window>) -> Numbers {
+        let page = window.into_inner().0;
+        Ok(Json(Page::new(
+            vec![page.offset()],
+            13,
+            page.page(),
+            page.per_page(),
+        )))
+    }
+
+    #[test]
+    fn page_schemas_follow_item_types_and_configured_query_bounds() {
+        let app = App::builder()
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .route_entry(pages_route())
+            .route_entry(numbers_route())
+            .state(
+                PaginationConfig::new()
+                    .default_page(2)
+                    .default_per_page(4)
+                    .max_per_page(6),
+            )
+            .build();
+        let exported = serde_json::to_value(app.openapi_builder().build()).unwrap();
+        let client = TestClient::new(app);
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        assert_eq!(spec, exported);
+        for path in ["/pages", "/numbers"] {
+            let op = &spec["paths"][path]["get"];
+            let params = op["parameters"].as_array().unwrap();
+            assert_eq!(params.len(), 2);
+            for (key, default, max) in [("page", 2, u64::MAX), ("per_page", 4, 6)] {
+                let param = params.iter().find(|p| p["name"] == key).unwrap();
+                assert_eq!(param["in"], "query");
+                assert_eq!(param["required"], false);
+                assert_eq!(param["schema"]["minimum"], 1);
+                assert_eq!(param["schema"]["maximum"], max);
+                assert_eq!(param["schema"]["default"], default);
+            }
+            assert!(op["responses"]["422"].is_object());
+            let schema = &op["responses"]["200"]["content"]["application/json"]["schema"];
+            let fields = &schema["properties"];
+            assert_eq!(schema["required"].as_array().unwrap().len(), 5);
+            for name in ["page", "per_page", "total", "total_pages"] {
+                assert_eq!(fields[name]["type"], "integer");
+            }
+            let item = &fields["items"]["items"];
+            if path == "/pages" {
+                assert_eq!(item["properties"]["rowId"]["type"], "integer");
+                assert!(item["properties"].get("id").is_none());
+            } else {
+                assert_eq!(item["type"], "integer");
+            }
+            for query in ["page=0", "per_page=7", "per_page=bad"] {
+                let url = format!("{path}?{query}");
+                assert_eq!(client.get(&url).send().status_code(), 422);
+            }
+        }
+        assert_eq!(
+            client.get("/pages").send().json::<Value>().unwrap(),
+            json!({"items":[{"rowId":4}], "total":13, "page":2, "per_page":4, "total_pages":4})
+        );
+        assert_eq!(
+            client
+                .get("/numbers?page=3&per_page=6")
+                .send()
+                .json::<Value>()
+                .unwrap(),
+            json!({"items":[12], "total":13, "page":3, "per_page":6, "total_pages":3})
+        );
+    }
+}
+
 mod response_aliases {
     use super::*;
 

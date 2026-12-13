@@ -4605,6 +4605,36 @@ impl PaginationConfig {
         self.max_per_page = max;
         self
     }
+
+    pub(crate) fn parameters(self) -> [fastapi_openapi::Parameter; 2] {
+        use fastapi_openapi::{Parameter, ParameterLocation, Schema};
+
+        let parameter = |name: &str, default: u64, maximum: u64| {
+            // Keep the JSON Schema default alongside the exact integer limits.
+            let schema = Schema::Raw(serde_json::Map::from_iter([
+                ("type".into(), "integer".into()),
+                ("format".into(), "uint64".into()),
+                ("minimum".into(), 1.into()),
+                ("maximum".into(), maximum.into()),
+                ("default".into(), default.into()),
+            ]));
+            Parameter {
+                name: name.to_owned(),
+                location: ParameterLocation::Query,
+                required: false,
+                schema: Some(schema),
+                title: None,
+                description: None,
+                deprecated: false,
+                example: None,
+                examples: std::collections::HashMap::new(),
+            }
+        };
+        [
+            parameter("page", self.default_page, u64::MAX),
+            parameter("per_page", self.default_per_page, self.max_per_page),
+        ]
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -4614,6 +4644,9 @@ struct PaginationParams {
 }
 
 /// Pagination extractor: reads `?page=` and `?per_page=` from the query string.
+///
+/// Set `PaginationConfig` in application state to configure both extraction
+/// and OpenAPI. A request extension overrides those settings for that request.
 ///
 /// Defaults:
 /// - `page`: 1
@@ -4653,10 +4686,12 @@ impl FromRequest for Pagination {
     type Error = QueryExtractError;
     const HAS_VALIDATION_RESPONSE: bool = true;
 
+    fn register_dependency_inputs(entry: crate::RouteEntry) -> crate::RouteEntry {
+        entry.pagination_schema()
+    }
+
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
-        // Allow users/middleware to install an override per-request.
-        let config = req
-            .get_extension::<PaginationConfig>()
+        let config = extractor_config::<PaginationConfig>(req)
             .copied()
             .unwrap_or_default();
 
@@ -4702,6 +4737,30 @@ pub struct Page<T> {
     pub page: u64,
     pub per_page: u64,
     pub total_pages: u64,
+}
+
+impl<T: fastapi_openapi::JsonSchema> fastapi_openapi::JsonSchema for Page<T> {
+    fn schema() -> fastapi_openapi::Schema {
+        fastapi_openapi::SchemaGenerator::json_schema::<Self>()
+    }
+
+    fn schema_with(generator: &fastapi_openapi::SchemaGenerator) -> fastapi_openapi::Schema {
+        // Keep generic pages inline and resolve their items in the caller's
+        // graph, including output-only properties and recursive references.
+        let fields = ["items", "total", "page", "per_page", "total_pages"];
+        let properties = fields
+            .into_iter()
+            .map(|name| {
+                let schema = if name == "items" {
+                    generator.subschema::<Vec<T>>()
+                } else {
+                    generator.subschema::<u64>()
+                };
+                (name.to_owned(), schema)
+            })
+            .collect();
+        fastapi_openapi::Schema::object(properties, fields.map(str::to_owned).into())
+    }
 }
 
 impl<T> Page<T> {
