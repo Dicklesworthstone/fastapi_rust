@@ -1762,8 +1762,10 @@ impl RouteEntry {
             .iter_mut()
             .rev()
             .find(|parameter| {
-                matches!(parameter.location, fastapi_openapi::ParameterLocation::Query)
-                    && parameter.name == N::NAME
+                matches!(
+                    parameter.location,
+                    fastapi_openapi::ParameterLocation::Query
+                ) && parameter.name == N::NAME
             })
             .expect("query_param_default requires a preceding query_param_schema");
         if !parameter.required
@@ -4941,7 +4943,8 @@ mod tests {
                 .openapi(OpenApiConfig::new())
                 .route_entry(entry)
                 .build();
-            let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+            let spec: serde_json::Value =
+                serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
             let parameters = spec["paths"]["/defaults"]["get"]["parameters"]
                 .as_array()
                 .unwrap();
@@ -4981,7 +4984,11 @@ mod tests {
         let required = &spec["paths"]["/required"]["get"]["parameters"][0]["schema"];
         assert_eq!(required["$ref"], defaulted["$ref"]);
         assert!(required.get("default").is_none());
-        assert!(spec["components"]["schemas"]["SharedAlias"].get("default").is_none());
+        assert!(
+            spec["components"]["schemas"]["SharedAlias"]
+                .get("default")
+                .is_none()
+        );
     }
 
     #[test]

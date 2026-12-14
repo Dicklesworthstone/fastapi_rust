@@ -127,6 +127,14 @@ pub fn routes(input: TokenStream) -> TokenStream {
 /// reads `{id}`, and `#[path(alias = "item_id")] id: u64` reads `{item_id}`.
 /// A grouped `Path<T>` or its type alias can also own captures through nested,
 /// application, and router dependencies.
+///
+/// `#[query(default = expression)]` supplies a plain argument only when its
+/// query input is absent. The expression runs lazily during extraction; a
+/// present malformed value still rejects the request. Routes support the same
+/// syntax, and direct Rust calls retain their ordinary explicit arguments.
+/// Concrete literal defaults can appear in OpenAPI when every consumer of that
+/// wire parameter is optional and agrees on the default. Other expressions,
+/// including method calls and empty arrays, are not evaluated for documentation.
 #[proc_macro_attribute]
 pub fn depends(attr: TokenStream, item: TokenStream) -> TokenStream {
     expand_attribute(attr, item, |attr, item| {
@@ -139,6 +147,20 @@ pub fn depends(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// Mark a function as a GET handler.
+///
+/// With an explicit `response_model`, `response_model_by_alias = false` writes
+/// canonical root field names instead of Serde serialization names. Use
+/// `response_model_by_alias = true` to select canonical fields while retaining
+/// their output aliases. Derive `ResponseModelAliases` on the object model;
+/// optional, boxed and sequence wrappers forward its metadata automatically.
+///
+/// `response_model_exclude_defaults` omits root fields equal to the object
+/// model's serialized `Default` value. Deriving `ResponseModelAliases` also
+/// supplies the `ResponseModelType` metadata this option requires. The explicit
+/// `= false` form needs no metadata or `Default` implementation. Nested fields
+/// are compared as complete values and keep their own Serde names. These
+/// filters preserve the full declared serialization schema in OpenAPI, just
+/// like response include/exclude selectors.
 ///
 /// # Example
 ///
@@ -264,6 +286,8 @@ pub fn derive_json_schema(input: TokenStream) -> TokenStream {
 /// Directional names use the serialization side, and fields skipped during
 /// serialization contribute no aliases. Flattened fields and converted or
 /// transparent output need an explicit mapping instead of this derive.
+/// This also implements `ResponseModelType` to identify the root object for
+/// route-level default comparison, including collection aliases.
 #[proc_macro_derive(ResponseModelAliases, attributes(serde))]
 pub fn derive_response_model_aliases(input: TokenStream) -> TokenStream {
     expand_input(input, response_model::derive_response_model_aliases_impl)

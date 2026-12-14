@@ -2227,7 +2227,8 @@ mod tests {
         ];
         for schema in cases {
             let original = serde_json::to_value(&schema).unwrap();
-            let annotated = serde_json::to_value(schema.with_default(serde_json::json!(4))).unwrap();
+            let annotated =
+                serde_json::to_value(schema.with_default(serde_json::json!(4))).unwrap();
             assert_eq!(annotated["default"], 4);
             if original.is_boolean() {
                 assert_eq!(annotated["allOf"], serde_json::json!([original]));

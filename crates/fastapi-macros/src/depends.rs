@@ -489,7 +489,12 @@ mod tests {
         let syn::Item::Fn(original) = &syntax.items[0] else {
             panic!("original function")
         };
-        for (argument, expected) in original.sig.inputs.iter().zip(["size : PageSize", "cursor : u64"]) {
+        for (argument, expected) in original
+            .sig
+            .inputs
+            .iter()
+            .zip(["size : PageSize", "cursor : u64"])
+        {
             let FnArg::Typed(parameter) = argument else {
                 panic!("plain input")
             };

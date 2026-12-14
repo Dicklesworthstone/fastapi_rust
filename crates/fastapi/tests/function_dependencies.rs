@@ -1710,10 +1710,17 @@ mod query_defaults {
         ] {
             let invalid = client.get(path).send();
             assert_eq!(invalid.status_code(), 422, "{path}");
-            assert_eq!(invalid.json::<Value>().unwrap()["detail"][0]["loc"][0], "query");
+            assert_eq!(
+                invalid.json::<Value>().unwrap()["detail"][0]["loc"][0],
+                "query"
+            );
         }
         assert_eq!(
-            client.get("/query-defaults/direct").send().json::<DefaultValues>().unwrap(),
+            client
+                .get("/query-defaults/direct")
+                .send()
+                .json::<DefaultValues>()
+                .unwrap(),
             (0, String::new(), false, 0, 0.0, [0, 0]),
             "ordinary Rust calls preserve the declared argument values"
         );
@@ -1748,17 +1755,27 @@ mod query_defaults {
         let client = TestClient::new(app);
         assert_eq!(client.get("/openapi.json").send().status_code(), 200);
         assert_eq!(
-            client.get("/dynamic-query-default?quota=0").send().json::<usize>().unwrap(),
+            client
+                .get("/dynamic-query-default?quota=0")
+                .send()
+                .json::<usize>()
+                .unwrap(),
             0
         );
         for query in ["quota=invalid", "quota=", "other=invalid"] {
-            let invalid = client.get(&format!("/dynamic-query-default?{query}")).send();
+            let invalid = client
+                .get(&format!("/dynamic-query-default?{query}"))
+                .send();
             assert_eq!(invalid.status_code(), 422, "{query}");
         }
         assert_eq!(ROUTE_DEFAULT_CALLS.load(Ordering::SeqCst), 0);
         for expected in [100, 101] {
             assert_eq!(
-                client.get("/dynamic-query-default").send().json::<usize>().unwrap(),
+                client
+                    .get("/dynamic-query-default")
+                    .send()
+                    .json::<usize>()
+                    .unwrap(),
                 expected
             );
         }
@@ -1791,7 +1808,11 @@ mod query_defaults {
         fresh: Depends<DefaultPage, NoCache>,
         label: DependsCleanup<DefaultLabel>,
     ) -> Json<(PageLimit, PageLimit, String)> {
-        Json((page.into_inner().0, fresh.into_inner().0, label.into_inner().0))
+        Json((
+            page.into_inner().0,
+            fresh.into_inner().0,
+            label.into_inner().0,
+        ))
     }
 
     #[get("/provided-query-defaults/conflicting")]
@@ -1837,21 +1858,44 @@ mod query_defaults {
         }
         let client = TestClient::new(app);
         assert_eq!(
-            client.get("/provided-query-defaults").send().json::<(PageLimit, PageLimit, String)>().unwrap(),
+            client
+                .get("/provided-query-defaults")
+                .send()
+                .json::<(PageLimit, PageLimit, String)>()
+                .unwrap(),
             (50, 50, "fallback".to_owned())
         );
         assert_eq!(
-            client.get("/provided-query-defaults?page-size=9&label=custom").send().json::<(PageLimit, PageLimit, String)>().unwrap(),
+            client
+                .get("/provided-query-defaults?page-size=9&label=custom")
+                .send()
+                .json::<(PageLimit, PageLimit, String)>()
+                .unwrap(),
             (9, 9, "custom".to_owned())
         );
         assert_eq!(
-            client.get("/provided-query-defaults/conflicting").send().json::<[PageLimit; 2]>().unwrap(),
+            client
+                .get("/provided-query-defaults/conflicting")
+                .send()
+                .json::<[PageLimit; 2]>()
+                .unwrap(),
             [20, 50]
         );
-        assert_eq!(client.get("/provided-query-defaults/required").send().status_code(), 422);
-        let invalid = client.get("/provided-query-defaults?page-size=invalid").send();
+        assert_eq!(
+            client
+                .get("/provided-query-defaults/required")
+                .send()
+                .status_code(),
+            422
+        );
+        let invalid = client
+            .get("/provided-query-defaults?page-size=invalid")
+            .send();
         assert_eq!(invalid.status_code(), 422);
-        assert_eq!(invalid.json::<Value>().unwrap()["detail"][0]["loc"], json!(["query", "page-size"]));
+        assert_eq!(
+            invalid.json::<Value>().unwrap()["detail"][0]["loc"],
+            json!(["query", "page-size"])
+        );
     }
 
     #[derive(Deserialize)]
@@ -1888,12 +1932,29 @@ mod query_defaults {
         let client = TestClient::new(app);
         assert_eq!(client.get("/openapi.json").send().status_code(), 200);
         assert_eq!(
-            client.get("/dynamic-provider-default?limit=9").send().json::<u16>().unwrap(),
+            client
+                .get("/dynamic-provider-default?limit=9")
+                .send()
+                .json::<u16>()
+                .unwrap(),
             9
         );
-        assert_eq!(client.get("/dynamic-provider-default?limit=invalid").send().status_code(), 422);
+        assert_eq!(
+            client
+                .get("/dynamic-provider-default?limit=invalid")
+                .send()
+                .status_code(),
+            422
+        );
         assert_eq!(PROVIDER_DEFAULT_CALLS.load(Ordering::SeqCst), 0);
-        assert_eq!(client.get("/dynamic-provider-default").send().json::<u16>().unwrap(), 31);
+        assert_eq!(
+            client
+                .get("/dynamic-provider-default")
+                .send()
+                .json::<u16>()
+                .unwrap(),
+            31
+        );
         assert_eq!(PROVIDER_DEFAULT_CALLS.load(Ordering::SeqCst), 1);
     }
 
@@ -1914,7 +1975,10 @@ mod query_defaults {
             .route_entry(wide_defaults_route())
             .build();
         let spec: Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
-        assert_eq!(parameter(&spec, "/wide-query-defaults", "full")["schema"]["default"], json!(u64::MAX));
+        assert_eq!(
+            parameter(&spec, "/wide-query-defaults", "full")["schema"]["default"],
+            json!(u64::MAX)
+        );
         let wider = parameter(&spec, "/wide-query-defaults", "wider");
         assert_eq!(wider["required"], false);
         assert_eq!(
@@ -1923,11 +1987,19 @@ mod query_defaults {
         );
         let client = TestClient::new(app);
         assert_eq!(
-            client.get("/wide-query-defaults").send().json::<[String; 2]>().unwrap(),
+            client
+                .get("/wide-query-defaults")
+                .send()
+                .json::<[String; 2]>()
+                .unwrap(),
             [u64::MAX.to_string(), u128::MAX.to_string()]
         );
         assert_eq!(
-            client.get("/wide-query-defaults?full=0&wider=0").send().json::<[String; 2]>().unwrap(),
+            client
+                .get("/wide-query-defaults?full=0&wider=0")
+                .send()
+                .json::<[String; 2]>()
+                .unwrap(),
             ["0".to_owned(), "0".to_owned()]
         );
     }
@@ -1969,12 +2041,29 @@ mod query_defaults {
         assert_eq!(items["schema"]["type"], "integer");
         assert!(items["schema"].get("default").is_none());
         let client = TestClient::new(app);
-        assert_eq!(client.get("/empty-array-default").send().json::<usize>().unwrap(), 0);
         assert_eq!(
-            client.get("/empty-array-default/shared").send().json::<(Option<u16>, usize)>().unwrap(),
+            client
+                .get("/empty-array-default")
+                .send()
+                .json::<usize>()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            client
+                .get("/empty-array-default/shared")
+                .send()
+                .json::<(Option<u16>, usize)>()
+                .unwrap(),
             (None, 0)
         );
-        assert_eq!(client.get("/empty-array-default?items=1").send().status_code(), 422);
+        assert_eq!(
+            client
+                .get("/empty-array-default?items=1")
+                .send()
+                .status_code(),
+            422
+        );
     }
 
     mod shadowed_conversion {
@@ -2014,12 +2103,29 @@ mod query_defaults {
             let client = TestClient::new(app);
             assert_eq!(client.get("/openapi.json").send().status_code(), 200);
             assert_eq!(
-                client.get("/shadowed-query-default?value=9").send().json::<u16>().unwrap(),
+                client
+                    .get("/shadowed-query-default?value=9")
+                    .send()
+                    .json::<u16>()
+                    .unwrap(),
                 9
             );
-            assert_eq!(client.get("/shadowed-query-default?value=invalid").send().status_code(), 422);
+            assert_eq!(
+                client
+                    .get("/shadowed-query-default?value=invalid")
+                    .send()
+                    .status_code(),
+                422
+            );
             assert_eq!(CALLS.load(Ordering::SeqCst), 0);
-            assert_eq!(client.get("/shadowed-query-default").send().json::<u16>().unwrap(), 73);
+            assert_eq!(
+                client
+                    .get("/shadowed-query-default")
+                    .send()
+                    .json::<u16>()
+                    .unwrap(),
+                73
+            );
             assert_eq!(CALLS.load(Ordering::SeqCst), 1);
         }
     }

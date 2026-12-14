@@ -89,6 +89,10 @@ fn expand_aliases(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 &[#(#pairs_tokens),*]
             }
         }
+
+        impl #impl_generics fastapi_core::ResponseModelType for #ident #type_generics #where_clause {
+            type Model = Self;
+        }
     })
 }
 

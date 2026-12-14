@@ -143,9 +143,10 @@ pub use response::{
     Html, IntoResponse, InvalidEntityTag, Link, LinkHeader, LinkRel, NoContent,
     PreconditionDecision, PreconditionError, Redirect, RepresentationValidators,
     RequestPreconditions, Response, ResponseBody, ResponseContext, ResponseFieldSelection,
-    ResponseModel, ResponseModelAliases, ResponseModelConfig, ResponseProduces, SameSite,
-    SetCookie, StatusCode, StreamConfig, StreamError, Text, ValidatedResponse, apply_conditional,
-    check_if_match, check_if_none_match, exclude_fields, include_fields, mime_type_for_extension,
+    ResponseModel, ResponseModelAliases, ResponseModelConfig, ResponseModelType, ResponseProduces,
+    SameSite, SetCookie, StatusCode, StreamConfig, StreamError, Text, ValidatedResponse,
+    apply_conditional, check_if_match, check_if_none_match, exclude_fields, include_fields,
+    mime_type_for_extension,
 };
 pub use security::{Security, SecurityScopeConfig, SecurityScopes};
 pub use sse::{

@@ -88,6 +88,8 @@ struct RouteAttrs {
     response_model_include: Option<ModelFields>,
     response_model_exclude: Option<ModelFields>,
     response_model_exclude_none: Option<bool>,
+    response_model_by_alias: Option<bool>,
+    response_model_exclude_defaults: Option<bool>,
     /// Declared response types for compile-time checking and OpenAPI.
     responses: Vec<ResponseDecl>,
 }
@@ -111,6 +113,8 @@ impl Parse for RouteAttrs {
             response_model_include: None,
             response_model_exclude: None,
             response_model_exclude_none: None,
+            response_model_by_alias: None,
+            response_model_exclude_defaults: None,
             responses: Vec::new(),
         };
 
@@ -148,14 +152,21 @@ impl Parse for RouteAttrs {
                         return Err(syn::Error::new(ident.span(), format!("duplicate {ident}")));
                     }
                 }
-                "response_model_exclude_none" => {
+                "response_model_exclude_none"
+                | "response_model_by_alias"
+                | "response_model_exclude_defaults" => {
                     let enabled = if input.peek(Token![=]) {
                         input.parse::<Token![=]>()?;
                         input.parse::<syn::LitBool>()?.value
                     } else {
                         true
                     };
-                    if attrs.response_model_exclude_none.replace(enabled).is_some() {
+                    let target = match ident_str.as_str() {
+                        "response_model_by_alias" => &mut attrs.response_model_by_alias,
+                        "response_model_exclude_defaults" => &mut attrs.response_model_exclude_defaults,
+                        _ => &mut attrs.response_model_exclude_none,
+                    };
+                    if target.replace(enabled).is_some() {
                         return Err(syn::Error::new(ident.span(), format!("duplicate {ident}")));
                     }
                 }
@@ -238,7 +249,7 @@ impl Parse for RouteAttrs {
                         ident.span(),
                         format!(
                             "unknown route attribute `{ident_str}`.\n\
-                             Valid attributes: summary, description, operation_id, tags, deprecated, status_code, response_model, response_model_include, response_model_exclude, response_model_exclude_none, response"
+                             Valid attributes: summary, description, operation_id, tags, deprecated, status_code, response_model, response_model_include, response_model_exclude, response_model_exclude_none, response_model_by_alias, response_model_exclude_defaults, response"
                         ),
                     ));
                 }
@@ -248,7 +259,9 @@ impl Parse for RouteAttrs {
         if attrs.response_model.is_none()
             && (attrs.response_model_include.is_some()
                 || attrs.response_model_exclude.is_some()
-                || attrs.response_model_exclude_none.is_some())
+                || attrs.response_model_exclude_none.is_some()
+                || attrs.response_model_by_alias.is_some()
+                || attrs.response_model_exclude_defaults.is_some())
         {
             return Err(syn::Error::new(
                 attrs.path.span(),
@@ -1228,14 +1241,17 @@ pub(super) fn lower_named_parameter(
         ));
     }
     let value = optional.unwrap_or(&parameter.ty);
-    let default_schema = default.as_ref().filter(|value| static_query_default(value)).map(|default| {
-        quote! {
-            let __entry = match serde_json::to_value::<#value>(#default) {
-                Ok(__default) => __entry.query_param_default::<#key>(__default),
-                Err(_) => __entry,
-            };
-        }
-    });
+    let default_schema = default
+        .as_ref()
+        .filter(|value| static_query_default(value))
+        .map(|default| {
+            quote! {
+                let __entry = match serde_json::to_value::<#value>(#default) {
+                    Ok(__default) => __entry.query_param_default::<#key>(__default),
+                    Err(_) => __entry,
+                };
+            }
+        });
     let (marker, extractor) = if header {
         let extractor = if let Some(element) =
             generic_types(value, "Vec").and_then(|args| args.first().copied())
@@ -2053,9 +2069,20 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         let include = attrs.response_model_include.as_ref().map(|fields| fields.configure("include"));
         let exclude = attrs.response_model_exclude.as_ref().map(|fields| fields.configure("exclude"));
         let exclude_none = attrs.response_model_exclude_none.map(|enabled| quote! { .exclude_none(#enabled) });
-        let configure = (include.is_some() || exclude.is_some() || exclude_none.is_some()).then(|| quote! {
+        let by_alias = attrs.response_model_by_alias.map(|enabled| quote! {
+            .with_aliases_from::<#model>().by_alias(#enabled)
+        });
+        let exclude_defaults = attrs.response_model_exclude_defaults.map(|enabled| {
+            if enabled {
+                quote! { .with_model_defaults_from::<#model>().exclude_defaults(true) }
+            } else {
+                quote! { .exclude_defaults(false) }
+            }
+        });
+        let configure = (include.is_some() || exclude.is_some() || exclude_none.is_some()
+            || by_alias.is_some() || exclude_defaults.is_some()).then(|| quote! {
             let out = fastapi_core::response::ConfigureModelResponse::configure_model_response(out, || {
-                fastapi_core::ResponseModelConfig::new() #include #exclude #exclude_none
+                fastapi_core::ResponseModelConfig::new() #include #exclude #exclude_none #by_alias #exclude_defaults
             });
         });
         quote! {
@@ -2378,13 +2405,16 @@ mod tests {
             #[query(default = "guest".to_owned())] name: String,
         };
         for (index, input) in inputs.iter_mut().enumerate() {
-            let lowered = lower_named_parameter(input, &handler, index).unwrap().unwrap();
+            let lowered = lower_named_parameter(input, &handler, index)
+                .unwrap()
+                .unwrap();
             assert!(lowered.optional);
             let ty = extract_param_type(input).unwrap();
             let (extractor, required) = unwrap_extractor(ty);
             assert!(!required);
             assert!(generic_types(extractor, "QueryParam").is_some());
-            let expression: syn::Expr = syn::parse2(lowered.argument(&syn::parse_quote!(value))).unwrap();
+            let expression: syn::Expr =
+                syn::parse2(lowered.argument(&syn::parse_quote!(value))).unwrap();
             let syn::Expr::MethodCall(call) = expression else {
                 panic!("defaulted arguments must unwrap optional values lazily")
             };
@@ -2398,26 +2428,53 @@ mod tests {
                 assert!(metadata.contains("serde_json :: to_value :: < PageSize > (20)"));
             }
             if index == 0 {
-                assert!(lowered.marker.unwrap().to_string().contains("\"page-size\""));
+                assert!(
+                    lowered
+                        .marker
+                        .unwrap()
+                        .to_string()
+                        .contains("\"page-size\"")
+                );
             }
         }
-        assert!(scalar_parameters(&inputs, &[]).unwrap().iter().all(Option::is_none));
+        assert!(
+            scalar_parameters(&inputs, &[])
+                .unwrap()
+                .iter()
+                .all(Option::is_none)
+        );
     }
 
     #[test]
     fn query_default_metadata_accepts_only_literal_forms() {
         for source in [
-            "10", "18446744073709551615u64", "-4", "0.1", "-0.1f32", "true",
-            "\"guest\"", "[1, 2, -3]", "([false, true])",
+            "10",
+            "18446744073709551615u64",
+            "-4",
+            "0.1",
+            "-0.1f32",
+            "true",
+            "\"guest\"",
+            "[1, 2, -3]",
+            "([false, true])",
         ] {
             let expression = syn::parse_str(source).unwrap();
             assert!(static_query_default(&expression), "{source}");
         }
         for source in [
-            "next_limit()", "DEFAULT_LIMIT", "value.to_string()", "10.to_string()",
-            "\"guest\".to_owned()", "\"guest\".to_string()", "[]", "[[]]",
-            "\"guest\".replace(\"g\", \"b\")", "[next_limit(), 2]", "vec![1, 2]",
-            "{ calls.fetch_add(1, Ordering::Relaxed); 20 }", "-next_limit()",
+            "next_limit()",
+            "DEFAULT_LIMIT",
+            "value.to_string()",
+            "10.to_string()",
+            "\"guest\".to_owned()",
+            "\"guest\".to_string()",
+            "[]",
+            "[[]]",
+            "\"guest\".replace(\"g\", \"b\")",
+            "[next_limit(), 2]",
+            "vec![1, 2]",
+            "{ calls.fetch_add(1, Ordering::Relaxed); 20 }",
+            "-next_limit()",
         ] {
             let expression = syn::parse_str(source).unwrap();
             assert!(!static_query_default(&expression), "{source}");
@@ -2428,12 +2485,30 @@ mod tests {
     fn query_defaults_reject_ambiguous_optional_and_other_source_contracts() {
         let handler = syn::parse_quote!(lookup);
         for (mut argument, expected) in [
-            (syn::parse_quote!(#[query(default = 10)] size: Option<u64>), "remove Option"),
-            (syn::parse_quote!(#[path(default = 10)] size: u64), "only on query"),
-            (syn::parse_quote!(#[header(default = 10)] size: u64), "only on query"),
-            (syn::parse_quote!(#[cookie(default = 10)] size: u64), "only on query"),
-            (syn::parse_quote!(#[query(default = 10, default = 20)] size: u64), "one default"),
-            (syn::parse_quote!(#[query(default)] size: u64), "expected `=`"),
+            (
+                syn::parse_quote!(#[query(default = 10)] size: Option<u64>),
+                "remove Option",
+            ),
+            (
+                syn::parse_quote!(#[path(default = 10)] size: u64),
+                "only on query",
+            ),
+            (
+                syn::parse_quote!(#[header(default = 10)] size: u64),
+                "only on query",
+            ),
+            (
+                syn::parse_quote!(#[cookie(default = 10)] size: u64),
+                "only on query",
+            ),
+            (
+                syn::parse_quote!(#[query(default = 10, default = 20)] size: u64),
+                "one default",
+            ),
+            (
+                syn::parse_quote!(#[query(default)] size: u64),
+                "expected `=`",
+            ),
         ] {
             let error = lower_named_parameter(&mut argument, &handler, 0).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
@@ -2478,15 +2553,39 @@ mod tests {
     fn projection_options_require_a_model_and_reject_duplicates() {
         for source in [
             r#""/x", response_model_exclude_none"#,
+            r#""/x", response_model_by_alias = false"#,
+            r#""/x", response_model_exclude_defaults"#,
             r#""/x", response_model_exclude = ["secret"]"#,
             r#""/x", response_model_include = []"#,
             r#""/x", response_model = Model, response_model_include = [], response_model_include = []"#,
             r#""/x", response_model = Model, response_model_exclude = [], response_model_exclude = []"#,
             r#""/x", response_model = Model, response_model_exclude_none, response_model_exclude_none = false"#,
+            r#""/x", response_model = Model, response_model_by_alias, response_model_by_alias = false"#,
+            r#""/x", response_model = Model, response_model_exclude_defaults = false, response_model_exclude_defaults"#,
+            r#""/x", response_model = Model, response_model_by_alias = 1"#,
+            r#""/x", response_model = Model, response_model_exclude_defaults = default_policy()"#,
             r#""/x", response_model = Model, response_model_include = [1]"#,
         ] {
             assert!(syn::parse_str::<super::RouteAttrs>(source).is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn response_alias_and_default_options_accept_flags_and_explicit_booleans() {
+        let implicit: RouteAttrs = syn::parse_quote! {
+            "/items", response_model = Item, response_model_by_alias, response_model_exclude_defaults,
+        };
+        assert_eq!(implicit.response_model_by_alias, Some(true));
+        assert_eq!(implicit.response_model_exclude_defaults, Some(true));
+        let explicit: RouteAttrs = syn::parse_quote! {
+            "/items", response_model_by_alias = false, response_model = Item,
+            response_model_exclude_defaults = false,
+        };
+        assert_eq!(explicit.response_model_by_alias, Some(false));
+        assert_eq!(explicit.response_model_exclude_defaults, Some(false));
+        let omitted: RouteAttrs = syn::parse_quote! { "/items", response_model = Item };
+        assert_eq!(omitted.response_model_by_alias, None);
+        assert_eq!(omitted.response_model_exclude_defaults, None);
     }
 
     #[test]

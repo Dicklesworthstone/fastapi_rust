@@ -2905,6 +2905,68 @@ pub trait ResponseModelAliases {
     fn response_model_aliases() -> &'static [(&'static str, &'static str)];
 }
 
+/// The root object whose field defaults describe a response model.
+///
+/// `#[derive(ResponseModelAliases)]` implements this with `Model = Self`.
+/// Optional, boxed and sequence wrappers forward their element's model, so
+/// configuration resolves type aliases and nested collections without treating
+/// an empty collection as the default object. A custom root model can implement
+/// this independently of [`ResponseModelAliases`].
+pub trait ResponseModelType {
+    /// The object used for root-field default comparisons.
+    type Model: ?Sized;
+}
+
+impl<T: ResponseModelAliases> ResponseModelAliases for Option<T> {
+    fn response_model_aliases() -> &'static [(&'static str, &'static str)] {
+        T::response_model_aliases()
+    }
+}
+
+impl<T: ResponseModelAliases + ?Sized> ResponseModelAliases for Box<T> {
+    fn response_model_aliases() -> &'static [(&'static str, &'static str)] {
+        T::response_model_aliases()
+    }
+}
+
+impl<T: ResponseModelAliases> ResponseModelAliases for Vec<T> {
+    fn response_model_aliases() -> &'static [(&'static str, &'static str)] {
+        T::response_model_aliases()
+    }
+}
+
+impl<T: ResponseModelAliases> ResponseModelAliases for [T] {
+    fn response_model_aliases() -> &'static [(&'static str, &'static str)] {
+        T::response_model_aliases()
+    }
+}
+
+impl<T: ResponseModelAliases, const N: usize> ResponseModelAliases for [T; N] {
+    fn response_model_aliases() -> &'static [(&'static str, &'static str)] {
+        T::response_model_aliases()
+    }
+}
+
+impl<T: ResponseModelType> ResponseModelType for Option<T> {
+    type Model = T::Model;
+}
+
+impl<T: ResponseModelType + ?Sized> ResponseModelType for Box<T> {
+    type Model = T::Model;
+}
+
+impl<T: ResponseModelType> ResponseModelType for Vec<T> {
+    type Model = T::Model;
+}
+
+impl<T: ResponseModelType> ResponseModelType for [T] {
+    type Model = T::Model;
+}
+
+impl<T: ResponseModelType, const N: usize> ResponseModelType for [T; N] {
+    type Model = T::Model;
+}
+
 impl ResponseModelConfig {
     /// Create a new configuration with defaults.
     #[must_use]
@@ -3017,6 +3079,23 @@ impl ResponseModelConfig {
     pub fn with_defaults_from<T: Default + Serialize>(mut self) -> Self {
         self.defaults_json = Some(Self::defaults_json_for::<T>);
         self
+    }
+
+    /// Compare each root model's fields with its serialized default object.
+    ///
+    /// `T` may be the model itself or an optional, boxed or sequence wrapper,
+    /// including type aliases. Derive [`ResponseModelAliases`] on the object
+    /// model, or implement [`ResponseModelType`] directly, and implement
+    /// `Default` for its baseline values. Nested object fields are compared as
+    /// complete values without borrowing the enclosing model's aliases or
+    /// guessing their own defaults. This does not change the output field names.
+    #[must_use]
+    pub fn with_model_defaults_from<T>(self) -> Self
+    where
+        T: ResponseModelType,
+        T::Model: Default + Serialize,
+    {
+        self.with_defaults_from::<T::Model>()
     }
 
     /// Provide the set of canonical field names that were explicitly set for this response.
@@ -6083,6 +6162,53 @@ mod tests {
         let filtered = config.filter_json(value).unwrap();
         assert!(filtered.get("active").is_none());
         assert_eq!(filtered.get("name"), Some(&serde_json::json!("Alice")));
+    }
+
+    #[test]
+    fn response_model_metadata_follows_optional_boxed_and_sequence_aliases() {
+        #[derive(Default, Serialize)]
+        struct Model {
+            #[serde(rename = "displayName")]
+            display_name: String,
+            active: bool,
+        }
+
+        // Existing manual alias implementations need no additional member.
+        impl ResponseModelAliases for Model {
+            fn response_model_aliases() -> &'static [(&'static str, &'static str)] {
+                &[("display_name", "displayName")]
+            }
+        }
+        impl ResponseModelType for Model {
+            type Model = Self;
+        }
+
+        type Rows = Vec<Option<Box<[Model; 1]>>>;
+        let config = ResponseModelConfig::new()
+            .with_aliases_from::<Rows>()
+            .by_alias(false)
+            .with_model_defaults_from::<Rows>()
+            .exclude_defaults(true);
+        assert_eq!(
+            config
+                .filter_json(serde_json::json!([
+                    [{"displayName": "Alice", "active": false}],
+                    null
+                ]))
+                .unwrap(),
+            serde_json::json!([[{"display_name": "Alice"}], null])
+        );
+
+        // Defaults alone preserve Serde names and also resolve boxed slices.
+        let config = ResponseModelConfig::new()
+            .with_model_defaults_from::<Box<[Model]>>()
+            .exclude_defaults(true);
+        assert_eq!(
+            config
+                .filter_json(serde_json::json!([{"displayName": "Alice", "active": false}]))
+                .unwrap(),
+            serde_json::json!([{"displayName": "Alice"}])
+        );
     }
 
     #[test]

@@ -229,3 +229,258 @@ mod route_projection {
         assert!(model["properties"]["public-id"].is_object());
     }
 }
+
+mod route_aliases_and_defaults {
+    use super::*;
+
+    #[derive(Default, Serialize, Deserialize, JsonSchema, Validate)]
+    struct Child {
+        #[serde(rename = "displayName")]
+        display_name: String,
+        marker: u32,
+    }
+
+    #[derive(Default, Serialize, Deserialize, JsonSchema, Validate, ResponseModelAliases)]
+    #[serde(default)]
+    struct Item {
+        #[serde(rename(deserialize = "incoming_id", serialize = "itemId"))]
+        #[validate(range(ge = 1))]
+        item_id: u32,
+        #[serde(rename = "displayName")]
+        display_name: String,
+        #[serde(rename(deserialize = "active", serialize = "isActive"))]
+        active: bool,
+        #[validate(nested)]
+        child: Child,
+        note: Option<String>,
+    }
+
+    type Collection = Vec<Option<Box<Item>>>;
+    type NestedResult = Result<Result<Value, HttpError>, HttpError>;
+
+    fn source(id: u32) -> Value {
+        json!({
+            "incoming_id": id,
+            "displayName": "outer",
+            "child": {"displayName": "child", "marker": 0},
+        })
+    }
+
+    #[get(
+        "/canonical/{mode}", response_model = Collection,
+        response_model_by_alias = false, response_model_exclude_defaults,
+        status_code = 201,
+    )]
+    async fn canonical(mode: u32) -> NestedResult {
+        match mode {
+            0 => Err(HttpError::forbidden()),
+            1 => Ok(Err(HttpError::not_found())),
+            2 => Ok(Ok(json!([source(0)]))),
+            3 => Ok(Ok(json!([]))),
+            _ => Ok(Ok(
+                json!([source(7), null, {"incoming_id": 8, "active": true}]),
+            )),
+        }
+    }
+
+    #[get(
+        "/aliased", response_model = Collection,
+        response_model_by_alias, response_model_exclude_defaults = true,
+        response_model_exclude = ["display_name"],
+    )]
+    async fn aliased() -> Value {
+        json!([source(7), null, {"incoming_id": 8, "active": true}])
+    }
+
+    #[get("/serialized", response_model = Collection, response_model_exclude_defaults)]
+    async fn serialized() -> Value {
+        json!([source(7)])
+    }
+
+    // An explicit false flag must not introduce Default or alias metadata bounds.
+    #[get("/defaults-disabled", response_model = PublicRow, response_model_exclude_defaults = false)]
+    async fn defaults_disabled() -> Value {
+        json!({"internal_id": 9})
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema, Validate, ResponseModelAliases)]
+    struct LazyDefaults {
+        value: u32,
+    }
+
+    impl Default for LazyDefaults {
+        fn default() -> Self {
+            panic!("constructing defaults for documentation, an error or an explicit response")
+        }
+    }
+
+    #[get(
+        "/raw/{error}", response_model = LazyDefaults,
+        response_model_by_alias = false, response_model_exclude_defaults,
+        status_code = 201,
+    )]
+    async fn raw(error: bool) -> Result<Response, HttpError> {
+        if error {
+            Err(HttpError::forbidden())
+        } else {
+            Ok(Response::with_status(StatusCode::ACCEPTED).body_text("raw response"))
+        }
+    }
+
+    #[derive(Default, Deserialize, JsonSchema, Validate, ResponseModelAliases)]
+    struct UnserializableDefault {
+        value: u32,
+    }
+
+    impl Serialize for UnserializableDefault {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::{Error as _, SerializeStruct as _};
+            if self.value == 0 {
+                return Err(S::Error::custom("default cannot be serialized"));
+            }
+            let mut output = serializer.serialize_struct("UnserializableDefault", 1)?;
+            output.serialize_field("value", &self.value)?;
+            output.end()
+        }
+    }
+
+    #[get(
+        "/invalid-default", response_model = UnserializableDefault,
+        response_model_exclude_defaults,
+    )]
+    async fn invalid_default() -> Value {
+        json!({"value": 1})
+    }
+
+    fn application() -> AppBuilder {
+        App::builder()
+            .route_entry(canonical_route())
+            .route_entry(aliased_route())
+            .route_entry(serialized_route())
+            .route_entry(defaults_disabled_route())
+            .route_entry(raw_route())
+            .route_entry(invalid_default_route())
+            .exception_handler::<ResponseValidationError, _>(|_, _| {
+                Response::with_status(StatusCode::CONFLICT).body_text("invalid output model")
+            })
+    }
+
+    #[test]
+    fn aliases_and_defaults_follow_the_root_model_through_collection_aliases() {
+        let client = TestClient::new(application().build());
+        let response = client.get("/canonical/4").send();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!([
+                {
+                    "item_id": 7, "display_name": "outer",
+                    "child": {"displayName": "child", "marker": 0},
+                },
+                null,
+                {"item_id": 8, "active": true},
+            ])
+        );
+        assert_eq!(
+            client.get("/canonical/3").send().json::<Value>().unwrap(),
+            json!([])
+        );
+    }
+
+    #[test]
+    fn aliased_output_uses_canonical_selectors_and_preserves_nested_field_names() {
+        let client = TestClient::new(application().build());
+        assert_eq!(
+            client.get("/aliased").send().json::<Value>().unwrap(),
+            json!([
+                {"itemId": 7, "child": {"displayName": "child", "marker": 0}},
+                null,
+                {"itemId": 8, "isActive": true},
+            ])
+        );
+        assert_eq!(
+            client.get("/serialized").send().json::<Value>().unwrap(),
+            json!([
+                {
+                    "itemId": 7, "displayName": "outer",
+                    "child": {"displayName": "child", "marker": 0},
+                },
+            ])
+        );
+        assert_eq!(
+            client
+                .get("/defaults-disabled")
+                .send()
+                .json::<Value>()
+                .unwrap(),
+            json!({"id": 9})
+        );
+    }
+
+    #[test]
+    fn defaults_do_not_bypass_validation_or_change_nested_result_errors() {
+        let client = TestClient::new(application().build());
+        assert_eq!(
+            client.get("/canonical/0").send().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client.get("/canonical/1").send().status(),
+            StatusCode::NOT_FOUND
+        );
+        for path in ["/canonical/2", "/invalid-default"] {
+            let response = client.get(path).send();
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{path}");
+            assert_eq!(response.text(), "invalid output model");
+        }
+    }
+
+    #[test]
+    fn defaults_are_lazy_and_explicit_responses_keep_their_status_and_body() {
+        let app = application()
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .build();
+        let _ = app.openapi_builder().build();
+        let client = TestClient::new(app);
+        assert_eq!(client.get("/openapi.json").send().status(), StatusCode::OK);
+        let response = client.get("/raw/false").send();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(response.text(), "raw response");
+        assert_eq!(
+            client.get("/raw/true").send().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn output_filters_keep_the_full_declared_serialization_schema() {
+        let app = application()
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .build();
+        let exported = serde_json::to_value(app.openapi_builder().build()).unwrap();
+        let served = TestClient::new(app)
+            .get("/openapi.json")
+            .send()
+            .json::<Value>()
+            .unwrap();
+        assert_eq!(served, exported);
+        let items = &served["paths"]["/canonical/{mode}"]["get"]["responses"]["201"]["content"]["application/json"]
+            ["schema"]["items"];
+        let model = items["anyOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["type"] != "null")
+            .unwrap();
+        let model = model["$ref"].as_str().map_or(model, |reference| {
+            served
+                .pointer(reference.strip_prefix('#').unwrap())
+                .unwrap()
+        });
+        assert!(model["properties"]["itemId"].is_object());
+        assert!(model["properties"]["isActive"].is_object());
+        assert!(model["properties"].get("item_id").is_none());
+        assert!(model["properties"].get("incoming_id").is_none());
+        assert!(model["properties"].get("note").is_some());
+    }
+}
