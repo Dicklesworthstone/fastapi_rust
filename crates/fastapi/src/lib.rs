@@ -384,6 +384,8 @@ pub use fastapi_core::{
     // Path parameters
     Path,
     PathExtractError,
+    PathName,
+    PathParam,
     PathParams,
     // Query string
     Query,
@@ -507,6 +509,8 @@ pub mod prelude {
         // Pagination
         Pagination,
         Path,
+        PathName,
+        PathParam,
         PreconditionDecision,
         PreconditionError,
         Query,
@@ -604,9 +608,9 @@ pub mod extractors {
         MultipartForm, MultipartInputError, MultipartStream, NamedHeader,
         OAuth2AuthorizationCodeBearer, OAuth2PasswordBearer, OAuth2PasswordRequestForm,
         OAuth2PasswordRequestFormStrict, OpenIdConnect, Page, Pagination, PaginationConfig, Path,
-        PathParams, Query, QueryName, QueryParam, QueryParams, ResponseContext, Security,
-        SecurityScopeConfig, SecurityScopes, State, UploadFile, UserAgent, Valid,
-        ValidExtractError, XRequestId,
+        PathName, PathParam, PathParams, Query, QueryName, QueryParam, QueryParams,
+        ResponseContext, Security, SecurityScopeConfig, SecurityScopes, State, UploadFile,
+        UserAgent, Valid, ValidExtractError, XRequestId,
     };
 }
 
@@ -621,9 +625,10 @@ pub mod extract {
         OAuth2AuthorizationCodeBearerConfig, OAuth2BearerError, OAuth2BearerErrorKind,
         OAuth2PasswordBearer, OAuth2PasswordBearerConfig, OAuth2PasswordRequestForm,
         OAuth2PasswordRequestFormStrict, OpenIdConnect, OpenIdConnectConfig, OpenIdConnectError,
-        Path, PathExtractError, PathParams, Query, QueryExtractError, QueryName, QueryParam,
-        QueryParams, ResponseContext, Security, SecurityScopeConfig, SecurityScopes, State,
-        StateExtractError, UploadFile, UserAgent, Valid, ValidExtractError, XRequestId,
+        Path, PathExtractError, PathName, PathParam, PathParams, Query, QueryExtractError,
+        QueryName, QueryParam, QueryParams, ResponseContext, Security, SecurityScopeConfig,
+        SecurityScopes, State, StateExtractError, UploadFile, UserAgent, Valid, ValidExtractError,
+        XRequestId,
     };
 }
 

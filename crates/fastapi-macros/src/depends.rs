@@ -427,6 +427,54 @@ mod tests {
     }
 
     #[test]
+    fn path_provider_arguments_preserve_direct_calls_and_typed_metadata() {
+        let function = syn::parse_quote! {
+            fn load(
+                #[path(alias = "item_id")] id: u64,
+                #[path] tenant: String,
+            ) -> Result<u64, PathExtractError> { Ok(id) }
+        };
+        let expanded = expand(syn::parse_str("provider = Item").unwrap(), function).unwrap();
+        let syntax = syn::parse2::<syn::File>(expanded.clone()).unwrap();
+        let syn::Item::Fn(original) = &syntax.items[0] else {
+            panic!("original function")
+        };
+        assert_eq!(original.sig.ident, "load");
+        assert_eq!(original.sig.inputs.len(), 2);
+        for (argument, expected) in original
+            .sig
+            .inputs
+            .iter()
+            .zip(["id : u64", "tenant : String"])
+        {
+            let FnArg::Typed(parameter) = argument else {
+                panic!("named input")
+            };
+            assert!(parameter.attrs.is_empty());
+            assert_eq!(quote!(#parameter).to_string(), expected);
+        }
+        let expansion = expanded.to_string();
+        assert_eq!(
+            expansion
+                .matches("impl fastapi_core :: extract :: PathName")
+                .count(),
+            2
+        );
+        assert!(expansion.contains("\"item_id\""));
+        assert!(expansion.contains("\"tenant\""));
+        assert!(expansion.contains("PathParam < u64"));
+        assert!(expansion.contains("PathParam < String"));
+        assert_eq!(
+            expansion
+                .matches("register_provider_parameter (__entry)")
+                .count(),
+            2
+        );
+        assert!(expansion.contains("dependency_input_schema"));
+        assert!(expansion.contains("load (__input_0 . into_inner () , __input_1 . into_inner ())"));
+    }
+
+    #[test]
     fn body_provider_annotations_preserve_direct_calls_and_share_json_fields() {
         let function = syn::parse_quote! {
             fn choose(

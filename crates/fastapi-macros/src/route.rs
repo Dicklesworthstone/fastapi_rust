@@ -4,9 +4,10 @@
 //! - Handler function is async
 //! - All parameters implement FromRequest
 //! - Return type implements IntoResponse
-//! - Path parameters in routes have corresponding extractors
-//! - No extractor references non-existent path parameters
 //! - Type compatibility between route and handler
+//!
+//! Path binding contracts are checked when the application is built, after
+//! router prefixes and the complete dependency graph are available.
 
 use proc_macro::TokenStream;
 use proc_macro2::Span;
@@ -1017,7 +1018,7 @@ fn get_return_type(output: &ReturnType) -> Option<proc_macro2::TokenStream> {
 }
 
 pub(super) fn is_named_input(attr: &syn::Attribute) -> bool {
-    ["query", "header", "cookie"]
+    ["path", "query", "header", "cookie"]
         .iter()
         .any(|name| attr.path().is_ident(*name))
 }
@@ -1163,6 +1164,12 @@ pub(super) fn lower_named_parameter(
     let name = parameter_wire_name(parameter, source)?;
     let key = quote::format_ident!("__FastapiParam_{}_{}", handler.unraw(), index);
     let optional = generic_types(&parameter.ty, "Option").and_then(|args| args.first().copied());
+    if source.path().is_ident("path") && optional.is_some() {
+        return Err(syn::Error::new_spanned(
+            &parameter.ty,
+            "a path parameter is required; remove Option from the parameter type",
+        ));
+    }
     let value = optional.unwrap_or(&parameter.ty);
     let (marker, extractor) = if header {
         let extractor = if let Some(element) =
@@ -1177,6 +1184,11 @@ pub(super) fn lower_named_parameter(
         (
             quote! { fastapi_core::extract::CookieName },
             quote! { fastapi_core::extract::Cookie<#value, #key> },
+        )
+    } else if source.path().is_ident("path") {
+        (
+            quote! { fastapi_core::extract::PathName },
+            quote! { fastapi_core::extract::PathParam<#value, #key> },
         )
     } else {
         (
@@ -1301,7 +1313,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     }
 
     // =========================================================================
-    // COMPILE-TIME PATH PARAMETER VALIDATION
+    // PATH PARAMETER CONTRACTS
     // =========================================================================
 
     let path_params = extract_path_params(&path_str);
@@ -1321,31 +1333,24 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             .to_compile_error().into();
     }
 
-    // Validation 1: Route has parameters but no Path extractor
-    if path_extractor_count == 0
-        && let Some(missing) = path_params
-            .iter()
-            .find(|name| !scalars.iter().flatten().any(|scalar| &scalar.name == *name))
-    {
-        let error_msg = format!(
-            "route '{path_str}' has an unbound path parameter '{missing}'; add a scalar argument named '{missing}' or a Path<_> extractor"
-        );
-        return syn::Error::new(path.span(), error_msg)
-            .to_compile_error()
-            .into();
-    }
-
-    // Validation 2: Handler has Path extractor but route has no parameters
-    if path_param_count == 0 && path_extractor_count > 0 {
-        let error_msg = format!(
-            "handler '{fn_name}' has a Path<_> extractor but route '{path_str}' has no path parameters.\n\
-             Either add path parameters to the route (e.g., '/items/{{id}}') \
-             or remove the Path extractor."
-        );
-        return syn::Error::new(Span::call_site(), error_msg)
-            .to_compile_error()
-            .into();
-    }
+    // The finalized dependency graph may bind captures without a handler
+    // argument: nested providers and app/router dependencies are valid owners.
+    // Validate those bindings when the application is built, after router
+    // prefixes and global dependencies are known. Scalar captures are already
+    // proven here; grouped Path extractors register their own typed contract.
+    let deferred_path_names: Vec<_> = path_params
+        .iter()
+        .filter(|name| {
+            path_extractor_count == 0
+                && !scalars
+                    .iter()
+                    .flatten()
+                    .any(|scalar| scalar.query_key.is_none() && &scalar.name == *name)
+        })
+        .collect();
+    let path_requirements = (!deferred_path_names.is_empty()).then(|| {
+        quote! { .require_path_parameters(&[#(#deferred_path_names),*]) }
+    });
 
     // Each Path extractor receives the complete parameter set. Multiple scalar
     // extractors would therefore read the first value repeatedly.
@@ -1358,15 +1363,16 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             .into();
     }
 
-    // Validation 3: Check tuple arity matches parameter count
+    // A router prefix can add captures before these local ones. Reject only a
+    // tuple already too short here; exact arity is checked on the final route.
     for arg in fn_inputs {
         if let FnArg::Typed(pat_type) = arg
             && let Some(tuple_count) = count_tuple_elements(&pat_type.ty)
-            && tuple_count != path_param_count
+            && tuple_count < path_param_count
         {
             let error_msg = format!(
                 "Path tuple has {} element(s) but route '{}' has {} path parameter(s) [{}].\n\
-                         The tuple element count must match the number of path parameters.",
+                         The tuple must contain at least the local path parameters; router prefixes may add more.",
                 tuple_count,
                 path_str,
                 path_param_count,
@@ -1656,16 +1662,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             }
             let (extractor, required) = unwrap_extractor(ty);
             if let Some(model) = path_inner_type(ty) {
-                if let Type::Tuple(tuple) = model {
-                    let calls: Vec<_> = path_params
-                        .iter()
-                        .zip(&tuple.elems)
-                        .map(|(name, element)| quote! { .path_schema::<#element>(&[#name]) })
-                        .collect();
-                    Some(quote! { #(#calls)* })
-                } else {
-                    Some(quote! { .path_schema::<#model>(&[#(#path_params),*]) })
-                }
+                Some(quote! { .provider_path_schema::<#model>() })
             } else if let Some(types) = generic_types(extractor, "Query") {
                 let model = types.first()?;
                 Some(quote! { .query_schema::<#model>(#required) })
@@ -2085,6 +2082,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             });
             #request_schema_call
             let __entry = __entry
+            #path_requirements
             #return_type_call
             #status_schema_call
             #(#typed_response_calls)*
@@ -2267,6 +2265,11 @@ mod tests {
                 syn::parse_quote!(#[query] #[header] key: String),
                 "choose one",
             ),
+            (syn::parse_quote!(#[path] #[query] key: u64), "choose one"),
+            (
+                syn::parse_quote!(#[path] key: Option<u64>),
+                "a path parameter is required",
+            ),
             (
                 syn::parse_quote!(#[body(embed)] #[query] key: Json<String>),
                 "body parameter",
@@ -2284,6 +2287,40 @@ mod tests {
             let error = super::lower_named_parameter(&mut argument, &handler, 0).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
+    }
+
+    #[test]
+    fn named_path_arguments_select_wire_names_before_scalar_query_inference() {
+        let handler = syn::parse_quote!(lookup);
+        let mut inputs: Punctuated<FnArg, Token![,]> = syn::parse_quote! {
+            #[path(alias = "item_id")] id: u64,
+            #[path] r#type: String,
+        };
+        for (index, input) in inputs.iter_mut().enumerate() {
+            let lowered = lower_named_parameter(input, &handler, index)
+                .unwrap()
+                .expect("named path lowering");
+            assert!(!lowered.optional);
+            let marker = lowered.marker.unwrap().to_string();
+            assert!(marker.contains("fastapi_core :: extract :: PathName"));
+            assert!(marker.contains(if index == 0 {
+                "\"item_id\""
+            } else {
+                "\"type\""
+            }));
+            let ty = extract_param_type(input).unwrap();
+            assert!(quote!(#ty).to_string().contains("PathParam"));
+        }
+        assert!(
+            scalar_parameters(&inputs, &[])
+                .unwrap()
+                .iter()
+                .all(Option::is_none)
+        );
+        strip_parameter_sources(&mut inputs);
+        assert!(inputs.iter().all(|input| {
+            matches!(input, FnArg::Typed(parameter) if parameter.attrs.is_empty())
+        }));
     }
 
     #[test]

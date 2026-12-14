@@ -421,6 +421,20 @@ impl ProviderParameter for crate::multipart::MultipartStream {
     }
 }
 
+impl<T: fastapi_openapi::JsonSchema> ProviderParameter for crate::extract::Path<T> {
+    fn register_parameter(entry: RouteEntry, _: bool) -> RouteEntry {
+        entry.provider_path_schema::<T>()
+    }
+}
+
+impl<T: fastapi_openapi::JsonSchema, N: crate::extract::PathName> ProviderParameter
+    for crate::extract::PathParam<T, N>
+{
+    fn register_parameter(entry: RouteEntry, _: bool) -> RouteEntry {
+        entry.provider_path_param_schema::<T, N>()
+    }
+}
+
 impl<T: fastapi_openapi::JsonSchema> ProviderParameter for crate::extract::Query<T> {
     fn register_parameter(entry: RouteEntry, required: bool) -> RouteEntry {
         entry.query_schema::<T>(required)
@@ -633,6 +647,11 @@ struct RouteOpenApi {
     /// every conversion from that point to the route preserves its identity.
     provider_error: Option<(TypeId, bool)>,
     path_schemas: HashMap<String, fastapi_openapi::Schema>,
+    /// Resolve grouped inputs after router prefixes and dependencies are final.
+    path_models: Vec<fastapi_openapi::Schema>,
+    required_path_parameters: HashSet<String>,
+    bound_path_parameters: HashSet<String>,
+    binds_all_path_parameters: bool,
     security: Vec<fn(&StateContainer) -> Option<fastapi_openapi::SecurityMetadata>>,
     security_schemes: HashMap<String, fastapi_openapi::SecurityScheme>,
 }
@@ -740,6 +759,7 @@ impl RouteOpenApi {
     fn apply(
         &self,
         operation: &mut fastapi_openapi::Operation,
+        route: &fastapi_router::Route,
         handlers: &ExceptionHandlers,
         state: &StateContainer,
     ) {
@@ -768,13 +788,7 @@ impl RouteOpenApi {
                 },
             );
         }
-        for parameter in &mut operation.parameters {
-            if matches!(parameter.location, fastapi_openapi::ParameterLocation::Path)
-                && let Some(schema) = self.path_schemas.get(&parameter.name)
-            {
-                parameter.schema = Some(schema.clone());
-            }
-        }
+        self.apply_path_schemas(operation, route);
         // A route and several providers may read the same wire value. OpenAPI
         // identifies parameters by (name, location); header names ignore case.
         let pagination = self.pagination.then(|| {
@@ -797,6 +811,48 @@ impl RouteOpenApi {
                 previous.required |= parameter.required;
             } else {
                 operation.parameters.push(parameter.clone());
+            }
+        }
+    }
+
+    fn apply_path_schemas(
+        &self,
+        operation: &mut fastapi_openapi::Operation,
+        route: &fastapi_router::Route,
+    ) {
+        for parameter in &mut operation.parameters {
+            if !matches!(parameter.location, fastapi_openapi::ParameterLocation::Path) {
+                continue;
+            }
+            let Some((index, capture)) = route
+                .path_params
+                .iter()
+                .enumerate()
+                .find(|(_, capture)| capture.name == parameter.name)
+            else {
+                continue;
+            };
+            // Router converters remain authoritative: requests are matched
+            // against them before any handler or provider can run.
+            if !matches!(
+                capture.converter,
+                fastapi_router::Converter::Str | fastapi_router::Converter::Path
+            ) {
+                continue;
+            }
+            for model in &self.path_models {
+                let schema = match model {
+                    fastapi_openapi::Schema::Object(object) => object.properties.get(&capture.name),
+                    fastapi_openapi::Schema::Tuple(tuple) => tuple.prefix_items.get(index),
+                    _ if index == 0 => Some(model),
+                    _ => None,
+                };
+                if let Some(schema) = schema {
+                    parameter.schema = Some(Self::parameter_schema(schema.clone()));
+                }
+            }
+            if let Some(schema) = self.path_schemas.get(&capture.name) {
+                parameter.schema = Some(schema.clone());
             }
         }
     }
@@ -1422,26 +1478,12 @@ impl RouteEntry {
     /// Describe unconverted path parameters using their handler types.
     ///
     /// Scalars describe the first supplied name, matching `Path<T>` extraction.
-    /// Object schemas describe matching fields by their serialized names. Route
-    /// macros describe tuple elements individually in route order. Explicit
+    /// Object schemas describe matching fields by their serialized names. Explicit
     /// integer, float and UUID converters retain their authoritative schemas.
     #[must_use]
     pub fn path_schema<T: fastapi_openapi::JsonSchema>(mut self, names: &[&str]) -> Self {
         let schema = RouteOpenApi::parameter_schema(self.openapi.inline_schema::<T>());
-        let route = self
-            .meta
-            .clone()
-            .unwrap_or_else(|| fastapi_router::Route::new(self.method, &self.path));
         for (index, name) in names.iter().enumerate() {
-            let Some(parameter) = route.path_params.iter().find(|parameter| {
-                parameter.name == *name
-                    && matches!(
-                        parameter.converter,
-                        fastapi_router::Converter::Str | fastapi_router::Converter::Path
-                    )
-            }) else {
-                continue;
-            };
             let field_schema = match &schema {
                 fastapi_openapi::Schema::Object(object) => {
                     let Some(field) = object.properties.get(*name) else {
@@ -1453,10 +1495,63 @@ impl RouteEntry {
                 _ => continue,
             };
             self.openapi.path_schemas.insert(
-                parameter.name.clone(),
+                (*name).to_owned(),
                 RouteOpenApi::parameter_schema(field_schema),
             );
         }
+        self
+    }
+
+    /// Describe a grouped path input using the finalized router capture order.
+    /// This also supports aliases and inputs reached through dependency graphs.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn provider_path_schema<T: fastapi_openapi::JsonSchema>(mut self) -> Self {
+        let schema = RouteOpenApi::parameter_schema(self.openapi.inline_schema::<T>());
+        self.openapi.path_models.push(schema);
+        self.bind_all_path_parameters()
+    }
+
+    /// Describe one named path input, including a capture in a router prefix.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn provider_path_param_schema<
+        T: fastapi_openapi::JsonSchema,
+        N: crate::extract::PathName,
+    >(
+        mut self,
+    ) -> Self {
+        let schema = RouteOpenApi::parameter_schema(self.openapi.inline_schema::<T>());
+        self.openapi.path_schemas.insert(N::NAME.to_owned(), schema);
+        self.bind_path_parameters(&[N::NAME])
+    }
+
+    /// Require generated captures to be consumed by a handler or dependency.
+    /// Validation runs after router and application dependencies are attached.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn require_path_parameters(mut self, names: &[&str]) -> Self {
+        self.openapi
+            .required_path_parameters
+            .extend(names.iter().map(|name| (*name).to_owned()));
+        self
+    }
+
+    /// Register named path inputs independently of their schema availability.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bind_path_parameters(mut self, names: &[&str]) -> Self {
+        self.openapi
+            .bound_path_parameters
+            .extend(names.iter().map(|name| (*name).to_owned()));
+        self
+    }
+
+    /// Register a grouped path extractor, including a Deserialize-only model.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bind_all_path_parameters(mut self) -> Self {
+        self.openapi.binds_all_path_parameters = true;
         self
     }
 
@@ -2449,6 +2544,42 @@ impl AppConfig {
 pub enum AppBuildError {
     /// The application requires routes but has no user HTTP or WebSocket routes.
     EmptyRoutes,
+    /// A generated route capture has no handler or dependency input.
+    UnboundPathParameter {
+        /// Handler method.
+        method: Method,
+        /// Final route path, including router prefixes.
+        path: String,
+        /// Capture that needs an input.
+        name: String,
+    },
+    /// A named input requires a capture absent from the finalized route.
+    MissingPathParameter {
+        /// Handler method.
+        method: Method,
+        /// Final route path, including router prefixes.
+        path: String,
+        /// Capture required by the handler or dependency.
+        name: String,
+    },
+    /// A grouped path input was registered on a route without captures.
+    MissingPathParameters {
+        /// Handler method.
+        method: Method,
+        /// Final route path, including router prefixes.
+        path: String,
+    },
+    /// A grouped tuple cannot consume the finalized number of captures.
+    PathTupleArity {
+        /// Handler method.
+        method: Method,
+        /// Final route path, including router prefixes.
+        path: String,
+        /// Number of tuple elements.
+        expected: usize,
+        /// Number of finalized route captures.
+        actual: usize,
+    },
     /// A handler's public identity disagrees with its typed route metadata.
     RouteMetadataMismatch {
         /// Handler method.
@@ -2478,6 +2609,26 @@ impl std::fmt::Display for AppBuildError {
             Self::EmptyRoutes => f.write_str(
                 "application requires at least one user route; register handlers with routes(...), route_entry(...), or include_router(...)",
             ),
+            Self::UnboundPathParameter { method, path, name } => write!(
+                f,
+                "route {} {path} has an unbound path parameter '{name}'; add a path input to the handler or one of its dependencies",
+                method.as_str(),
+            ),
+            Self::MissingPathParameter { method, path, name } => write!(
+                f,
+                "route {} {path} has no path parameter '{name}' required by a handler or dependency",
+                method.as_str(),
+            ),
+            Self::MissingPathParameters { method, path } => write!(
+                f,
+                "route {} {path} has a grouped Path input but no path parameters",
+                method.as_str(),
+            ),
+            Self::PathTupleArity { method, path, expected, actual } => write!(
+                f,
+                "route {} {path} has {actual} path parameters but its Path tuple expects {expected}",
+                method.as_str(),
+            ),
             Self::RouteMetadataMismatch {
                 method,
                 path,
@@ -2503,7 +2654,12 @@ impl std::error::Error for AppBuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Route { source } | Self::WebSocketRoute { source } => Some(source),
-            Self::EmptyRoutes | Self::RouteMetadataMismatch { .. } => None,
+            Self::EmptyRoutes
+            | Self::UnboundPathParameter { .. }
+            | Self::MissingPathParameter { .. }
+            | Self::MissingPathParameters { .. }
+            | Self::PathTupleArity { .. }
+            | Self::RouteMetadataMismatch { .. } => None,
         }
     }
 }
@@ -3551,9 +3707,68 @@ impl AppBuilder {
         } else {
             Route::new(entry.method, &entry.path)
         };
+        Self::validate_path_inputs(entry, &route)?;
         router
             .add(route)
             .map_err(|source| AppBuildError::Route { source })
+    }
+
+    fn validate_path_inputs(entry: &RouteEntry, route: &Route) -> Result<(), AppBuildError> {
+        let inputs = &entry.openapi;
+        if inputs.binds_all_path_parameters && route.path_params.is_empty() {
+            return Err(AppBuildError::MissingPathParameters {
+                method: entry.method,
+                path: entry.path.clone(),
+            });
+        }
+        let mut required: Vec<_> = inputs.bound_path_parameters.iter().collect();
+        required.sort_unstable();
+        for name in required {
+            if !route
+                .path_params
+                .iter()
+                .any(|capture| &capture.name == name)
+            {
+                return Err(AppBuildError::MissingPathParameter {
+                    method: entry.method,
+                    path: entry.path.clone(),
+                    name: name.clone(),
+                });
+            }
+        }
+        for capture in &route.path_params {
+            if inputs.required_path_parameters.contains(&capture.name)
+                && !inputs.binds_all_path_parameters
+                && !inputs.bound_path_parameters.contains(&capture.name)
+            {
+                return Err(AppBuildError::UnboundPathParameter {
+                    method: entry.method,
+                    path: entry.path.clone(),
+                    name: capture.name.clone(),
+                });
+            }
+        }
+        for model in &inputs.path_models {
+            // Serde object aliases need not appear in a model's documentation
+            // schema. Named PathParam inputs have an exact contract above;
+            // grouped objects retain their deserializer's accepted names.
+            if let fastapi_openapi::Schema::Tuple(tuple) = model {
+                let actual = route.path_params.len();
+                if actual < tuple.min_items || actual > tuple.max_items {
+                    return Err(AppBuildError::PathTupleArity {
+                        method: entry.method,
+                        path: entry.path.clone(),
+                        expected: if actual < tuple.min_items {
+                            tuple.min_items
+                        } else {
+                            tuple.max_items
+                        },
+                        actual,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Rebase only the implicit server URL for the current mount. Explicitly
@@ -3691,7 +3906,9 @@ impl AppBuilder {
                         .entry(status.as_u16().to_string())
                         .or_insert_with(|| response.clone());
                 }
-                entry.openapi.apply(operation, exception_handlers, state);
+                entry
+                    .openapi
+                    .apply(operation, route, exception_handlers, state);
                 RouteOpenApi::apply_security(&security, operation);
             }
         }

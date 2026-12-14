@@ -100,9 +100,9 @@ pub use extract::{
     OAuth2AuthorizationCodeBearer, OAuth2AuthorizationCodeBearerConfig, OAuth2BearerError,
     OAuth2BearerErrorKind, OAuth2PasswordBearer, OAuth2PasswordBearerConfig,
     OAuth2PasswordRequestForm, OAuth2PasswordRequestFormStrict, OpenIdConnect, OpenIdConnectConfig,
-    OpenIdConnectError, Page, Pagination, PaginationConfig, Path, PathExtractError, PathParams,
-    Query, QueryExtractError, QueryName, QueryParam, QueryParams, SessionId, State,
-    StateExtractError, UserAgent, Valid, ValidExtractError, Validate, XRequestId,
+    OpenIdConnectError, Page, Pagination, PaginationConfig, Path, PathExtractError, PathName,
+    PathParam, PathParams, Query, QueryExtractError, QueryName, QueryParam, QueryParams, SessionId,
+    State, StateExtractError, UserAgent, Valid, ValidExtractError, Validate, XRequestId,
     snake_to_header_case,
 };
 pub use health::{

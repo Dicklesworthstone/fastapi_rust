@@ -1287,3 +1287,345 @@ mod upload_providers {
         }
     }
 }
+
+mod path_providers {
+    use super::*;
+    use fastapi_rust::{AppBuildError, PathExtractError};
+    use serde_json::{Value, json};
+
+    #[depends(provider = ItemId)]
+    fn item_id(#[path(alias = "item_id")] id: u64) -> Result<u64, PathExtractError> {
+        Ok(id)
+    }
+
+    #[depends(provider = NestedItemId)]
+    fn nested_item_id(item: Depends<ItemId>) -> Result<u64, PathExtractError> {
+        Ok(item.into_inner().0)
+    }
+
+    #[get("/provided/{item_id}")]
+    async fn provided(
+        item: Depends<NestedItemId>,
+        fresh: Depends<ItemId, NoCache>,
+    ) -> Json<[u64; 2]> {
+        Json([item.into_inner().0, fresh.into_inner().0])
+    }
+
+    #[get("/named/{item_id}")]
+    async fn named(
+        #[path(alias = "item_id")] selected: u64,
+        #[query(alias = "item_id")] alternate: Option<u64>,
+    ) -> Json<(u64, Option<u64>)> {
+        Json((selected, alternate))
+    }
+
+    type AliasedId = Path<u64>;
+
+    #[get("/aliased/{item_id}")]
+    async fn aliased(item: AliasedId) -> Json<u64> {
+        Json(item.into_inner())
+    }
+
+    #[test]
+    fn named_and_aliased_path_inputs_work_through_nested_dependencies() {
+        assert_eq!(item_id(42).unwrap(), 42, "direct calls retain plain values");
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(provided_route())
+            .route_entry(named_route())
+            .route_entry(aliased_route())
+            .build();
+        let client = TestClient::new(app);
+        assert_eq!(
+            client
+                .get("/provided/41")
+                .send()
+                .json::<[u64; 2]>()
+                .unwrap(),
+            [41, 41]
+        );
+        assert_eq!(
+            client
+                .get("/named/41?item_id=99")
+                .send()
+                .json::<(u64, Option<u64>)>()
+                .unwrap(),
+            (41, Some(99))
+        );
+        assert_eq!(client.get("/aliased/41").send().json::<u64>().unwrap(), 41);
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        for path in [
+            "/provided/{item_id}",
+            "/named/{item_id}",
+            "/aliased/{item_id}",
+        ] {
+            let operation = &spec["paths"][path]["get"];
+            let parameters = operation["parameters"].as_array().unwrap();
+            let path_parameters: Vec<_> = parameters
+                .iter()
+                .filter(|parameter| parameter["in"] == "path")
+                .collect();
+            assert_eq!(path_parameters.len(), 1);
+            assert_eq!(path_parameters[0]["name"], "item_id");
+            assert_eq!(path_parameters[0]["required"], true);
+            assert_eq!(path_parameters[0]["schema"]["type"], "integer");
+            assert!(operation["responses"]["422"].is_object());
+        }
+        for path in ["/provided/invalid", "/named/invalid", "/aliased/invalid"] {
+            let invalid = client.get(path).send();
+            assert_eq!(invalid.status_code(), 422, "{path}");
+            assert_eq!(
+                invalid.json::<Value>().unwrap()["detail"][0]["loc"],
+                json!(["path", "item_id"])
+            );
+        }
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    struct Identifiers {
+        #[serde(rename = "org_id")]
+        organization: u32,
+        item_id: u64,
+    }
+
+    type IdentifierPath = Path<Identifiers>;
+
+    #[depends(provider = GroupedIds)]
+    fn grouped_ids(path: IdentifierPath) -> Result<(u32, u64), PathExtractError> {
+        Ok((path.organization, path.item_id))
+    }
+
+    #[depends(provider = TupleIds)]
+    fn tuple_ids(Path(ids): Path<(u32, u64)>) -> Result<(u32, u64), PathExtractError> {
+        Ok(ids)
+    }
+
+    #[get("/model/{item_id}")]
+    async fn model(item: Depends<GroupedIds>) -> Json<(u32, u64)> {
+        Json(item.into_inner().0)
+    }
+
+    #[get("/tuple/{item_id}")]
+    async fn tuple(item: Depends<TupleIds>) -> Json<(u32, u64)> {
+        Json(item.into_inner().0)
+    }
+
+    #[get("/direct-tuple/{item_id}")]
+    async fn direct_tuple(Path(ids): Path<(u32, u64)>) -> Json<(u32, u64)> {
+        Json(ids)
+    }
+
+    #[get("/named-provider/{item_id}")]
+    async fn named_provider(#[path] org_id: u32, item: Depends<ItemId>) -> Json<(u32, u64)> {
+        Json((org_id, item.into_inner().0))
+    }
+
+    #[get("/prefix-only")]
+    async fn prefix_only(Path(org): Path<u32>) -> Json<u32> {
+        Json(org)
+    }
+
+    #[test]
+    fn grouped_and_named_dependency_paths_use_final_router_prefixes() {
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .include_router(
+                APIRouter::new()
+                    .prefix("/orgs/{org_id}")
+                    .route_entry(model_route())
+                    .route_entry(tuple_route())
+                    .route_entry(direct_tuple_route())
+                    .route_entry(named_provider_route())
+                    .route_entry(prefix_only_route()),
+            )
+            .build();
+        let client = TestClient::new(app);
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        for suffix in ["model", "tuple", "direct-tuple", "named-provider"] {
+            let response = client.get(&format!("/orgs/7/{suffix}/9001")).send();
+            assert_eq!(response.status_code(), 200, "{suffix}");
+            assert_eq!(response.json::<(u32, u64)>().unwrap(), (7, 9001));
+            let path = format!("/orgs/{{org_id}}/{suffix}/{{item_id}}");
+            let parameters = spec["paths"][path]["get"]["parameters"].as_array().unwrap();
+            assert_eq!(parameters.len(), 2);
+            assert_eq!(parameters[0]["name"], "org_id");
+            assert_eq!(parameters[1]["name"], "item_id");
+            assert!(parameters.iter().all(|parameter| {
+                parameter["in"] == "path"
+                    && parameter["required"] == true
+                    && parameter["schema"]["type"] == "integer"
+            }));
+        }
+        assert_eq!(
+            client
+                .get("/orgs/7/prefix-only")
+                .send()
+                .json::<u32>()
+                .unwrap(),
+            7
+        );
+        assert_eq!(
+            spec["paths"]["/orgs/{org_id}/prefix-only"]["get"]["parameters"][0]["schema"]["type"],
+            "integer"
+        );
+        let invalid = client.get("/orgs/7/named-provider/invalid").send();
+        assert_eq!(invalid.status_code(), 422);
+        assert_eq!(
+            invalid.json::<Value>().unwrap()["detail"][0]["loc"],
+            json!(["path", "item_id"])
+        );
+    }
+
+    #[get("/guarded/{item_id}")]
+    async fn guarded() -> &'static str {
+        "allowed"
+    }
+
+    #[test]
+    fn inherited_dependencies_can_own_every_path_argument() {
+        for global in [false, true] {
+            let dependency = RouterDependency::from_extractor::<Depends<ItemId>>();
+            let builder = App::builder().openapi(OpenApiConfig::new());
+            let app = if global {
+                builder
+                    .dependency(dependency)
+                    .route_entry(guarded_route())
+                    .build()
+            } else {
+                builder
+                    .include_router(
+                        APIRouter::new()
+                            .dependency(dependency)
+                            .route_entry(guarded_route()),
+                    )
+                    .build()
+            };
+            let client = TestClient::new(app);
+            assert_eq!(client.get("/guarded/31").send().status_code(), 200);
+            assert_eq!(
+                client.get("/guarded/not-a-number").send().status_code(),
+                422
+            );
+            let spec: Value = client.get("/openapi.json").send().json().unwrap();
+            let parameters = spec["paths"]["/guarded/{item_id}"]["get"]["parameters"]
+                .as_array()
+                .unwrap();
+            assert_eq!(parameters.len(), 1);
+            assert_eq!(parameters[0]["name"], "item_id");
+            assert_eq!(parameters[0]["schema"]["type"], "integer");
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct DecodedId(u64);
+
+    type UndocumentedPath = Path<DecodedId>;
+
+    #[depends(provider = Decoded)]
+    fn decoded(path: UndocumentedPath) -> Result<u64, PathExtractError> {
+        Ok(path.into_inner().0)
+    }
+
+    #[get("/decoded/{id}")]
+    async fn decoded_route(item: Depends<Decoded>) -> Json<u64> {
+        Json(item.into_inner().0)
+    }
+
+    #[test]
+    fn path_binding_does_not_require_a_schema_for_deserialize_only_providers() {
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(decoded_route_route())
+            .build();
+        let client = TestClient::new(app);
+        assert_eq!(client.get("/decoded/17").send().json::<u64>().unwrap(), 17);
+        assert_eq!(client.get("/decoded/invalid").send().status_code(), 422);
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    struct SerdeAlias {
+        #[serde(alias = "item_id")]
+        id: u64,
+    }
+
+    #[get("/serde-alias/{item_id}")]
+    async fn serde_alias(Path(item): Path<SerdeAlias>) -> Json<u64> {
+        Json(item.id)
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    struct DefaultedTuple(u64, #[serde(default)] String);
+
+    #[get("/defaulted-tuple/{id}")]
+    async fn defaulted_tuple(Path(item): Path<DefaultedTuple>) -> Json<(u64, String)> {
+        Json((item.0, item.1))
+    }
+
+    #[test]
+    fn build_validation_preserves_serde_aliases_and_defaulted_tuple_elements() {
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(serde_alias_route())
+            .route_entry(defaulted_tuple_route())
+            .build();
+        let client = TestClient::new(app);
+        assert_eq!(
+            client.get("/serde-alias/29").send().json::<u64>().unwrap(),
+            29
+        );
+        assert_eq!(
+            client
+                .get("/defaulted-tuple/31")
+                .send()
+                .json::<(u64, String)>()
+                .unwrap(),
+            (31, String::new())
+        );
+    }
+
+    #[get("/unbound/{id}")]
+    async fn unbound() -> &'static str {
+        "cannot be registered without a dependency"
+    }
+
+    #[get("/missing")]
+    async fn missing(_item: Depends<ItemId>) -> &'static str {
+        "cannot supply item_id"
+    }
+
+    #[get("/missing-group")]
+    async fn missing_group(_path: Path<u64>) -> &'static str {
+        "cannot supply any path parameters"
+    }
+
+    #[get("/wrong-arity/{id}")]
+    async fn wrong_arity(_path: Path<(u32, u64)>) -> &'static str {
+        "requires a router prefix with one capture"
+    }
+
+    #[test]
+    fn invalid_dependency_paths_fail_before_an_application_is_published() {
+        let missing_binding = App::builder().route_entry(unbound_route()).try_build();
+        assert!(matches!(
+            missing_binding,
+            Err(AppBuildError::UnboundPathParameter { name, .. }) if name == "id"
+        ));
+        let missing_capture = App::builder().route_entry(missing_route()).try_build();
+        assert!(matches!(
+            missing_capture,
+            Err(AppBuildError::MissingPathParameter { name, .. }) if name == "item_id"
+        ));
+        let missing_group = App::builder()
+            .route_entry(missing_group_route())
+            .try_build();
+        assert!(matches!(
+            missing_group,
+            Err(AppBuildError::MissingPathParameters { .. })
+        ));
+        let wrong_arity = App::builder().route_entry(wrong_arity_route()).try_build();
+        assert!(matches!(
+            wrong_arity,
+            Err(AppBuildError::PathTupleArity { .. })
+        ));
+    }
+}

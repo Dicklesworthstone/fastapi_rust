@@ -3025,7 +3025,15 @@ impl PathParams {
             .ok_or_else(|| PathExtractError::MissingParam {
                 name: name.to_owned(),
             })?;
-        T::deserialize(PathValueDeserializer::new(name, value))
+        T::deserialize(PathValueDeserializer::new(name, value)).map_err(|error| match error {
+            PathExtractError::DeserializeError { message } => PathExtractError::InvalidValue {
+                name: name.to_owned(),
+                value: value.to_owned(),
+                expected: std::any::type_name::<T>(),
+                message,
+            },
+            other => other,
+        })
     }
 
     /// Create empty path parameters.
@@ -3141,6 +3149,67 @@ impl<T> DerefMut for Path<T> {
     }
 }
 
+/// The case-sensitive capture selected by a [`PathParam`].
+pub trait PathName {
+    /// Name used for extraction and in the route's OpenAPI operation.
+    const NAME: &'static str;
+}
+
+/// Extract one named path capture without depending on its position.
+///
+/// This is useful for reusable dependencies and routers whose prefixes add
+/// other captures. Route and provider macros lower `#[path]` arguments to this
+/// extractor. Unlike query parameters, a path capture must always exist in the
+/// finalized route, even when the extractor is wrapped in `Option`.
+#[derive(Debug, Clone)]
+pub struct PathParam<T, N> {
+    /// The deserialized value.
+    pub value: T,
+    marker: std::marker::PhantomData<N>,
+}
+
+impl<T, N> PathParam<T, N> {
+    /// Unwrap the extracted value.
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.value
+    }
+}
+
+impl<T, N> Deref for PathParam<T, N> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T, N> DerefMut for PathParam<T, N> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
+}
+
+impl<T: DeserializeOwned, N: PathName> FromRequest for PathParam<T, N> {
+    type Error = PathExtractError;
+    const HAS_VALIDATION_RESPONSE: bool = true;
+
+    fn validation_location() -> Vec<crate::error::LocItem> {
+        crate::error::loc::path(N::NAME)
+    }
+
+    fn register_dependency_inputs(entry: crate::RouteEntry) -> crate::RouteEntry {
+        entry.bind_path_parameters(&[N::NAME])
+    }
+
+    async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
+        Ok(Self {
+            value: PathParams::extract_named(req, N::NAME)?,
+            marker: std::marker::PhantomData,
+        })
+    }
+}
+
 /// Error returned when path extraction fails.
 #[derive(Debug)]
 pub enum PathExtractError {
@@ -3244,6 +3313,10 @@ impl<T: DeserializeOwned> FromRequest for Path<T> {
 
     fn validation_location() -> Vec<crate::error::LocItem> {
         vec![crate::error::LocItem::field("path")]
+    }
+
+    fn register_dependency_inputs(entry: crate::RouteEntry) -> crate::RouteEntry {
+        entry.bind_all_path_parameters()
     }
 
     async fn from_request(_ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
@@ -10894,6 +10967,55 @@ mod path_tests {
         );
         req.insert_extension(path_params);
         req
+    }
+
+    #[derive(Debug)]
+    struct ItemId;
+
+    impl PathName for ItemId {
+        const NAME: &'static str = "item_id";
+    }
+
+    #[test]
+    fn named_path_input_ignores_capture_position_and_preserves_rejections() {
+        let ctx = test_context();
+        let mut req = request_with_params(vec![("tenant", "first"), ("item_id", "42")]);
+        let item =
+            futures_executor::block_on(PathParam::<u64, ItemId>::from_request(&ctx, &mut req))
+                .unwrap();
+        assert_eq!(*item, 42);
+        assert_eq!(item.into_inner(), 42);
+
+        let mut req = request_with_params(vec![("item_id", "invalid")]);
+        let error = futures_executor::block_on(Option::<PathParam<u64, ItemId>>::from_request(
+            &ctx, &mut req,
+        ))
+        .unwrap_err();
+        assert!(matches!(error, PathExtractError::InvalidValue { name, .. } if name == "item_id"));
+
+        let mut req = request_with_params(vec![("tenant", "first")]);
+        let error = futures_executor::block_on(Option::<PathParam<u64, ItemId>>::from_request(
+            &ctx, &mut req,
+        ))
+        .unwrap_err();
+        assert!(matches!(error, PathExtractError::MissingParam { name } if name == "item_id"));
+    }
+
+    #[test]
+    fn named_path_custom_deserialization_errors_keep_the_capture_location() {
+        #[derive(Debug, Deserialize)]
+        enum Selection {
+            Ready,
+        }
+
+        let ctx = test_context();
+        let mut req = request_with_params(vec![("item_id", "unknown")]);
+        let error = futures_executor::block_on(PathParam::<Selection, ItemId>::from_request(
+            &ctx, &mut req,
+        ))
+        .unwrap_err();
+        let errors = error.into_validation_errors().unwrap();
+        assert_eq!(errors.errors[0].loc, crate::error::loc::path("item_id"));
     }
 
     #[test]
