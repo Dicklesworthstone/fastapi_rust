@@ -950,13 +950,13 @@ impl Router {
     /// - Parameter names/converters do not disambiguate conflicts (one param slot per segment)
     /// - `{param:path}` converters are only valid as the final segment
     pub fn add(&mut self, route: Route) -> Result<(), RouteAddError> {
+        crate::registry::validate_route(&route)?;
         if let Some(conflict) = self.find_conflict(&route) {
             return Err(RouteAddError::Conflict(conflict));
         }
 
         let path = route.path.clone();
         let segments = parse_path(&path);
-        validate_path_segments(&path, &segments)?;
         let route_idx = self.routes.len();
         let method = route.method;
         self.routes.push(route);
@@ -1195,6 +1195,7 @@ impl Router {
         Some(RouteMatch {
             route: &self.routes[index],
             params,
+            route_index: index,
         })
     }
 
@@ -1311,26 +1312,6 @@ fn terminal_slash_count(path: &str) -> usize {
     let count = path.len() - without_slashes.len();
     // The leading slash in the root path is not a trailing path segment.
     count.saturating_sub(usize::from(without_slashes.is_empty()))
-}
-
-fn validate_path_segments(
-    path: &str,
-    segments: &[PathSegment<'_>],
-) -> Result<(), InvalidRouteError> {
-    for (idx, segment) in segments.iter().enumerate() {
-        if let PathSegment::Param {
-            name,
-            converter: Converter::Path,
-        } = segment
-            && idx + 1 != segments.len()
-        {
-            return Err(InvalidRouteError::new(
-                path,
-                format!("wildcard '{{*{name}}}' or '{{{name}:path}}' must be the final segment"),
-            ));
-        }
-    }
-    Ok(())
 }
 
 // Note: segment_ranges was replaced by SegmentRangeIter for zero-allocation path matching.
@@ -2463,16 +2444,12 @@ mod tests {
     }
 
     #[test]
-    fn unknown_converter_defaults_to_str() {
-        let segments = parse_path("/items/{id:custom}");
-        assert_eq!(segments.len(), 2);
-        match &segments[1] {
-            PathSegment::Param { name, converter } => {
-                assert_eq!(*name, "id");
-                assert_eq!(*converter, Converter::Str);
-            }
-            _ => panic!("Expected param segment"),
-        }
+    fn unknown_converter_is_rejected() {
+        let error = Router::new()
+            .add(route(Method::Get, "/items/{id:custom}"))
+            .unwrap_err();
+        assert!(matches!(error, RouteAddError::InvalidPath(_)));
+        assert!(error.to_string().contains("unknown converter 'custom'"));
     }
 
     // =========================================================================
@@ -2507,18 +2484,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_param_with_colon_no_type() {
-        // Edge case: param name contains colon but no valid type after
-        let segments = parse_path("/items/{id:}");
-        assert_eq!(segments.len(), 2);
-        match &segments[1] {
-            PathSegment::Param { name, converter } => {
-                assert_eq!(*name, "id");
-                // Empty after colon defaults to Str
-                assert_eq!(*converter, Converter::Str);
-            }
-            _ => panic!("Expected param segment"),
-        }
+    fn empty_converter_is_rejected() {
+        let error = Router::new()
+            .add(route(Method::Get, "/items/{id:}"))
+            .unwrap_err();
+        assert!(matches!(error, RouteAddError::InvalidPath(_)));
+        assert!(error.to_string().contains("unknown converter ''"));
     }
 
     // =========================================================================
@@ -4401,5 +4372,148 @@ mod tests {
             router.match_path("/files/a/b", Method::Get).unwrap().params,
             [("path", "a/b")]
         );
+    }
+
+    #[test]
+    fn malformed_route_patterns_fail_before_registering_any_capture() {
+        let invalid = [
+            ("items/{id}", "start with '/'"),
+            ("/items/{id", "complete segment"),
+            ("/items/id}", "complete segment"),
+            ("/items/prefix{id}", "complete segment"),
+            ("/items/{id}.json", "complete segment"),
+            ("/items/{{id}}", "nested or repeated"),
+            ("/items/{id}{suffix}", "nested or repeated"),
+            ("/items/{}", "invalid parameter name"),
+            ("/items/{*}", "invalid parameter name"),
+            ("/items/{:int}", "invalid parameter name"),
+            ("/items/{9id}", "invalid parameter name"),
+            ("/items/{item-id}", "invalid parameter name"),
+            ("/items/{item id}", "invalid parameter name"),
+            ("/files/{*path:int}", "invalid parameter name"),
+            ("/items/{id:int:float}", "unknown converter"),
+            ("/items/{id}/related/{id}", "duplicate path parameter"),
+            ("/items/{id:int}/{id:path}", "duplicate path parameter"),
+            ("/files/{*path}/edit", "final segment"),
+            ("/files/{path:path}/", "final segment"),
+        ];
+        let mut router = Router::new();
+        router.add(route(Method::Get, "/existing")).unwrap();
+        for (path, reason) in invalid {
+            let error = router.add(route(Method::Get, path)).unwrap_err();
+            let RouteAddError::InvalidPath(error) = error else {
+                panic!("malformed path must be rejected before conflict lookup: {path}");
+            };
+            assert_eq!(error.path, path);
+            assert!(error.message.contains(reason), "{error}");
+            assert_eq!(router.routes().len(), 1);
+        }
+        router.add(route(Method::Post, "/valid/{id:int}")).unwrap();
+        let matched = router.match_path("/valid/42", Method::Post).unwrap();
+        assert_eq!(matched.params, [("id", "42")]);
+        assert_eq!(matched.route_index(), 1);
+        assert_eq!(
+            router
+                .match_path("/existing", Method::Get)
+                .unwrap()
+                .route_index(),
+            0
+        );
+    }
+
+    #[test]
+    fn route_validation_preserves_supported_patterns() {
+        for (pattern, request) in [
+            ("", ""),
+            ("/", "/"),
+            ("///items//{_id_1:str}//", "/items/value//"),
+            ("/items/{id:int}/", "/items/-42/"),
+            ("/items/{value:float}", "/items/2.5"),
+            (
+                "/items/{id:uuid}",
+                "/items/550e8400-e29b-41d4-a716-446655440000",
+            ),
+            ("/files/{path:path}", "/files/a//b/"),
+            ("/files/{*path}", "/files/a/b"),
+            ("/café/日本/{name}", "/café/日本/世界"),
+        ] {
+            crate::validate_route_path(pattern).unwrap();
+            let mut router = Router::new();
+            router.add(route(Method::Get, pattern)).unwrap();
+            let matched = router.match_path(request, Method::Get).unwrap();
+            assert_eq!(matched.route.path, pattern);
+            assert_eq!(matched.route_index(), 0);
+        }
+    }
+
+    #[test]
+    fn route_capture_metadata_must_match_the_registered_path() {
+        let original = route(Method::Get, "/users/{id:int}/posts/{slug}");
+        let mut missing = original.clone();
+        missing.path_params.pop();
+        let mut extra = original.clone();
+        extra
+            .path_params
+            .push(ParamInfo::new("extra", Converter::Str));
+        let mut renamed = original.clone();
+        renamed.path_params[0].name = "other".to_owned();
+        let mut reordered = original.clone();
+        reordered.path_params.reverse();
+        let mut converted = original.clone();
+        converted.path_params[0].converter = Converter::Str;
+        let mut changed_path = original.clone();
+        changed_path.path = "/users/{user_id:int}/posts/{slug}".to_owned();
+
+        let mut router = Router::new();
+        for invalid in [missing, extra, renamed, reordered, converted, changed_path] {
+            let error = router.add(invalid).unwrap_err();
+            assert!(matches!(error, RouteAddError::InvalidPath(_)));
+            assert!(error.to_string().contains("path parameter metadata"));
+            assert!(router.routes().is_empty());
+        }
+
+        let mut documented = original;
+        documented.path_params[0].description = Some("User identity".to_owned());
+        router.add(documented).unwrap();
+        let matched = router
+            .match_path("/users/42/posts/hello", Method::Get)
+            .unwrap();
+        assert_eq!(matched.params, [("id", "42"), ("slug", "hello")]);
+        assert_eq!(
+            matched.route.path_params[0].description.as_deref(),
+            Some("User identity")
+        );
+    }
+
+    #[test]
+    fn matched_indices_follow_registration_and_head_selection() {
+        let mut router = Router::new();
+        for route in [
+            route(Method::Get, "/items/{id}"),
+            route(Method::Post, "/items/{other}"),
+            route(Method::Get, "/items/current"),
+            route(Method::Head, "/items/{number:int}"),
+        ] {
+            router.add(route).unwrap();
+        }
+        assert!(router.add(route(Method::Get, "/items/{other}")).is_err());
+        router.add(route(Method::Delete, "/items/{key}")).unwrap();
+
+        for (method, path, expected) in [
+            (Method::Get, "/items/42", 0),
+            (Method::Post, "/items/current", 1),
+            (Method::Get, "/items/current", 2),
+            (Method::Head, "/items/42", 3),
+            (Method::Head, "/items/current", 2),
+            (Method::Head, "/items/abc", 0),
+            (Method::Delete, "/items/42", 4),
+        ] {
+            let matched = router.match_path(path, method).unwrap();
+            assert_eq!(matched.route_index(), expected, "{method} {path}");
+            assert!(std::ptr::eq(
+                matched.route,
+                &router.routes()[matched.route_index()]
+            ));
+        }
     }
 }

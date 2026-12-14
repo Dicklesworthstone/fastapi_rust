@@ -1231,7 +1231,6 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
 
     let route_fn_name = syn::Ident::new(&format!("__route_{fn_name}"), fn_name.span());
     let route_entry_fn_name = syn::Ident::new(&format!("{fn_name}_route"), fn_name.span());
-    let reg_name = syn::Ident::new(&format!("__FASTAPI_ROUTE_REG_{fn_name}"), fn_name.span());
 
     let method_ident = syn::Ident::new(method, proc_macro2::Span::call_site());
     let path = &attrs.path;
@@ -2062,18 +2061,6 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             #inferred_response_schema
             __entry
         }
-
-        // Static registration for route discovery
-        #[doc(hidden)]
-        #[allow(unsafe_code)]
-        #[allow(non_upper_case_globals)]
-        #[used]
-        #[cfg_attr(
-            any(target_os = "linux", target_os = "android", target_os = "freebsd"),
-            unsafe(link_section = "fastapi_routes")
-        )]
-        static #reg_name: fastapi_router::RouteRegistration =
-            fastapi_router::RouteRegistration::new(#route_fn_name);
     };
 
     TokenStream::from(expanded)

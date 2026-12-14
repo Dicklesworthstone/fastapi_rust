@@ -10,7 +10,7 @@
 //! - Type-safe path converters
 //! - Static route optimization
 
-#![warn(unsafe_code)]
+#![forbid(unsafe_code)]
 // Pedantic clippy lints allowed (style suggestions, not correctness issues)
 #![allow(clippy::needless_lifetimes)]
 #![allow(clippy::elidable_lifetime_names)]
@@ -37,7 +37,7 @@ mod registry;
 mod trie;
 
 pub use r#match::{AllowedMethods, RouteLookup, RouteMatch};
-pub use registry::{RouteRegistration, registered_routes};
+pub use registry::validate_route_path;
 pub use trie::{
     ConversionError, Converter, InvalidRouteError, ParamInfo, ParamValue, Route, RouteAddError,
     RouteConflictError, Router,

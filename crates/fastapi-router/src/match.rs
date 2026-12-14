@@ -11,9 +11,21 @@ pub struct RouteMatch<'a> {
     pub route: &'a Route,
     /// Extracted path parameters.
     pub params: Vec<(&'a str, &'a str)>,
+    /// Position in the owning router's explicitly registered route collection.
+    pub(crate) route_index: usize,
 }
 
 impl<'a> RouteMatch<'a> {
+    /// Return the matched route's zero-based insertion index in [`crate::Router::routes`].
+    ///
+    /// Consumers can use this index to select the corresponding handler directly
+    /// from the same ordered collection used to build the router. Failed
+    /// registrations do not consume an index; HEAD fallback returns the GET index.
+    #[must_use]
+    pub fn route_index(&self) -> usize {
+        self.route_index
+    }
+
     /// Get a parameter value by name.
     #[must_use]
     pub fn get_param(&self, name: &str) -> Option<&str> {
