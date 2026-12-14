@@ -566,6 +566,21 @@ impl APIRouter {
         self
     }
 
+    /// Acquire a router resource during application startup and return its teardown.
+    ///
+    /// Only successful acquisitions arm their cleanup callbacks. Included and
+    /// nested routers retain their inclusion position in the application's
+    /// startup order and reverse shutdown order. See [`crate::AppBuilder::lifespan`].
+    #[must_use]
+    pub fn lifespan<F, Fut>(mut self, acquire: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<crate::CleanupFn, StartupHookError>> + Send + 'static,
+    {
+        self.lifecycle.get_mut().lifespan(acquire);
+        self
+    }
+
     /// Run a shutdown hook in reverse registration order with the app's hooks.
     #[must_use]
     pub fn on_shutdown(mut self, hook: impl FnOnce() + Send + 'static) -> Self {

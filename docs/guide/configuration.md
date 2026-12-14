@@ -109,6 +109,7 @@ let app = App::builder()
     .on_startup(|| {
         println!("Application starting...");
         // Initialize resources
+        Ok(())
     })
     .on_shutdown(|| {
         println!("Application stopping...");
@@ -121,12 +122,60 @@ Async hooks:
 
 ```rust
 let app = App::builder()
-    .on_startup_async(|| Box::pin(async {
+    .on_startup_async(|| async {
         // Async initialization
         Ok(())
-    }))
+    })
     .build();
 ```
+
+### Paired lifespan resources
+
+Use `lifespan` when successful startup acquires a resource that needs asynchronous
+teardown. The acquisition returns its owned `CleanupFn`; the framework arms that
+cleanup only after acquisition succeeds. If a later startup hook fails, shutdown
+can release resources already acquired without invoking cleanup for resources
+that were never initialized.
+
+For an application-provided `connect_pool` function returning
+`Result<Pool, StartupHookError>`, the registration looks like this:
+
+```rust
+use fastapi_rust::{App, CleanupFn, StartupHookError};
+
+let app = App::builder()
+    .lifespan(|| async {
+        let pool = connect_pool().await?;
+        let cleanup: CleanupFn = Box::new(move || {
+            Box::pin(async move {
+                pool.close().await;
+            })
+        });
+        Ok(cleanup)
+    })
+    .build();
+```
+
+`APIRouter::lifespan` uses the same contract. Included routers contribute their
+acquisitions at the inclusion point. Startup runs in registration order, while
+armed lifespan cleanups and ordinary shutdown hooks run together in reverse
+registration order. The cleanup future owns its captured resources and uses the
+same bounded, resumable shutdown path as `on_shutdown_async`. Acquisitions can
+capture application state registered with `state(...)`; the return value arms
+teardown and does not insert a new state value.
+
+The application remembers its startup outcome. Concurrent callers of
+`run_startup_hooks` wait for the owner to finish; they cannot observe successful
+readiness while initialization is still pending. Later calls return the same
+success, warning count, or fatal failure without repeating consumed hooks. If
+the owner is cancelled, startup remains aborted and acquired resources retain
+their shutdown cleanup.
+
+The public serving methods run startup and shutdown for you. A custom application
+owner should inspect `StartupOutcome`, admit requests only after successful
+startup, and invoke the shutdown drain even when initialization fails. See
+[graceful application shutdown](deployment.md#graceful-application-shutdown) for
+the teardown deadline and cancellation contract.
 
 ## Next Steps
 

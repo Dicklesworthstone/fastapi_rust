@@ -37,6 +37,8 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
 
 use crate::context::RequestContext;
 use crate::dependency::{CleanupFn, CleanupStack};
@@ -124,6 +126,87 @@ impl LifecycleHooks {
     {
         self.shutdown.push(Box::new(move || Box::pin(hook())));
     }
+
+    pub(crate) fn lifespan<F, Fut>(&mut self, acquire: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<CleanupFn, StartupHookError>> + Send + 'static,
+    {
+        let slot = Arc::new(parking_lot::Mutex::new(LifespanSlot::default()));
+        let finalizer = LifespanFinalizer(Arc::clone(&slot));
+        // Reserve the teardown position now, so router inclusion and ordinary
+        // shutdown hooks retain one reverse registration order.
+        self.shutdown.push(Box::new(move || {
+            let cleanup = finalizer.take();
+            Box::pin(async move {
+                if let Some(cleanup) = cleanup {
+                    cleanup().await;
+                }
+            })
+        }));
+        self.startup.push(StartupHook::async_fn(move || async move {
+            let mut future = Box::pin(acquire());
+            let acquired = std::future::poll_fn(|task| match future.as_mut().poll(task) {
+                Poll::Ready(Ok(cleanup)) => {
+                    // Arm before dropping the completed acquisition future:
+                    // a panicking destructor must not lose returned teardown.
+                    let mut slot = slot.lock();
+                    Poll::Ready(Ok(if slot.closed {
+                        Some(cleanup)
+                    } else {
+                        slot.cleanup = Some(cleanup);
+                        None
+                    }))
+                }
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Pending => Poll::Pending,
+            })
+            .await;
+            let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(future);
+            }))
+            .is_ok();
+            if let Ok(Some(cleanup)) = acquired {
+                // A concurrent final owner may have exhausted its allowance
+                // while user acquisition code was still inside one poll.
+                cleanup().await;
+                return Err(StartupHookError::new(
+                    "lifespan acquisition completed after application teardown",
+                ));
+            }
+            if dropped {
+                acquired.map(|_| ())
+            } else {
+                Err(StartupHookError::new(
+                    "startup hook panicked during future destruction",
+                ))
+            }
+        }));
+    }
+}
+
+#[derive(Default)]
+struct LifespanSlot {
+    cleanup: Option<CleanupFn>,
+    closed: bool,
+}
+
+/// Closing a reserved position also prevents a discarded callback from later
+/// accepting a newly acquired resource. User destructors run outside its lock.
+struct LifespanFinalizer(Arc<parking_lot::Mutex<LifespanSlot>>);
+
+impl LifespanFinalizer {
+    fn take(&self) -> Option<CleanupFn> {
+        let mut slot = self.0.lock();
+        slot.closed = true;
+        slot.cleanup.take()
+    }
+}
+
+impl Drop for LifespanFinalizer {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
 }
 
 impl std::fmt::Debug for LifecycleHooks {
@@ -144,6 +227,25 @@ struct StartupHookDrain {
 }
 
 impl StartupHookDrain {
+    async fn run(mut self, stopped: Arc<AtomicBool>) -> StartupOutcome {
+        let mut warnings = 0;
+        while !stopped.load(Ordering::Acquire) {
+            let Some(hook) = self.hooks.next() else {
+                return if warnings == 0 {
+                    StartupOutcome::Success
+                } else {
+                    StartupOutcome::PartialSuccess { warnings }
+                };
+            };
+            match self.run_hook(hook).await {
+                Ok(()) => {}
+                Err(error) if error.abort => return StartupOutcome::Aborted(error),
+                Err(_) => warnings += 1,
+            }
+        }
+        interrupted_startup()
+    }
+
     async fn run_hook(&mut self, hook: StartupHook) -> Result<(), StartupHookError> {
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -184,8 +286,268 @@ impl Drop for StartupHookDrain {
     }
 }
 
+type StartupFuture = Pin<Box<dyn Future<Output = StartupOutcome> + Send>>;
+
+fn interrupted_startup() -> StartupOutcome {
+    StartupOutcome::Aborted(StartupHookError::new(
+        "application startup was interrupted before completion",
+    ))
+}
+
+/// The application retains the pending startup future between polls. Shutdown
+/// can cancel it even when its original caller is no longer being polled.
+struct StartupHooks {
+    state: parking_lot::Mutex<StartupState>,
+    stopped: Arc<AtomicBool>,
+}
+
+struct StartupState {
+    future: Option<StartupFuture>,
+    started: bool,
+    queued: usize,
+    outcome: Option<StartupOutcome>,
+    waiters: Vec<(u64, Waker)>,
+    next_waiter: u64,
+}
+
+impl StartupState {
+    fn register(&mut self, id: &mut Option<u64>, waker: Waker) -> Option<Waker> {
+        let id = *id.get_or_insert_with(|| {
+            let id = self.next_waiter;
+            self.next_waiter = self
+                .next_waiter
+                .checked_add(1)
+                .expect("startup waiter limit");
+            id
+        });
+        if let Some((_, previous)) = self.waiters.iter_mut().find(|(key, _)| *key == id) {
+            Some(std::mem::replace(previous, waker))
+        } else {
+            self.waiters.push((id, waker));
+            None
+        }
+    }
+}
+
+impl StartupHooks {
+    fn new(hooks: Vec<StartupHook>) -> Self {
+        let queued = hooks.len();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let drain = StartupHookDrain {
+            hooks: hooks.into_iter(),
+            pending: None,
+        };
+        Self {
+            state: parking_lot::Mutex::new(StartupState {
+                future: Some(Box::pin(drain.run(Arc::clone(&stopped)))),
+                started: false,
+                queued,
+                outcome: None,
+                waiters: Vec::new(),
+                next_waiter: 0,
+            }),
+            stopped,
+        }
+    }
+
+    fn run(&self) -> StartupRun<'_> {
+        StartupRun {
+            hooks: self,
+            owner: false,
+            waiter: None,
+        }
+    }
+
+    fn pending_count(&self) -> usize {
+        let state = self.state.lock();
+        if state.started { 0 } else { state.queued }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.state.lock().outcome.is_some()
+    }
+
+    fn needs_stop(&self) -> bool {
+        let state = self.state.lock();
+        state.queued != 0 && state.outcome.is_none()
+    }
+
+    fn complete(&self, future: StartupFuture, mut outcome: StartupOutcome) {
+        // Drop pending and unstarted user code before publishing readiness or
+        // waking a shutdown owner that may now release acquired resources.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(future))).is_err() {
+            outcome = StartupOutcome::Aborted(StartupHookError::new(
+                "startup hook panicked during future destruction",
+            ));
+        }
+        let waiters = {
+            let mut state = self.state.lock();
+            if self.stopped.load(Ordering::Acquire) && outcome.can_proceed() {
+                outcome = interrupted_startup();
+            }
+            state.outcome = Some(outcome);
+            std::mem::take(&mut state.waiters)
+        };
+        for (_, waiter) in waiters {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waiter.wake_by_ref()));
+            drop_startup_waker(Some(waiter));
+        }
+    }
+
+    fn interrupt(&self) {
+        let future = {
+            let mut state = self.state.lock();
+            self.stopped.store(true, Ordering::Release);
+            state.started = true;
+            state.future.take()
+        };
+        if let Some(future) = future {
+            self.complete(future, interrupted_startup());
+        }
+    }
+
+    async fn stop(&self) {
+        self.interrupt();
+        let _ = self.run().await;
+    }
+}
+
+fn drop_startup_waker(waker: Option<Waker>) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(waker)));
+}
+
+/// A controller may discard a transferred callback without invoking it. Its
+/// ownership still ends startup before releasing any reserved lifespan slot.
+struct TransferredStartup(Arc<StartupHooks>);
+
+impl TransferredStartup {
+    fn stop(&self) -> Arc<StartupHooks> {
+        self.0.interrupt();
+        Arc::clone(&self.0)
+    }
+}
+
+impl Drop for TransferredStartup {
+    fn drop(&mut self) {
+        self.0.interrupt();
+    }
+}
+
+/// Only the first caller polls startup work; repeat callers wait for the same
+/// retained outcome. Dropping a waiter does not cancel the acquisition owner.
+struct StartupRun<'a> {
+    hooks: &'a StartupHooks,
+    owner: bool,
+    waiter: Option<u64>,
+}
+
+impl Future for StartupRun<'_> {
+    type Output = StartupOutcome;
+
+    fn poll(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let waker = task.waker().clone();
+        let (future, previous_waker) = {
+            let mut state = this.hooks.state.lock();
+            if let Some(outcome) = &state.outcome {
+                return Poll::Ready(outcome.clone());
+            }
+            let previous_waker = state.register(&mut this.waiter, waker);
+            if !state.started {
+                state.started = true;
+                this.owner = true;
+            }
+            let future = if this.owner {
+                state.future.take()
+            } else {
+                None
+            };
+            (future, previous_waker)
+        };
+        drop_startup_waker(previous_waker);
+        let Some(future) = future else {
+            // Shutdown may currently be dropping the pending future before
+            // publishing its interrupted outcome.
+            return Poll::Pending;
+        };
+        StartupPoll {
+            hooks: this.hooks,
+            future: Some(future),
+        }
+        .poll(task)
+    }
+}
+
+impl Drop for StartupRun<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter {
+            let waker = {
+                let mut state = self.hooks.state.lock();
+                state
+                    .waiters
+                    .iter()
+                    .position(|(key, _)| *key == id)
+                    .map(|index| state.waiters.swap_remove(index).1)
+            };
+            drop_startup_waker(waker);
+        }
+        if self.owner && !self.hooks.is_complete() {
+            self.hooks.interrupt();
+        }
+    }
+}
+
+/// Never hold the startup mutex while invoking or dropping application code.
+struct StartupPoll<'a> {
+    hooks: &'a StartupHooks,
+    future: Option<StartupFuture>,
+}
+
+impl StartupPoll<'_> {
+    fn poll(mut self, task: &mut Context<'_>) -> Poll<StartupOutcome> {
+        let result = self
+            .future
+            .as_mut()
+            .expect("startup poll owns future")
+            .as_mut()
+            .poll(task);
+        if result.is_pending() {
+            let mut state = self.hooks.state.lock();
+            if !self.hooks.stopped.load(Ordering::Acquire) {
+                state.future = self.future.take();
+                return Poll::Pending;
+            }
+        }
+        let outcome = match result {
+            Poll::Ready(outcome) => outcome,
+            Poll::Pending => interrupted_startup(),
+        };
+        self.hooks.complete(
+            self.future.take().expect("startup poll owns future"),
+            outcome,
+        );
+        Poll::Ready(
+            self.hooks
+                .state
+                .lock()
+                .outcome
+                .as_ref()
+                .expect("startup completed")
+                .clone(),
+        )
+    }
+}
+
+impl Drop for StartupPoll<'_> {
+    fn drop(&mut self) {
+        if let Some(future) = self.future.take() {
+            self.hooks.complete(future, interrupted_startup());
+        }
+    }
+}
+
 /// Error returned when a startup hook fails.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct StartupHookError {
     /// Name of the hook that failed (if provided).
     pub hook_name: Option<String>,
@@ -242,7 +604,7 @@ impl std::fmt::Display for StartupHookError {
 impl std::error::Error for StartupHookError {}
 
 /// Outcome of running all startup hooks.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum StartupOutcome {
     /// All hooks succeeded.
     Success,
@@ -3444,6 +3806,41 @@ impl AppBuilder {
         self
     }
 
+    /// Acquire an application resource and return its asynchronous teardown.
+    ///
+    /// Acquisition runs once in startup registration order. Teardown is armed
+    /// only after acquisition succeeds, and runs in reverse registration order
+    /// with ordinary shutdown hooks and included router lifespans. The returned
+    /// callback can own the acquired resource directly; no shared cleanup slot
+    /// is required in application code.
+    ///
+    /// A later startup failure still releases earlier successful acquisitions.
+    /// Failed, skipped, or interrupted acquisitions do not arm teardown. Until
+    /// it returns its callback, acquisition owns cancellation safety for any
+    /// partially initialized resources. Native serving APIs run teardown after
+    /// request draining, including failed or interrupted startup.
+    ///
+    /// ```ignore
+    /// let app = App::builder()
+    ///     .lifespan(|| async {
+    ///         let resource = open_resource().await?;
+    ///         let cleanup: CleanupFn = Box::new(move || Box::pin(async move {
+    ///             resource.close().await;
+    ///         }));
+    ///         Ok(cleanup)
+    ///     })
+    ///     .build();
+    /// ```
+    #[must_use]
+    pub fn lifespan<F, Fut>(mut self, acquire: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<CleanupFn, StartupHookError>> + Send + 'static,
+    {
+        self.lifecycle.lifespan(acquire);
+        self
+    }
+
     /// Registers a synchronous shutdown hook.
     ///
     /// Shutdown hooks run after the server stops accepting connections
@@ -3756,7 +4153,7 @@ impl AppBuilder {
             state: Arc::new(self.state),
             exception_handlers: Arc::new(self.exception_handlers),
             dependency_overrides: Arc::new(crate::dependency::DependencyOverrides::new()),
-            startup_hooks: parking_lot::Mutex::new(self.lifecycle.startup),
+            startup_hooks: Arc::new(StartupHooks::new(self.lifecycle.startup)),
             shutdown_hooks,
             openapi_config,
             openapi_route_count,
@@ -4025,7 +4422,7 @@ pub struct App {
     state: Arc<StateContainer>,
     exception_handlers: Arc<ExceptionHandlers>,
     dependency_overrides: Arc<crate::dependency::DependencyOverrides>,
-    startup_hooks: parking_lot::Mutex<Vec<StartupHook>>,
+    startup_hooks: Arc<StartupHooks>,
     shutdown_hooks: CleanupStack,
     /// Effective metadata retained for explicit generation when serving is disabled.
     openapi_config: OpenApiConfig,
@@ -4533,7 +4930,11 @@ impl App {
     /// A panic while constructing, polling, or dropping a startup future is
     /// reported as a fatal startup error. Unstarted callbacks are discarded.
     ///
-    /// This consumes the startup hooks - they can only be run once.
+    /// Hooks run once. Concurrent callers wait for the same execution and
+    /// repeated calls return its original success, warnings, or fatal error.
+    /// Dropping the first caller cancels pending startup, discards unstarted
+    /// callbacks, and retains a fatal interrupted outcome for later callers.
+    /// Dropping a waiting caller does not cancel the owner.
     ///
     /// # Returns
     ///
@@ -4541,30 +4942,7 @@ impl App {
     /// - `StartupOutcome::PartialSuccess` if some hooks had non-fatal errors
     /// - `StartupOutcome::Aborted` if a fatal hook error occurred
     pub async fn run_startup_hooks(&self) -> StartupOutcome {
-        let hooks: Vec<StartupHook> = std::mem::take(&mut *self.startup_hooks.lock());
-        let mut drain = StartupHookDrain {
-            hooks: hooks.into_iter(),
-            pending: None,
-        };
-        let mut warnings = 0;
-
-        while let Some(hook) = drain.hooks.next() {
-            match drain.run_hook(hook).await {
-                Ok(()) => {}
-                Err(e) if e.abort => {
-                    return StartupOutcome::Aborted(e);
-                }
-                Err(_) => {
-                    warnings += 1;
-                }
-            }
-        }
-
-        if warnings > 0 {
-            StartupOutcome::PartialSuccess { warnings }
-        } else {
-            StartupOutcome::Success
-        }
+        self.startup_hooks.run().await
     }
 
     /// Runs all shutdown hooks.
@@ -4572,12 +4950,18 @@ impl App {
     /// Synchronous and asynchronous hooks run in one reverse registration order
     /// (LIFO). A panic while constructing, polling, or dropping one hook does not
     /// prevent the remaining hooks from running.
+    /// Pending startup is cancelled and its future is dropped before any
+    /// teardown runs. Shutdown does not need the original startup caller to be
+    /// polled again. Shutdown prevents further startup hooks from beginning;
+    /// an already-running acquisition poll must yield cooperatively, and a late
+    /// successful acquisition immediately releases its resource.
     ///
     /// If the caller cancels this future, the pending hook future and unstarted
     /// callbacks remain on the application. Calling this method again resumes
     /// the same future without repeating completed work. Dropping the application
     /// itself does not execute asynchronous cleanup.
     pub async fn run_shutdown_hooks(&self) {
+        self.startup_hooks.stop().await;
         self.shutdown_hooks.run_cleanups().await;
     }
 
@@ -4600,13 +4984,25 @@ impl App {
         cx: &asupersync::Cx,
         allowance: std::time::Duration,
     ) -> Result<bool, asupersync::time::SleepError> {
-        if self.shutdown_hooks.is_empty() {
+        if self.shutdown_hooks.is_empty() && !self.startup_hooks.needs_stop() {
+            self.startup_hooks.interrupt();
             return Ok(true);
         }
-        let completed =
-            crate::shutdown::run_with_cleanup_timeout(cx, allowance, self.run_shutdown_hooks())
-                .await?
-                .is_some();
+        let completed = match crate::shutdown::run_with_cleanup_timeout(
+            cx,
+            allowance,
+            self.run_shutdown_hooks(),
+        )
+        .await
+        {
+            Ok(result) => result.is_some(),
+            Err(error) => {
+                // A missing timer cannot authorize teardown, but startup must
+                // still stop before a later owner resumes or discards cleanup.
+                self.startup_hooks.interrupt();
+                return Err(error);
+            }
+        };
         if !completed {
             self.discard_shutdown_hooks();
         }
@@ -4620,6 +5016,7 @@ impl App {
     /// so one unwinding destructor cannot prevent later resources from release.
     /// Returns the number of callbacks whose destruction was attempted.
     pub fn discard_shutdown_hooks(&self) -> usize {
+        self.startup_hooks.interrupt();
         self.shutdown_hooks.discard_all()
     }
 
@@ -4632,15 +5029,32 @@ impl App {
     pub fn transfer_shutdown_hooks(&self, controller: &ShutdownController) {
         // take_cleanups returns LIFO; the controller expects registration order.
         // This also transfers a retained future after an interrupted drain.
-        for hook in self.shutdown_hooks.take_cleanups().into_iter().rev() {
-            controller.register_async_hook(hook);
+        let mut callbacks = self.shutdown_hooks.take_cleanups();
+        if callbacks.is_empty() && self.startup_hooks.needs_stop() {
+            // A pending startup also needs an owner when no explicit teardown
+            // was registered. The controller must not leave that work live.
+            callbacks.push(Box::new(|| Box::pin(std::future::ready(()))));
+        }
+        for hook in callbacks.into_iter().rev() {
+            let startup = TransferredStartup(Arc::clone(&self.startup_hooks));
+            controller.register_async_hook(Box::new(move || {
+                let startup = startup.stop();
+                if startup.is_complete() {
+                    hook()
+                } else {
+                    Box::pin(async move {
+                        startup.stop().await;
+                        hook().await;
+                    })
+                }
+            }));
         }
     }
 
     /// Returns the number of pending startup hooks.
     #[must_use]
     pub fn pending_startup_hooks(&self) -> usize {
-        self.startup_hooks.lock().len()
+        self.startup_hooks.pending_count()
     }
 
     /// Returns the number of pending shutdown hooks.
@@ -4658,7 +5072,7 @@ impl std::fmt::Debug for App {
             .field("middleware", &self.middleware.len())
             .field("state", &self.state)
             .field("exception_handlers", &self.exception_handlers)
-            .field("startup_hooks", &self.startup_hooks.lock().len())
+            .field("startup_hooks", &self.pending_startup_hooks())
             .field("shutdown_hooks", &self.pending_shutdown_hooks())
             .finish()
     }
