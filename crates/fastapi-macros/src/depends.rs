@@ -213,10 +213,12 @@ fn provider_inputs(
         None
     };
     let setup = crate::route::typed_json_plan(&parameters, form_media);
-    let mut plan = ProviderInputs::default();
-    plan.setup = setup.clone();
+    let mut plan = ProviderInputs {
+        setup: setup.clone(),
+        ..ProviderInputs::default()
+    };
     if !parameters.is_empty() {
-        let error_conversions = parameters.iter().any(|parameter| !form.model.is_some_and(|(index, _)| index == parameter.index)).then(|| quote! {
+        let error_conversions = parameters.iter().any(|parameter| form.model.is_none_or(|(index, _)| index != parameter.index)).then(|| quote! {
             use fastapi_core::extract::json_body::{ProviderExtractorError as _, ProviderReadError as _, ProviderFieldError as _};
         });
         plan.extraction.push(quote! {
