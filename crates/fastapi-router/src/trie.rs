@@ -367,30 +367,9 @@ impl ParamInfo {
 #[must_use]
 pub fn extract_path_params(path: &str) -> Vec<ParamInfo> {
     path.split('/')
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| {
-            if s.starts_with('{') && s.ends_with('}') {
-                let inner = &s[1..s.len() - 1];
-                // Check for {*name} wildcard syntax (catch-all)
-                if let Some(name) = inner.strip_prefix('*') {
-                    return Some(ParamInfo::new(name, Converter::Path));
-                }
-                let (name, converter) = if let Some(pos) = inner.find(':') {
-                    let conv = match &inner[pos + 1..] {
-                        "int" => Converter::Int,
-                        "float" => Converter::Float,
-                        "uuid" => Converter::Uuid,
-                        "path" => Converter::Path,
-                        _ => Converter::Str,
-                    };
-                    (&inner[..pos], conv)
-                } else {
-                    (inner, Converter::Str)
-                };
-                Some(ParamInfo::new(name, converter))
-            } else {
-                None
-            }
+        .filter_map(|segment| match parse_path_segment(segment) {
+            PathSegment::Param { name, converter } => Some(ParamInfo::new(name, converter)),
+            PathSegment::Static(_) => None,
         })
         .collect()
 }
@@ -1298,37 +1277,38 @@ enum PathSegment<'a> {
     Param { name: &'a str, converter: Converter },
 }
 
+fn parse_path_segment(segment: &str) -> PathSegment<'_> {
+    if segment.starts_with('{') && segment.ends_with('}') {
+        let inner = &segment[1..segment.len() - 1];
+        if let Some(name) = inner.strip_prefix('*') {
+            return PathSegment::Param {
+                name,
+                converter: Converter::Path,
+            };
+        }
+        let (name, converter) = if let Some((name, converter)) = inner.split_once(':') {
+            let converter = match converter {
+                "int" => Converter::Int,
+                "float" => Converter::Float,
+                "uuid" => Converter::Uuid,
+                "path" => Converter::Path,
+                _ => Converter::Str,
+            };
+            (name, converter)
+        } else {
+            (inner, Converter::Str)
+        };
+        PathSegment::Param { name, converter }
+    } else {
+        PathSegment::Static(segment)
+    }
+}
+
 fn parse_path(path: &str) -> Vec<PathSegment<'_>> {
     let mut segments: Vec<_> = path
         .split('/')
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            if s.starts_with('{') && s.ends_with('}') {
-                let inner = &s[1..s.len() - 1];
-                // Check for {*name} wildcard syntax (catch-all)
-                if let Some(name) = inner.strip_prefix('*') {
-                    return PathSegment::Param {
-                        name,
-                        converter: Converter::Path,
-                    };
-                }
-                let (name, converter) = if let Some(pos) = inner.find(':') {
-                    let conv = match &inner[pos + 1..] {
-                        "int" => Converter::Int,
-                        "float" => Converter::Float,
-                        "uuid" => Converter::Uuid,
-                        "path" => Converter::Path,
-                        _ => Converter::Str,
-                    };
-                    (&inner[..pos], conv)
-                } else {
-                    (inner, Converter::Str)
-                };
-                PathSegment::Param { name, converter }
-            } else {
-                PathSegment::Static(s)
-            }
-        })
+        .map(parse_path_segment)
         .collect();
     // Empty interior segments retain their existing normalization. Terminal
     // separators are route identity: /items, /items/ and /items// are distinct.
@@ -1417,7 +1397,6 @@ fn paths_conflict(a: &str, b: &str) -> bool {
         return false;
     }
     let min_len = a_segments.len().min(b_segments.len());
-    let mut param_mismatch = false;
 
     for (left, right) in a_segments.iter().take(min_len).zip(b_segments.iter()) {
         match (left, right) {
@@ -1431,20 +1410,7 @@ fn paths_conflict(a: &str, b: &str) -> bool {
                 // Static segments take priority over params, so this is not a conflict.
                 return false;
             }
-            (
-                PathSegment::Param {
-                    name: left_name,
-                    converter: left_conv,
-                },
-                PathSegment::Param {
-                    name: right_name,
-                    converter: right_conv,
-                },
-            ) => {
-                if left_name != right_name || left_conv != right_conv {
-                    param_mismatch = true;
-                }
-            }
+            (PathSegment::Param { .. }, PathSegment::Param { .. }) => {}
         }
     }
 
@@ -1452,10 +1418,9 @@ fn paths_conflict(a: &str, b: &str) -> bool {
         return true;
     }
 
-    if param_mismatch {
-        return true;
-    }
-
+    // Shared capture nodes keep route-specific names and converters at their
+    // terminals. Different depths can overlap only when the shorter pattern
+    // ends in a catch-all; a renamed prefix alone is not an ambiguity.
     if a_has_path && a_segments.len() == min_len {
         return true;
     }
@@ -2136,12 +2101,87 @@ mod tests {
     }
 
     #[test]
-    fn conflict_param_name_mismatch_across_lengths() {
-        let mut router = Router::new();
-        router.add(route(Method::Get, "/users/{id}/posts")).unwrap();
+    fn different_depths_keep_independent_parameter_contracts() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        for (short, long, short_value, long_value) in [
+            ("/users/{user_id}", "/users/{id}/posts", "alice", "42"),
+            ("/users/{user_id:uuid}", "/users/{id:int}/posts", uuid, "42"),
+            ("/users/{user_id:int}", "/users/{id}/posts", "42", "alice"),
+        ] {
+            for reverse in [false, true] {
+                let mut routes = [route(Method::Get, short), route(Method::Get, long)];
+                if reverse {
+                    routes.reverse();
+                }
+                let mut router = Router::new();
+                for route in routes {
+                    router.add(route).unwrap();
+                }
 
-        let result = router.add(route(Method::Get, "/users/{user_id}"));
-        assert!(matches!(result, Err(RouteAddError::Conflict(_))));
+                let short_request = format!("/users/{short_value}");
+                let matched = router.match_path(&short_request, Method::Get).unwrap();
+                assert_eq!(matched.route.path, short);
+                assert_eq!(matched.params, [("user_id", short_value)]);
+                assert_eq!(matched.route_index(), usize::from(reverse));
+
+                let long_request = format!("/users/{long_value}/posts");
+                let matched = router.match_path(&long_request, Method::Get).unwrap();
+                assert_eq!(matched.route.path, long);
+                assert_eq!(matched.params, [("id", long_value)]);
+                assert_eq!(matched.route_index(), usize::from(!reverse));
+            }
+        }
+    }
+
+    #[test]
+    fn catchall_below_a_distinct_terminal_keeps_its_own_captures() {
+        for reverse in [false, true] {
+            let mut routes = [
+                route(Method::Get, "/users/{user_id:int}"),
+                route(Method::Get, "/users/{owner}/{*file}"),
+            ];
+            if reverse {
+                routes.reverse();
+            }
+            let mut router = Router::new();
+            for route in routes {
+                router.add(route).unwrap();
+            }
+            let short = router.match_path("/users/42", Method::Get).unwrap();
+            assert_eq!(short.params, [("user_id", "42")]);
+            let long = router
+                .match_path("/users/alice/a//b/", Method::Get)
+                .unwrap();
+            assert_eq!(long.params, [("owner", "alice"), ("file", "a//b/")]);
+            assert!(matches!(
+                router.lookup("/users/alice", Method::Get),
+                RouteLookup::NotFound
+            ));
+        }
+    }
+
+    #[test]
+    fn different_depths_still_reject_a_shorter_overlapping_catchall() {
+        for (short, long) in [
+            ("/users/{*rest}", "/users/{user_id}/posts"),
+            ("/users/{rest:path}", "/users/{user_id:int}/posts"),
+            ("/users/{owner}/{*rest}", "/users/{user_id}/{post_id}/edit"),
+        ] {
+            for reverse in [false, true] {
+                let mut patterns = [short, long];
+                if reverse {
+                    patterns.reverse();
+                }
+                let mut router = Router::new();
+                router.add(route(Method::Get, patterns[0])).unwrap();
+                assert!(matches!(
+                    router.add(route(Method::Get, patterns[1])),
+                    Err(RouteAddError::Conflict(_))
+                ));
+                assert_eq!(router.routes().len(), 1);
+                assert_eq!(router.routes()[0].path, patterns[0]);
+            }
+        }
     }
 
     #[test]
