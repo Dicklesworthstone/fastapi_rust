@@ -177,6 +177,27 @@ startup, and invoke the shutdown drain even when initialization fails. See
 [graceful application shutdown](deployment.md#graceful-application-shutdown) for
 the teardown deadline and cancellation contract.
 
+## Concurrent server ownership
+
+The concurrent `TcpServer` entry points admit each connection through the
+supplied asupersync `Cx`. A connection receives its own scheduler task identity
+and inherits that context's region, capability restrictions, and runtime budget.
+The supplied context must carry runtime task-admission authority. An unrelated
+ambient runtime cannot supply authority missing from it.
+
+The server retains connection task handles through graceful drain, forced close,
+and request-resource cleanup. It waits for task retirement even after the
+server's own context has been cancelled. Callers can begin application teardown
+after that wait. Parent task cancellation stops admission and starts the drain
+sequence; region cancellation also reaches connections through asupersync's
+region tree.
+
+Connections join the supplied region. This does not create a separate region for
+each request. `ServerConfig::request_timeout` continues to bound handler work,
+including extraction, middleware, and function-scoped dependency cleanup.
+Response streaming and established WebSocket sessions retain their existing
+lifetime rules.
+
 ## Next Steps
 
 - [Routing](routing.md) - Define your API routes

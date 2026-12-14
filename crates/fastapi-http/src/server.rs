@@ -58,7 +58,7 @@ use crate::parser::{BodyLength, ParseError, ParseLimits, ParseStatus, Parser, St
 use crate::response::{ResponseWrite, ResponseWriter, WireResponse};
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use asupersync::net::{OwnedReadHalf, OwnedWriteHalf, TcpListener, TcpStream};
-use asupersync::runtime::{JoinHandle, Runtime, RuntimeHandle, SpawnError};
+use asupersync::runtime::{JoinError, Runtime, SpawnError, TaskHandle};
 use asupersync::signal::{GracefulOutcome, ShutdownController, ShutdownReceiver};
 use asupersync::stream::Stream;
 use asupersync::time::{SleepError, timeout, timeout_at};
@@ -4946,9 +4946,9 @@ async fn write_h2_response_frame(
 
 /// TCP server with asupersync integration.
 ///
-/// This server manages the lifecycle of connections and requests using
-/// asupersync's structured concurrency primitives. Each connection runs
-/// in its own region, and each request gets its own task with a budget.
+/// Concurrent connections run as tasks in the supplied context's region,
+/// inheriting its budget and capabilities. Each connection owns its request
+/// work through response delivery, cleanup, and task retirement.
 pub struct TcpServer {
     config: ServerConfig,
     request_counter: Arc<AtomicU64>,
@@ -4957,7 +4957,7 @@ pub struct TcpServer {
     /// Whether the server is draining (shutting down gracefully).
     draining: Arc<ShutdownController>,
     /// Handles to spawned connection tasks for graceful shutdown.
-    connection_handles: Mutex<Vec<JoinHandle<()>>>,
+    connection_handles: Mutex<Vec<TaskHandle<()>>>,
     /// Forces owned connection tasks to stop after their graceful drain budget.
     connection_abort: Arc<ConnectionAbort>,
     /// The current request retained by an owned App connection task for finalization.
@@ -5823,10 +5823,8 @@ impl TcpServer {
     /// then are force-closed and finalized within a second bounded cleanup period. Every
     /// connection task is joined before this method returns.
     ///
-    /// # Panics
-    ///
-    /// Panics if called outside of an asupersync runtime context (i.e. when
-    /// [`Runtime::current_handle()`] returns `None`).
+    /// Connection tasks inherit the supplied context's region, budget, and
+    /// capabilities. The context must support runtime task admission.
     pub async fn serve_app_concurrent(&self, cx: &Cx, app: Arc<App>) -> Result<(), ServerError> {
         let bind_addr = self.config.bind_addr.clone();
         let listener = TcpListener::bind(bind_addr).await?;
@@ -5865,10 +5863,8 @@ impl TcpServer {
     /// Runs the server on a specific listener for a concrete [`App`] with concurrent connection
     /// handling.
     ///
-    /// # Panics
-    ///
-    /// Panics if called outside of an asupersync runtime context (i.e. when
-    /// [`Runtime::current_handle()`] returns `None`).
+    /// Connection tasks inherit the supplied context's region, budget, and
+    /// capabilities. The context must support runtime task admission.
     pub async fn serve_on_app_concurrent(
         &self,
         cx: &Cx,
@@ -5905,14 +5901,10 @@ impl TcpServer {
         listener: TcpListener,
         app: Arc<App>,
     ) -> Result<(), ServerError> {
-        let runtime_handle = Runtime::current_handle()
-            .expect("serve_app_concurrent must be called inside an asupersync runtime");
         self.serve_connection_tasks(
             cx,
             |task| listener.poll_accept(task),
-            |stream, peer| {
-                self.spawn_connection_app_task(&runtime_handle, cx, stream, peer, Arc::clone(&app))
-            },
+            |stream, peer| self.spawn_connection_app_task(cx, stream, peer, Arc::clone(&app)),
         )
         .await
     }
@@ -5943,22 +5935,20 @@ impl TcpServer {
         Self::inline_stop_result(cx)
     }
 
-    /// Serves HTTP requests with concurrent connection handling using `RuntimeHandle::spawn`.
+    /// Serves HTTP requests with concurrent connection handling using [`Cx::spawn`].
     ///
-    /// Each accepted connection is spawned as an independent task on the current
-    /// asupersync runtime via [`RuntimeHandle`]. Task handles are tracked internally
-    /// through graceful draining, forced close, and bounded request cleanup. All
-    /// connection tasks are joined before returning, including after fatal accept errors.
+    /// Each accepted connection receives its admitted task context, inheriting
+    /// the supplied context's region, budget, and capabilities. Task handles are
+    /// retained through graceful draining, forced close, and bounded request
+    /// cleanup. All connection tasks retire before this returns, including after
+    /// fatal accept errors or parent cancellation.
     ///
     /// # Arguments
     ///
     /// * `cx` - The asupersync context for cancellation and tracing
     /// * `handler` - The request handler
     ///
-    /// # Panics
-    ///
-    /// Panics if called outside of an asupersync runtime context (i.e. when
-    /// [`Runtime::current_handle()`] returns `None`).
+    /// The supplied context must support runtime task admission.
     #[allow(clippy::too_many_lines)]
     pub async fn serve_concurrent<H, Fut>(&self, cx: &Cx, handler: H) -> Result<(), ServerError>
     where
@@ -5983,9 +5973,8 @@ impl TcpServer {
     /// This lets embedders choose the bind address, including an OS-assigned
     /// port, while retaining the server's connection ownership and shutdown.
     ///
-    /// # Panics
-    ///
-    /// Panics if called outside of an asupersync runtime context.
+    /// Connection tasks inherit the supplied context's region, budget, and
+    /// capabilities. The context must support runtime task admission.
     pub async fn serve_on_concurrent<H, Fut>(
         &self,
         cx: &Cx,
@@ -6000,7 +5989,7 @@ impl TcpServer {
             .await
     }
 
-    /// Accept loop that spawns connection handlers concurrently using `RuntimeHandle`.
+    /// Accept loop that spawns connection handlers in the supplied context's region.
     async fn accept_loop_concurrent<H, Fut>(
         &self,
         cx: &Cx,
@@ -6028,10 +6017,8 @@ impl TcpServer {
         Fut: Future<Output = Response> + Send + 'static,
         A: FnMut(&mut std::task::Context<'_>) -> Poll<io::Result<(TcpStream, SocketAddr)>>,
     {
-        let runtime_handle = Runtime::current_handle()
-            .expect("serve_concurrent must be called inside an asupersync runtime");
         self.serve_connection_tasks(cx, accept, |stream, peer| {
-            self.spawn_connection_task(&runtime_handle, cx, stream, peer, Arc::clone(&handler))
+            self.spawn_connection_task(cx, stream, peer, Arc::clone(&handler))
         })
         .await
     }
@@ -6044,7 +6031,7 @@ impl TcpServer {
     ) -> Result<(), ServerError>
     where
         A: FnMut(&mut std::task::Context<'_>) -> Poll<io::Result<(TcpStream, SocketAddr)>>,
-        S: Fn(TcpStream, SocketAddr) -> Result<JoinHandle<()>, SpawnError>,
+        S: Fn(TcpStream, SocketAddr) -> Result<TaskHandle<()>, SpawnError>,
     {
         let _owned_connections = ConnectionAbortGuard {
             abort: Arc::clone(&self.connection_abort),
@@ -6150,24 +6137,23 @@ impl TcpServer {
         result
     }
 
-    /// Spawns a connection handler task using [`RuntimeHandle::try_spawn`].
+    /// Spawns a connection handler task using the caller's runtime authority.
     ///
-    /// The parent server [`Cx`] is cloned into the task so shutdown and
-    /// cancellation propagate into per-connection I/O.
+    /// The factory receives the scheduler-admitted task context. Parent task
+    /// cancellation stops acceptance and drains these owned tasks; region
+    /// cancellation also reaches them through asupersync's region tree.
     fn spawn_connection_task<H, Fut>(
         &self,
-        handle: &RuntimeHandle,
         cx: &Cx,
         stream: TcpStream,
         peer_addr: SocketAddr,
         handler: Arc<H>,
-    ) -> Result<JoinHandle<()>, SpawnError>
+    ) -> Result<TaskHandle<()>, SpawnError>
     where
         H: Fn(RequestContext, &mut Request) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Response> + Send + 'static,
     {
         let config = self.config.clone();
-        let connection_cx = cx.clone();
         let request_counter = Arc::clone(&self.request_counter);
         let connection_counter = Arc::clone(&self.connection_counter);
         let connection_slot = ConnectionSlotGuard::new(connection_counter);
@@ -6176,7 +6162,7 @@ impl TcpServer {
         let abort = state.abort.subscribe();
         let cleanup_budget = self.config.drain_timeout;
 
-        handle.try_spawn(async move {
+        cx.spawn(move |connection_cx| async move {
             let _connection_slot = connection_slot;
             let connection = process_connection_owned(
                 &connection_cx,
@@ -6199,23 +6185,21 @@ impl TcpServer {
 
     fn spawn_connection_app_task(
         &self,
-        handle: &RuntimeHandle,
         cx: &Cx,
         stream: TcpStream,
         peer_addr: SocketAddr,
         app: Arc<App>,
-    ) -> Result<JoinHandle<()>, SpawnError> {
+    ) -> Result<TaskHandle<()>, SpawnError> {
         let mut server = self.clone_for_connection_task();
         let state = Arc::new(ConnectionState::new(Arc::clone(&self.draining)));
         server.connection_state = Some(Arc::clone(&state));
         self.connection_abort.register(&state);
         let abort = state.abort.subscribe();
         let cleanup_budget = self.config.drain_timeout;
-        let connection_cx = cx.clone();
         let connection_counter = Arc::clone(&self.connection_counter);
         let connection_slot = ConnectionSlotGuard::new(connection_counter);
 
-        handle.try_spawn(async move {
+        cx.spawn(move |connection_cx| async move {
             let _connection_slot = connection_slot;
             let connection =
                 server.handle_connection_app(&connection_cx, stream, peer_addr, app.as_ref());
@@ -6229,7 +6213,7 @@ impl TcpServer {
         })
     }
 
-    fn take_finished_connection_handles(&self) -> Vec<JoinHandle<()>> {
+    fn take_finished_connection_handles(&self) -> Vec<TaskHandle<()>> {
         if let Ok(mut handles) = self.connection_handles.lock() {
             let mut finished = Vec::new();
             let mut idx = 0;
@@ -6249,10 +6233,19 @@ impl TcpServer {
     /// Removes completed task handles from the tracking vector and reports any panics.
     async fn cleanup_completed_handles(&self, cx: &Cx) {
         for handle in self.take_finished_connection_handles() {
-            if let Err(payload) = CatchUnwind::new(handle).await {
-                let message = panic_payload_message(payload.as_ref());
-                cx.trace(&format!("Connection task panicked: {message}"));
-                eprintln!("Connection task panicked: {message}");
+            Self::join_connection_task(cx, handle).await;
+        }
+    }
+
+    /// Observe retirement even when the server's own context is cancelled.
+    /// Admission and terminal publication alone do not establish that the
+    /// scheduler has retired a connection and released its task resources.
+    async fn join_connection_task(cx: &Cx, mut handle: TaskHandle<()>) {
+        if let Err(error) = std::future::poll_fn(|task| handle.poll_join(task)).await {
+            let message = format!("Connection task failed: {error}");
+            cx.trace(&message);
+            if matches!(error, JoinError::Panicked(_)) {
+                eprintln!("{message}");
             }
         }
     }
@@ -6309,12 +6302,7 @@ impl TcpServer {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         for handle in handles {
-            if let Err(payload) = CatchUnwind::new(handle).await {
-                let message = panic_payload_message(payload.as_ref());
-                cx.trace(&format!(
-                    "Connection task panicked during shutdown: {message}"
-                ));
-            }
+            Self::join_connection_task(cx, handle).await;
         }
     }
 
@@ -11452,13 +11440,15 @@ mod tests {
             .worker_threads(2)
             .build()
             .expect("runtime build");
-        let handle = runtime.handle();
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
         let server = TcpServer::default();
         let (tx, rx) = mpsc::sync_channel(1);
 
-        let join = handle.spawn(async move {
-            tx.send(()).expect("completion signal should send");
-        });
+        let join = cx
+            .spawn(move |_| async move {
+                tx.send(()).expect("completion signal should send");
+            })
+            .expect("admit task");
 
         server
             .connection_handles
@@ -11472,7 +11462,7 @@ mod tests {
         // Generous deadline so the test does not flake on heavily-loaded CI
         // runners (e.g. macos-latest with the full workspace test suite
         // running in parallel) where the runtime may take longer to mark the
-        // JoinHandle finished after the task body returns.
+        // TaskHandle finished after the task body returns and retires.
         let deadline = StdInstant::now() + Duration::from_secs(5);
         loop {
             if server
@@ -11485,7 +11475,7 @@ mod tests {
             }
             assert!(
                 StdInstant::now() < deadline,
-                "JoinHandle should report completion after task exit"
+                "TaskHandle should report completion after task retirement"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -11510,12 +11500,14 @@ mod tests {
             .worker_threads(2)
             .build()
             .expect("runtime build");
-        let handle = runtime.handle();
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
         let server = TcpServer::default();
 
-        let join = handle.spawn(async move {
-            panic!("intentional panic to verify cleanup panics are observed");
-        });
+        let join = cx
+            .spawn(|_| async move {
+                panic!("intentional panic to verify cleanup panics are observed");
+            })
+            .expect("admit task");
 
         server
             .connection_handles
@@ -11550,6 +11542,171 @@ mod tests {
             .expect("connection handle mutex should not be poisoned")
             .len();
         assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn connection_tasks_use_admitted_context_and_inherit_the_explicit_parent() {
+        use asupersync::cx::{ChildRegionSpec, cap};
+        use asupersync::types::CapabilityBudget;
+
+        let reactor = asupersync::runtime::reactor::create_reactor().expect("reactor");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let root = Cx::current().expect("runtime context");
+            let budget = root
+                .budget_for_timeout(Duration::from_secs(60))
+                .with_poll_quota(1_000_000)
+                .with_cost_quota(1_000_000)
+                .with_priority(7);
+            let mut spec = ChildRegionSpec::inherit().with_budget(budget);
+            spec.capability_budget = Some(
+                CapabilityBudget::new()
+                    .with_memory_bytes(16 * 1024 * 1024)
+                    .with_io_bytes(1024 * 1024),
+            );
+            let region = root.open_child_region(spec).await.expect("child region");
+            let parent = {
+                let _restriction = region
+                    .cx()
+                    .restrict::<cap::CapSet<true, true, false, true, false>>()
+                    .set_current_restricted();
+                Cx::current().expect("restricted parent")
+            };
+            assert_ne!(parent.region_id(), root.region_id());
+            assert!(!parent.capabilities().entropy);
+
+            for app_mode in [false, true] {
+                let server = TcpServer::default();
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+                let mut client = TcpStream::connect(listener.local_addr().expect("address"))
+                    .await
+                    .expect("client");
+                let (stream, peer) = listener.accept().await.expect("accepted stream");
+                write_all(
+                    &mut client,
+                    b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("request");
+                let (observed, observation) = std::sync::mpsc::sync_channel(1);
+                let handler = move |ctx: RequestContext, _: &mut Request| {
+                    let observed = observed.clone();
+                    async move {
+                        observed
+                            .send((ctx.cx().clone(), Cx::current().expect("admitted task")))
+                            .expect("context observation");
+                        Response::ok()
+                    }
+                };
+                assert!(server.try_acquire_connection());
+                let mut task = if app_mode {
+                    let app = App::builder()
+                        .get("/", move |ctx, req| handler(ctx.clone(), req))
+                        .build();
+                    server.spawn_connection_app_task(&parent, stream, peer, Arc::new(app))
+                } else {
+                    server.spawn_connection_task(&parent, stream, peer, Arc::new(handler))
+                }
+                .expect("connection admission");
+                timeout(
+                    current_time(),
+                    Duration::from_secs(3),
+                    std::future::poll_fn(|cx| task.poll_join(cx)),
+                )
+                .await
+                .expect("connection retirement deadline")
+                .expect("connection outcome");
+                let (request_cx, admitted_cx) = observation.try_recv().expect("handler ran");
+                assert_eq!(request_cx.task_id(), task.task_id());
+                assert_eq!(request_cx.task_id(), admitted_cx.task_id());
+                assert_ne!(request_cx.task_id(), parent.task_id());
+                assert_eq!(request_cx.region_id(), parent.region_id());
+                assert_eq!(request_cx.capabilities(), parent.capabilities());
+                assert_eq!(admitted_cx.capabilities(), parent.capabilities());
+                assert_eq!(request_cx.capability_budget(), parent.capability_budget());
+                let inherited = request_cx.budget();
+                assert_eq!(inherited.meet(parent.budget()), inherited);
+                assert_eq!(inherited.deadline, parent.budget().deadline);
+                assert!(task.is_finished());
+                assert_eq!(server.current_connections(), 0);
+            }
+            region.close().await.expect("close child region");
+        });
+    }
+
+    #[test]
+    fn connection_join_waits_for_retirement_when_its_observer_is_cancelled() {
+        let runtime = asupersync::runtime::RuntimeBuilder::new()
+            .worker_threads(2)
+            .build()
+            .expect("runtime");
+        let parent = runtime.request_cx_with_budget(Budget::INFINITE);
+        let release = ShutdownController::new();
+        let mut released = release.subscribe();
+        let completed = Arc::new(AtomicBool::new(false));
+        let child_completed = Arc::clone(&completed);
+        let (started, waiting) = std::sync::mpsc::sync_channel(1);
+        let task = parent
+            .spawn(move |_| async move {
+                started.send(()).expect("task started");
+                released.wait().await;
+                child_completed.store(true, Ordering::SeqCst);
+            })
+            .expect("task admission");
+        waiting
+            .recv_timeout(Duration::from_secs(3))
+            .expect("task reached its wait");
+        let observer = Cx::for_testing();
+        observer.cancel_fast(asupersync::types::CancelKind::User);
+        let mut joined = std::pin::pin!(TcpServer::join_connection_task(&observer, task));
+        let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(joined.as_mut().poll(&mut poll).is_pending());
+        assert!(!completed.load(Ordering::SeqCst));
+        release.shutdown();
+        block_on(joined);
+        assert!(completed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn connection_admission_does_not_replace_missing_parent_authority() {
+        let reactor = asupersync::runtime::reactor::create_reactor().expect("reactor");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            for app_mode in [false, true] {
+                let server = TcpServer::default();
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+                let client = TcpStream::connect(listener.local_addr().expect("address"))
+                    .await
+                    .expect("client");
+                let (stream, peer) = listener.accept().await.expect("accepted stream");
+                assert!(server.try_acquire_connection());
+                let detached = Cx::for_testing();
+                let result = if app_mode {
+                    server.spawn_connection_app_task(
+                        &detached,
+                        stream,
+                        peer,
+                        Arc::new(App::builder().build()),
+                    )
+                } else {
+                    server.spawn_connection_task(
+                        &detached,
+                        stream,
+                        peer,
+                        Arc::new(|_: RequestContext, _: &mut Request| async { Response::ok() }),
+                    )
+                };
+                assert!(matches!(result, Err(SpawnError::RuntimeUnavailable)));
+                assert_eq!(server.current_connections(), 0);
+                drop(client);
+            }
+        });
     }
 
     #[test]
@@ -12823,6 +12980,7 @@ mod concurrent_shutdown_tests {
 
     struct RunningServer {
         server: Arc<TcpServer>,
+        parent: Cx,
         addr: SocketAddr,
         finished: mpsc::Receiver<Completion>,
         release_runtime: ShutdownController,
@@ -12883,6 +13041,7 @@ mod concurrent_shutdown_tests {
 
     enum ServeMode {
         Concurrent,
+        ConcurrentApp,
         FailAccept(Arc<AtomicBool>),
         Inline(ShutdownReceiver),
         Plain,
@@ -12918,7 +13077,7 @@ mod concurrent_shutdown_tests {
                 let cx = Cx::current().expect("runtime context");
                 let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
                 address_tx
-                    .send(listener.local_addr().expect("address"))
+                    .send((listener.local_addr().expect("address"), cx.clone()))
                     .expect("send address");
                 let result = match mode {
                     ServeMode::FailAccept(accept_failure) => {
@@ -12942,6 +13101,16 @@ mod concurrent_shutdown_tests {
                     ServeMode::Concurrent => {
                         thread_server
                             .accept_loop_concurrent(&cx, listener, Arc::new(handler))
+                            .await
+                    }
+                    ServeMode::ConcurrentApp => {
+                        let app = Arc::new(
+                            App::builder()
+                                .get("/", move |ctx, req| handler(ctx.clone(), req))
+                                .build(),
+                        );
+                        thread_server
+                            .serve_on_app_concurrent(&cx, listener, app)
                             .await
                     }
                     ServeMode::Plain => {
@@ -12993,11 +13162,13 @@ mod concurrent_shutdown_tests {
                 hold_runtime.wait().await;
             });
         });
+        let (addr, parent) = address_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("address and parent context");
         RunningServer {
             server,
-            addr: address_rx
-                .recv_timeout(Duration::from_secs(3))
-                .expect("address"),
+            parent,
+            addr,
             finished,
             release_runtime,
             thread: Some(thread),
@@ -13057,6 +13228,48 @@ mod concurrent_shutdown_tests {
             ["handler dropped", "cleanup", "server returned"]
         );
         fixture.join();
+    }
+
+    #[test]
+    fn parent_task_cancellation_finalizes_and_joins_owned_connections() {
+        for mode in [ServeMode::Concurrent, ServeMode::ConcurrentApp] {
+            let events = Events::default();
+            let handler_events = Arc::clone(&events);
+            let (started, waiting) = mpsc::channel();
+            let fixture = spawn_server(
+                Duration::from_millis(80),
+                move |ctx, _| {
+                    register_cleanup(&ctx, Arc::clone(&handler_events));
+                    let probe = DropEvent {
+                        events: Arc::clone(&handler_events),
+                        label: "handler dropped",
+                    };
+                    let started = started.clone();
+                    async move {
+                        let _probe = probe;
+                        started.send(()).expect("handler started");
+                        std::future::pending::<Response>().await
+                    }
+                },
+                Arc::clone(&events),
+                mode,
+            );
+            let mut client = fixture.connect();
+            waiting
+                .recv_timeout(Duration::from_secs(3))
+                .expect("handler reached its wait");
+            fixture.parent.cancel_with(
+                asupersync::types::CancelKind::User,
+                Some("parent task stopped"),
+            );
+            fixture.wait_for_return().expect("parent cancellation");
+            assert!(read_closed(&mut client).is_empty());
+            assert_eq!(
+                *events.lock().expect("events"),
+                ["handler dropped", "cleanup", "server returned"]
+            );
+            fixture.join();
+        }
     }
 
     #[test]
