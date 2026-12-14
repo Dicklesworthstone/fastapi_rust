@@ -28,6 +28,7 @@ use asupersync::stream::Stream;
 pub use fastapi_core::{
     DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BUFFER_SIZE, FileStream, StreamConfig, StreamError,
 };
+use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::pin::Pin;
@@ -38,6 +39,8 @@ use std::task::{Context, Poll};
 /// Cancellation and source failures are returned once before the stream ends.
 /// The wrapped stream is dropped before that failure is observed by the caller,
 /// and it is never polled again after a failure or normal completion.
+/// Cancellation wakes an idle source's consumer and takes precedence over output
+/// produced by the same poll that observes cancellation.
 ///
 /// This enables handling of:
 /// - Client disconnects
@@ -46,6 +49,7 @@ use std::task::{Context, Poll};
 pub struct CancelAwareStream<S> {
     inner: Option<S>,
     cx: Cx,
+    cancellation: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     cancelled: bool,
 }
 
@@ -55,6 +59,7 @@ impl<S> CancelAwareStream<S> {
         Self {
             inner: Some(inner),
             cx,
+            cancellation: None,
             cancelled: false,
         }
     }
@@ -64,6 +69,34 @@ impl<S> CancelAwareStream<S> {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled
     }
+
+    fn finish(&mut self) {
+        let source = self.inner.take();
+        self.cancellation = None;
+        drop(source);
+    }
+
+    fn fail<T>(&mut self, error: StreamError) -> Poll<Option<Result<T, StreamError>>> {
+        self.cancelled = matches!(&error, StreamError::Cancelled);
+        self.finish();
+        Poll::Ready(Some(Err(error)))
+    }
+
+    fn poll_cancelled(&mut self, task: &mut Context<'_>) -> bool {
+        if self.cx.is_cancel_requested() {
+            return true;
+        }
+        if self.cancellation.is_none() {
+            let context = self.cx.clone();
+            self.cancellation = Some(Box::pin(async move { context.cancelled().await }));
+        }
+        self.cancellation
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .poll(task)
+            .is_ready()
+    }
 }
 
 impl<S, T> Stream for CancelAwareStream<S>
@@ -72,27 +105,29 @@ where
 {
     type Item = Result<T, StreamError>;
 
-    fn poll_next(mut self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.inner.is_none() {
+    fn poll_next(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.inner.is_none() {
             return Poll::Ready(None);
         }
 
-        if self.cx.is_cancel_requested() {
-            self.cancelled = true;
-            drop(self.inner.take());
-            return Poll::Ready(Some(Err(StreamError::Cancelled)));
+        if this.poll_cancelled(ctx) {
+            return this.fail(StreamError::Cancelled);
         }
 
-        match Pin::new(self.inner.as_mut().expect("active stream owns its source")).poll_next(ctx) {
+        let next =
+            Pin::new(this.inner.as_mut().expect("active stream owns its source")).poll_next(ctx);
+        // The producer may request cancellation while returning data or EOF.
+        // Neither is successful response progress once cancellation wins.
+        if this.cx.is_cancel_requested() {
+            return this.fail(StreamError::Cancelled);
+        }
+        match next {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Ok(item))) => Poll::Ready(Some(Ok(item))),
-            Poll::Ready(Some(Err(error))) => {
-                self.cancelled = matches!(&error, StreamError::Cancelled);
-                drop(self.inner.take());
-                Poll::Ready(Some(Err(error)))
-            }
+            Poll::Ready(Some(Err(error))) => this.fail(error),
             Poll::Ready(None) => {
-                drop(self.inner.take());
+                this.finish();
                 Poll::Ready(None)
             }
         }
@@ -540,6 +575,221 @@ mod tests {
                     Poll::Ready(None)
                 ));
             }
+        }
+    }
+
+    mod cancellation_wake {
+        use super::*;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        #[derive(Default)]
+        struct WakeCount(AtomicUsize);
+
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        #[derive(Default)]
+        struct SourceCounts {
+            polls: AtomicUsize,
+            drops: AtomicUsize,
+        }
+
+        #[derive(Clone, Copy)]
+        enum Step {
+            Pending,
+            Item,
+            End,
+            Error,
+        }
+
+        struct Source {
+            step: Step,
+            cancel: Option<Cx>,
+            prefix: bool,
+            counts: Arc<SourceCounts>,
+        }
+
+        impl Source {
+            fn new(step: Step, counts: &Arc<SourceCounts>) -> Self {
+                Self {
+                    step,
+                    cancel: None,
+                    prefix: false,
+                    counts: Arc::clone(counts),
+                }
+            }
+        }
+
+        impl Stream for Source {
+            type Item = Result<Vec<u8>, StreamError>;
+
+            fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                let this = self.get_mut();
+                this.counts.polls.fetch_add(1, Ordering::SeqCst);
+                if std::mem::take(&mut this.prefix) {
+                    return Poll::Ready(Some(Ok(b"prefix".to_vec())));
+                }
+                if let Some(context) = &this.cancel {
+                    context.set_cancel_requested(true);
+                }
+                match this.step {
+                    Step::Pending => Poll::Pending,
+                    Step::Item => Poll::Ready(Some(Ok(b"must not escape".to_vec()))),
+                    Step::End => Poll::Ready(None),
+                    Step::Error => Poll::Ready(Some(Err(StreamError::BufferFull))),
+                }
+            }
+        }
+
+        impl Drop for Source {
+            fn drop(&mut self) {
+                self.counts.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        #[test]
+        fn cancellation_wakes_pending_source_with_latest_waker_and_fuses() {
+            let cx = Cx::for_testing();
+            let counts = Arc::new(SourceCounts::default());
+            let mut stream =
+                CancelAwareStream::new(Source::new(Step::Pending, &counts), cx.clone());
+            let first = Arc::new(WakeCount::default());
+            let latest = Arc::new(WakeCount::default());
+            let first_waker = Waker::from(Arc::clone(&first));
+            let latest_waker = Waker::from(Arc::clone(&latest));
+            for waker in [&first_waker, &latest_waker] {
+                assert!(
+                    Pin::new(&mut stream)
+                        .poll_next(&mut Context::from_waker(waker))
+                        .is_pending()
+                );
+            }
+
+            cx.set_cancel_requested(true);
+            assert_eq!(first.0.load(Ordering::SeqCst), 0);
+            assert!(latest.0.load(Ordering::SeqCst) > 0);
+            let mut task = Context::from_waker(&latest_waker);
+            assert!(matches!(
+                Pin::new(&mut stream).poll_next(&mut task),
+                Poll::Ready(Some(Err(StreamError::Cancelled)))
+            ));
+            assert!(stream.is_cancelled());
+            assert_eq!(counts.polls.load(Ordering::SeqCst), 2);
+            assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+            for _ in 0..2 {
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_next(&mut task),
+                    Poll::Ready(None)
+                ));
+            }
+            assert_eq!(counts.polls.load(Ordering::SeqCst), 2);
+            assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn cancellation_during_source_poll_overrides_every_output() {
+            for step in [Step::Pending, Step::Item, Step::End, Step::Error] {
+                let cx = Cx::for_testing();
+                let counts = Arc::new(SourceCounts::default());
+                let mut source = Source::new(step, &counts);
+                source.cancel = Some(cx.clone());
+                let mut stream = CancelAwareStream::new(source, cx);
+                let mut task = Context::from_waker(Waker::noop());
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_next(&mut task),
+                    Poll::Ready(Some(Err(StreamError::Cancelled)))
+                ));
+                assert!(stream.is_cancelled());
+                assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_next(&mut task),
+                    Poll::Ready(None)
+                ));
+                assert_eq!(counts.polls.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        #[test]
+        fn terminal_and_dropped_wrappers_unregister_only_their_own_waiter() {
+            for step in [Step::End, Step::Error, Step::Pending] {
+                let cx = Cx::for_testing();
+                let counts = Arc::new(SourceCounts::default());
+                let body_wakes = Arc::new(WakeCount::default());
+                let other_wakes = Arc::new(WakeCount::default());
+                let body_waker = Waker::from(Arc::clone(&body_wakes));
+                let other_waker = Waker::from(Arc::clone(&other_wakes));
+                let mut other = Box::pin(cx.cancelled());
+                assert!(
+                    other
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&other_waker))
+                        .is_pending()
+                );
+                let mut stream = CancelAwareStream::new(Source::new(step, &counts), cx.clone());
+                let next = Pin::new(&mut stream).poll_next(&mut Context::from_waker(&body_waker));
+                match step {
+                    Step::End => assert!(matches!(next, Poll::Ready(None))),
+                    Step::Error => assert!(matches!(
+                        next,
+                        Poll::Ready(Some(Err(StreamError::BufferFull)))
+                    )),
+                    Step::Pending => assert!(next.is_pending()),
+                    Step::Item => unreachable!(),
+                }
+                drop(stream);
+                assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+                cx.set_cancel_requested(true);
+                assert_eq!(body_wakes.0.load(Ordering::SeqCst), 0);
+                assert!(other_wakes.0.load(Ordering::SeqCst) > 0);
+                assert!(
+                    other
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&other_waker))
+                        .is_ready()
+                );
+            }
+        }
+
+        #[test]
+        fn cancellation_at_eof_cannot_publish_a_chunked_success_terminator() {
+            let cx = Cx::for_testing();
+            let counts = Arc::new(SourceCounts::default());
+            let mut source = Source::new(Step::End, &counts);
+            source.prefix = true;
+            source.cancel = Some(cx.clone());
+            let response = fastapi_core::Response::ok().body(
+                fastapi_core::ResponseBody::try_stream(CancelAwareStream::new(source, cx)),
+            );
+            let crate::ResponseWrite::Stream(mut wire) =
+                crate::ResponseWriter::new().write(response)
+            else {
+                panic!("streaming response expected");
+            };
+            let mut task = Context::from_waker(Waker::noop());
+            let mut bytes = Vec::new();
+            for _ in 0..2 {
+                let Poll::Ready(Some(Ok(chunk))) = Pin::new(&mut wire).poll_next(&mut task) else {
+                    panic!("response head and prefix expected");
+                };
+                bytes.extend(chunk);
+            }
+            assert!(bytes.ends_with(b"6\r\nprefix\r\n"));
+            assert!(matches!(
+                Pin::new(&mut wire).poll_next(&mut task),
+                Poll::Ready(Some(Err(_)))
+            ));
+            assert!(!bytes.ends_with(b"0\r\n\r\n"));
+            assert!(matches!(
+                Pin::new(&mut wire).poll_next(&mut task),
+                Poll::Ready(None)
+            ));
+            assert_eq!(counts.polls.load(Ordering::SeqCst), 2);
+            assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
         }
     }
 

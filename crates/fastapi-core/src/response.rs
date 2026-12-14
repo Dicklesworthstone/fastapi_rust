@@ -518,6 +518,7 @@ pub struct FileStream {
     offset: u64,
     pending_read: Option<PendingFileRead>,
     cx: Option<asupersync::Cx>,
+    cancellation: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     config: StreamConfig,
     state: FileStreamState,
     yield_before_read: bool,
@@ -595,6 +596,7 @@ impl FileStream {
             offset: 0,
             pending_read: None,
             cx: None,
+            cancellation: None,
             config,
             state: FileStreamState::Ready,
             yield_before_read: false,
@@ -604,6 +606,7 @@ impl FileStream {
     /// Attach explicit request cancellation tracking.
     #[must_use]
     pub fn with_context(mut self, cx: asupersync::Cx) -> Self {
+        self.cancellation = None;
         self.cx = Some(cx);
         self
     }
@@ -666,10 +669,39 @@ impl FileStream {
         self.state == FileStreamState::Complete
     }
 
+    fn poll_cancelled(&mut self, task: &mut Context<'_>) -> bool {
+        let Some(context) = &self.cx else {
+            return false;
+        };
+        if context.is_cancel_requested() {
+            return true;
+        }
+        if self.cancellation.is_none() {
+            let context = context.clone();
+            self.cancellation = Some(Box::pin(async move { context.cancelled().await }));
+        }
+        self.cancellation
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .poll(task)
+            .is_ready()
+    }
+
+    fn finish(&mut self, state: FileStreamState) {
+        self.state = state;
+        // Remove every resource before a user waker destructor can unwind.
+        // Locals still release the read and file if waiter retirement panics.
+        let read = self.pending_read.take();
+        let file = self.file.take();
+        let cancellation = self.cancellation.take();
+        drop(cancellation);
+        drop(read);
+        drop(file);
+    }
+
     fn fail(&mut self, error: StreamError) -> Poll<Option<Result<Vec<u8>, StreamError>>> {
-        self.state = FileStreamState::Failed;
-        self.pending_read = None;
-        self.file = None;
+        self.finish(FileStreamState::Failed);
         Poll::Ready(Some(Err(error)))
     }
 }
@@ -704,17 +736,12 @@ impl Stream for FileStream {
         ) {
             return Poll::Ready(None);
         }
-        if this
-            .cx
-            .as_ref()
-            .is_some_and(asupersync::Cx::is_cancel_requested)
-        {
+        if this.poll_cancelled(ctx) {
             return this.fail(StreamError::Cancelled);
         }
         this.state = FileStreamState::Streaming;
         if this.remaining == 0 {
-            this.state = FileStreamState::Complete;
-            this.file = None;
+            this.finish(FileStreamState::Complete);
             return Poll::Ready(None);
         }
         if std::mem::take(&mut this.yield_before_read) {
@@ -722,7 +749,7 @@ impl Stream for FileStream {
             return Poll::Pending;
         }
         let result = if let Some(read) = &mut this.pending_read {
-            std::task::ready!(read.as_mut().poll(ctx))
+            read.as_mut().poll(ctx)
         } else {
             // Match the runtime file adapter's per-syscall ceiling as well as
             // the caller's chunk budget, even for very large configured chunks.
@@ -739,7 +766,7 @@ impl Stream for FileStream {
             buffer.resize(to_read, 0);
             let file = this.file.as_ref().expect("unfinished stream owns its file");
             if asupersync::Cx::current().is_none() {
-                read_file_chunk(file, buffer, this.offset)
+                Poll::Ready(read_file_chunk(file, buffer, this.offset))
             } else {
                 let file = Arc::clone(file);
                 let offset = this.offset;
@@ -747,9 +774,19 @@ impl Stream for FileStream {
                     read_file_chunk(&file, buffer, offset)
                 });
                 let read = this.pending_read.insert(Box::pin(future));
-                std::task::ready!(read.as_mut().poll(ctx))
+                read.as_mut().poll(ctx)
             }
         };
+        // A completed or pending read must not hide cancellation of the
+        // explicitly bound request, even when polled under another context.
+        if this
+            .cx
+            .as_ref()
+            .is_some_and(asupersync::Cx::is_cancel_requested)
+        {
+            return this.fail(StreamError::Cancelled);
+        }
+        let result = std::task::ready!(result);
         this.pending_read = None;
         match result {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
@@ -5188,6 +5225,272 @@ mod tests {
             "fastapi-file-body-{label}-{}-{timestamp}-{id}",
             std::process::id()
         ))
+    }
+
+    mod file_cancellation_wake {
+        use super::*;
+        use asupersync::Cx;
+        use std::task::{Wake, Waker};
+
+        #[derive(Default)]
+        struct WakeCount(AtomicUsize);
+
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        #[derive(Default)]
+        struct ReadCounts {
+            polls: AtomicUsize,
+            drops: AtomicUsize,
+        }
+
+        #[derive(Clone, Copy)]
+        enum ReadStep {
+            Pending,
+            Bytes,
+            Empty,
+            Error,
+            Interrupted,
+        }
+
+        struct ControlledRead {
+            step: ReadStep,
+            cancel: Option<Cx>,
+            counts: Arc<ReadCounts>,
+        }
+
+        impl Future for ControlledRead {
+            type Output = io::Result<Vec<u8>>;
+
+            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+                self.counts.polls.fetch_add(1, Ordering::SeqCst);
+                if let Some(context) = &self.cancel {
+                    context.set_cancel_requested(true);
+                }
+                match self.step {
+                    ReadStep::Pending => Poll::Pending,
+                    ReadStep::Bytes => Poll::Ready(Ok(b"abc".to_vec())),
+                    ReadStep::Empty => Poll::Ready(Ok(Vec::new())),
+                    ReadStep::Error => Poll::Ready(Err(io::Error::other("read failed"))),
+                    ReadStep::Interrupted => Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "interrupted",
+                    ))),
+                }
+            }
+        }
+
+        impl Drop for ControlledRead {
+            fn drop(&mut self) {
+                self.counts.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn file_with_read(cx: &Cx, step: ReadStep, cancel: bool) -> (FileStream, Arc<ReadCounts>) {
+            let path = file_stream_fixture("cancel-wake");
+            std::fs::write(&path, b"abc").unwrap();
+            let mut stream = FileStream::open(path, cx.clone(), StreamConfig::new()).unwrap();
+            let counts = Arc::new(ReadCounts::default());
+            // Control readiness at the pending-read boundary while exercising
+            // the real file owner and native cancellation registration.
+            stream.pending_read = Some(Box::pin(ControlledRead {
+                step,
+                cancel: cancel.then(|| cx.clone()),
+                counts: Arc::clone(&counts),
+            }));
+            (stream, counts)
+        }
+
+        #[test]
+        fn pending_read_is_woken_by_its_explicit_request_context() {
+            let owner = Cx::for_testing();
+            let ambient = Cx::for_testing();
+            let _ambient = Cx::set_current(Some(ambient.clone()));
+            let (mut stream, counts) = file_with_read(&owner, ReadStep::Pending, false);
+            let file = Arc::downgrade(stream.file.as_ref().unwrap());
+            let first = Arc::new(WakeCount::default());
+            let latest = Arc::new(WakeCount::default());
+            let first_waker = Waker::from(Arc::clone(&first));
+            let latest_waker = Waker::from(Arc::clone(&latest));
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_next(&mut Context::from_waker(&first_waker))
+                    .is_pending()
+            );
+            ambient.set_cancel_requested(true);
+            assert_eq!(first.0.load(Ordering::SeqCst), 0);
+            let mut task = Context::from_waker(&latest_waker);
+            assert!(Pin::new(&mut stream).poll_next(&mut task).is_pending());
+            owner.set_cancel_requested(true);
+            assert_eq!(first.0.load(Ordering::SeqCst), 0);
+            assert!(latest.0.load(Ordering::SeqCst) > 0);
+            assert!(matches!(
+                Pin::new(&mut stream).poll_next(&mut task),
+                Poll::Ready(Some(Err(StreamError::Cancelled)))
+            ));
+            assert!(file.upgrade().is_none());
+            assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+            assert!(!stream.is_complete());
+            assert!(matches!(
+                Pin::new(&mut stream).poll_next(&mut task),
+                Poll::Ready(None)
+            ));
+            assert_eq!(counts.polls.load(Ordering::SeqCst), 2);
+            assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn cancellation_during_read_overrides_pending_bytes_eof_and_errors() {
+            for step in [
+                ReadStep::Pending,
+                ReadStep::Bytes,
+                ReadStep::Empty,
+                ReadStep::Error,
+                ReadStep::Interrupted,
+            ] {
+                let cx = Cx::for_testing();
+                let (mut stream, counts) = file_with_read(&cx, step, true);
+                let file = Arc::downgrade(stream.file.as_ref().unwrap());
+                let mut task = Context::from_waker(Waker::noop());
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_next(&mut task),
+                    Poll::Ready(Some(Err(StreamError::Cancelled)))
+                ));
+                assert_eq!(stream.remaining(), 3);
+                assert_eq!(stream.offset, 0);
+                assert!(file.upgrade().is_none());
+                assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_next(&mut task),
+                    Poll::Ready(None)
+                ));
+                assert_eq!(counts.polls.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        #[test]
+        fn completion_failure_and_drop_unregister_only_the_file_waiter() {
+            for step in [
+                ReadStep::Bytes,
+                ReadStep::Empty,
+                ReadStep::Error,
+                ReadStep::Pending,
+            ] {
+                let cx = Cx::for_testing();
+                let (mut stream, counts) = file_with_read(&cx, step, false);
+                let file = Arc::downgrade(stream.file.as_ref().unwrap());
+                let body_wakes = Arc::new(WakeCount::default());
+                let other_wakes = Arc::new(WakeCount::default());
+                let body_waker = Waker::from(Arc::clone(&body_wakes));
+                let other_waker = Waker::from(Arc::clone(&other_wakes));
+                let mut other = Box::pin(cx.cancelled());
+                assert!(
+                    other
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&other_waker))
+                        .is_pending()
+                );
+                let mut task = Context::from_waker(&body_waker);
+                let next = Pin::new(&mut stream).poll_next(&mut task);
+                match step {
+                    ReadStep::Bytes => {
+                        assert!(
+                            matches!(next, Poll::Ready(Some(Ok(ref bytes))) if bytes == b"abc")
+                        );
+                        assert!(matches!(
+                            Pin::new(&mut stream).poll_next(&mut task),
+                            Poll::Ready(None)
+                        ));
+                        assert!(stream.is_complete());
+                    }
+                    ReadStep::Empty | ReadStep::Error => {
+                        assert!(matches!(next, Poll::Ready(Some(Err(StreamError::Io(_))))))
+                    }
+                    ReadStep::Pending => assert!(next.is_pending()),
+                    ReadStep::Interrupted => unreachable!(),
+                }
+                drop(stream);
+                assert!(file.upgrade().is_none());
+                assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+                cx.set_cancel_requested(true);
+                assert_eq!(body_wakes.0.load(Ordering::SeqCst), 0);
+                assert!(other_wakes.0.load(Ordering::SeqCst) > 0);
+                assert!(
+                    other
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&other_waker))
+                        .is_ready()
+                );
+            }
+        }
+
+        struct PanicDropWake(Arc<AtomicUsize>);
+
+        impl Wake for PanicDropWake {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        impl Drop for PanicDropWake {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                panic!("cancellation waker destructor panicked");
+            }
+        }
+
+        #[test]
+        fn terminal_release_survives_a_cancellation_waker_destructor_panic() {
+            let cx = Cx::for_testing();
+            let (mut stream, counts) = file_with_read(&cx, ReadStep::Pending, false);
+            let file = Arc::downgrade(stream.file.as_ref().unwrap());
+            let waker_drops = Arc::new(AtomicUsize::new(0));
+            let waker = Waker::from(Arc::new(PanicDropWake(Arc::clone(&waker_drops))));
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_next(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            // The native waiter now owns the last waker references. Retiring
+            // that waiter exercises the destructor at the actual boundary.
+            drop(waker);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                stream.fail(StreamError::Cancelled)
+            }));
+            assert!(result.is_err());
+            assert_eq!(waker_drops.load(Ordering::SeqCst), 1);
+            assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+            assert!(file.upgrade().is_none());
+            assert!(matches!(
+                Pin::new(&mut stream).poll_next(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(None)
+            ));
+            assert_eq!(counts.polls.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn rebinding_a_file_context_unregisters_the_previous_waiter() {
+            let previous = Cx::for_testing();
+            let replacement = Cx::for_testing();
+            let (mut stream, counts) = file_with_read(&previous, ReadStep::Pending, false);
+            let wakes = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut task = Context::from_waker(&waker);
+            assert!(Pin::new(&mut stream).poll_next(&mut task).is_pending());
+            stream = stream.with_context(replacement.clone());
+            previous.set_cancel_requested(true);
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+            assert!(Pin::new(&mut stream).poll_next(&mut task).is_pending());
+            replacement.set_cancel_requested(true);
+            assert!(wakes.0.load(Ordering::SeqCst) > 0);
+            assert!(matches!(
+                Pin::new(&mut stream).poll_next(&mut task),
+                Poll::Ready(Some(Err(StreamError::Cancelled)))
+            ));
+            assert_eq!(counts.polls.load(Ordering::SeqCst), 2);
+            assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[test]

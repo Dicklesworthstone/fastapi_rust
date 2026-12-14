@@ -365,6 +365,15 @@ same fallible body contract:
   an unwinding panic does not prevent the remaining tasks or dependencies from
   being released.
 
+`fastapi_http::streaming::CancelAwareStream` registers a cancellation waiter on
+its explicit `Cx`, so cancellation wakes the consumer even when the producer is
+quiet and returns `Pending`. A `FileStream` bound with `with_context` uses the
+same rule while waiting for a file read. Cancellation observed during a source
+poll takes precedence over its bytes or EOF: the stream reports one
+`StreamError::Cancelled`, releases its source, and then remains finished.
+Completion and drop unregister only that stream's waiter, preserving other
+consumers of the same context. Rebinding a file stream replaces its old waiter.
+
 An explicit `Content-Length` on a stream is a contract: early EOF, excess bytes,
 and invalid or conflicting length declarations produce stream errors under the
 same rules. The producer is still checked for EOF after the declared byte count
