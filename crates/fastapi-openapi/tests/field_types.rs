@@ -375,6 +375,17 @@ fn defaulted_and_generic_aliases_keep_resolved_requiredness() {
         current_value: T,
     }
 
+    #[derive(Default, Serialize, Deserialize, JsonSchema)]
+    #[serde(default, deny_unknown_fields)]
+    struct Defaulted {
+        #[serde(alias = "old")]
+        current: String,
+        #[serde(alias = "count", skip_serializing)]
+        retries: u32,
+        #[serde(alias = "server", skip_deserializing)]
+        internal: bool,
+    }
+
     assert_input_contract::<Generic<u32>>(&[
         (json!({"old":7}), true),
         (json!({"currentValue":7}), true),
@@ -390,17 +401,6 @@ fn defaulted_and_generic_aliases_keep_resolved_requiredness() {
     ]);
     let generic: Generic<Maybe<u32>> = serde_json::from_value(json!({})).unwrap();
     assert_output_contract(&generic, &json!({"CURRENT_VALUE":null}));
-
-    #[derive(Default, Serialize, Deserialize, JsonSchema)]
-    #[serde(default, deny_unknown_fields)]
-    struct Defaulted {
-        #[serde(alias = "old")]
-        current: String,
-        #[serde(alias = "count", skip_serializing)]
-        retries: u32,
-        #[serde(alias = "server", skip_deserializing)]
-        internal: bool,
-    }
 
     assert_input_contract::<Defaulted>(&[
         (json!({}), true),
@@ -433,6 +433,14 @@ fn flattened_alias_groups_survive_maps_and_nested_composition() {
         inner: Inner,
     }
 
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    struct WithMap {
+        #[serde(alias = "old")]
+        current: String,
+        #[serde(flatten)]
+        counters: std::collections::BTreeMap<String, u32>,
+    }
+
     assert_input_contract::<Envelope>(&[
         (json!({"number":1,"old":"a"}), true),
         (json!({"id":1,"current":"a","memo":null}), true),
@@ -447,14 +455,6 @@ fn flattened_alias_groups_survive_maps_and_nested_composition() {
     assert_eq!(input["type"], "object");
     assert_eq!(input["allOf"].as_array().unwrap().len(), 3);
     assert_eq!(input["properties"]["old"], input["properties"]["current"]);
-
-    #[derive(Serialize, Deserialize, JsonSchema)]
-    struct WithMap {
-        #[serde(alias = "old")]
-        current: String,
-        #[serde(flatten)]
-        counters: std::collections::BTreeMap<String, u32>,
-    }
 
     assert_input_contract::<WithMap>(&[
         (json!({"old":"a","success":2}), true),
@@ -605,7 +605,7 @@ fn repeated_input_aliases_do_not_create_ambiguous_schema_branches() {
     #[derive(Serialize, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     struct Repeated {
-        #[serde(alias = "value", alias = "legacy", alias = "legacy")]
+        #[serde(alias = "value", alias = "legacy")]
         value: String,
     }
     assert_input_contract::<Repeated>(&[
@@ -614,6 +614,12 @@ fn repeated_input_aliases_do_not_create_ambiguous_schema_branches() {
         (json!({"value":"a","legacy":"a"}), false),
         (json!({}), false),
     ]);
+    let repeated = Repeated::output_schema()
+        .with_property_aliases(&[("value", &["value", "legacy", "legacy"])]);
+    assert_eq!(
+        serde_json::to_value(repeated).unwrap(),
+        serde_json::to_value(Repeated::input_schema()).unwrap()
+    );
 }
 
 #[test]
@@ -629,18 +635,6 @@ fn internally_tagged_alias_models_preserve_closed_and_flattened_payloads() {
     enum Newtype {
         Data(Closed),
     }
-    assert_input_contract::<Newtype>(&[
-        (json!({"kind":"Data","old":"a"}), true),
-        (json!({"kind":"Data","value":"a"}), true),
-        (json!({"kind":"Data"}), false),
-        (json!({"kind":"Data","old":"a","value":"a"}), false),
-        (json!({"kind":"Data","old":"a","extra":1}), false),
-    ]);
-    assert_output_contract(
-        &Newtype::Data(Closed { value: "a".into() }),
-        &json!({"kind":"Data","value":"a"}),
-    );
-
     #[derive(Serialize, Deserialize, JsonSchema)]
     struct Open {
         #[serde(alias = "old")]
@@ -656,6 +650,17 @@ fn internally_tagged_alias_models_preserve_closed_and_flattened_payloads() {
             inner: Open,
         },
     }
+    assert_input_contract::<Newtype>(&[
+        (json!({"kind":"Data","old":"a"}), true),
+        (json!({"kind":"Data","value":"a"}), true),
+        (json!({"kind":"Data"}), false),
+        (json!({"kind":"Data","old":"a","value":"a"}), false),
+        (json!({"kind":"Data","old":"a","extra":1}), false),
+    ]);
+    assert_output_contract(
+        &Newtype::Data(Closed { value: "a".into() }),
+        &json!({"kind":"Data","value":"a"}),
+    );
     assert_input_contract::<Flattened>(&[
         (json!({"kind":"Data","seq":1,"old":"a"}), true),
         (
