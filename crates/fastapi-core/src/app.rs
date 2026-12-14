@@ -4510,6 +4510,48 @@ impl App {
         self.shutdown_hooks.run_cleanups().await;
     }
 
+    /// Run shutdown hooks with an independent teardown deadline.
+    ///
+    /// The allowance starts when polled, after the server has drained and joined
+    /// its connections. Caller cancellation and an expired serving deadline do
+    /// not suppress cleanup. Returns `true` when all hooks have been attempted;
+    /// returns `false` when time expires, after releasing the pending hook and
+    /// every unstarted callback without invoking them. Hook panics remain isolated
+    /// as in [`Self::run_shutdown_hooks`].
+    ///
+    /// Dropping this future before completion preserves unfinished hooks on the
+    /// application for a later owner to resume. A missing timer also preserves
+    /// them; the final owner can call [`Self::discard_shutdown_hooks`] if it cannot
+    /// resume. A zero allowance discards hooks without requiring a timer. User
+    /// callbacks must yield cooperatively for the deadline to take effect.
+    pub async fn run_shutdown_hooks_bounded(
+        &self,
+        cx: &asupersync::Cx,
+        allowance: std::time::Duration,
+    ) -> Result<bool, asupersync::time::SleepError> {
+        if self.shutdown_hooks.is_empty() {
+            return Ok(true);
+        }
+        let completed =
+            crate::shutdown::run_with_cleanup_timeout(cx, allowance, self.run_shutdown_hooks())
+                .await?
+                .is_some();
+        if !completed {
+            self.discard_shutdown_hooks();
+        }
+        Ok(completed)
+    }
+
+    /// Release unfinished shutdown hooks without executing asynchronous work.
+    ///
+    /// Use this only after the final cleanup owner's allowance expires or its
+    /// required capability is unavailable. Each callback is dropped separately
+    /// so one unwinding destructor cannot prevent later resources from release.
+    /// Returns the number of callbacks whose destruction was attempted.
+    pub fn discard_shutdown_hooks(&self) -> usize {
+        self.shutdown_hooks.discard_all()
+    }
+
     /// Transfers shutdown hooks to a [`ShutdownController`].
     ///
     /// This moves all registered shutdown hooks to the controller, which

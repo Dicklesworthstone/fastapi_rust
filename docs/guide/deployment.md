@@ -60,7 +60,8 @@ use std::time::Duration;
 
 async fn run(app: App, mut shutdown: ShutdownReceiver) -> Result<(), ServeError> {
     let config = ServerConfig::new("0.0.0.0:8080")
-        .with_drain_timeout(Duration::from_secs(10));
+        .with_drain_timeout(Duration::from_secs(10))
+        .with_shutdown_timeout(Duration::from_secs(5));
     app.serve_with_shutdown(config, async {
         shutdown.wait().await;
     })
@@ -71,8 +72,30 @@ async fn run(app: App, mut shutdown: ShutdownReceiver) -> Result<(), ServeError>
 When the signal arrives, the server stops accepting connections. Active requests
 have the configured grace period to finish, followed by a separate cleanup
 budget for interrupted requests. The serving future joins the connection tasks
-before running application shutdown hooks. If the signal arrives during startup,
-the pending startup hook is dropped and registered shutdown hooks run.
+before running application shutdown hooks. The hooks receive their own
+`shutdown_timeout`, which defaults to five seconds and starts after the
+connections finish. This allowance remains available when the caller's context
+has been cancelled or its serving deadline has expired.
+
+An explicit signal, caller cancellation, or caller deadline can also interrupt
+startup or listener binding. Pending startup work is dropped before registered
+shutdown hooks run. Await the serving future through teardown so these hooks
+have a chance to release resources.
+
+Hooks run in reverse registration order. If their allowance expires, unfinished
+hooks and unstarted callbacks are released and serving returns
+`ServeError::ShutdownTimeout`. An earlier startup, bind, or server error remains
+the returned error even if cleanup also times out. Zero skips hook execution and
+releases their captured resources. Asynchronous hooks must yield; a synchronous
+callback that blocks its thread cannot be preempted by an async deadline.
+
+For application owners that do not use `AppServeExt`,
+`app.run_shutdown_hooks_bounded(&cx, allowance)` provides the same independent
+deadline. Dropping that drain before it completes retains the pending hook on
+the app so another owner can resume it without repeating completed work. Actual
+timeout discards the remaining hooks. A missing timer returns an error and
+retains hooks; a final owner unable to resume can explicitly call
+`app.discard_shutdown_hooks()`.
 
 For a listener obtained from a supervisor or bound to an ephemeral port, pass
 it to `app.serve_on_with_shutdown(listener, config, shutdown)`. The listener

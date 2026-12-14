@@ -61,7 +61,7 @@ use asupersync::net::{OwnedReadHalf, OwnedWriteHalf, TcpListener, TcpStream};
 use asupersync::runtime::{JoinHandle, Runtime, RuntimeHandle, SpawnError};
 use asupersync::signal::{GracefulOutcome, ShutdownController, ShutdownReceiver};
 use asupersync::stream::Stream;
-use asupersync::time::{timeout, timeout_at};
+use asupersync::time::{SleepError, timeout, timeout_at};
 use asupersync::{Budget, Cx, Time};
 use fastapi_core::app::App;
 use fastapi_core::middleware::RemoteAddr;
@@ -155,6 +155,9 @@ pub const DEFAULT_MAX_REQUESTS_PER_CONNECTION: usize = 100;
 /// Default drain timeout in seconds (time to wait for in-flight requests on shutdown).
 pub const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 30;
 
+/// Default time allowed for application shutdown hooks after connection cleanup.
+pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
+
 struct CatchUnwind<F>(Pin<Box<F>>);
 
 impl<F: Future> CatchUnwind<F> {
@@ -207,6 +210,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// | `http2_prior_knowledge` | `true` |
 /// | `max_requests_per_connection` | 100 |
 /// | `drain_timeout` | 30s |
+/// | `shutdown_timeout` | 5s |
 ///
 /// # Example
 ///
@@ -298,6 +302,11 @@ pub struct ServerConfig {
     /// interval, then gives request finalization up to one additional interval
     /// before joining every task. App shutdown hooks run after those joins.
     pub drain_timeout: Duration,
+    /// Separate allowance for application shutdown hooks after all connections
+    /// have been finalized and joined. Parent cancellation or deadline expiry
+    /// does not consume this allowance. Zero skips hooks and releases their
+    /// captured resources. Used by [`AppServeExt`], not raw [`TcpServer`] serving.
+    pub shutdown_timeout: Duration,
     /// Pre-body validation hooks (run after parsing headers but before any body is read).
     ///
     /// This is used to gate `Expect: 100-continue` and to reject requests early based on
@@ -327,6 +336,7 @@ impl ServerConfig {
             http2_max_buffered_request_bytes: 16 * 1024 * 1024,
             max_requests_per_connection: DEFAULT_MAX_REQUESTS_PER_CONNECTION,
             drain_timeout: Duration::from_secs(DEFAULT_DRAIN_TIMEOUT_SECS),
+            shutdown_timeout: Duration::from_secs(DEFAULT_SHUTDOWN_TIMEOUT_SECS),
             pre_body_validators: PreBodyValidators::new(),
         }
     }
@@ -520,6 +530,19 @@ impl ServerConfig {
     #[must_use]
     pub fn with_drain_timeout_secs(mut self, secs: u64) -> Self {
         self.drain_timeout = Duration::from_secs(secs);
+        self
+    }
+
+    /// Bounds application shutdown hooks independently of connection draining.
+    ///
+    /// The allowance starts after connection tasks have joined, including after
+    /// startup or listener failure. Expiry returns [`ServeError::ShutdownTimeout`]
+    /// unless an earlier startup or serving error already describes the failure.
+    /// A zero duration releases hooks without invoking them. Callbacks must yield
+    /// cooperatively; a timeout cannot interrupt synchronous user code.
+    #[must_use]
+    pub fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.shutdown_timeout = timeout;
         self
     }
 }
@@ -11876,7 +11899,7 @@ pub trait AppServeExt {
     /// 1. Runs all registered startup hooks
     /// 2. Binds to the specified address
     /// 3. Accepts connections and routes requests to handlers
-    /// 4. Runs shutdown hooks when the server stops
+    /// 4. Runs shutdown hooks within the configured cleanup allowance
     ///
     /// # Arguments
     ///
@@ -11888,6 +11911,7 @@ pub trait AppServeExt {
     /// - A startup hook fails with `abort: true`
     /// - Binding to the address fails
     /// - An unrecoverable IO error occurs
+    /// - Application shutdown hooks exceed their separate time allowance
     ///
     /// # Example
     ///
@@ -11938,10 +11962,12 @@ pub trait AppServeExt {
         config: ServerConfig,
     ) -> impl Future<Output = Result<(), ServeError>> + Send;
 
-    /// Serve until the caller's shutdown future resolves, then drain active
-    /// connections and run the application's shutdown hooks. A signal during
-    /// startup drops the pending startup hook and skips listener binding.
-    /// Registered shutdown hooks also run after interrupted startup or bind errors.
+    /// Serve until the caller's shutdown future resolves or the ambient context
+    /// is cancelled or reaches its deadline, then drain active connections and
+    /// run the application's shutdown hooks. A stop during startup drops the
+    /// pending startup hook and skips listener binding. Registered shutdown hooks
+    /// also run after interrupted startup or bind errors, bounded by
+    /// [`ServerConfig::shutdown_timeout`] independently of the caller's deadline.
     ///
     /// Await the serving future to completion so asynchronous cleanup can finish.
     fn serve_with_shutdown(
@@ -11984,6 +12010,8 @@ pub enum ServeError {
     Startup(fastapi_core::StartupHookError),
     /// Server error during operation.
     Server(ServerError),
+    /// Application shutdown hooks exceeded their separate time allowance.
+    ShutdownTimeout,
 }
 
 impl std::fmt::Display for ServeError {
@@ -11991,6 +12019,9 @@ impl std::fmt::Display for ServeError {
         match self {
             Self::Startup(e) => write!(f, "startup hook failed: {}", e.message),
             Self::Server(e) => write!(f, "server error: {e}"),
+            Self::ShutdownTimeout => {
+                write!(f, "application shutdown hooks exceeded their time limit")
+            }
         }
     }
 }
@@ -11998,7 +12029,7 @@ impl std::fmt::Display for ServeError {
 impl std::error::Error for ServeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Startup(_) => None,
+            Self::Startup(_) | Self::ShutdownTimeout => None,
             Self::Server(e) => Some(e),
         }
     }
@@ -12024,13 +12055,39 @@ impl AppServeExt for App {
     }
 }
 
+/// One retained stop future is shared by startup, listener binding and serving.
+/// Once it completes, callers leave that stage without polling it again.
+async fn wait_for_application_stop(
+    cx: &Cx,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), SleepError> {
+    let mut shutdown = std::pin::pin!(shutdown);
+    let mut owner = std::pin::pin!(fastapi_core::shutdown::wait_for_cancellation_or_deadline(
+        cx
+    ));
+    std::future::poll_fn(|task| {
+        if shutdown.as_mut().poll(task).is_ready() {
+            Poll::Ready(Ok(()))
+        } else {
+            owner.as_mut().poll(task)
+        }
+    })
+    .await
+}
+
+fn application_timer_error(error: SleepError) -> ServeError {
+    ServeError::Server(ServerError::Io(io::Error::other(format!(
+        "application lifecycle timer failed: {error}"
+    ))))
+}
+
 async fn serve_application(
     app: App,
     config: ServerConfig,
     listener: impl Future<Output = io::Result<TcpListener>> + Send,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), ServeError> {
-    // Validate both capabilities before startup hooks acquire any resources.
+    // Validate runtime and cleanup capabilities before startup acquires resources.
     let cx = Cx::current()
         .filter(|_| Runtime::current_handle().is_some())
         .ok_or_else(|| {
@@ -12038,43 +12095,69 @@ async fn serve_application(
                 "fastapi App::serve must run inside an asupersync runtime",
             )))
         })?;
-    let app = Arc::new(app);
-    let mut shutdown = std::pin::pin!(shutdown);
-    let result = async {
-        match until_stopped(shutdown.as_mut(), app.run_startup_hooks()).await {
-            Some(fastapi_core::StartupOutcome::Success) => {}
-            Some(fastapi_core::StartupOutcome::PartialSuccess { warnings }) => {
-                eprintln!("Warning: {warnings} startup hook(s) had non-fatal errors");
-            }
-            Some(fastapi_core::StartupOutcome::Aborted(error)) => {
-                return Err(ServeError::Startup(error));
-            }
-            None => return Ok(()),
-        }
-
-        let Some(listener) = until_stopped(shutdown.as_mut(), listener).await else {
-            return Ok(());
-        };
-        let listener = listener.map_err(ServerError::Io)?;
-        let local_addr = listener.local_addr().map_err(ServerError::Io)?;
-        println!("🚀 Server starting on http://{local_addr}");
-
-        let server = TcpServer::new(config);
-        let mut serving =
-            std::pin::pin!(server.serve_on_app_concurrent(&cx, listener, Arc::clone(&app)));
-        let result = match until_stopped(shutdown.as_mut(), serving.as_mut()).await {
-            Some(result) => result,
-            None => {
-                // Keep the accept loop alive to drain and join its connection tasks.
-                server.shutdown();
-                serving.await
-            }
-        };
-        result.map_err(ServeError::from)
+    if !config.shutdown_timeout.is_zero() && cx.timer_driver().is_none() {
+        return Err(application_timer_error(SleepError::TimerUnavailable));
     }
-    .await;
-    app.run_shutdown_hooks().await;
-    result
+    let app = Arc::new(app);
+    let cleanup_timeout = config.shutdown_timeout;
+    let mut stop_error = None;
+    let result = {
+        let mut stopped = Box::pin(async {
+            stop_error = wait_for_application_stop(&cx, shutdown).await.err();
+        });
+        let result = async {
+            match until_stopped(stopped.as_mut(), app.run_startup_hooks()).await {
+                Some(fastapi_core::StartupOutcome::Success) => {}
+                Some(fastapi_core::StartupOutcome::PartialSuccess { warnings }) => {
+                    eprintln!("Warning: {warnings} startup hook(s) had non-fatal errors");
+                }
+                Some(fastapi_core::StartupOutcome::Aborted(error)) => {
+                    return Err(ServeError::Startup(error));
+                }
+                None => return Ok(()),
+            }
+
+            let Some(listener) = until_stopped(stopped.as_mut(), listener).await else {
+                return Ok(());
+            };
+            let listener = listener.map_err(ServerError::Io)?;
+            let local_addr = listener.local_addr().map_err(ServerError::Io)?;
+            println!("🚀 Server starting on http://{local_addr}");
+
+            let server = TcpServer::new(config);
+            let mut serving =
+                std::pin::pin!(server.serve_on_app_concurrent(&cx, listener, Arc::clone(&app)));
+            let result = match until_stopped(stopped.as_mut(), serving.as_mut()).await {
+                Some(result) => result,
+                None => {
+                    // The native owner must finish draining and joining every
+                    // connection before application resources can be released.
+                    server.shutdown();
+                    serving.await
+                }
+            };
+            result.map_err(ServeError::from)
+        }
+        .await;
+        drop(stopped);
+        result
+    };
+    let result = result.and(stop_error.map_or(Ok(()), |error| Err(application_timer_error(error))));
+    let cleanup = match app.run_shutdown_hooks_bounded(&cx, cleanup_timeout).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ServeError::ShutdownTimeout),
+        Err(error) => {
+            // No later owner exists for a consumed App::serve invocation.
+            // Release retained callbacks even when the caller lacks a timer.
+            app.discard_shutdown_hooks();
+            Err(application_timer_error(error))
+        }
+    };
+    if let Err(error) = &cleanup {
+        cx.trace(&format!("Application cleanup failed: {error}"));
+    }
+    // A cleanup failure cannot obscure the original startup/bind/serve error.
+    result.and(cleanup)
 }
 
 /// Convenience function to serve an App on the given address.
@@ -12122,9 +12205,42 @@ pub async fn serve_with_config(app: App, config: ServerConfig) -> Result<(), Ser
 #[cfg(test)]
 mod app_lifecycle_tests {
     use super::*;
+    use asupersync::runtime::RuntimeBuilder;
+    use asupersync::time::{TimerDriverHandle, VirtualClock};
     use fastapi_core::StartupHookError;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
+
+    type Events = Arc<Mutex<Vec<&'static str>>>;
+
+    struct LifecycleDrop(Events, &'static str);
+
+    impl Drop for LifecycleDrop {
+        fn drop(&mut self) {
+            self.0.lock().expect("events").push(self.1);
+        }
+    }
+
+    fn lifecycle_runtime() -> (Runtime, Arc<VirtualClock>, TimerDriverHandle) {
+        let clock = Arc::new(VirtualClock::starting_at(Time::from_secs(100)));
+        let timers = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let reactor = asupersync::runtime::reactor::create_reactor().expect("reactor");
+        let runtime = RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .with_timer_driver(timers.clone())
+            .build()
+            .expect("runtime");
+        (runtime, clock, timers)
+    }
+
+    fn advance_lifecycle_clock(
+        clock: &VirtualClock,
+        timers: &TimerDriverHandle,
+        duration: Duration,
+    ) {
+        clock.advance_to(timers.now() + duration);
+        let _ = timers.process_timers();
+    }
 
     #[test]
     fn serving_without_a_runtime_does_not_run_resource_hooks() {
@@ -12150,6 +12266,320 @@ mod app_lifecycle_tests {
         };
         assert!(error.to_string().contains("asupersync runtime"));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn application_cleanup_capability_is_validated_before_resource_acquisition() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let startup = Arc::clone(&calls);
+        let shutdown = Arc::clone(&calls);
+        let app = App::builder()
+            .on_startup(move || {
+                startup.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .on_shutdown(move || {
+                shutdown.fetch_add(1, Ordering::SeqCst);
+            })
+            .build();
+        runtime.block_on(async {
+            let _ambient = Cx::set_current(Some(Cx::for_testing()));
+            let result = app.serve("invalid-address").await;
+            assert!(
+                matches!(result, Err(ServeError::Server(ServerError::Io(error)))
+                if error.to_string().contains("application lifecycle timer"))
+            );
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn parent_stop_interrupts_startup_but_preserves_the_cleanup_allowance() {
+        for cancel in [false, true] {
+            let (runtime, clock, timers) = lifecycle_runtime();
+            let budget = if cancel {
+                Budget::INFINITE
+            } else {
+                Budget::new().with_deadline(Time::from_secs(101))
+            };
+            let cx = runtime.request_cx_with_budget(budget);
+            let events = Events::default();
+            let startup = Arc::clone(&events);
+            let cleanup = Arc::clone(&events);
+            let ready = Arc::new(AtomicBool::new(false));
+            let released = Arc::clone(&ready);
+            let app = App::builder()
+                .on_startup_async(move || async move {
+                    let _resource = LifecycleDrop(Arc::clone(&startup), "startup dropped");
+                    startup.lock().expect("events").push("startup");
+                    std::future::pending().await
+                })
+                .on_startup(|| panic!("cancelled startup must not acquire later resources"))
+                .on_shutdown_async(move || async move {
+                    cleanup.lock().expect("events").push("cleanup started");
+                    std::future::poll_fn(|_| {
+                        if released.load(Ordering::SeqCst) {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    cleanup.lock().expect("events").push("cleanup done");
+                })
+                .build();
+
+            runtime.block_on(async {
+                let _ambient = Cx::set_current(Some(cx.clone()));
+                let config = ServerConfig::new("invalid-address")
+                    .with_shutdown_timeout(Duration::from_secs(5));
+                let mut serving = std::pin::pin!(app.serve_with_config(config));
+                let mut task = Context::from_waker(Waker::noop());
+                assert!(serving.as_mut().poll(&mut task).is_pending());
+                if cancel {
+                    cx.set_cancel_requested(true);
+                } else {
+                    advance_lifecycle_clock(&clock, &timers, Duration::from_secs(1));
+                }
+                assert!(serving.as_mut().poll(&mut task).is_pending());
+                assert_eq!(
+                    *events.lock().expect("events"),
+                    ["startup", "startup dropped", "cleanup started"]
+                );
+                advance_lifecycle_clock(&clock, &timers, Duration::from_secs(4));
+                assert!(serving.as_mut().poll(&mut task).is_pending());
+                ready.store(true, Ordering::SeqCst);
+                assert!(matches!(
+                    serving.as_mut().poll(&mut task),
+                    Poll::Ready(Ok(()))
+                ));
+                assert_eq!(events.lock().expect("events").last(), Some(&"cleanup done"));
+            });
+        }
+    }
+
+    #[test]
+    fn cancellation_during_listener_binding_releases_it_before_shutdown_hooks() {
+        let (runtime, _, _) = lifecycle_runtime();
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        let events = Events::default();
+        let binding = Arc::clone(&events);
+        let cleanup = Arc::clone(&events);
+        let cancel = cx.clone();
+        let listener = async move {
+            let _resource = LifecycleDrop(Arc::clone(&binding), "binding dropped");
+            binding.lock().expect("events").push("binding");
+            cancel.set_cancel_requested(true);
+            std::future::pending::<io::Result<TcpListener>>().await
+        };
+        let app = App::builder()
+            .on_shutdown(move || cleanup.lock().expect("events").push("cleanup"))
+            .build();
+        runtime.block_on(async {
+            let _ambient = Cx::set_current(Some(cx));
+            let mut serving = std::pin::pin!(serve_application(
+                app,
+                ServerConfig::default(),
+                listener,
+                std::future::pending(),
+            ));
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(serving.as_mut().poll(&mut task).is_pending());
+            assert!(matches!(
+                serving.as_mut().poll(&mut task),
+                Poll::Ready(Ok(()))
+            ));
+        });
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["binding", "binding dropped", "cleanup"]
+        );
+    }
+
+    #[test]
+    fn application_cleanup_timeout_releases_pending_and_unstarted_hooks() {
+        let (runtime, clock, timers) = lifecycle_runtime();
+        let events = Events::default();
+        let unstarted = LifecycleDrop(Arc::clone(&events), "unstarted dropped");
+        let pending = Arc::clone(&events);
+        let first = Arc::clone(&events);
+        let app = App::builder()
+            .on_shutdown(move || {
+                let _resource = unstarted;
+                panic!("unstarted shutdown hook must be discarded after expiry");
+            })
+            .on_shutdown_async(move || async move {
+                let _resource = LifecycleDrop(Arc::clone(&pending), "pending dropped");
+                pending.lock().expect("events").push("pending");
+                std::future::pending::<()>().await;
+            })
+            .on_shutdown(move || first.lock().expect("events").push("first"))
+            .build();
+        let stop_polls = AtomicUsize::new(0);
+        runtime.block_on(async {
+            let stopped = std::future::poll_fn(|_| {
+                assert_eq!(stop_polls.fetch_add(1, Ordering::SeqCst), 0);
+                Poll::Ready(())
+            });
+            let config = ServerConfig::new("invalid-address")
+                .with_shutdown_timeout(Duration::from_millis(500));
+            let mut serving = std::pin::pin!(app.serve_with_shutdown(config, stopped));
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(serving.as_mut().poll(&mut task).is_pending());
+            assert_eq!(*events.lock().expect("events"), ["first", "pending"]);
+            advance_lifecycle_clock(&clock, &timers, Duration::from_millis(499));
+            assert!(serving.as_mut().poll(&mut task).is_pending());
+            advance_lifecycle_clock(&clock, &timers, Duration::from_millis(1));
+            assert!(matches!(
+                serving.as_mut().poll(&mut task),
+                Poll::Ready(Err(ServeError::ShutdownTimeout))
+            ));
+            assert_eq!(
+                *events.lock().expect("events"),
+                ["first", "pending", "pending dropped", "unstarted dropped"]
+            );
+        });
+        assert_eq!(stop_polls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn application_cleanup_timeout_preserves_startup_and_bind_errors() {
+        for startup_failure in [false, true] {
+            let (runtime, clock, timers) = lifecycle_runtime();
+            let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupied address");
+            let events = Events::default();
+            let pending = Arc::clone(&events);
+            let app = App::builder()
+                .on_startup(move || {
+                    if startup_failure {
+                        Err(StartupHookError::new("original startup failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .on_shutdown_async(move || async move {
+                    let _resource = LifecycleDrop(Arc::clone(&pending), "cleanup dropped");
+                    pending.lock().expect("events").push("cleanup");
+                    std::future::pending::<()>().await;
+                })
+                .build();
+            runtime.block_on(async {
+                let config = ServerConfig::new(occupied.local_addr().expect("address").to_string())
+                    .with_shutdown_timeout(Duration::from_millis(100));
+                let mut serving = std::pin::pin!(app.serve_with_config(config));
+                // String addresses resolve on the native blocking pool. Use its
+                // real wakeup before advancing virtual cleanup time.
+                std::future::poll_fn(|task| {
+                    assert!(serving.as_mut().poll(task).is_pending());
+                    if events.lock().expect("events").as_slice() == ["cleanup"] {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                let mut task = Context::from_waker(Waker::noop());
+                assert_eq!(*events.lock().expect("events"), ["cleanup"]);
+                advance_lifecycle_clock(&clock, &timers, Duration::from_millis(100));
+                let Poll::Ready(Err(error)) = serving.as_mut().poll(&mut task) else {
+                    panic!("cleanup expiry must return the original error");
+                };
+                match error {
+                    ServeError::Startup(error) if startup_failure => {
+                        assert_eq!(error.message, "original startup failure");
+                    }
+                    ServeError::Server(ServerError::Io(error)) if !startup_failure => {
+                        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+                    }
+                    error => panic!("wrong primary error: {error}"),
+                }
+                assert_eq!(
+                    *events.lock().expect("events"),
+                    ["cleanup", "cleanup dropped"]
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn idle_application_owner_deadline_closes_listener_before_cleanup() {
+        let (runtime, clock, timers) = lifecycle_runtime();
+        let cx = runtime.request_cx_with_budget(Budget::new().with_deadline(Time::from_secs(101)));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let cleanup = Arc::clone(&completed);
+        let app = App::builder()
+            .on_shutdown(move || {
+                cleanup.fetch_add(1, Ordering::SeqCst);
+            })
+            .build();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("address");
+            let _ambient = Cx::set_current(Some(cx));
+            let mut serving = std::pin::pin!(app.serve_on_with_shutdown(
+                listener,
+                ServerConfig::default(),
+                std::future::pending(),
+            ));
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(serving.as_mut().poll(&mut task).is_pending());
+            assert_eq!(completed.load(Ordering::SeqCst), 0);
+            advance_lifecycle_clock(&clock, &timers, Duration::from_secs(1));
+            assert!(matches!(
+                serving.as_mut().poll(&mut task),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(completed.load(Ordering::SeqCst), 1);
+            let _rebound = std::net::TcpListener::bind(addr)
+                .expect("the listener must close while the runtime remains alive");
+        });
+    }
+
+    #[test]
+    fn stopped_startup_releases_the_supplied_listener_before_cleanup() {
+        let (runtime, _, _) = lifecycle_runtime();
+        let called = Arc::new(AtomicBool::new(false));
+        let cleanup = Arc::clone(&called);
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("address");
+            let app = App::builder()
+                .on_startup(|| panic!("an already stopped owner must not start resources"))
+                .on_shutdown(move || {
+                    let _rebound = std::net::TcpListener::bind(addr)
+                        .expect("unpolled supplied listener must be released before cleanup");
+                    cleanup.store(true, Ordering::SeqCst);
+                })
+                .build();
+            app.serve_on_with_shutdown(listener, ServerConfig::default(), std::future::ready(()))
+                .await
+                .expect("stop before startup");
+        });
+        assert!(called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn zero_cleanup_allowance_discards_hooks_without_timer_or_invocation() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        let events = Events::default();
+        let resource = LifecycleDrop(Arc::clone(&events), "released");
+        let app = App::builder()
+            .on_shutdown(move || {
+                let _resource = resource;
+                panic!("zero allowance must not invoke cleanup callbacks");
+            })
+            .build();
+        runtime.block_on(async {
+            let _ambient = Cx::set_current(Some(Cx::for_testing()));
+            let config = ServerConfig::new("invalid-address").with_shutdown_timeout(Duration::ZERO);
+            assert!(matches!(
+                app.serve_with_shutdown(config, std::future::ready(()))
+                    .await,
+                Err(ServeError::ShutdownTimeout)
+            ));
+            assert_eq!(*events.lock().expect("events"), ["released"]);
+        });
     }
 
     #[test]

@@ -648,6 +648,7 @@ pub mod server {
         DEFAULT_MAX_REQUESTS_PER_CONNECTION,
         DEFAULT_READ_BUFFER_SIZE,
         DEFAULT_REQUEST_TIMEOUT_SECS,
+        DEFAULT_SHUTDOWN_TIMEOUT_SECS,
         // Shutdown coordination
         GracefulOutcome,
         // Error types

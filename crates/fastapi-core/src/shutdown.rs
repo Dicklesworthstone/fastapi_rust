@@ -906,6 +906,81 @@ impl Drop for ShutdownDeadline {
     }
 }
 
+/// Wait until the caller is cancelled or its absolute deadline expires.
+///
+/// Server owners can race startup, listener binding, and admission against this
+/// future without introducing a second clock or creating a runtime. A pending
+/// operation is woken at the deadline even if it never wakes itself. With no
+/// deadline, only cancellation needs to be observed and no timer is required.
+/// An already cancelled or expired owner completes immediately.
+///
+/// # Errors
+///
+/// A future deadline requires the timer capability on `cx`; otherwise this
+/// returns [`SleepError::TimerUnavailable`].
+pub async fn wait_for_cancellation_or_deadline(cx: &Cx) -> Result<(), SleepError> {
+    let mut cancelled = std::pin::pin!(cx.cancelled());
+    let mut deadline = None;
+    std::future::poll_fn(|task| {
+        if cancelled.as_mut().poll(task).is_ready() || cx.budget().is_past_deadline(cx.now()) {
+            return Poll::Ready(Ok(()));
+        }
+        match ShutdownDeadline::owner_expired(cx, &mut deadline, task) {
+            Ok(true) => Poll::Ready(Ok(())),
+            Ok(false) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    })
+    .await
+}
+
+/// Run teardown with a fresh, bounded allowance on the caller's clock.
+///
+/// The allowance begins when this future is first polled. Owner cancellation
+/// and the owner's serving deadline do not remove the opportunity to release
+/// resources. The deadline uses the authorized timer on `cx` and remains armed
+/// during cancellation. Returns `Some(output)` on completion and `None` on
+/// timeout; zero skips polling the supplied future entirely.
+///
+/// The supplied future is dropped before returning, including on timeout or a
+/// capability error. This lets a cleanup stack restore interrupted work before
+/// its final owner discards remaining resources. Dropping this wrapper before
+/// completion also drops its inner future; it does not run asynchronous cleanup.
+/// Futures and synchronous callbacks must yield cooperatively.
+///
+/// # Errors
+///
+/// A nonzero allowance requires a timer capability on `cx`, even for immediately
+/// ready work. Missing capability returns [`SleepError::TimerUnavailable`]
+/// without polling the supplied future. No fallback clock or runtime is created.
+pub async fn run_with_cleanup_timeout<F: Future>(
+    cx: &Cx,
+    allowance: Duration,
+    future: F,
+) -> Result<Option<F::Output>, SleepError> {
+    let mut future = Box::pin(future);
+    if allowance.is_zero() {
+        drop(future);
+        return Ok(None);
+    }
+    let Some(driver) = cx.timer_driver() else {
+        drop(future);
+        return Err(SleepError::TimerUnavailable);
+    };
+    let at = driver.now() + allowance;
+    let mut deadline = ShutdownDeadline::new(driver, at);
+    let output = std::future::poll_fn(|task| {
+        if deadline.expired(task) {
+            Poll::Ready(None)
+        } else {
+            future.as_mut().poll(task).map(Some)
+        }
+    })
+    .await;
+    drop(future);
+    Ok(output)
+}
+
 /// Outcome of running with graceful shutdown.
 #[derive(Debug)]
 pub enum ShutdownOutcome<T> {
@@ -1112,6 +1187,184 @@ mod tests {
             },
             ready,
         )
+    }
+
+    #[test]
+    fn owner_stop_wakes_pending_startup_on_cancellation_or_deadline() {
+        for cancel in [false, true] {
+            let clock = NativeClock::new();
+            let budget = if cancel {
+                Budget::INFINITE
+            } else {
+                Budget::INFINITE.with_deadline(Time::from_secs(101))
+            };
+            let cx = clock.context(budget);
+            let wake = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&wake));
+            let mut task = Context::from_waker(&waker);
+            let mut stop = Box::pin(wait_for_cancellation_or_deadline(&cx));
+            assert!(stop.as_mut().poll(&mut task).is_pending());
+            if cancel {
+                cx.set_cancel_requested(true);
+            } else {
+                clock.advance(Duration::from_secs(1));
+            }
+            assert!(wake.0.load(Ordering::SeqCst) > 0);
+            assert!(matches!(stop.as_mut().poll(&mut task), Poll::Ready(Ok(()))));
+        }
+    }
+
+    #[test]
+    fn bounded_cleanup_has_fresh_time_after_owner_expiry_and_cancellation() {
+        let clock = NativeClock::new();
+        let cx = clock.context(Budget::INFINITE.with_deadline(Time::from_secs(99)));
+        cx.set_cancel_requested(true);
+        let events = Events::default();
+        let (pending, _) = work(&events, "pending cleanup dropped");
+        let mut cleanup = Box::pin(run_with_cleanup_timeout(
+            &cx,
+            Duration::from_secs(2),
+            pending,
+        ));
+        // Constructing the future does not consume its teardown allowance.
+        clock.advance(Duration::from_secs(10));
+        let wake = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut task = Context::from_waker(&waker);
+        assert!(cleanup.as_mut().poll(&mut task).is_pending());
+        clock.advance(Duration::from_secs(1));
+        assert!(cleanup.as_mut().poll(&mut task).is_pending());
+        clock.advance(Duration::from_secs(1));
+        assert!(wake.0.load(Ordering::SeqCst) > 0);
+        assert!(matches!(
+            cleanup.as_mut().poll(&mut task),
+            Poll::Ready(Ok(None))
+        ));
+        // Destruction must happen before the still-retained wrapper is dropped.
+        assert_eq!(*events.lock(), vec!["pending cleanup dropped"]);
+
+        let mut completed = Box::pin(run_with_cleanup_timeout(
+            &cx,
+            Duration::from_secs(2),
+            std::future::ready(42),
+        ));
+        assert!(matches!(
+            completed.as_mut().poll(&mut task),
+            Poll::Ready(Ok(Some(42)))
+        ));
+    }
+
+    #[test]
+    fn bounded_cleanup_does_not_poll_without_a_budget_or_timer() {
+        let cx = Cx::for_testing();
+        for allowance in [Duration::ZERO, Duration::from_secs(1)] {
+            let events = Events::default();
+            let (pending, _) = work(&events, "unpolled cleanup dropped");
+            let future = async move {
+                let _pending = pending;
+                panic!("cleanup must not be polled without an allowance and timer");
+            };
+            let mut cleanup = Box::pin(run_with_cleanup_timeout(&cx, allowance, future));
+            let result = cleanup
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            if allowance.is_zero() {
+                assert!(matches!(result, Poll::Ready(Ok(None))));
+            } else {
+                assert!(matches!(
+                    result,
+                    Poll::Ready(Err(SleepError::TimerUnavailable))
+                ));
+            }
+            assert_eq!(*events.lock(), vec!["unpolled cleanup dropped"]);
+        }
+    }
+
+    #[test]
+    fn bounded_app_hooks_resume_once_or_release_every_resource_on_expiry() {
+        for finish in [false, true] {
+            let clock = NativeClock::new();
+            let cx = clock.context(Budget::INFINITE);
+            let events = Events::default();
+            let final_hook = Arc::clone(&events);
+            let (pending, ready) = work(&events, "pending hook dropped");
+            let starts = Arc::new(AtomicUsize::new(0));
+            let started = Arc::clone(&starts);
+            let app = crate::App::builder()
+                .on_shutdown(move || final_hook.lock().push("last hook ran"))
+                .on_shutdown_async(move || {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    pending
+                })
+                .build();
+            let mut task = Context::from_waker(Waker::noop());
+            let mut first = Box::pin(app.run_shutdown_hooks_bounded(&cx, Duration::from_secs(2)));
+            assert!(first.as_mut().poll(&mut task).is_pending());
+            drop(first);
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+            assert_eq!(app.pending_shutdown_hooks(), 2);
+            assert!(events.lock().is_empty());
+
+            let mut resumed = Box::pin(app.run_shutdown_hooks_bounded(&cx, Duration::from_secs(2)));
+            assert!(resumed.as_mut().poll(&mut task).is_pending());
+            if finish {
+                ready.store(true, Ordering::SeqCst);
+            } else {
+                clock.advance(Duration::from_secs(2));
+            }
+            assert!(matches!(
+                resumed.as_mut().poll(&mut task),
+                Poll::Ready(Ok(completed)) if completed == finish
+            ));
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+            assert_eq!(app.pending_shutdown_hooks(), 0);
+            if finish {
+                assert_eq!(
+                    *events.lock(),
+                    vec!["pending hook dropped", "last hook ran"]
+                );
+            } else {
+                assert_eq!(*events.lock(), vec!["pending hook dropped"]);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_app_hooks_retain_on_missing_capability_and_skip_zero_allowance() {
+        let events = Events::default();
+        let (pending, _) = work(&events, "unstarted hook dropped");
+        let starts = Arc::new(AtomicUsize::new(0));
+        let started = Arc::clone(&starts);
+        let app = crate::App::builder()
+            .on_shutdown_async(move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                pending
+            })
+            .build();
+        let cx = Cx::for_testing();
+        let mut task = Context::from_waker(Waker::noop());
+        let mut missing = Box::pin(app.run_shutdown_hooks_bounded(&cx, Duration::from_secs(1)));
+        assert!(matches!(
+            missing.as_mut().poll(&mut task),
+            Poll::Ready(Err(SleepError::TimerUnavailable))
+        ));
+        assert_eq!(app.pending_shutdown_hooks(), 1);
+        assert!(events.lock().is_empty());
+        let mut zero = Box::pin(app.run_shutdown_hooks_bounded(&cx, Duration::ZERO));
+        assert!(matches!(
+            zero.as_mut().poll(&mut task),
+            Poll::Ready(Ok(false))
+        ));
+        assert_eq!(app.pending_shutdown_hooks(), 0);
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert_eq!(*events.lock(), vec!["unstarted hook dropped"]);
+
+        // Completed teardown remains successful even with no timer or time left.
+        let mut empty = Box::pin(app.run_shutdown_hooks_bounded(&cx, Duration::ZERO));
+        assert!(matches!(
+            empty.as_mut().poll(&mut task),
+            Poll::Ready(Ok(true))
+        ));
     }
 
     #[test]
