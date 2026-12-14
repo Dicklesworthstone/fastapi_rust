@@ -203,6 +203,40 @@ always writes it. `skip_serializing_if` permits output omission without inferrin
 the predicate's behavior. Directional `rename`, `rename_all`, `rename_all_fields`,
 and field/variant skips also apply to supported enum representations.
 
+Field aliases describe alternative input spellings for the same value:
+
+```rust
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    #[serde(rename = "displayName", alias = "name", alias = "legacy_name")]
+    display_name: String,
+    #[serde(default, alias = "enabled")]
+    active: bool,
+}
+```
+
+The input schema accepts exactly one of `displayName`, `name`, or `legacy_name`.
+It accepts either `active` or `enabled`, or neither because that field has a
+default. Supplying two spellings of the same field is invalid, even when their
+values are equal or both are `null`, matching Serde's duplicate-field rejection.
+Each spelling retains the field's complete type and validation constraints.
+The output schema contains only `displayName` and `active`.
+
+These rules apply to named structs, flattened fields, and named enum payloads.
+The schema keeps the complete object property map and adds independent `allOf`
+constraints for alias choices, so nested models, recursive references, form
+bodies, and multipart file fields retain the same input contract. Independent
+alias groups are composed without enumerating every combination of fields.
+Conflicting spellings owned by different fields require an explicit schema
+instead of an ambiguous generated contract.
+
+Query models expose each accepted spelling as a separate OpenAPI parameter.
+Each alternative is individually optional: OpenAPI's parameter list cannot
+express the requirement to supply one of several distinct query parameters.
+The runtime still enforces that requirement and rejects duplicate spellings.
+JSON and form body schemas preserve the full choice constraint.
+
 Internally and adjacently tagged enums support a final unit variant with
 `#[serde(other)]`. The input schema accepts an unknown string discriminator
 without weakening payload validation for known names or their input aliases.
@@ -243,8 +277,6 @@ Some Serde compositions still require an explicit schema: multiple independently
 conditional tuple positions, direction-dependent transparent-wrapper fields, optional flattened
 objects, composition cycles that cannot reach a concrete object shape, and custom
 codecs without a declared wire type.
-Serde aliases retain the canonical deserialization name in documentation; the
-schema does not enumerate every accepted alias.
 
 ## Custom Serde codecs
 

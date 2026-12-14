@@ -14,6 +14,8 @@
 //!
 //! Input schemas describe deserialization; output schemas describe serialization.
 //! Nested models retain the same direction through the shared schema generator.
+//! Named input fields retain their Serde aliases, including requiredness and
+//! duplicate-spelling rejection; output fields use only their serialized name.
 //! Custom codecs can declare shared or direction-specific wire types. Conditional tuple/transparent
 //! fields and optional flattened fields require an explicit schema.
 //!
@@ -436,6 +438,7 @@ fn extract_doc_comment(attrs: &[Attribute]) -> Option<String> {
 /// Information about a struct field.
 struct FieldInfo {
     name: String,
+    aliases: Vec<String>,
     ty: Type,
     attrs: SchemaAttrs,
     validation: crate::validate::FieldValidation,
@@ -463,6 +466,41 @@ fn required_names<'a>(properties: impl IntoIterator<Item = &'a TokenStream2>) ->
             .filter_map(|name: ::core::option::Option<&str>| name.map(str::to_owned))
             .collect()
     }
+}
+
+/// A property's input spellings must not claim another property's key or an
+/// enclosing discriminator. Repeating the same spelling on one field is benign.
+fn register_field_names(
+    names: &mut std::collections::HashSet<String>,
+    name: &str,
+    aliases: &[String],
+    field: &syn::Field,
+    tag: Option<&str>,
+) -> syn::Result<()> {
+    for spelling in std::iter::once(name).chain(
+        aliases
+            .iter()
+            .map(String::as_str)
+            .filter(|alias| *alias != name),
+    ) {
+        if tag == Some(spelling) {
+            return Err(syn::Error::new_spanned(
+                field,
+                "enum field or input alias conflicts with the internal Serde tag",
+            ));
+        }
+        if !names.insert(spelling.to_string()) {
+            return Err(syn::Error::new_spanned(
+                field,
+                format!("duplicate serialized field name or input alias: {spelling}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn property_aliases(name: &str, aliases: &[String]) -> Option<TokenStream2> {
+    (!aliases.is_empty()).then(|| quote! { (#name, &[#(#aliases),*]) })
 }
 
 /// Translate the subset of Rust regex syntax with equivalent ECMAScript
@@ -654,10 +692,7 @@ fn serde_representation_attrs(
             if unsupported
                 || (path.is_ident("other") && site != RepresentationSite::Enum)
                 || incompatible_shape
-                || (matches!(
-                    site,
-                    RepresentationSite::TupleEnumField | RepresentationSite::NamedEnumField
-                ) && path.is_ident("alias"))
+                || (site == RepresentationSite::TupleEnumField && path.is_ident("alias"))
             {
                 return Err(syn::Error::new_spanned(
                     &item,
@@ -780,6 +815,7 @@ fn generate_struct_representation(
 
     let mut properties = Vec::new();
     let mut required = Vec::new();
+    let mut aliases = Vec::new();
     let mut flattened = Vec::new();
     let mut names = std::collections::HashSet::new();
     for (field, serde, attrs, validation) in fields {
@@ -800,12 +836,8 @@ fn generate_struct_representation(
                 |rule| crate::response_model::apply_rename_all(rule, &rust_name),
             )
         });
-        if !names.insert(name.clone()) {
-            return Err(syn::Error::new_spanned(
-                field,
-                "duplicate serialized field name in flattened struct",
-            ));
-        }
+        register_field_names(&mut names, &name, &serde.aliases, field, None)?;
+        aliases.extend(property_aliases(&name, &serde.aliases));
         let schema = generate_field_schema(&field.ty, &attrs, &validation);
         properties.push(quote! { (#name.to_string(), #schema) });
         required.push(serde.required_property(
@@ -831,7 +863,8 @@ fn generate_struct_representation(
                 properties: std::collections::HashMap::from([#(#properties),*]),
                 required: #required,
                 additional_properties: None,
-            }),
+                ..fastapi_openapi::ObjectSchema::default()
+            }).with_property_aliases(&[#(#aliases),*]),
             vec![#(#flattened),*],
         )
     })
@@ -883,6 +916,7 @@ fn enum_named_payload(
 ) -> syn::Result<TokenStream2> {
     let mut properties = Vec::new();
     let mut required = Vec::new();
+    let mut aliases = Vec::new();
     let mut flattened = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for field in &fields.named {
@@ -916,18 +950,8 @@ fn enum_named_payload(
                 |rule| crate::response_model::apply_rename_all(rule, &rust_name),
             )
         });
-        if tag == Some(name.as_str()) {
-            return Err(syn::Error::new_spanned(
-                field,
-                "enum field conflicts with the internal Serde tag",
-            ));
-        }
-        if !seen.insert(name.clone()) {
-            return Err(syn::Error::new_spanned(
-                field,
-                "duplicate serialized field name in enum variant",
-            ));
-        }
+        register_field_names(&mut seen, &name, &serde.aliases, field, tag)?;
+        aliases.extend(property_aliases(&name, &serde.aliases));
         let schema = generate_field_schema(&field.ty, &attrs, &validation);
         properties.push(quote! { (#name.to_string(), #schema) });
         required.push(serde.required_property(
@@ -950,7 +974,7 @@ fn enum_named_payload(
             required: #required,
             additional_properties: #additional,
             ..fastapi_openapi::ObjectSchema::default()
-        })
+        }).with_property_aliases(&[#(#aliases),*])
     };
     if flattened.is_empty() {
         return Ok(payload);
@@ -1518,12 +1542,7 @@ fn schema_body(
                         |rule| crate::response_model::apply_rename_all(rule, &rust_name),
                     )
                 });
-                if !names.insert(field_name.clone()) {
-                    return Err(syn::Error::new_spanned(
-                        field,
-                        "duplicate serialized field name in struct",
-                    ));
-                }
+                register_field_names(&mut names, &field_name, &serde.aliases, field, None)?;
                 let required = serde.required_property(
                     &field_name,
                     &field.ty,
@@ -1533,6 +1552,7 @@ fn schema_body(
                 );
                 result.push(FieldInfo {
                     name: field_name,
+                    aliases: serde.aliases,
                     ty: field.ty.clone(),
                     attrs,
                     validation,
@@ -1571,6 +1591,9 @@ fn schema_body(
         })
         .collect();
     let required = required_names(fields.iter().map(|field| &field.required));
+    let aliases = fields
+        .iter()
+        .filter_map(|field| property_aliases(&field.name, &field.aliases));
     let additional = if serde_attrs.deny_unknown_fields {
         quote! { Some(Box::new(fastapi_openapi::Schema::Boolean(false))) }
     } else {
@@ -1585,7 +1608,8 @@ fn schema_body(
             properties,
             required: #required,
             additional_properties: #additional,
-        })
+            ..fastapi_openapi::ObjectSchema::default()
+        }).with_property_aliases(&[#(#aliases),*])
     })
 }
 
@@ -1876,6 +1900,40 @@ mod enum_tests {
         ] {
             let input = syn::parse_str(source).unwrap();
             assert!(expand_schema(&input).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn input_field_aliases_reject_collisions_with_names_aliases_and_tags() {
+        for source in [
+            r#"struct S { #[serde(alias = "b")] a: String, b: String }"#,
+            r#"struct S { #[serde(alias = "same")] a: String, #[serde(alias = "same")] b: String }"#,
+            r#"#[serde(rename_all = "camelCase")] struct S { first_name: String, #[serde(alias = "firstName")] label: String }"#,
+            r#"struct S { #[serde(flatten)] inner: Inner, #[serde(alias = "b")] a: String, b: String }"#,
+            r#"enum E { A { #[serde(alias = "b")] a: String, b: String } }"#,
+            r#"#[serde(tag = "kind")] enum E { A { #[serde(alias = "kind")] a: String } }"#,
+        ] {
+            let input = syn::parse_str(source).unwrap();
+            assert!(
+                expand_schema(&input)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("input alias"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn input_field_aliases_are_directional_and_scoped_to_one_object() {
+        for source in [
+            r#"struct S { #[serde(alias = "value", alias = "old", alias = "old")] value: String }"#,
+            r#"struct S { #[serde(skip_deserializing, alias = "value")] ignored: String, value: String }"#,
+            r#"enum E { A { #[serde(alias = "old")] value: String }, B { #[serde(alias = "old")] value: String } }"#,
+            r#"enum E { A { #[serde(alias = "value", alias = "old", alias = "old")] value: String } }"#,
+        ] {
+            let input = syn::parse_str(source).unwrap();
+            assert!(expand_schema(&input).is_ok(), "{source}");
         }
     }
 

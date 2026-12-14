@@ -151,7 +151,7 @@ fn has_typed_schema_shape(object: &serde_json::Map<String, serde_json::Value>) -
     if object.contains_key("anyOf") {
         return only(&["anyOf"], false);
     }
-    if object.contains_key("allOf") {
+    if object.contains_key("allOf") && schema_type != Some("object") {
         return only(&["allOf"], true);
     }
     if object.contains_key("prefixItems") {
@@ -176,6 +176,7 @@ fn has_typed_schema_shape(object: &serde_json::Map<String, serde_json::Value>) -
                 "properties",
                 "required",
                 "additionalProperties",
+                "allOf",
             ],
             false,
         ),
@@ -524,7 +525,9 @@ impl Schema {
             return schema_list_from_json(branches)
                 .map(|any_of| Self::AnyOf(AnyOfSchema { any_of }));
         }
-        if object.contains_key("allOf") {
+        if object.contains_key("allOf")
+            && object.get("type").and_then(Value::as_str) != Some("object")
+        {
             return all_of_schema_from_object(object).map(Self::AllOf);
         }
         if let Some(items) = object.remove("prefixItems") {
@@ -561,6 +564,9 @@ impl Schema {
             properties,
             required: default_schema_field(&mut object, "required")?,
             additional_properties,
+            all_of: object
+                .remove("allOf")
+                .map_or_else(|| Ok(Vec::new()), schema_list_from_json)?,
         }))
     }
 
@@ -627,7 +633,82 @@ impl Schema {
             properties,
             required,
             additional_properties: None,
+            all_of: Vec::new(),
         })
+    }
+
+    /// Describe alternate input names for object properties.
+    ///
+    /// Every spelling retains the complete property's schema. A required
+    /// property accepts exactly one spelling; an optional property also accepts
+    /// none. Supplying two spellings fails even when both values are equal or
+    /// null, matching Serde's duplicate-field rejection. Independent groups are
+    /// conjoined without enumerating combinations of unrelated fields.
+    ///
+    /// The result remains an object schema so form composition, discriminator
+    /// insertion and parameter inspection can keep using its properties.
+    ///
+    /// # Panics
+    ///
+    /// Panics for non-object schemas, unknown canonical names, repeated groups,
+    /// or aliases which collide with an existing property. Repeated aliases of
+    /// the same property, including its canonical name, are ignored.
+    #[must_use]
+    pub fn with_property_aliases(mut self, aliases: &[(&str, &[&str])]) -> Self {
+        if aliases.is_empty() {
+            return self;
+        }
+        if let Self::WithDefinitions(mut document) = self {
+            document.schema = Box::new((*document.schema).with_property_aliases(aliases));
+            return Self::WithDefinitions(document);
+        }
+        let Self::Object(object) = &mut self else {
+            panic!("property aliases require an object schema");
+        };
+        let mut used = HashSet::new();
+        for &(canonical, alternatives) in aliases {
+            assert!(
+                used.insert(canonical),
+                "repeated alias group for {canonical}"
+            );
+            let field = object
+                .properties
+                .get(canonical)
+                .unwrap_or_else(|| panic!("unknown aliased property {canonical}"))
+                .clone();
+            let mut names = vec![canonical.to_string()];
+            for &alias in alternatives {
+                if names.iter().any(|name| name == alias) {
+                    continue;
+                }
+                assert!(
+                    !object.properties.contains_key(alias),
+                    "duplicate serialized field name or input alias: {alias}"
+                );
+                object.properties.insert(alias.to_string(), field.clone());
+                names.push(alias.to_string());
+            }
+            if names.len() == 1 {
+                continue;
+            }
+            let required = object.required.iter().any(|name| name == canonical);
+            object.required.retain(|name| name != canonical);
+            let mut choices: Vec<_> = names
+                .iter()
+                .map(|name| Self::object(HashMap::new(), vec![name.clone()]))
+                .collect();
+            if !required {
+                choices.push(Self::object(
+                    names
+                        .into_iter()
+                        .map(|name| (name, Self::Boolean(false)))
+                        .collect(),
+                    Vec::new(),
+                ));
+            }
+            object.all_of.push(Self::one_of(choices));
+        }
+        self
     }
 
     /// Compose Serde-flattened object fields and object-valued enum alternatives.
@@ -736,6 +817,7 @@ impl Schema {
             if field.additional_properties.is_some() {
                 parent.additional_properties = field.additional_properties;
             }
+            parent.all_of.extend(field.all_of);
         }
         self
     }
@@ -757,6 +839,9 @@ impl Schema {
                     "a catch-all map combined with flattened alternatives requires an explicit JsonSchema implementation"
                 );
                 names.extend(object.properties.keys().map(String::as_str));
+                for constraint in &object.all_of {
+                    constraint.flattened_property_names(names);
+                }
                 return;
             }
             Self::OneOf(union) => &union.one_of,
@@ -1129,6 +1214,11 @@ pub struct ObjectSchema {
         skip_serializing_if = "Option::is_none"
     )]
     pub additional_properties: Option<Box<Schema>>,
+    /// Constraints on the complete object, including alternate-name presence.
+    /// Kept alongside `properties` so adding a discriminator or flattening an
+    /// object preserves both the field schemas and their relationships.
+    #[serde(rename = "allOf", default, skip_serializing_if = "Vec::is_empty")]
+    pub all_of: Vec<Schema>,
 }
 
 /// Array schema.

@@ -1,9 +1,248 @@
 //! Verify independently instantiated model schemas in the served specification.
 #![allow(clippy::unused_async)]
 
+use fastapi_rust::OpenApiExt;
 use fastapi_rust::prelude::*;
 use fastapi_rust::testing::TestClient;
 use serde_json::{Value, json};
+
+mod serde_field_aliases {
+    use super::*;
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct AliasedProfile {
+        id: u32,
+        #[serde(
+            rename(serialize = "displayName", deserialize = "display_name"),
+            alias = "name",
+            alias = "legacyName"
+        )]
+        display_name: String,
+        #[serde(default, alias = "enabled")]
+        active: bool,
+        #[serde(alias = "nickname")]
+        note: Option<String>,
+    }
+
+    #[post("/field-aliases/json")]
+    async fn json_profile(profile: Json<AliasedProfile>) -> Json<AliasedProfile> {
+        profile
+    }
+
+    #[get("/field-aliases/query")]
+    async fn query_profile(profile: Query<AliasedProfile>) -> Json<AliasedProfile> {
+        Json(profile.0)
+    }
+
+    #[post("/field-aliases/form")]
+    async fn form_profile(profile: Form<AliasedProfile>) -> Json<AliasedProfile> {
+        Json(profile.0)
+    }
+
+    #[post("/field-aliases/multipart")]
+    async fn multipart_profile(
+        profile: Form<AliasedProfile>,
+        attachment: Option<UploadFile>,
+    ) -> Json<Value> {
+        Json(json!({"profile": profile.0, "uploaded": attachment.is_some()}))
+    }
+
+    fn app() -> App {
+        App::builder()
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .routes(fastapi_rust::routes![
+                json_profile,
+                query_profile,
+                form_profile,
+                multipart_profile,
+            ])
+            .build()
+    }
+
+    fn resolve<'a>(spec: &'a Value, schema: &'a Value) -> &'a Value {
+        schema.get("$ref").map_or(schema, |reference| {
+            spec.pointer(reference.as_str().unwrap().strip_prefix('#').unwrap())
+                .unwrap()
+        })
+    }
+
+    fn body_schema<'a>(spec: &'a Value, path: &str, media: &str) -> &'a Value {
+        resolve(
+            spec,
+            &spec["paths"][path]["post"]["requestBody"]["content"][media]["schema"],
+        )
+    }
+
+    #[test]
+    fn field_aliases_match_served_json_contracts_and_canonical_responses() {
+        let application = app();
+        let exported = serde_json::to_value(application.openapi()).unwrap();
+        let client = TestClient::new(application);
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        assert_eq!(spec, exported);
+
+        let input = body_schema(&spec, "/field-aliases/json", "application/json");
+        assert_eq!(
+            input,
+            &serde_json::to_value(AliasedProfile::input_schema()).unwrap()
+        );
+        let operation = &spec["paths"]["/field-aliases/json"]["post"];
+        let output = resolve(
+            &spec,
+            &operation["responses"]["200"]["content"]["application/json"]["schema"],
+        );
+        assert_eq!(
+            output,
+            &serde_json::to_value(AliasedProfile::output_schema()).unwrap()
+        );
+        assert_ne!(input, output);
+        assert_eq!(input["additionalProperties"], false);
+        assert_eq!(input["required"], json!(["id"]));
+        assert!(input["allOf"].is_array());
+        for name in ["display_name", "name", "legacyName"] {
+            assert_eq!(input["properties"][name]["type"], "string");
+            assert!(output["properties"].get(name).is_none());
+        }
+        assert_eq!(output["properties"]["displayName"]["type"], "string");
+
+        for name in ["display_name", "name", "legacyName"] {
+            let response = client
+                .post("/field-aliases/json")
+                .json(&json!({"id": 7, (name): "Ada", "enabled": true, "nickname": "A"}))
+                .send();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.json::<Value>().unwrap(),
+                json!({"id": 7, "displayName": "Ada", "active": true, "note": "A"})
+            );
+        }
+        for body in [
+            json!({"id": 7}),
+            json!({"id": 7, "name": "Ada", "display_name": "Ada"}),
+            json!({"id": 7, "name": "Ada", "legacyName": "Ada"}),
+            json!({"id": 7, "name": "Ada", "active": false, "enabled": false}),
+            json!({"id": 7, "name": "Ada", "note": null, "nickname": null}),
+            json!({"id": 7, "name": "Ada", "unknown": true}),
+        ] {
+            assert_eq!(
+                client
+                    .post("/field-aliases/json")
+                    .json(&body)
+                    .send()
+                    .status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn field_aliases_survive_query_and_urlencoded_form_registration() {
+        let client = TestClient::new(app());
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        let parameters = spec["paths"]["/field-aliases/query"]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+        for name in [
+            "id",
+            "display_name",
+            "name",
+            "legacyName",
+            "active",
+            "enabled",
+            "note",
+            "nickname",
+        ] {
+            let parameter = parameters
+                .iter()
+                .find(|value| value["name"] == name)
+                .unwrap();
+            assert_eq!(parameter["in"], "query");
+            assert_eq!(parameter["required"], name == "id");
+        }
+        let form = body_schema(
+            &spec,
+            "/field-aliases/form",
+            "application/x-www-form-urlencoded",
+        );
+        assert_eq!(
+            form,
+            body_schema(&spec, "/field-aliases/json", "application/json")
+        );
+        for name in ["display_name", "name", "legacyName"] {
+            let encoded = format!("id=7&{name}=Ada&enabled=true&nickname=A");
+            let query = client
+                .get(&format!("/field-aliases/query?{encoded}"))
+                .send();
+            let form = client
+                .post("/field-aliases/form")
+                .header_str("content-type", "application/x-www-form-urlencoded")
+                .body_str(&encoded)
+                .send();
+            for response in [query, form] {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    response.json::<Value>().unwrap(),
+                    json!({"id": 7, "displayName": "Ada", "active": true, "note": "A"})
+                );
+            }
+        }
+        for encoded in [
+            "id=7",
+            "id=7&name=A&legacyName=A",
+            "id=7&name=A&active=false&enabled=false",
+        ] {
+            let query = client
+                .get(&format!("/field-aliases/query?{encoded}"))
+                .send();
+            let form = client
+                .post("/field-aliases/form")
+                .header_str("content-type", "application/x-www-form-urlencoded")
+                .body_str(encoded)
+                .send();
+            for response in [query, form] {
+                assert_eq!(
+                    response.status(),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{encoded}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn field_alias_constraints_are_preserved_when_multipart_files_are_added() {
+        let client = TestClient::new(app());
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        let multipart = body_schema(&spec, "/field-aliases/multipart", "multipart/form-data");
+        let model = body_schema(&spec, "/field-aliases/json", "application/json");
+        assert_eq!(multipart["allOf"], model["allOf"]);
+        assert_eq!(multipart["required"], model["required"]);
+        assert_eq!(multipart["properties"]["attachment"]["format"], "binary");
+        assert_eq!(multipart["properties"]["legacyName"]["type"], "string");
+        assert_eq!(multipart["additionalProperties"], false);
+
+        let response = client
+            .post("/field-aliases/multipart")
+            .header_str("content-type", "multipart/form-data; boundary=alias-fields")
+            .body_str(concat!(
+                "--alias-fields\r\nContent-Disposition: form-data; name=\"id\"\r\n\r\n7\r\n",
+                "--alias-fields\r\nContent-Disposition: form-data; name=\"legacyName\"\r\n\r\nAda\r\n",
+                "--alias-fields\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"profile.txt\"\r\n\r\nprofile\r\n",
+                "--alias-fields--\r\n",
+            ))
+            .send();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!({
+                "profile": {"id": 7, "displayName": "Ada", "active": false, "note": null},
+                "uploaded": true,
+            })
+        );
+    }
+}
 
 mod nullable_alias_validation {
     use super::*;
