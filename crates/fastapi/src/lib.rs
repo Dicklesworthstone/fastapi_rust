@@ -308,9 +308,8 @@ pub use fastapi_core::{
     SecurityScopeConfig, SecurityScopes, SseConfig, SseEvent, SseEventError, SseResponse,
     SseStream, StartupHookError, StartupOutcome, StateContainer, StaticFiles, StaticFilesConfig,
     StatusCode, StreamConfig, StreamError, ValidatedResponse, ValidationError, ValidationErrors,
-    WebSocket, WebSocketError,
-    WebSocketFrame, WebSocketHandshakeError, WebSocketMessage, WebSocketOpCode,
-    WebSocketRouteEntry, ndjson_iter, ndjson_response, sse_response,
+    WebSocket, WebSocketError, WebSocketFrame, WebSocketHandshakeError, WebSocketMessage,
+    WebSocketOpCode, WebSocketRouteEntry, ndjson_iter, ndjson_response, sse_response,
 };
 
 // Re-export operational health probes.

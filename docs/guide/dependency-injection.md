@@ -173,7 +173,10 @@ Function providers also accept `#[body]` and `#[form]` arguments. A single JSON
 argument reads the whole document. Use `#[body(embed)]` to select a property
 with the parameter's name, or `#[body(alias = "wire-name")]` to select another
 property. Multiple JSON arguments in one provider use the same object envelope
-as multiple JSON arguments in a route, including explicit `Json<T>` extractors.
+as multiple JSON arguments in a route, including explicit `Json<T>` extractors,
+type aliases, renamed imports, and optional or validated wrappers. For example,
+`type Payload<T> = Json<T>` used for two provider arguments selects their named
+properties rather than deserializing the whole document into each argument.
 The envelope belongs to that provider's declaration; adding a dependency does
 not implicitly wrap another consumer's whole-body input.
 
@@ -205,10 +208,15 @@ absence and still reject malformed supplied values.
 
 The original provider function keeps its ordinary Rust signature. Generated
 resolution uses the declared `Result` error type and its normal `From`
-conversions. Named JSON envelopes can produce `JsonExtractError` while reading
-the document and `ValidationErrors` while selecting or validating fields; the
-declared error must accept both. A single whole-body JSON value keeps its usual
-extractor error type, and named form fields produce `FormExtractError`.
+conversions. Named JSON envelopes prefer `From<JsonExtractError>` for document
+read failures and `From<ValidationErrors>` for field failures when those
+conversions exist. Otherwise they use the provider's conversion from the
+concrete extractor error. `JsonExtractError::Validation` retains a named field's
+structured errors, and `Valid` preserves the distinction between an inner
+extraction failure and a model validation failure. A single whole-body JSON
+value keeps its usual extractor error type, and named form fields produce
+`FormExtractError`. Query-only and custom-extractor providers do not gain JSON
+error conversion requirements.
 Conversions and exact exception handlers retain control of the response.
 Automatic 422 metadata is inferred only when the actual error type is preserved;
 declare a converted error's response contract explicitly.

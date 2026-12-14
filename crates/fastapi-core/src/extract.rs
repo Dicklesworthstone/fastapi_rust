@@ -17,6 +17,10 @@ use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::task::{Context, Poll};
 
+#[doc(hidden)]
+#[path = "json_body.rs"]
+pub mod json_body;
+
 fn extractor_config<T: Send + Sync + 'static>(req: &Request) -> Option<&T> {
     req.get_extension::<T>()
         .or_else(|| req.get_extension::<AppState>()?.get::<T>())
@@ -1125,6 +1129,18 @@ pub trait FromRequest: Sized {
     /// response. Optional extraction preserves validation failures.
     const HAS_VALIDATION_RESPONSE: bool = false;
 
+    /// Static body encoding, used to reject incompatible shared body inputs.
+    #[doc(hidden)]
+    fn body_media_type() -> Option<&'static str> {
+        None
+    }
+
+    /// Typed JSON participation, independent of aliases and imported names.
+    #[doc(hidden)]
+    fn json_body_contract() -> Option<json_body::JsonBodyContract<Self>> {
+        None
+    }
+
     /// Whether an extraction error means that the requested input is absent.
     ///
     /// The default is false: wrapping a custom extractor in [`Option`] must not
@@ -1535,6 +1551,10 @@ fn multipart_boundary(req: &Request) -> Result<String, MultipartExtractError> {
 impl FromRequest for multipart::MultipartStream {
     type Error = MultipartExtractError;
 
+    fn body_media_type() -> Option<&'static str> {
+        Some("multipart/form-data")
+    }
+
     async fn from_request_optional(
         ctx: &RequestContext,
         req: &mut Request,
@@ -1580,6 +1600,10 @@ impl FromRequest for multipart::MultipartStream {
 
 impl FromRequest for multipart::MultipartForm {
     type Error = MultipartExtractError;
+
+    fn body_media_type() -> Option<&'static str> {
+        Some("multipart/form-data")
+    }
 
     async fn from_request_optional(
         ctx: &RequestContext,
@@ -2130,6 +2154,14 @@ impl<T: FromRequest> FromRequest for Option<T> {
     type Error = T::Error;
     const HAS_VALIDATION_RESPONSE: bool = T::HAS_VALIDATION_RESPONSE;
 
+    fn body_media_type() -> Option<&'static str> {
+        T::body_media_type()
+    }
+
+    fn json_body_contract() -> Option<json_body::JsonBodyContract<Self>> {
+        T::json_body_contract().map(json_body::JsonBodyContract::optional)
+    }
+
     fn register_dependency_inputs(entry: crate::RouteEntry) -> crate::RouteEntry {
         T::register_dependency_inputs(entry)
     }
@@ -2287,8 +2319,10 @@ impl<T> DerefMut for Json<T> {
 }
 
 /// Error returned when JSON extraction fails.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum JsonExtractError {
+    /// A named JSON field failed deserialization or model validation.
+    Validation(Box<ValidationErrors>),
     /// The Content-Type field is malformed or appears more than once.
     InvalidContentType {
         /// Why the field cannot safely select a body parser.
@@ -2329,6 +2363,7 @@ pub enum JsonExtractError {
 impl std::fmt::Display for JsonExtractError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Validation(errors) => std::fmt::Display::fmt(errors, f),
             Self::InvalidContentType { message } => f.write_str(message),
             Self::UnsupportedMediaType { actual } => {
                 if let Some(ct) = actual {
@@ -2402,6 +2437,7 @@ impl From<BodyReadError> for JsonExtractError {
 impl IntoResponse for JsonExtractError {
     fn into_validation_errors(self) -> Result<ValidationErrors, Self> {
         match self {
+            Self::Validation(errors) => Ok(*errors),
             Self::DeserializeError {
                 message,
                 line,
@@ -2413,6 +2449,7 @@ impl IntoResponse for JsonExtractError {
 
     fn into_response(self) -> crate::response::Response {
         match self {
+            Self::Validation(errors) => (*errors).into_response(),
             Self::InvalidContentType { message } => HttpError::bad_request()
                 .with_detail(message)
                 .into_response(),
@@ -2443,6 +2480,25 @@ impl IntoResponse for JsonExtractError {
 impl<T: DeserializeOwned> FromRequest for Json<T> {
     type Error = JsonExtractError;
     const HAS_VALIDATION_RESPONSE: bool = true;
+
+    fn body_media_type() -> Option<&'static str> {
+        Some("application/json")
+    }
+
+    fn json_body_contract() -> Option<json_body::JsonBodyContract<Self>> {
+        Some(json_body::JsonBodyContract {
+            required: true,
+            field: |value, name| {
+                <Self as JsonBodyField>::from_json_field(value, name).map_err(|errors| {
+                    json_body::JsonFieldError {
+                        extractor: JsonExtractError::Validation(Box::new(errors.clone())),
+                        validation: errors,
+                    }
+                })
+            },
+            read_error: |error| error,
+        })
+    }
 
     async fn from_request_optional(
         ctx: &RequestContext,
@@ -7838,6 +7894,10 @@ impl FromRequest for OAuth2PasswordRequestForm {
     type Error = FormExtractError;
     const HAS_VALIDATION_RESPONSE: bool = true;
 
+    fn body_media_type() -> Option<&'static str> {
+        Some("application/x-www-form-urlencoded")
+    }
+
     async fn from_request_optional(
         ctx: &RequestContext,
         req: &mut Request,
@@ -7938,6 +7998,10 @@ impl fmt::Debug for OAuth2PasswordRequestFormStrict {
 impl FromRequest for OAuth2PasswordRequestFormStrict {
     type Error = FormExtractError;
     const HAS_VALIDATION_RESPONSE: bool = true;
+
+    fn body_media_type() -> Option<&'static str> {
+        Some("application/x-www-form-urlencoded")
+    }
 
     async fn from_request_optional(
         ctx: &RequestContext,
@@ -9558,6 +9622,10 @@ where
     type Error = FormExtractError;
     const HAS_VALIDATION_RESPONSE: bool = true;
 
+    fn body_media_type() -> Option<&'static str> {
+        Some("application/x-www-form-urlencoded")
+    }
+
     async fn from_request_optional(
         ctx: &RequestContext,
         req: &mut Request,
@@ -10045,6 +10113,14 @@ where
 {
     type Error = ValidExtractError<T::Error>;
     const HAS_VALIDATION_RESPONSE: bool = true;
+
+    fn body_media_type() -> Option<&'static str> {
+        T::body_media_type()
+    }
+
+    fn json_body_contract() -> Option<json_body::JsonBodyContract<Self>> {
+        T::json_body_contract().map(json_body::JsonBodyContract::validated)
+    }
 
     fn register_dependency_inputs(entry: crate::RouteEntry) -> crate::RouteEntry {
         T::register_dependency_inputs(entry)

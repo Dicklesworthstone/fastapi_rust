@@ -163,7 +163,9 @@ impl Parse for RouteAttrs {
                     };
                     let target = match ident_str.as_str() {
                         "response_model_by_alias" => &mut attrs.response_model_by_alias,
-                        "response_model_exclude_defaults" => &mut attrs.response_model_exclude_defaults,
+                        "response_model_exclude_defaults" => {
+                            &mut attrs.response_model_exclude_defaults
+                        }
                         _ => &mut attrs.response_model_exclude_none,
                     };
                     if target.replace(enabled).is_some() {
@@ -402,7 +404,7 @@ fn get_extractable_types<'a>(
         .filter_map(|(arg, scalar)| {
             let ty = extract_param_type(arg)?;
             // Skip reference types (context types like &Cx, &RequestContext)
-            if has_form_source(arg) || matches!(arg, FnArg::Typed(param) if param.attrs.iter().any(|a| a.path().is_ident("file"))) || scalar.is_some() || is_context_type(ty) || upload_type(ty).is_some() {
+            if has_form_source(arg) || matches!(arg, FnArg::Typed(param) if param.attrs.iter().any(|a| a.path().is_ident("file") || a.path().is_ident("body"))) || scalar.is_some() || is_context_type(ty) || upload_type(ty).is_some() {
                 return None;
             }
             Some(ty)
@@ -428,7 +430,7 @@ fn scalar_parameters<'a>(
         .iter()
         .enumerate()
         .map(|(index, arg)| {
-            if has_form_source(arg) {
+            if has_form_source(arg) || matches!(arg, FnArg::Typed(param) if param.attrs.iter().any(|a| a.path().is_ident("body"))) {
                 return Ok(None);
             }
             let FnArg::Typed(parameter) = arg else {
@@ -581,9 +583,15 @@ fn upload_parameters(
         let mut attrs = param.attrs.iter().filter(|a| a.path().is_ident("file"));
         let source = attrs.next();
         let shape = if let Some(source) = source {
-            if attrs.next().is_some() || param.attrs.iter().any(|a|
-                is_named_input(a) || a.path().is_ident("body") || a.path().is_ident("form")) {
-                return Err(syn::Error::new_spanned(source, "choose one parameter source"));
+            if attrs.next().is_some()
+                || param.attrs.iter().any(|a| {
+                    is_named_input(a) || a.path().is_ident("body") || a.path().is_ident("form")
+                })
+            {
+                return Err(syn::Error::new_spanned(
+                    source,
+                    "choose one parameter source",
+                ));
             }
             Some(upload_type(&param.ty).or_else(|| file_bytes_type(&param.ty))
                 .ok_or_else(|| syn::Error::new_spanned(&param.ty,
@@ -591,19 +599,32 @@ fn upload_parameters(
         } else {
             upload_type(&param.ty)
         };
-        let Some((present_ty, required, multiple)) = shape else { continue };
+        let Some((present_ty, required, multiple)) = shape else {
+            continue;
+        };
         let name = if let Some(source) = source {
             parameter_wire_name(param, source)?
         } else if let syn::Pat::Ident(binding) = &*param.pat {
             binding.ident.unraw().to_string()
         } else {
-            return Err(syn::Error::new_spanned(&param.pat,
-                "give each uploaded file parameter its multipart field name"));
+            return Err(syn::Error::new_spanned(
+                &param.pat,
+                "give each uploaded file parameter its multipart field name",
+            ));
         };
         if files.iter().any(|file| file.name == name) {
-            return Err(syn::Error::new_spanned(param, format!("duplicate multipart file field '{name}'")));
+            return Err(syn::Error::new_spanned(
+                param,
+                format!("duplicate multipart file field '{name}'"),
+            ));
         }
-        files.push(UploadParameter { index, name, present_ty, required, multiple });
+        files.push(UploadParameter {
+            index,
+            name,
+            present_ty,
+            required,
+            multiple,
+        });
     }
     Ok(files)
 }
@@ -629,25 +650,54 @@ fn form_parameters<'a>(
         let FnArg::Typed(param) = arg else { continue };
         let mut attrs = param.attrs.iter().filter(|a| a.path().is_ident("form"));
         let Some(source) = attrs.next() else { continue };
-        if attrs.next().is_some() || param.attrs.iter().any(|a| is_named_input(a) || a.path().is_ident("body")) {
-            return Err(syn::Error::new_spanned(source, "choose one parameter source"));
+        if attrs.next().is_some()
+            || param
+                .attrs
+                .iter()
+                .any(|a| is_named_input(a) || a.path().is_ident("body"))
+        {
+            return Err(syn::Error::new_spanned(
+                source,
+                "choose one parameter source",
+            ));
         }
         if extract_body_info(&param.ty).is_some() || upload_type(&param.ty).is_some() {
-            return Err(syn::Error::new_spanned(&param.ty, "#[form] expects a text field value"));
+            return Err(syn::Error::new_spanned(
+                &param.ty,
+                "#[form] expects a text field value",
+            ));
         }
         let name = parameter_wire_name(param, source)?;
         if name.ends_with("[]") {
-            return Err(syn::Error::new_spanned(source, "use the base form field name without a [] suffix"));
+            return Err(syn::Error::new_spanned(
+                source,
+                "use the base form field name without a [] suffix",
+            ));
         }
         if files.iter().any(|f| f.name == name) || fields.iter().any(|f| f.name == name) {
-            return Err(syn::Error::new_spanned(param, format!("duplicate form field '{name}'")));
+            return Err(syn::Error::new_spanned(
+                param,
+                format!("duplicate form field '{name}'"),
+            ));
         }
         let optional = generic_types(&param.ty, "Option").and_then(|args| args.first().copied());
-        fields.push(FormParameter { index, name, value: optional.unwrap_or(&param.ty), required: optional.is_none() });
+        fields.push(FormParameter {
+            index,
+            name,
+            value: optional.unwrap_or(&param.ty),
+            required: optional.is_none(),
+        });
     }
-    if !fields.is_empty() && let Some(ty) = inputs.iter().filter_map(extract_param_type)
-        .find(|ty| extract_body_info(ty).is_some()) {
-        return Err(syn::Error::new_spanned(ty, "named form fields can share a body with uploaded files; use one form declaration style"));
+    if !fields.is_empty()
+        && let Some(ty) = inputs
+            .iter()
+            .filter_map(extract_param_type)
+            .find(|ty| extract_body_info(ty).is_some())
+    {
+        return Err(syn::Error::new_spanned(
+            ty,
+            "named form fields can share a body with uploaded files; use one form declaration style",
+        ));
     }
     Ok(fields)
 }
@@ -860,6 +910,7 @@ fn find_body_extractor(
 }
 
 /// One field in the JSON object shared by multiple body parameters.
+#[cfg(test)]
 pub(super) struct JsonBodyParameter {
     pub(super) index: usize,
     pub(super) name: String,
@@ -868,6 +919,7 @@ pub(super) struct JsonBodyParameter {
 
 /// Preserve the usual `Json(value)`/`Valid(Json(value))` handler patterns while
 /// requiring an unambiguous wire field name for a shared body.
+#[cfg(test)]
 fn json_body_binding(pattern: &syn::Pat) -> Option<String> {
     match pattern {
         syn::Pat::Ident(binding) => Some(binding.ident.unraw().to_string()),
@@ -906,7 +958,9 @@ fn body_options(attribute: &syn::Attribute) -> syn::Result<BodyOptions> {
         } else if meta.path.is_ident("validate") && !options.validate {
             options.validate = true;
         } else {
-            return Err(meta.error("expected embed, validate, or alias = \"field\", each at most once"));
+            return Err(
+                meta.error("expected embed, validate, or alias = \"field\", each at most once")
+            );
         }
         Ok(())
     })?;
@@ -921,6 +975,7 @@ fn body_options(attribute: &syn::Attribute) -> syn::Result<BodyOptions> {
 
 /// Multiple JSON parameters share an object. With one JSON parameter the
 /// envelope is opt-in, preserving whole-body extraction by default.
+#[cfg(test)]
 pub(super) fn json_body_parameters(
     inputs: &Punctuated<FnArg, Token![,]>,
 ) -> syn::Result<Vec<JsonBodyParameter>> {
@@ -990,22 +1045,6 @@ pub(super) fn json_body_parameters(
     Ok(fields)
 }
 
-/// Existing whole-form providers may read the same URL-encoded document more
-/// than once. Apply the shared JSON envelope rules only when JSON is declared.
-pub(super) fn provider_json_body_parameters(
-    inputs: &Punctuated<FnArg, Token![,]>,
-) -> syn::Result<Vec<JsonBodyParameter>> {
-    if inputs
-        .iter()
-        .filter_map(extract_param_type)
-        .any(|ty| extract_body_info(ty).is_some_and(|info| info.content_type == "application/json"))
-    {
-        json_body_parameters(inputs)
-    } else {
-        Ok(Vec::new())
-    }
-}
-
 /// Opaque types can occur inside a Result or another return type. Such types
 /// cannot name a generic argument in the generated standalone route factory.
 fn has_opaque_type(tokens: proc_macro2::TokenStream) -> bool {
@@ -1014,6 +1053,144 @@ fn has_opaque_type(tokens: proc_macro2::TokenStream) -> bool {
         proc_macro2::TokenTree::Group(group) => has_opaque_type(group.stream()),
         _ => false,
     })
+}
+
+pub(super) struct TypedParameter {
+    pub(super) index: usize,
+    pub(super) local: syn::Ident,
+    name: Option<String>,
+    embed: bool,
+    factory: proc_macro2::TokenStream,
+}
+
+impl TypedParameter {
+    pub(super) fn name(&self) -> proc_macro2::TokenStream {
+        self.name
+            .as_ref()
+            .map_or_else(|| quote! { None }, |name| quote! { Some(#name) })
+    }
+}
+
+/// Binding patterns supply names; concrete Rust types decide which ones are JSON.
+fn typed_body_binding(pattern: &syn::Pat) -> Option<String> {
+    match pattern {
+        syn::Pat::Ident(binding) => Some(binding.ident.unraw().to_string()),
+        syn::Pat::Paren(paren) => typed_body_binding(&paren.pat),
+        syn::Pat::TupleStruct(wrapper) if wrapper.elems.len() == 1 => {
+            typed_body_binding(wrapper.elems.first()?)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn typed_parameters(
+    inputs: &Punctuated<FnArg, Token![,]>,
+    lowered: &[Option<LoweredInput>],
+    skipped: &[bool],
+) -> syn::Result<Vec<TypedParameter>> {
+    validate_declared_bodies(inputs)?;
+    inputs.iter().enumerate().filter_map(|(index, argument)| {
+        let FnArg::Typed(parameter) = argument else { return None };
+        let ty = &parameter.ty;
+        if skipped.get(index) == Some(&true) || matches!(ty.as_ref(), Type::Reference(_))
+            || has_form_source(argument) || upload_type(ty).is_some()
+            || parameter.attrs.iter().any(|attribute| attribute.path().is_ident("file")) {
+            return None;
+        }
+        Some((|| {
+            let mut attrs = parameter.attrs.iter().filter(|attribute| attribute.path().is_ident("body"));
+            let options = attrs.next().map(body_options).transpose()?.unwrap_or_default();
+            if let Some(duplicate) = attrs.next() {
+                return Err(syn::Error::new_spanned(duplicate, "use one #[body(...)] attribute per JSON parameter"));
+            }
+            let embed = options.embed || options.alias.is_some();
+            let name = options.alias.or_else(|| typed_body_binding(&parameter.pat));
+            let factory = lowered[index].as_ref().and_then(|input| input.body_factory.clone())
+                .unwrap_or_else(|| quote! { fastapi_core::extract::json_body::Parameter::<#ty, #ty>::extractor() });
+            Ok(TypedParameter { index, local: quote::format_ident!("__fastapi_parameter_{index}"), name, embed, factory })
+        })())
+    }).collect()
+}
+
+/// Preserve early diagnostics for explicit body declarations. Hidden extractor
+/// contracts are checked by the same typed runtime plan before registration.
+fn validate_declared_bodies(inputs: &Punctuated<FnArg, Token![,]>) -> syn::Result<()> {
+    let mut json = Vec::new();
+    let mut other = None;
+    let mut embedded = false;
+    for argument in inputs {
+        let FnArg::Typed(parameter) = argument else {
+            continue;
+        };
+        let attribute = parameter
+            .attrs
+            .iter()
+            .find(|attribute| attribute.path().is_ident("body"));
+        let known = extract_body_info(&parameter.ty);
+        if attribute.is_some()
+            || known
+                .as_ref()
+                .is_some_and(|info| info.content_type == "application/json")
+        {
+            let options = attribute.map(body_options).transpose()?.unwrap_or_default();
+            embedded |= options.embed || options.alias.is_some();
+            json.push((
+                parameter,
+                options.alias.or_else(|| typed_body_binding(&parameter.pat)),
+            ));
+        } else if known.is_some() {
+            other = Some(parameter);
+        }
+    }
+    if !json.is_empty()
+        && let Some(parameter) = other
+    {
+        return Err(syn::Error::new_spanned(
+            &parameter.ty,
+            "multiple body parameters must all use JSON; a request has one body encoding",
+        ));
+    }
+    if json.len() > 1 || embedded {
+        let mut names = std::collections::HashSet::new();
+        for (parameter, name) in &json {
+            let Some(name) = name else {
+                return Err(syn::Error::new_spanned(
+                    &parameter.pat,
+                    "give each JSON body parameter a field name or wire alias",
+                ));
+            };
+            if !names.insert(name) {
+                return Err(syn::Error::new_spanned(
+                    &parameter.pat,
+                    format!("JSON body field '{name}' is declared more than once"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn typed_json_plan(
+    parameters: &[TypedParameter],
+    form_media: Option<&str>,
+) -> proc_macro2::TokenStream {
+    let definitions = parameters.iter().map(|parameter| {
+        let (local, factory) = (&parameter.local, &parameter.factory);
+        quote! { let #local = #factory; }
+    });
+    let infos = parameters.iter().map(|parameter| {
+        let local = &parameter.local;
+        let name = parameter.name();
+        let embed = parameter.embed;
+        quote! { #local.info(#name, #embed) }
+    });
+    let form = form_media.map(|media| quote! {
+        fastapi_core::extract::json_body::ParameterInfo { name: None, embed: false, json: None, media_type: Some(#media) },
+    });
+    quote! {
+        #(#definitions)*
+        let __json_plan = fastapi_core::extract::json_body::JsonBodyPlan::new(&[#(#infos,)* #form]);
+    }
 }
 
 /// Return the type if the route factory can name it.
@@ -1060,10 +1237,14 @@ pub(super) struct LoweredInput {
     default: Option<proc_macro2::TokenStream>,
     optional: bool,
     validated_body: bool,
+    pub(super) body_factory: Option<proc_macro2::TokenStream>,
 }
 
 impl LoweredInput {
     pub(super) fn argument(&self, ident: &syn::Ident) -> proc_macro2::TokenStream {
+        if self.body_factory.is_some() {
+            return quote! { #ident };
+        }
         let inner = if self.validated_body {
             quote! { .into_inner().into_inner() }
         } else {
@@ -1082,41 +1263,49 @@ impl LoweredInput {
 /// Lower explicit body values before scalar inference so a primitive body
 /// parameter never becomes a query or path parameter.
 fn lower_body_parameter(parameter: &mut syn::PatType) -> syn::Result<Option<LoweredInput>> {
-    let Some(attribute) = parameter.attrs.iter().find(|attr| attr.path().is_ident("body")) else {
+    let Some(attribute) = parameter
+        .attrs
+        .iter()
+        .find(|attr| attr.path().is_ident("body"))
+    else {
         return Ok(None);
     };
     let options = body_options(attribute)?;
     if let Some(info) = extract_body_info(&parameter.ty) {
         if options.validate {
-            return Err(syn::Error::new_spanned(attribute, "use #[body(validate)] on the model type, or use Valid<Json<T>>"));
+            return Err(syn::Error::new_spanned(
+                attribute,
+                "use #[body(validate)] on the model type, or use Valid<Json<T>>",
+            ));
         }
         // Explicit extractors keep their own public argument types. The shared
         // parameter pass also rejects incompatible media types.
-        if info.content_type == "application/json" {
-            return Ok(None);
+        if info.content_type != "application/json" {
+            return Err(syn::Error::new_spanned(
+                attribute,
+                "a JSON body cannot use another body encoding",
+            ));
         }
-        return Err(syn::Error::new_spanned(attribute, "a JSON body cannot use another body encoding"));
     }
-    let optional = generic_types(&parameter.ty, "Option").and_then(|args| args.first().copied());
-    let model = optional.unwrap_or(&parameter.ty);
-    let json = quote! { fastapi_core::extract::Json<#model> };
-    let extractor = if options.validate {
-        quote! { fastapi_core::extract::Valid<#json> }
+    let ty = &parameter.ty;
+    let factory = if options.validate {
+        quote! {{
+            use fastapi_core::extract::json_body::ValidatedBodyParameterFactory as _;
+            (&&::core::marker::PhantomData::<#ty>).validated_body_parameter()
+        }}
     } else {
-        json
-    };
-    let optional = optional.is_some();
-    *parameter.ty = if optional {
-        syn::parse_quote! { ::core::option::Option<#extractor> }
-    } else {
-        syn::parse_quote! { #extractor }
+        quote! {{
+            use fastapi_core::extract::json_body::BodyParameterFactory as _;
+            (&&&::core::marker::PhantomData::<#ty>).body_parameter()
+        }}
     };
     Ok(Some(LoweredInput {
         marker: None,
         default_schema: None,
         default: None,
-        optional,
-        validated_body: options.validate,
+        optional: false,
+        validated_body: false,
+        body_factory: Some(factory),
     }))
 }
 
@@ -1297,6 +1486,7 @@ pub(super) fn lower_named_parameter(
         default: default.map(|expression| quote! { #expression }),
         optional,
         validated_body: false,
+        body_factory: None,
     }))
 }
 
@@ -1344,11 +1534,10 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             Err(error) => return error.to_compile_error().into(),
         }
     }
-    let parameter_keys = lowered_inputs.iter().flatten().filter_map(|input| input.marker.as_ref());
-    let json_fields = match json_body_parameters(&route_inputs) {
-        Ok(fields) => fields,
-        Err(error) => return error.to_compile_error().into(),
-    };
+    let parameter_keys = lowered_inputs
+        .iter()
+        .flatten()
+        .filter_map(|input| input.marker.as_ref());
     strip_parameter_sources(&mut input_fn.sig.inputs);
 
     let fn_name = &input_fn.sig.ident;
@@ -1410,6 +1599,26 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         Ok(parameters) => parameters,
         Err(error) => return error.to_compile_error().into(),
     };
+    let form = match form_inputs(fn_inputs) {
+        Ok(form) => form,
+        Err(error) => return error.to_compile_error().into(),
+    };
+    let parameters = match typed_parameters(
+        fn_inputs,
+        &lowered_inputs,
+        &scalars.iter().map(Option::is_some).collect::<Vec<_>>(),
+    ) {
+        Ok(parameters) => parameters,
+        Err(error) => return error.to_compile_error().into(),
+    };
+    let form_media = if !form.files.is_empty() {
+        Some(MULTIPART_CONTENT_TYPE)
+    } else if !form.fields.is_empty() {
+        Some(FORM_CONTENT_TYPE)
+    } else {
+        None
+    };
+    let json_plan = typed_json_plan(&parameters, form_media);
     if path_extractor_count != 0
         && let Some(scalar) = scalars
             .iter()
@@ -1489,17 +1698,17 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         })
     });
 
-    let extractor_metadata_calls: Vec<_> = extractable_types
+    let extractor_metadata_calls: Vec<_> = parameters
         .iter()
-        .map(|ty| {
-            if !json_fields.is_empty()
-                && extract_body_info(ty).is_some_and(|info| info.content_type == "application/json")
-            {
-                // Shared JSON extraction emits JsonExtractError and ValidationErrors,
-                // registered by json_body_field_schema, not the wrapper's usual error.
-                quote! { .extractor_schema::<#ty>() }
-            } else {
-                quote! { .extractor_schema::<#ty>().validation_error_schema::<#ty>() }
+        .map(|parameter| {
+            let local = &parameter.local;
+            let name = parameter.name();
+            quote! {
+                let __entry = #local.register_extractor(__entry, __json_plan.embedded);
+                let __entry = {
+                    use fastapi_core::extract::json_body::RouteJsonParameterSchema as _;
+                    (&&#local).register_route_json(__entry, &__json_plan, #name)
+                };
             }
         })
         .collect();
@@ -1524,10 +1733,10 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             return None;
         }
         Some(quote! {
-            let __entry = {
+            let __entry = if <#ty as fastapi_core::FromRequest>::json_body_contract().is_none() {
                 use fastapi_core::app::ProviderParameterSchema as _;
                 (&&::core::marker::PhantomData::<#ty>).register_provider_parameter(__entry)
-            };
+            } else { __entry };
         })
     });
 
@@ -1614,20 +1823,16 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
 
     // Generate request body builder call if a body extractor is present
     let body_info = find_body_extractor(fn_inputs);
-    let first_json_field = json_fields.first().map(|field| field.index);
-    let json_body_required = json_fields.iter().any(|field| field.info.required);
-    let form = match form_inputs(fn_inputs) {
-        Ok(form) => form,
-        Err(error) => return error.to_compile_error().into(),
-    };
     let upload_fields = &form.files;
     let form_fields = &form.fields;
     let upload_body_required = form.required;
-    let form_media_type = if upload_fields.is_empty() { FORM_CONTENT_TYPE } else { MULTIPART_CONTENT_TYPE };
+    let form_media_type = if upload_fields.is_empty() {
+        FORM_CONTENT_TYPE
+    } else {
+        MULTIPART_CONTENT_TYPE
+    };
     let request_body_call = if !form_fields.is_empty() {
         Some(quote! { .request_body("Form", #form_media_type, #upload_body_required) })
-    } else if !json_fields.is_empty() {
-        Some(quote! { .request_body("Body", "application/json", #json_body_required) })
     } else if upload_fields.is_empty() {
         body_info.as_ref().map(|info| {
             let schema = &info.type_name;
@@ -1650,32 +1855,27 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             quote! { .form_field_schema::<#value>(#name, #form_media_type, #required) }
         });
         Some(quote! { let __entry = __entry #multipart #(#props)*; })
-    } else if !json_fields.is_empty() {
-        let fields = json_fields.iter().map(|field| {
-            let name = &field.name;
-            let ty = &field.info.ty;
-            let required = field.info.required;
-            quote! { .json_body_field_schema::<#ty>(#name, #required) }
-        });
-        Some(quote! { let __entry = __entry #(#fields)*; })
     } else if upload_fields.is_empty() {
-        body_info.as_ref().map(|info| {
-            let ty = &info.ty;
-            let required = info.required;
-            if info.content_type == MULTIPART_CONTENT_TYPE {
-                quote! { let __entry = __entry.multipart_schema(&[], #required); }
-            } else if info.content_type == FORM_CONTENT_TYPE {
-                quote! {
-                    use fastapi_core::app::FormRequestSchema as _;
-                    let __entry = (&&::core::marker::PhantomData::<#ty>)
-                        .register_form(__entry, #required);
+        body_info
+            .as_ref()
+            .filter(|info| info.content_type != "application/json")
+            .map(|info| {
+                let ty = &info.ty;
+                let required = info.required;
+                if info.content_type == MULTIPART_CONTENT_TYPE {
+                    quote! { let __entry = __entry.multipart_schema(&[], #required); }
+                } else if info.content_type == FORM_CONTENT_TYPE {
+                    quote! {
+                        use fastapi_core::app::FormRequestSchema as _;
+                        let __entry = (&&::core::marker::PhantomData::<#ty>)
+                            .register_form(__entry, #required);
+                    }
+                } else if required {
+                    quote! { let __entry = __entry.request_schema::<#ty>(#required); }
+                } else {
+                    quote! { let __entry = __entry.optional_json_request_schema::<#ty>(); }
                 }
-            } else if required {
-                quote! { let __entry = __entry.request_schema::<#ty>(#required); }
-            } else {
-                quote! { let __entry = __entry.optional_json_request_schema::<#ty>(); }
-            }
-        })
+            })
     } else {
         let files = form.file_schema();
         Some(if let Some((_, model)) = form.model {
@@ -1904,10 +2104,9 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
 
         let ident = syn::Ident::new(&format!("__fastapi_arg_{i}"), Span::call_site());
         extracted_args.push(ident.clone());
-        let argument = lowered_inputs[i].as_ref().map_or_else(
-            || quote! { #ident },
-            |input| input.argument(&ident),
-        );
+        let argument = lowered_inputs[i]
+            .as_ref()
+            .map_or_else(|| quote! { #ident }, |input| input.argument(&ident));
         if let Some(scalar) = &scalars[i] {
             let value = scalar.ty;
             let extract = if let Some(key) = &scalar.query_key {
@@ -1932,40 +2131,6 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             call_args.push(quote! { #ident });
             continue;
         }
-        if first_json_field == Some(i) {
-            arg_extracts.push(quote! {
-                let mut __json_fields = match __extract_or_collect(
-                    fastapi_core::extract::JsonBodyFields::from_request(ctx, req, #json_body_required).await,
-                    ctx,
-                    req,
-                    &mut __validation_errors,
-                ) {
-                    Ok(fields) => fields,
-                    Err(response) => return response,
-                };
-            });
-        }
-        if let Some(field) = json_fields.iter().find(|field| field.index == i) {
-            let name = &field.name;
-            arg_extracts.push(quote! {
-                let #ident: ::core::option::Option<#ty> = match __json_fields.as_mut() {
-                    Some(fields) => match __extract_or_collect(
-                        fields.take::<#ty>(#name),
-                        ctx,
-                        req,
-                        &mut __validation_errors,
-                    ) {
-                        Ok(value) => value,
-                        Err(response) => return response,
-                    },
-                    // A failed shared parse has already contributed one body
-                    // error. Its fields must not invent additional missing errors.
-                    None => None,
-                };
-            });
-            call_args.push(argument);
-            continue;
-        }
         if !upload_fields.is_empty() && form.first == Some(i) {
             let read = form.read_multipart(&quote! { ctx, req });
             arg_extracts.push(quote! {
@@ -1986,7 +2151,11 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         }
         if let Some(field) = form_fields.iter().find(|field| field.index == i) {
             let (name, value) = (&field.name, field.value);
-            let select = if field.required { quote! {required} } else { quote! {optional} };
+            let select = if field.required {
+                quote! {required}
+            } else {
+                quote! {optional}
+            };
             arg_extracts.push(quote! {
                 let #ident: ::core::option::Option<#ty> = match __extract_or_collect(
                     __form_fields.#select::<#value>(#name), ctx, req, &mut __validation_errors,
@@ -2028,17 +2197,18 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             call_args.push(quote! { #ident });
             continue;
         }
+        let parameter = parameters
+            .iter()
+            .find(|parameter| parameter.index == i)
+            .expect("owned extractor has a typed parameter");
+        let local = &parameter.local;
+        let name = parameter.name();
         arg_extracts.push(quote! {
-            // Normalize errors through a generic function before matching. Matching
-            // Infallible directly would make the response conversion an unreachable
-            // call for optional extractors and emit warnings in consumer crates.
-            let #ident: ::core::option::Option<#ty> = match __extract_or_collect(
-                <#ty as fastapi_core::FromRequest>::from_request(ctx, req).await,
-                ctx,
-                req,
-                &mut __validation_errors,
+            let #ident: ::core::option::Option<#ty> = match fastapi_core::extract::json_body::collect_parameter(
+                #local.extract(ctx, req, &mut __json_state, &__json_plan, #name).await,
+                ctx, req, &mut __validation_errors,
             ) {
-                Ok(v) => v,
+                Ok(value) => value,
                 Err(response) => return response,
             };
         });
@@ -2049,6 +2219,8 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         quote! {}
     } else {
         quote! {
+            #json_plan
+            let mut __json_state = fastapi_core::extract::json_body::JsonBodyState::default();
             let mut __validation_errors = fastapi_core::ValidationErrors::new();
             #(#arg_extracts)*
             // Slots distinguish successful optional absence from failed extraction.
@@ -2178,6 +2350,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
                 }
             }
 
+            #json_plan
             let __route = #route_fn_name();
             let __entry = fastapi_core::RouteEntry::from_route(__route, |ctx, req| {
                 Box::pin(async move {
@@ -2194,7 +2367,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             #status_schema_call
             #(#typed_response_calls)*;
             #(#parameter_calls)*
-            let __entry = __entry #(#extractor_metadata_calls)*;
+            #(#extractor_metadata_calls)*
             #(#alias_metadata)*
             #inferred_response_schema
             __entry
@@ -2290,8 +2463,17 @@ mod tests {
             #[file] documents: Vec<Vec<u8>>, #[file(alias = "thumbnail")] thumb: UploadFile
         };
         let files = upload_parameters(&args).unwrap();
-        assert_eq!(files.iter().map(|f| (f.name.as_str(), f.required, f.multiple)).collect::<Vec<_>>(),
-            [("data-file", false, false), ("documents", true, true), ("thumbnail", true, false)]);
+        assert_eq!(
+            files
+                .iter()
+                .map(|f| (f.name.as_str(), f.required, f.multiple))
+                .collect::<Vec<_>>(),
+            [
+                ("data-file", false, false),
+                ("documents", true, true),
+                ("thumbnail", true, false)
+            ]
+        );
         for args in [
             syn::parse_quote!(#[file] a: String),
             syn::parse_quote!(#[file] #[query] a: Vec<u8>),
@@ -2347,21 +2529,34 @@ mod tests {
             lowered.push(lower_named_parameter(input, &handler, index).unwrap());
         }
         let order = lowered[0].as_ref().unwrap();
-        assert!(order.validated_body && order.optional);
+        assert!(
+            order
+                .body_factory
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("validated_body_parameter")
+        );
         assert!(!lowered[1].as_ref().unwrap().optional);
         assert!(lowered[2].is_none());
-        assert!(scalar_parameters(&inputs, &[]).unwrap().iter().all(Option::is_none));
-        let fields = json_body_parameters(&inputs).unwrap();
-        assert_eq!(fields.iter().map(|f| (f.name.as_str(), f.info.required)).collect::<Vec<_>>(),
-            [("line", false), ("count", true), ("label", true)]);
-        assert_eq!(fields[0].info.type_name, "Order");
+        assert!(
+            scalar_parameters(&inputs, &[])
+                .unwrap()
+                .iter()
+                .all(Option::is_none)
+        );
+        let fields = typed_parameters(&inputs, &lowered, &[]).unwrap();
+        assert_eq!(
+            fields.iter().map(|f| f.name.as_deref()).collect::<Vec<_>>(),
+            [Some("line"), Some("count"), Some("label")]
+        );
 
-        let mut single: Punctuated<FnArg, Token![,]> = syn::parse_quote!(#[body] amount: Option<u64>);
-        lower_named_parameter(single.first_mut().unwrap(), &handler, 0).unwrap();
-        assert!(json_body_parameters(&single).unwrap().is_empty());
-        let info = find_body_extractor(&single).unwrap();
-        assert!(!info.required);
-        assert_eq!(info.type_name, "u64");
+        let mut single: Punctuated<FnArg, Token![,]> =
+            syn::parse_quote!(#[body] amount: Option<u64>);
+        let lowered = lower_named_parameter(single.first_mut().unwrap(), &handler, 0).unwrap();
+        let fields = typed_parameters(&single, &[lowered], &[]).unwrap();
+        assert!(!fields[0].embed);
+        assert_eq!(fields[0].name.as_deref(), Some("amount"));
     }
 
     #[test]
@@ -2566,7 +2761,10 @@ mod tests {
             r#""/x", response_model = Model, response_model_exclude_defaults = default_policy()"#,
             r#""/x", response_model = Model, response_model_include = [1]"#,
         ] {
-            assert!(syn::parse_str::<super::RouteAttrs>(source).is_err(), "{source}");
+            assert!(
+                syn::parse_str::<super::RouteAttrs>(source).is_err(),
+                "{source}"
+            );
         }
     }
 

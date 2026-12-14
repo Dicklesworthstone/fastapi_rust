@@ -89,6 +89,7 @@ fn borrowed_argument(reference: &syn::TypeReference) -> syn::Result<TokenStream>
 
 #[derive(Default)]
 struct ProviderInputs {
+    setup: TokenStream,
     extraction: Vec<TokenStream>,
     metadata: Vec<TokenStream>,
     arguments: Vec<TokenStream>,
@@ -168,6 +169,7 @@ impl ProviderInputs {
     /// Emit the input contract separately from the runtime extraction plan.
     fn registration(&self) -> Option<TokenStream> {
         let metadata = &self.metadata;
+        let setup = &self.setup;
         let parameter_schema = self.parameter_schema.then(|| {
             quote! {
                 use fastapi_core::app::ProviderParameterSchema as _;
@@ -180,6 +182,7 @@ impl ProviderInputs {
         });
         (!metadata.is_empty()).then(|| quote! {
             fn register_dependency_inputs(__entry: fastapi_core::RouteEntry) -> fastapi_core::RouteEntry {
+                #setup
                 #parameter_schema
                 #field_schema
                 #(#metadata)*
@@ -200,10 +203,28 @@ fn provider_inputs(
         .enumerate()
         .map(|(index, argument)| crate::route::lower_named_parameter(argument, name, index))
         .collect::<syn::Result<Vec<_>>>()?;
-    let json_fields = crate::route::provider_json_body_parameters(inputs)?;
     let form = crate::route::form_inputs(inputs)?;
-    let json_required = json_fields.iter().any(|field| field.info.required);
+    let parameters = crate::route::typed_parameters(inputs, &lowered, &[])?;
+    let form_media = if !form.files.is_empty() {
+        Some("multipart/form-data")
+    } else if !form.fields.is_empty() {
+        Some("application/x-www-form-urlencoded")
+    } else {
+        None
+    };
+    let setup = crate::route::typed_json_plan(&parameters, form_media);
     let mut plan = ProviderInputs::default();
+    plan.setup = setup.clone();
+    if !parameters.is_empty() {
+        let error_conversions = parameters.iter().any(|parameter| !form.model.is_some_and(|(index, _)| index == parameter.index)).then(|| quote! {
+            use fastapi_core::extract::json_body::{ProviderExtractorError as _, ProviderReadError as _, ProviderFieldError as _};
+        });
+        plan.extraction.push(quote! {
+            #setup
+            let mut __json_state = fastapi_core::extract::json_body::JsonBodyState::default();
+            #error_conversions
+        });
+    }
     for (index, argument) in inputs.iter().enumerate() {
         let FnArg::Typed(argument) = argument else {
             return Err(syn::Error::new_spanned(
@@ -220,40 +241,38 @@ fn provider_inputs(
             plan.arguments.push(borrowed_argument(reference)?);
             continue;
         }
-        plan.extractors.push(ty.clone());
-        if let Some(field) = json_fields.iter().find(|field| field.index == index) {
-            plan.field_schema = true;
-            if json_fields
-                .first()
-                .is_some_and(|first| first.index == index)
-            {
-                plan.extraction.push(quote! {
-                    let mut __json_fields = fastapi_core::extract::JsonBodyFields::from_request(
-                        __ctx, __req, #json_required,
-                    ).await?;
-                });
-            }
-            let (name, model, required) = (&field.name, &field.info.ty, field.info.required);
-            plan.extraction.push(quote! {
-                let #local: #ty = __json_fields.take::<#ty>(#name)?;
-            });
-            plan.metadata.push(quote! {
-                let __entry = (&&::core::marker::PhantomData::<#model>)
-                    .register_provider_json_field(__entry, #name, #required);
-            });
-        } else {
-            plan.parameter_schema = true;
-            let default = lowered[index].as_ref().and_then(|input| input.default_schema.as_ref());
-            plan.extraction.push(quote! {
-                let #local = <#ty as fastapi_core::FromRequest>::from_request(__ctx, __req).await?;
-            });
-            plan.metadata.push(quote! {
-                let __entry = (&&::core::marker::PhantomData::<#ty>)
-                    .register_provider_parameter(__entry);
-                #default
-                let __entry = __entry.dependency_input_schema::<#ty>();
-            });
+        if lowered[index]
+            .as_ref()
+            .is_none_or(|input| input.body_factory.is_none())
+        {
+            plan.extractors.push(ty.clone());
         }
+        let parameter = parameters
+            .iter()
+            .find(|parameter| parameter.index == index)
+            .expect("owned provider input");
+        let descriptor = &parameter.local;
+        let name = parameter.name();
+        let default = lowered[index]
+            .as_ref()
+            .and_then(|input| input.default_schema.as_ref());
+        plan.extraction.push(quote! {
+            let #local: #ty = fastapi_core::extract::json_body::finish_provider_parameter(
+                #descriptor.extract(__ctx, __req, &mut __json_state, &__json_plan, #name).await,
+                |error| (&&::core::marker::PhantomData::<Self::Error>).provider_extractor_error(error, &#descriptor),
+                |error, extractor| (&&::core::marker::PhantomData::<Self::Error>).provider_read_error(error, extractor),
+                |error, extractor| (&&::core::marker::PhantomData::<Self::Error>).provider_field_error(error, extractor),
+            )?;
+        });
+        plan.metadata.push(quote! {
+            let __entry = {
+                use fastapi_core::extract::json_body::{ProviderJsonParameterSchema as _, OtherParameterSchema as _};
+                let __entry = (&&#descriptor).register_provider_json(__entry, &__json_plan, #name);
+                let __entry = (&&#descriptor).register_other_parameter(__entry);
+                #descriptor.register_provider_extractor(__entry)
+            };
+            #default
+        });
         let argument = if let Some(lowered) = &lowered[index] {
             plan.markers.extend(lowered.marker.clone());
             lowered.argument(&local)
@@ -703,11 +722,11 @@ mod tests {
         assert!(expansion.contains("PathParam < String"));
         assert_eq!(
             expansion
-                .matches("register_provider_parameter (__entry)")
+                .matches("register_other_parameter (__entry)")
                 .count(),
             2
         );
-        assert!(expansion.contains("dependency_input_schema"));
+        assert!(expansion.contains("register_provider_extractor"));
         assert!(expansion.contains("load (__input_0 . into_inner () , __input_1 . into_inner ())"));
     }
 
@@ -742,7 +761,7 @@ mod tests {
         assert_eq!(expansion.matches("next_cursor ()").count(), 1);
         assert!(expansion.contains("serde_json :: to_value :: < PageSize > (20)"));
         assert!(expansion.contains("Option < fastapi_core :: extract :: QueryParam < PageSize"));
-        assert!(expansion.contains("dependency_input_schema"));
+        assert!(expansion.contains("register_provider_extractor"));
     }
 
     #[test]
@@ -764,15 +783,17 @@ mod tests {
         assert!(first.attrs.is_empty());
         assert_eq!(quote!(#first).to_string(), "item : Option < Model >");
         let expansion = expanded.to_string();
-        assert!(expansion.contains("JsonBodyFields :: from_request"));
+        assert!(expansion.contains("JsonBodyPlan :: new"));
+        assert!(expansion.contains("validated_body_parameter"));
+        assert!(expansion.contains("PhantomData :: < Option < Model > >"));
         assert!(
-            expansion.contains(
-                "take :: < :: core :: option :: Option < fastapi_core :: extract :: Valid"
-            )
+            expansion
+                .contains("register_provider_json (__entry , & __json_plan , Some (\"payload\"))")
         );
-        assert!(expansion.contains("PhantomData :: < Model >"));
-        assert!(expansion.contains("register_provider_json_field (__entry , \"payload\" , false)"));
-        assert!(expansion.contains("register_provider_json_field (__entry , \"count\" , true)"));
+        assert!(
+            expansion
+                .contains("register_provider_json (__entry , & __json_plan , Some (\"count\"))")
+        );
         assert!(!expansion.contains("ProviderParameterSchema"));
     }
 
@@ -789,8 +810,8 @@ mod tests {
             let expansion = expand(syn::parse_str("provider = Value").unwrap(), function)
                 .unwrap()
                 .to_string();
-            assert!(expansion.contains("FromRequest > :: from_request"));
-            assert!(expansion.contains("register_provider_parameter"));
+            assert!(expansion.contains("extract (__ctx , __req , & mut __json_state"));
+            assert!(expansion.contains("register_provider_extractor"));
             assert!(!expansion.contains("JsonBodyFields"));
             assert!(!expansion.contains("NamedFormFields"));
         }

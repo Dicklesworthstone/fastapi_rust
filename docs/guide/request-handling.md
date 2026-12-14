@@ -383,11 +383,30 @@ Identifier bindings (`item: Json<Item>`) and the usual `Json(item)` or
 such as `r#type` select `"type"`. Use an explicit alias for other patterns,
 such as `#[body(alias = "point")] Json((x, y)): Json<(i32, i32)>`.
 
-Grouping recognizes explicit `Json<T>` extractor types, including qualified
-paths and `Option`/`Valid` wrappers. Type aliases for the inner model work
-normally. Keep the extractor itself explicit: aliases that hide `Json<T>`, and
-custom extractors that consume the body, are not included in grouping or
-mixed-encoding diagnostics.
+Grouping uses the resolved extractor type. Type aliases and renamed imports of
+`Json<T>` participate in the same object envelope, including aliases around
+`Option` and `Valid`. An explicit `#[body]` attribute also recognizes an aliased
+extractor without wrapping it in another `Json` layer:
+
+```rust
+type Payload<T> = Json<T>;
+type OptionalPayload<T> = Option<Payload<T>>;
+
+#[post("/aliased-orders")]
+async fn aliased_order(
+    #[body(alias = "line-item")] item: Payload<Item>,
+    note: OptionalPayload<String>,
+) -> Json<u32> {
+    let _note = note.map(|value| value.0);
+    Json(item.quantity)
+}
+```
+
+This accepts `{"line-item":{"quantity":2},"note":null}` and publishes those
+same property names in OpenAPI. A lone unembedded aliased JSON extractor still
+reads the whole document. The generated registration rejects incompatible
+JSON/form declarations even when an alias hides the extractor. Arbitrary custom
+extractors that consume the body do not participate in grouping automatically.
 
 The body is read once, with the same JSON content-type configuration and total
 body limits as a single JSON extractor. Each field retains its original JSON
