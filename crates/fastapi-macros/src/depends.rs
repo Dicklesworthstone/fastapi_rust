@@ -202,12 +202,14 @@ fn provider_inputs(
             });
         } else {
             plan.parameter_schema = true;
+            let default = lowered[index].as_ref().and_then(|input| input.default_schema.as_ref());
             plan.extraction.push(quote! {
                 let #local = <#ty as fastapi_core::FromRequest>::from_request(__ctx, __req).await?;
             });
             plan.metadata.push(quote! {
                 let __entry = (&&::core::marker::PhantomData::<#ty>)
                     .register_provider_parameter(__entry);
+                #default
                 let __entry = __entry.dependency_input_schema::<#ty>();
             });
         }
@@ -472,6 +474,35 @@ mod tests {
         );
         assert!(expansion.contains("dependency_input_schema"));
         assert!(expansion.contains("load (__input_0 . into_inner () , __input_1 . into_inner ())"));
+    }
+
+    #[test]
+    fn query_provider_defaults_preserve_signatures_and_skip_dynamic_metadata() {
+        let function = syn::parse_quote! {
+            fn paging(
+                #[query(alias = "page-size", default = 20)] size: PageSize,
+                #[query(default = next_cursor())] cursor: u64,
+            ) -> Result<(PageSize, u64), QueryExtractError> { Ok((size, cursor)) }
+        };
+        let expanded = expand(syn::parse_str("provider = Paging").unwrap(), function).unwrap();
+        let syntax = syn::parse2::<syn::File>(expanded.clone()).unwrap();
+        let syn::Item::Fn(original) = &syntax.items[0] else {
+            panic!("original function")
+        };
+        for (argument, expected) in original.sig.inputs.iter().zip(["size : PageSize", "cursor : u64"]) {
+            let FnArg::Typed(parameter) = argument else {
+                panic!("plain input")
+            };
+            assert!(parameter.attrs.is_empty());
+            assert_eq!(quote!(#parameter).to_string(), expected);
+        }
+        let expansion = expanded.to_string();
+        assert_eq!(expansion.matches("unwrap_or_else").count(), 2);
+        assert_eq!(expansion.matches("query_param_default").count(), 1);
+        assert_eq!(expansion.matches("next_cursor ()").count(), 1);
+        assert!(expansion.contains("serde_json :: to_value :: < PageSize > (20)"));
+        assert!(expansion.contains("Option < fastapi_core :: extract :: QueryParam < PageSize"));
+        assert!(expansion.contains("dependency_input_schema"));
     }
 
     #[test]

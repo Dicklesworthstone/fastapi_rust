@@ -1043,6 +1043,8 @@ pub(super) fn strip_parameter_sources(inputs: &mut Punctuated<FnArg, Token![,]>)
 #[derive(Debug)]
 pub(super) struct LoweredInput {
     pub(super) marker: Option<proc_macro2::TokenStream>,
+    pub(super) default_schema: Option<proc_macro2::TokenStream>,
+    default: Option<proc_macro2::TokenStream>,
     optional: bool,
     validated_body: bool,
 }
@@ -1054,7 +1056,9 @@ impl LoweredInput {
         } else {
             quote! { .into_inner() }
         };
-        if self.optional {
+        if let Some(default) = &self.default {
+            quote! { #ident.map(|parameter| parameter #inner).unwrap_or_else(|| #default) }
+        } else if self.optional {
             quote! { #ident.map(|parameter| parameter #inner) }
         } else {
             quote! { #ident #inner }
@@ -1094,14 +1098,38 @@ fn lower_body_parameter(parameter: &mut syn::PatType) -> syn::Result<Option<Lowe
     } else {
         syn::parse_quote! { #extractor }
     };
-    Ok(Some(LoweredInput { marker: None, optional, validated_body: options.validate }))
+    Ok(Some(LoweredInput {
+        marker: None,
+        default_schema: None,
+        default: None,
+        optional,
+        validated_body: options.validate,
+    }))
 }
 
 fn parameter_wire_name(parameter: &syn::PatType, source: &syn::Attribute) -> syn::Result<String> {
+    parameter_options(parameter, source).map(|(name, _)| name)
+}
+
+fn parameter_options(
+    parameter: &syn::PatType,
+    source: &syn::Attribute,
+) -> syn::Result<(String, Option<syn::Expr>)> {
     let header = source.path().is_ident("header");
     let mut alias = None;
+    let mut default = None;
     if !matches!(source.meta, syn::Meta::Path(_)) {
         source.parse_nested_meta(|meta| {
+            if meta.path.is_ident("default") {
+                if !source.path().is_ident("query") {
+                    return Err(meta.error("default is supported only on query parameters"));
+                }
+                if default.is_some() {
+                    return Err(meta.error("expected one default = expression"));
+                }
+                default = Some(meta.value()?.parse::<syn::Expr>()?);
+                return Ok(());
+            }
             if !meta.path.is_ident("alias") || alias.is_some() {
                 return Err(meta.error("expected one alias = \"name\""));
             }
@@ -1127,7 +1155,30 @@ fn parameter_wire_name(parameter: &syn::PatType, source: &syn::Attribute) -> syn
             "provide a binding name or a wire alias for this parameter",
         ));
     };
-    Ok(name)
+    Ok((name, default))
+}
+
+/// Static metadata must neither invoke user code nor add a schema requirement
+/// to a schema-less provider. Nonempty literal arrays have primitive leaves;
+/// empty arrays can have arbitrary element types. Even literal string method
+/// calls can dispatch to a user-defined trait, so keep them lazy at runtime.
+fn static_query_default(expression: &syn::Expr) -> bool {
+    match expression {
+        syn::Expr::Lit(literal) => matches!(
+            literal.lit,
+            syn::Lit::Bool(_) | syn::Lit::Int(_) | syn::Lit::Float(_) | syn::Lit::Str(_)
+        ),
+        syn::Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => {
+            matches!(unary.expr.as_ref(), syn::Expr::Lit(literal)
+                if matches!(literal.lit, syn::Lit::Int(_) | syn::Lit::Float(_)))
+        }
+        syn::Expr::Array(array) => {
+            !array.elems.is_empty() && array.elems.iter().all(static_query_default)
+        }
+        syn::Expr::Paren(parenthesized) => static_query_default(&parenthesized.expr),
+        syn::Expr::Group(group) => static_query_default(&group.expr),
+        _ => false,
+    }
 }
 
 /// Lower a named argument to an ordinary extractor for route analysis. The
@@ -1161,7 +1212,7 @@ pub(super) fn lower_named_parameter(
         ));
     }
     let header = source.path().is_ident("header");
-    let name = parameter_wire_name(parameter, source)?;
+    let (name, default) = parameter_options(parameter, source)?;
     let key = quote::format_ident!("__FastapiParam_{}_{}", handler.unraw(), index);
     let optional = generic_types(&parameter.ty, "Option").and_then(|args| args.first().copied());
     if source.path().is_ident("path") && optional.is_some() {
@@ -1170,7 +1221,21 @@ pub(super) fn lower_named_parameter(
             "a path parameter is required; remove Option from the parameter type",
         ));
     }
+    if default.is_some() && optional.is_some() {
+        return Err(syn::Error::new_spanned(
+            &parameter.ty,
+            "a query default supplies a value; remove Option from the parameter type",
+        ));
+    }
     let value = optional.unwrap_or(&parameter.ty);
+    let default_schema = default.as_ref().filter(|value| static_query_default(value)).map(|default| {
+        quote! {
+            let __entry = match serde_json::to_value::<#value>(#default) {
+                Ok(__default) => __entry.query_param_default::<#key>(__default),
+                Err(_) => __entry,
+            };
+        }
+    });
     let (marker, extractor) = if header {
         let extractor = if let Some(element) =
             generic_types(value, "Vec").and_then(|args| args.first().copied())
@@ -1196,7 +1261,7 @@ pub(super) fn lower_named_parameter(
             quote! { fastapi_core::extract::QueryParam<#value, #key> },
         )
     };
-    let optional = optional.is_some();
+    let optional = optional.is_some() || default.is_some();
     *parameter.ty = if optional {
         syn::parse_quote! { ::core::option::Option<#extractor> }
     } else {
@@ -1210,7 +1275,13 @@ pub(super) fn lower_named_parameter(
             const NAME: &'static str = #name;
         }
     };
-    Ok(Some(LoweredInput { marker: Some(marker), optional, validated_body: false }))
+    Ok(Some(LoweredInput {
+        marker: Some(marker),
+        default_schema,
+        default: default.map(|expression| quote! { #expression }),
+        optional,
+        validated_body: false,
+    }))
 }
 
 pub(crate) fn route_collection(
@@ -1642,7 +1713,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     let parameter_calls: Vec<_> = fn_inputs
         .iter()
         .zip(&scalars)
-        .filter_map(|(arg, scalar)| {
+        .map(|(arg, scalar)| {
             let ty = extract_param_type(arg)?;
             if let Some(scalar) = scalar {
                 let value = scalar.ty;
@@ -1685,6 +1756,15 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             } else {
                 None
             }
+        })
+        .zip(&lowered_inputs)
+        .filter_map(|(schema, input)| {
+            let schema = schema?;
+            let default = input.as_ref().and_then(|input| input.default_schema.as_ref());
+            Some(quote! {
+                let __entry = __entry #schema;
+                #default
+            })
         })
         .collect();
 
@@ -2085,9 +2165,9 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
             #path_requirements
             #return_type_call
             #status_schema_call
-            #(#typed_response_calls)*
+            #(#typed_response_calls)*;
             #(#parameter_calls)*
-            #(#extractor_metadata_calls)*;
+            let __entry = __entry #(#extractor_metadata_calls)*;
             #(#alias_metadata)*
             #inferred_response_schema
             __entry
@@ -2285,6 +2365,77 @@ mod tests {
             (syn::parse_quote!(#[cookie] _: String), "binding name"),
         ] {
             let error = super::lower_named_parameter(&mut argument, &handler, 0).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn query_defaults_lower_to_optional_extraction_and_lazy_plain_values() {
+        let handler = syn::parse_quote!(lookup);
+        let mut inputs: Punctuated<FnArg, Token![,]> = syn::parse_quote! {
+            #[query(default = 20, alias = "page-size")] size: PageSize,
+            #[query(default = next_cursor())] cursor: u64,
+            #[query(default = "guest".to_owned())] name: String,
+        };
+        for (index, input) in inputs.iter_mut().enumerate() {
+            let lowered = lower_named_parameter(input, &handler, index).unwrap().unwrap();
+            assert!(lowered.optional);
+            let ty = extract_param_type(input).unwrap();
+            let (extractor, required) = unwrap_extractor(ty);
+            assert!(!required);
+            assert!(generic_types(extractor, "QueryParam").is_some());
+            let expression: syn::Expr = syn::parse2(lowered.argument(&syn::parse_quote!(value))).unwrap();
+            let syn::Expr::MethodCall(call) = expression else {
+                panic!("defaulted arguments must unwrap optional values lazily")
+            };
+            assert_eq!(call.method, "unwrap_or_else");
+            assert!(matches!(call.args.first(), Some(syn::Expr::Closure(_))));
+            if index != 0 {
+                assert!(lowered.default_schema.is_none());
+            } else {
+                let metadata = lowered.default_schema.as_ref().unwrap().to_string();
+                assert!(metadata.contains("query_param_default"));
+                assert!(metadata.contains("serde_json :: to_value :: < PageSize > (20)"));
+            }
+            if index == 0 {
+                assert!(lowered.marker.unwrap().to_string().contains("\"page-size\""));
+            }
+        }
+        assert!(scalar_parameters(&inputs, &[]).unwrap().iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn query_default_metadata_accepts_only_literal_forms() {
+        for source in [
+            "10", "18446744073709551615u64", "-4", "0.1", "-0.1f32", "true",
+            "\"guest\"", "[1, 2, -3]", "([false, true])",
+        ] {
+            let expression = syn::parse_str(source).unwrap();
+            assert!(static_query_default(&expression), "{source}");
+        }
+        for source in [
+            "next_limit()", "DEFAULT_LIMIT", "value.to_string()", "10.to_string()",
+            "\"guest\".to_owned()", "\"guest\".to_string()", "[]", "[[]]",
+            "\"guest\".replace(\"g\", \"b\")", "[next_limit(), 2]", "vec![1, 2]",
+            "{ calls.fetch_add(1, Ordering::Relaxed); 20 }", "-next_limit()",
+        ] {
+            let expression = syn::parse_str(source).unwrap();
+            assert!(!static_query_default(&expression), "{source}");
+        }
+    }
+
+    #[test]
+    fn query_defaults_reject_ambiguous_optional_and_other_source_contracts() {
+        let handler = syn::parse_quote!(lookup);
+        for (mut argument, expected) in [
+            (syn::parse_quote!(#[query(default = 10)] size: Option<u64>), "remove Option"),
+            (syn::parse_quote!(#[path(default = 10)] size: u64), "only on query"),
+            (syn::parse_quote!(#[header(default = 10)] size: u64), "only on query"),
+            (syn::parse_quote!(#[cookie(default = 10)] size: u64), "only on query"),
+            (syn::parse_quote!(#[query(default = 10, default = 20)] size: u64), "one default"),
+            (syn::parse_quote!(#[query(default)] size: u64), "expected `=`"),
+        ] {
+            let error = lower_named_parameter(&mut argument, &handler, 0).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
     }

@@ -704,6 +704,28 @@ impl RouteOpenApi {
         schema
     }
 
+    fn parameter_default(schema: &fastapi_openapi::Schema) -> Option<&serde_json::Value> {
+        match schema {
+            fastapi_openapi::Schema::Raw(object) => object.get("default"),
+            fastapi_openapi::Schema::WithDefinitions(document) => {
+                Self::parameter_default(&document.schema)
+            }
+            _ => None,
+        }
+    }
+
+    fn clear_parameter_default(schema: &mut fastapi_openapi::Schema) {
+        match schema {
+            fastapi_openapi::Schema::Raw(object) => {
+                object.remove("default");
+            }
+            fastapi_openapi::Schema::WithDefinitions(document) => {
+                Self::clear_parameter_default(&mut document.schema);
+            }
+            _ => {}
+        }
+    }
+
     /// Keep recursive references in the document's shared component namespace.
     fn inline_schema<T: fastapi_openapi::JsonSchema>(&mut self) -> fastapi_openapi::Schema {
         self.inline_schema_for::<T>(fastapi_openapi::SchemaMode::Input)
@@ -808,7 +830,21 @@ impl RouteOpenApi {
                     }
             });
             if let Some(previous) = previous {
+                let shared_default = previous
+                    .schema
+                    .as_ref()
+                    .and_then(Self::parameter_default)
+                    .zip(parameter.schema.as_ref().and_then(Self::parameter_default))
+                    .is_some_and(|(left, right)| left == right);
                 previous.required |= parameter.required;
+                // One wire value can feed several independently defaulted
+                // arguments. Only describe a default they all agree on; an
+                // absent annotation may represent a dynamic default or None.
+                if (previous.required || !shared_default)
+                    && let Some(schema) = &mut previous.schema
+                {
+                    Self::clear_parameter_default(schema);
+                }
             } else {
                 operation.parameters.push(parameter.clone());
             }
@@ -1702,6 +1738,39 @@ impl RouteEntry {
             example: None,
             examples: HashMap::new(),
         });
+        self
+    }
+
+    /// Annotate the most recently described query input with its static default.
+    ///
+    /// Call this after `query_param_schema` for the same name. Defaults are
+    /// emitted only for optional inputs and are omitted when another consumer
+    /// of the same wire parameter requires it or has a different default.
+    /// Dynamic expressions should not be evaluated to produce this metadata.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no query input with this name has been described yet.
+    #[must_use]
+    pub fn query_param_default<N: crate::extract::QueryName>(
+        mut self,
+        default: serde_json::Value,
+    ) -> Self {
+        let parameter = self
+            .openapi
+            .parameters
+            .iter_mut()
+            .rev()
+            .find(|parameter| {
+                matches!(parameter.location, fastapi_openapi::ParameterLocation::Query)
+                    && parameter.name == N::NAME
+            })
+            .expect("query_param_default requires a preceding query_param_schema");
+        if !parameter.required
+            && let Some(schema) = parameter.schema.take()
+        {
+            parameter.schema = Some(schema.with_default(default));
+        }
         self
     }
 
@@ -4836,6 +4905,83 @@ mod tests {
         fn schema_name() -> Option<&'static str> {
             Some("SharedAlias")
         }
+    }
+
+    #[test]
+    fn query_defaults_describe_only_an_agreed_optional_wire_value() {
+        struct Limit;
+        impl crate::extract::QueryName for Limit {
+            const NAME: &'static str = "page-size";
+        }
+        let cases = [
+            (vec![(false, Some(4))], Some(4)),
+            (vec![(false, Some(4)), (false, Some(4))], Some(4)),
+            (vec![(false, Some(4)), (false, Some(5))], None),
+            (vec![(false, Some(5)), (false, Some(4))], None),
+            (vec![(false, Some(4)), (false, None)], None),
+            (vec![(false, None), (false, Some(4))], None),
+            (vec![(false, Some(4)), (true, None)], None),
+            (vec![(true, None), (false, Some(4))], None),
+            (vec![(true, Some(4))], None),
+            (
+                vec![(false, Some(4)), (false, Some(5)), (false, Some(4))],
+                None,
+            ),
+        ];
+        for (inputs, expected) in cases {
+            let mut entry = RouteEntry::new(Method::Get, "/defaults", test_handler);
+            let required = inputs.iter().any(|(required, _)| *required);
+            for (required, default) in inputs {
+                entry = entry.query_param_schema::<u32, Limit>(required);
+                if let Some(default) = default {
+                    entry = entry.query_param_default::<Limit>(serde_json::json!(default));
+                }
+            }
+            let app = App::builder()
+                .openapi(OpenApiConfig::new())
+                .route_entry(entry)
+                .build();
+            let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+            let parameters = spec["paths"]["/defaults"]["get"]["parameters"]
+                .as_array()
+                .unwrap();
+            assert_eq!(parameters.len(), 1);
+            assert_eq!(parameters[0]["name"], "page-size");
+            assert_eq!(parameters[0]["required"], required);
+            assert_eq!(
+                parameters[0]["schema"].get("default").cloned(),
+                expected.map(|value| serde_json::json!(value))
+            );
+            assert_eq!(parameters[0]["schema"]["type"], "integer");
+        }
+    }
+
+    #[test]
+    fn query_defaults_do_not_modify_shared_schema_components() {
+        struct Limit;
+        impl crate::extract::QueryName for Limit {
+            const NAME: &'static str = "limit";
+        }
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(
+                RouteEntry::new(Method::Get, "/defaulted", test_handler)
+                    .query_param_schema::<ComponentAlias<false>, Limit>(false)
+                    .query_param_default::<Limit>(serde_json::json!(7)),
+            )
+            .route_entry(
+                RouteEntry::new(Method::Get, "/required", test_handler)
+                    .query_param_schema::<ComponentAlias<false>, Limit>(true),
+            )
+            .build();
+        let spec: serde_json::Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+        let defaulted = &spec["paths"]["/defaulted"]["get"]["parameters"][0]["schema"];
+        assert_eq!(defaulted["$ref"], "#/components/schemas/SharedAlias");
+        assert_eq!(defaulted["default"], 7);
+        let required = &spec["paths"]["/required"]["get"]["parameters"][0]["schema"];
+        assert_eq!(required["$ref"], defaulted["$ref"]);
+        assert!(required.get("default").is_none());
+        assert!(spec["components"]["schemas"]["SharedAlias"].get("default").is_none());
     }
 
     #[test]

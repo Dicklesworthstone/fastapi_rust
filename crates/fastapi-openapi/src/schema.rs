@@ -591,6 +591,25 @@ impl Schema {
         })
     }
 
+    /// Annotate this schema with a default without changing its constraints.
+    ///
+    /// References retain their target and receive a sibling annotation. A
+    /// boolean schema is wrapped in `allOf` so its acceptance behavior is
+    /// unchanged. The value is instance data, including any `$ref` keys it has.
+    #[must_use]
+    pub fn with_default(self, default: serde_json::Value) -> Self {
+        let mut object = match serde_json::to_value(self).expect("schema must serialize") {
+            serde_json::Value::Object(object) => object,
+            value @ serde_json::Value::Bool(_) => serde_json::Map::from_iter([(
+                "allOf".to_string(),
+                serde_json::Value::Array(vec![value]),
+            )]),
+            _ => unreachable!("schemas serialize as objects or booleans"),
+        };
+        object.insert("default".to_string(), default);
+        Self::Raw(object)
+    }
+
     /// Create an array schema.
     pub fn array(items: Schema) -> Self {
         Schema::Array(ArraySchema {
@@ -2193,6 +2212,57 @@ mod tests {
                 vec!["name".into(), "children".into()],
             )
         }
+    }
+
+    #[test]
+    fn defaults_preserve_constraints_references_and_boolean_schema_meaning() {
+        let cases = [
+            Schema::integer(Some("uint64")).with_constraints(SchemaConstraints {
+                minimum: Some(serde_json::Number::from(2)),
+                ..SchemaConstraints::default()
+            }),
+            Schema::reference("Model"),
+            Schema::Boolean(true),
+            Schema::Boolean(false),
+        ];
+        for schema in cases {
+            let original = serde_json::to_value(&schema).unwrap();
+            let annotated = serde_json::to_value(schema.with_default(serde_json::json!(4))).unwrap();
+            assert_eq!(annotated["default"], 4);
+            if original.is_boolean() {
+                assert_eq!(annotated["allOf"], serde_json::json!([original]));
+            } else {
+                let mut expected = original.as_object().unwrap().clone();
+                expected.insert("default".into(), serde_json::json!(4));
+                assert_eq!(annotated, serde_json::Value::Object(expected));
+            }
+            let decoded: Schema = serde_json::from_value(annotated.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), annotated);
+        }
+    }
+
+    #[test]
+    fn default_instance_data_does_not_change_recursive_reference_scope() {
+        let default = serde_json::json!({
+            "name": "root",
+            "children": [],
+            "$ref": "#/instance-data",
+            "properties": {"$ref": "also-instance-data"}
+        });
+        let schema = ManualNode::schema().with_default(default.clone());
+        let generator = SchemaGenerator::for_openapi_mode(SchemaMode::Input);
+        let schema = generator.import_schema(schema);
+        let value = serde_json::to_value(schema).unwrap();
+        assert_eq!(value["default"], default);
+        let definitions = generator.into_schemas();
+        assert!(!definitions.is_empty());
+        let mut contract = value.clone();
+        contract.as_object_mut().unwrap().remove("default");
+        let document = serde_json::json!({
+            "schema": contract,
+            "components": {"schemas": definitions}
+        });
+        assert_local_references(&document, &document);
     }
 
     fn assert_local_references(document: &serde_json::Value, value: &serde_json::Value) {

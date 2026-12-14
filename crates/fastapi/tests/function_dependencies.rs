@@ -1629,3 +1629,398 @@ mod path_providers {
         ));
     }
 }
+
+mod query_defaults {
+    use super::*;
+    use fastapi_rust::QueryExtractError;
+    use serde_json::{Value, json};
+
+    type PageLimit = u16;
+    type Ratio = f32;
+    type DefaultValues = (PageLimit, String, bool, i64, Ratio, [u16; 2]);
+
+    #[get("/query-defaults")]
+    async fn literal_defaults(
+        #[query(alias = "page-size", default = 20)] size: PageLimit,
+        #[query(default = "guest".to_owned())] owner: String,
+        #[query(default = true)] active: bool,
+        #[query(default = -3)] offset: i64,
+        #[query(default = 0.1)] ratio: Ratio,
+        #[query(default = [2, 4])] pair: [u16; 2],
+    ) -> Json<DefaultValues> {
+        Json((size, owner, active, offset, ratio, pair))
+    }
+
+    #[get("/query-defaults/direct")]
+    async fn directly_called() -> Json<DefaultValues> {
+        literal_defaults(0, String::new(), false, 0, 0.0, [0, 0]).await
+    }
+
+    fn parameter<'a>(spec: &'a Value, path: &str, name: &str) -> &'a Value {
+        spec["paths"][path]["get"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|parameter| parameter["name"] == name && parameter["in"] == "query")
+            .unwrap()
+    }
+
+    #[test]
+    fn literal_query_defaults_preserve_aliases_presence_and_declared_numeric_types() {
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(literal_defaults_route())
+            .route_entry(directly_called_route())
+            .build();
+        let spec: Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+        for (name, default) in [
+            ("page-size", json!(20)),
+            ("active", json!(true)),
+            ("offset", json!(-3)),
+            ("ratio", serde_json::to_value(0.1_f32).unwrap()),
+            ("pair", json!([2, 4])),
+        ] {
+            let parameter = parameter(&spec, "/query-defaults", name);
+            assert_eq!(parameter["required"], false, "{name}");
+            assert_eq!(parameter["schema"]["default"], default, "{name}");
+        }
+        let owner = parameter(&spec, "/query-defaults", "owner");
+        assert_eq!(owner["required"], false);
+        assert!(owner["schema"].get("default").is_none());
+        let client = TestClient::new(app);
+        let absent = client.get("/query-defaults").send();
+        assert_eq!(absent.status_code(), 200);
+        assert_eq!(
+            absent.json::<DefaultValues>().unwrap(),
+            (20, "guest".to_owned(), true, -3, 0.1_f32, [2, 4])
+        );
+        let supplied = client
+            .get("/query-defaults?page-size=7&owner=&active=false&offset=-11&ratio=0.5&pair=7&pair=9")
+            .send();
+        assert_eq!(supplied.status_code(), 200);
+        assert_eq!(
+            supplied.json::<DefaultValues>().unwrap(),
+            (7, String::new(), false, -11, 0.5, [7, 9])
+        );
+        for path in [
+            "/query-defaults?page-size=invalid",
+            "/query-defaults?page-size=",
+            "/query-defaults?pair=1",
+            "/query-defaults?pair=1&pair=invalid",
+        ] {
+            let invalid = client.get(path).send();
+            assert_eq!(invalid.status_code(), 422, "{path}");
+            assert_eq!(invalid.json::<Value>().unwrap()["detail"][0]["loc"][0], "query");
+        }
+        assert_eq!(
+            client.get("/query-defaults/direct").send().json::<DefaultValues>().unwrap(),
+            (0, String::new(), false, 0, 0.0, [0, 0]),
+            "ordinary Rust calls preserve the declared argument values"
+        );
+    }
+
+    static ROUTE_DEFAULT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn next_quota() -> usize {
+        100 + ROUTE_DEFAULT_CALLS.fetch_add(1, Ordering::SeqCst)
+    }
+
+    #[get("/dynamic-query-default")]
+    async fn dynamic_default(
+        #[query(alias = "quota", default = next_quota())] amount: usize,
+        #[query(alias = "other")] _other: Option<u32>,
+    ) -> Json<usize> {
+        Json(amount)
+    }
+
+    #[test]
+    fn dynamic_query_defaults_execute_only_for_valid_requests_with_an_absent_value() {
+        ROUTE_DEFAULT_CALLS.store(0, Ordering::SeqCst);
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(dynamic_default_route())
+            .build();
+        let spec: Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+        let quota = parameter(&spec, "/dynamic-query-default", "quota");
+        assert_eq!(quota["required"], false);
+        assert!(quota["schema"].get("default").is_none());
+        assert_eq!(ROUTE_DEFAULT_CALLS.load(Ordering::SeqCst), 0);
+        let client = TestClient::new(app);
+        assert_eq!(client.get("/openapi.json").send().status_code(), 200);
+        assert_eq!(
+            client.get("/dynamic-query-default?quota=0").send().json::<usize>().unwrap(),
+            0
+        );
+        for query in ["quota=invalid", "quota=", "other=invalid"] {
+            let invalid = client.get(&format!("/dynamic-query-default?{query}")).send();
+            assert_eq!(invalid.status_code(), 422, "{query}");
+        }
+        assert_eq!(ROUTE_DEFAULT_CALLS.load(Ordering::SeqCst), 0);
+        for expected in [100, 101] {
+            assert_eq!(
+                client.get("/dynamic-query-default").send().json::<usize>().unwrap(),
+                expected
+            );
+        }
+        assert_eq!(client.get("/openapi.json").send().status_code(), 200);
+        assert_eq!(ROUTE_DEFAULT_CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    #[depends(provider = DefaultPage)]
+    fn default_page(
+        #[query(alias = "page-size", default = 50)] size: PageLimit,
+    ) -> Result<PageLimit, QueryExtractError> {
+        Ok(size)
+    }
+
+    #[depends(provider = NestedDefaultPage)]
+    fn nested_page(page: Depends<DefaultPage>) -> Result<PageLimit, QueryExtractError> {
+        Ok(page.into_inner().0)
+    }
+
+    #[depends(cleanup, provider = DefaultLabel)]
+    fn default_label(
+        #[query(default = "fallback".to_string())] label: String,
+    ) -> Result<(String, Option<CleanupFn>), QueryExtractError> {
+        Ok((label, None))
+    }
+
+    #[get("/provided-query-defaults")]
+    async fn provided_defaults(
+        page: Depends<NestedDefaultPage>,
+        fresh: Depends<DefaultPage, NoCache>,
+        label: DependsCleanup<DefaultLabel>,
+    ) -> Json<(PageLimit, PageLimit, String)> {
+        Json((page.into_inner().0, fresh.into_inner().0, label.into_inner().0))
+    }
+
+    #[get("/provided-query-defaults/conflicting")]
+    async fn conflicting_defaults(
+        #[query(alias = "page-size", default = 20)] direct: PageLimit,
+        page: Depends<NestedDefaultPage>,
+    ) -> Json<[PageLimit; 2]> {
+        Json([direct, page.into_inner().0])
+    }
+
+    #[get("/provided-query-defaults/required")]
+    async fn required_consumer(
+        #[query(alias = "page-size")] direct: PageLimit,
+        page: Depends<NestedDefaultPage>,
+    ) -> Json<[PageLimit; 2]> {
+        Json([direct, page.into_inner().0])
+    }
+
+    #[test]
+    fn provider_defaults_compose_through_nested_fresh_and_cleanup_dependencies() {
+        assert_eq!(default_page(0).unwrap(), 0);
+        assert_eq!(default_label(String::new()).unwrap().0, "");
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(provided_defaults_route())
+            .route_entry(conflicting_defaults_route())
+            .route_entry(required_consumer_route())
+            .build();
+        let spec: Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+        let page = parameter(&spec, "/provided-query-defaults", "page-size");
+        assert_eq!(page["required"], false);
+        assert_eq!(page["schema"]["default"], 50);
+        let label = parameter(&spec, "/provided-query-defaults", "label");
+        assert_eq!(label["required"], false);
+        assert!(label["schema"].get("default").is_none());
+        for (path, required) in [
+            ("/provided-query-defaults/conflicting", false),
+            ("/provided-query-defaults/required", true),
+        ] {
+            let page = parameter(&spec, path, "page-size");
+            assert_eq!(page["required"], required);
+            assert!(page["schema"].get("default").is_none(), "{path}");
+        }
+        let client = TestClient::new(app);
+        assert_eq!(
+            client.get("/provided-query-defaults").send().json::<(PageLimit, PageLimit, String)>().unwrap(),
+            (50, 50, "fallback".to_owned())
+        );
+        assert_eq!(
+            client.get("/provided-query-defaults?page-size=9&label=custom").send().json::<(PageLimit, PageLimit, String)>().unwrap(),
+            (9, 9, "custom".to_owned())
+        );
+        assert_eq!(
+            client.get("/provided-query-defaults/conflicting").send().json::<[PageLimit; 2]>().unwrap(),
+            [20, 50]
+        );
+        assert_eq!(client.get("/provided-query-defaults/required").send().status_code(), 422);
+        let invalid = client.get("/provided-query-defaults?page-size=invalid").send();
+        assert_eq!(invalid.status_code(), 422);
+        assert_eq!(invalid.json::<Value>().unwrap()["detail"][0]["loc"], json!(["query", "page-size"]));
+    }
+
+    #[derive(Deserialize)]
+    struct UndocumentedLimit(u16);
+
+    static PROVIDER_DEFAULT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn fresh_limit() -> UndocumentedLimit {
+        PROVIDER_DEFAULT_CALLS.fetch_add(1, Ordering::SeqCst);
+        UndocumentedLimit(31)
+    }
+
+    #[depends(provider = DynamicLimit)]
+    fn dynamic_limit(
+        #[query(alias = "limit", default = fresh_limit())] limit: UndocumentedLimit,
+    ) -> Result<u16, QueryExtractError> {
+        Ok(limit.0)
+    }
+
+    #[get("/dynamic-provider-default")]
+    async fn dynamic_provider_default(limit: Depends<DynamicLimit>) -> Json<u16> {
+        Json(limit.into_inner().0)
+    }
+
+    #[test]
+    fn dynamic_provider_defaults_need_no_serialization_or_schema_and_are_lazy() {
+        PROVIDER_DEFAULT_CALLS.store(0, Ordering::SeqCst);
+        assert_eq!(dynamic_limit(UndocumentedLimit(7)).unwrap(), 7);
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(dynamic_provider_default_route())
+            .build();
+        assert!(app.openapi_spec().is_some());
+        let client = TestClient::new(app);
+        assert_eq!(client.get("/openapi.json").send().status_code(), 200);
+        assert_eq!(
+            client.get("/dynamic-provider-default?limit=9").send().json::<u16>().unwrap(),
+            9
+        );
+        assert_eq!(client.get("/dynamic-provider-default?limit=invalid").send().status_code(), 422);
+        assert_eq!(PROVIDER_DEFAULT_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(client.get("/dynamic-provider-default").send().json::<u16>().unwrap(), 31);
+        assert_eq!(PROVIDER_DEFAULT_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    type FullWidth = u64;
+
+    #[get("/wide-query-defaults")]
+    async fn wide_defaults(
+        #[query(default = 18_446_744_073_709_551_615)] full: FullWidth,
+        #[query(default = 340_282_366_920_938_463_463_374_607_431_768_211_455)] wider: u128,
+    ) -> Json<[String; 2]> {
+        Json([full.to_string(), wider.to_string()])
+    }
+
+    #[test]
+    fn wide_query_defaults_keep_exact_values_and_use_declared_type_metadata() {
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(wide_defaults_route())
+            .build();
+        let spec: Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+        assert_eq!(parameter(&spec, "/wide-query-defaults", "full")["schema"]["default"], json!(u64::MAX));
+        let wider = parameter(&spec, "/wide-query-defaults", "wider");
+        assert_eq!(wider["required"], false);
+        assert_eq!(
+            wider["schema"].get("default").cloned(),
+            serde_json::to_value(u128::MAX).ok()
+        );
+        let client = TestClient::new(app);
+        assert_eq!(
+            client.get("/wide-query-defaults").send().json::<[String; 2]>().unwrap(),
+            [u64::MAX.to_string(), u128::MAX.to_string()]
+        );
+        assert_eq!(
+            client.get("/wide-query-defaults?full=0&wider=0").send().json::<[String; 2]>().unwrap(),
+            ["0".to_owned(), "0".to_owned()]
+        );
+    }
+
+    #[derive(Deserialize)]
+    struct UndocumentedElement;
+
+    #[depends(provider = EmptyArray)]
+    fn empty_array(
+        #[query(alias = "items", default = [])] items: [UndocumentedElement; 0],
+    ) -> Result<usize, QueryExtractError> {
+        Ok(items.len())
+    }
+
+    #[get("/empty-array-default")]
+    async fn empty_array_default(items: Depends<EmptyArray>) -> Json<usize> {
+        Json(items.into_inner().0)
+    }
+
+    #[get("/empty-array-default/shared")]
+    async fn shared_empty_array_default(
+        #[query(alias = "items")] direct: Option<u16>,
+        items: Depends<EmptyArray>,
+    ) -> Json<(Option<u16>, usize)> {
+        Json((direct, items.into_inner().0))
+    }
+
+    #[test]
+    fn empty_array_defaults_preserve_schema_less_provider_fallback() {
+        assert_eq!(empty_array([]).unwrap(), 0);
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(empty_array_default_route())
+            .route_entry(shared_empty_array_default_route())
+            .build();
+        let spec: Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+        let items = parameter(&spec, "/empty-array-default/shared", "items");
+        assert_eq!(items["required"], false);
+        assert_eq!(items["schema"]["type"], "integer");
+        assert!(items["schema"].get("default").is_none());
+        let client = TestClient::new(app);
+        assert_eq!(client.get("/empty-array-default").send().json::<usize>().unwrap(), 0);
+        assert_eq!(
+            client.get("/empty-array-default/shared").send().json::<(Option<u16>, usize)>().unwrap(),
+            (None, 0)
+        );
+        assert_eq!(client.get("/empty-array-default?items=1").send().status_code(), 422);
+    }
+
+    mod shadowed_conversion {
+        use super::*;
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        trait ToOwned {
+            fn to_owned(self) -> u16;
+        }
+
+        impl ToOwned for &str {
+            fn to_owned(self) -> u16 {
+                CALLS.fetch_add(1, Ordering::SeqCst);
+                73
+            }
+        }
+
+        #[get("/shadowed-query-default")]
+        async fn shadowed_default(
+            #[query(default = "literal".to_owned())] value: u16,
+        ) -> Json<u16> {
+            Json(value)
+        }
+
+        #[test]
+        fn literal_method_defaults_never_run_during_build_or_documentation() {
+            CALLS.store(0, Ordering::SeqCst);
+            let app = App::builder()
+                .openapi(OpenApiConfig::new())
+                .route_entry(shadowed_default_route())
+                .build();
+            let spec: Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+            let value = parameter(&spec, "/shadowed-query-default", "value");
+            assert_eq!(value["required"], false);
+            assert!(value["schema"].get("default").is_none());
+            let client = TestClient::new(app);
+            assert_eq!(client.get("/openapi.json").send().status_code(), 200);
+            assert_eq!(
+                client.get("/shadowed-query-default?value=9").send().json::<u16>().unwrap(),
+                9
+            );
+            assert_eq!(client.get("/shadowed-query-default?value=invalid").send().status_code(), 422);
+            assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+            assert_eq!(client.get("/shadowed-query-default").send().json::<u16>().unwrap(), 73);
+            assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        }
+    }
+}
