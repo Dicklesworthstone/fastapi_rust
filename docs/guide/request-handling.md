@@ -226,6 +226,35 @@ For example, `0.1f32` and `0.1f64` describe the same decimal limit, without wide
 the `f32` value before comparison. NaN and infinities are rejected when a range is
 present. Optional numeric fields skip range checks when absent.
 
+## Optional model fields and type aliases
+
+Built-in validators use a field's actual Rust type. An alias such as
+`type Maybe<T> = Option<T>`, a renamed `Option` import, or a generic field
+instantiated with `Option<T>` behaves like a directly written optional field:
+`None` skips length, numeric, text and nested constraints; a present value runs
+the same rules as the required type. Nested optional wrappers preserve absence,
+while empty strings and empty collections are present and still validate.
+
+```rust
+type Maybe<T> = Option<T>;
+
+#[derive(Deserialize, JsonSchema, Validate)]
+struct Contact {
+    #[validate(email)]
+    email: Maybe<String>,
+    #[validate(range(ge = 1, le = 10), multiple_of = 2)]
+    count: Maybe<u64>,
+}
+```
+
+These constraints remain attached to the nullable properties in OpenAPI and
+also apply when the model is returned through `ValidatedResponse`. A custom
+validator continues to receive the entire declared field, including `None`, so
+it can implement rules that require a value or relate absence to other policy.
+Custom domain types can implement `core::validation::ValidationLength`,
+`ValidationNumberValue` or `ValidationText` to expose their validation view;
+naming a custom type `Option` does not make it optional.
+
 ## Enum model validation
 
 `Validate` supports Serde enums as well as structs. Put constraints on the

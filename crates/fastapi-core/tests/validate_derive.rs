@@ -2337,3 +2337,373 @@ mod enum_validation {
         assert!(absent.validate().is_ok());
     }
 }
+
+mod nullable_aliases {
+    use super::*;
+    use fastapi_core::validation::{ValidationLength, ValidationNumberValue, ValidationText};
+    use serde::{Deserialize, Serialize};
+    use serde_json::json;
+    use std::option::Option as MaybeValue;
+
+    type Maybe<T> = MaybeValue<T>;
+
+    #[derive(Debug, Default, Deserialize, Serialize, Validate)]
+    struct Rules {
+        #[validate(length(min = 2, max = 4))]
+        label: Maybe<String>,
+        #[validate(email)]
+        email: MaybeValue<String>,
+        #[validate(url)]
+        url: Maybe<String>,
+        #[validate(phone)]
+        phone: Maybe<String>,
+        #[validate(regex = "^[A-Z]+$")]
+        code: Maybe<String>,
+        #[validate(contains = "@")]
+        handle: Maybe<String>,
+        #[validate(starts_with = "https://", ends_with = ".com")]
+        website: Maybe<String>,
+        #[validate(range(ge = 10, lt = 20))]
+        quantity: Maybe<u64>,
+        #[validate(multiple_of = 3)]
+        count: Maybe<u128>,
+        #[validate(multiple_of = 0.1)]
+        price: Maybe<f32>,
+    }
+
+    #[test]
+    fn aliases_and_reexports_preserve_absence_and_run_every_present_rule() {
+        assert!(Rules::default().validate().is_ok());
+        let valid: Rules = serde_json::from_value(json!({
+            "label": "é😀", "email": "ada@example.com", "url": "https://example.com",
+            "phone": "+12025550123", "code": "AB", "handle": "@ada",
+            "website": "https://example.com", "quantity": 10, "count": 6, "price": 0.3
+        }))
+        .unwrap();
+        assert!(valid.validate().is_ok());
+
+        let invalid: Rules = serde_json::from_value(json!({
+            "label": "x", "email": "bad", "url": "bad", "phone": "bad",
+            "code": "bad", "handle": "bad", "website": "bad",
+            "quantity": 9, "count": 5, "price": 0.15
+        }))
+        .unwrap();
+        let errors = invalid.validate().unwrap_err();
+        let fields: Vec<_> = errors
+            .errors
+            .iter()
+            .map(|error| error.loc[1].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "label", "email", "url", "phone", "code", "handle", "website", "website",
+                "quantity", "count", "price"
+            ]
+        );
+        assert_eq!(errors.errors[0].input, Some(json!("x")));
+        assert_eq!(errors.errors[8].input, Some(json!(9)));
+        assert_eq!(invalid.validate().unwrap_err().len(), errors.len());
+
+        let upper: Rules =
+            serde_json::from_value(json!({"label": "abcde", "quantity": 20})).unwrap();
+        assert_eq!(upper.validate().unwrap_err().len(), 2);
+    }
+
+    #[derive(Validate)]
+    struct Length<T> {
+        #[validate(length(min = 2, max = 4))]
+        value: T,
+    }
+
+    #[derive(Validate)]
+    struct Text<T> {
+        #[validate(email, contains = "@", ends_with = ".com")]
+        value: T,
+    }
+
+    #[derive(Validate)]
+    struct Number<T> {
+        #[validate(range(ge = 0, le = 10), multiple_of = 2)]
+        value: T,
+    }
+
+    #[test]
+    fn generic_fields_resolve_nested_optional_and_indirect_values() {
+        assert!(
+            Length {
+                value: "é😀".to_string()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            Length {
+                value: None::<String>
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            Length {
+                value: Some(None::<String>)
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            Length {
+                value: Box::new(None::<String>)
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            Length {
+                value: Some(Some("x".to_string()))
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Length {
+                value: Some(Vec::<u8>::new())
+            }
+            .validate()
+            .is_err()
+        );
+
+        assert!(
+            Text {
+                value: None::<String>
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            Text {
+                value: Some(None::<String>)
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            Text {
+                value: Box::new(Some("ada@example.com".to_string()))
+            }
+            .validate()
+            .is_ok()
+        );
+        assert_eq!(
+            Text {
+                value: Some(Some("bad".to_string()))
+            }
+            .validate()
+            .unwrap_err()
+            .len(),
+            3
+        );
+
+        assert!(Number { value: 6u128 }.validate().is_ok());
+        assert!(Number { value: None::<u64> }.validate().is_ok());
+        assert!(
+            Number {
+                value: Some(None::<u64>)
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            Number {
+                value: Box::new(Some(8i64))
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            Number {
+                value: Some(Some(3u64))
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Number {
+                value: Some(f64::NAN)
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Number {
+                value: Some(f64::INFINITY)
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn optional_numeric_views_keep_wide_precision_and_expression_type_context() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn divisor() -> u64 {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            3
+        }
+        #[derive(Validate)]
+        struct Exact {
+            #[validate(range(ge = 9_007_199_254_740_993u64))]
+            boundary: Maybe<u64>,
+            #[validate(multiple_of = 18_446_744_073_709_551_617u128)]
+            wide: Maybe<u128>,
+            #[validate(multiple_of = divisor())]
+            dynamic: Maybe<Maybe<u64>>,
+        }
+        let mut value = Exact {
+            boundary: Some(9_007_199_254_740_993),
+            wide: Some(18_446_744_073_709_551_617),
+            dynamic: Some(None),
+        };
+        assert!(value.validate().is_ok());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+        value.boundary = Some(9_007_199_254_740_992);
+        value.wide = Some(18_446_744_073_709_551_618);
+        value.dynamic = Some(Some(4));
+        let errors = value.validate().unwrap_err();
+        assert_eq!(errors.len(), 3);
+        assert_eq!(
+            errors.errors[0].input,
+            Some(json!(9_007_199_254_740_992u64))
+        );
+        assert_eq!(
+            errors.errors[1].input,
+            Some(json!(18_446_744_073_709_551_618u128))
+        );
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[derive(Serialize, Validate)]
+    struct Child {
+        #[validate(email)]
+        email: Maybe<String>,
+    }
+
+    fn required(value: &Maybe<String>) -> Result<(), &'static str> {
+        value.as_ref().map(|_| ()).ok_or("must be supplied")
+    }
+
+    #[derive(Validate)]
+    struct Envelope {
+        #[validate(nested)]
+        children: Maybe<Vec<Maybe<Child>>>,
+        #[validate(email, custom = required)]
+        contact: Maybe<String>,
+    }
+
+    #[test]
+    fn nested_delegation_and_custom_whole_field_semantics_survive_aliases() {
+        let missing = Envelope {
+            children: None,
+            contact: None,
+        };
+        let errors = missing.validate().unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors.errors[0].msg, "must be supplied");
+        assert_eq!(errors.errors[0].input, Some(json!(null)));
+
+        let invalid = Envelope {
+            children: Some(vec![
+                None,
+                Some(Child {
+                    email: Some("bad".to_string()),
+                }),
+            ]),
+            contact: Some("ada@example.com".to_string()),
+        };
+        let errors = invalid.validate().unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&errors.errors[0].loc).unwrap(),
+            json!(["body", "children", 1, "email"])
+        );
+    }
+
+    mod domain {
+        use super::*;
+
+        /// A required domain wrapper whose name must not imply optionality.
+        #[derive(Serialize)]
+        #[serde(transparent)]
+        pub struct Option<T>(pub T);
+
+        impl<T: ValidationLength> ValidationLength for Option<T> {
+            fn validation_len(&self) -> usize {
+                self.0.validation_len()
+            }
+        }
+
+        impl<T: ValidationText> ValidationText for Option<T> {
+            fn validation_text(&self) -> std::option::Option<&str> {
+                self.0.validation_text()
+            }
+        }
+
+        impl<T: ValidationNumberValue> ValidationNumberValue for Option<T> {
+            type Number = T::Number;
+
+            fn validation_number(&self) -> std::option::Option<Self::Number> {
+                self.0.validation_number()
+            }
+        }
+    }
+
+    #[test]
+    fn a_user_type_named_option_keeps_its_own_validation_contract() {
+        #[derive(Validate)]
+        struct Domain {
+            #[validate(length(min = 3))]
+            name: domain::Option<String>,
+            #[validate(email)]
+            email: domain::Option<String>,
+            #[validate(range(ge = 1))]
+            count: domain::Option<u64>,
+        }
+        let invalid = Domain {
+            name: domain::Option("x".to_string()),
+            email: domain::Option("bad".to_string()),
+            count: domain::Option(0),
+        };
+        assert_eq!(invalid.validate().unwrap_err().len(), 3);
+        let valid = Domain {
+            name: domain::Option("Ada".to_string()),
+            email: domain::Option("ada@example.com".to_string()),
+            count: domain::Option(1),
+        };
+        assert!(valid.validate().is_ok());
+    }
+
+    #[derive(Deserialize, Serialize, Validate)]
+    #[serde(tag = "kind", content = "value")]
+    enum Choice<T> {
+        Text(#[validate(length(min = 2))] Maybe<T>),
+        Count(#[validate(range(ge = 1))] Maybe<u64>),
+    }
+
+    #[derive(Validate)]
+    struct Tuple(#[validate(email)] Maybe<String>);
+
+    #[test]
+    fn enum_and_tuple_fields_use_the_same_type_resolved_receivers() {
+        assert!(Choice::<String>::Text(None).validate().is_ok());
+        let invalid = Choice::Text(Some("x".to_string()));
+        let errors = invalid.validate().unwrap_err();
+        assert_eq!(
+            serde_json::to_value(&errors.errors[0].loc).unwrap(),
+            json!(["body", "value"])
+        );
+        assert!(Choice::<String>::Count(Some(0)).validate().is_err());
+        assert!(Tuple(None).validate().is_ok());
+        assert!(Tuple(Some("bad".to_string())).validate().is_err());
+    }
+}

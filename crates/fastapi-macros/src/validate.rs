@@ -396,7 +396,7 @@ fn expand_validate(input: &DeriveInput) -> syn::Result<TokenStream2> {
     };
     for field in fields {
         let validation = parse_validation_attrs(&field.attrs)?;
-        let ty = extract_option_inner(&field.ty).1.unwrap_or(&field.ty);
+        let ty = &field.ty;
         if validation.nested
             && input
                 .generics
@@ -425,7 +425,19 @@ fn expand_validate(input: &DeriveInput) -> syn::Result<TokenStream2> {
             || validation.range_lt.is_some()
         {
             generics.make_where_clause().predicates.push(syn::parse_quote!(
-                    #ty: fastapi_core::validation::ValidationNumber + ::core::fmt::Display + serde::Serialize
+                    #ty: fastapi_core::validation::ValidationNumberValue
+                ));
+        }
+        if validation.email
+            || validation.url
+            || validation.phone
+            || validation.regex.is_some()
+            || validation.contains.is_some()
+            || validation.starts_with.is_some()
+            || validation.ends_with.is_some()
+        {
+            generics.make_where_clause().predicates.push(syn::parse_quote!(
+                    #ty: fastapi_core::validation::ValidationText
                 ));
         }
     }
@@ -969,11 +981,8 @@ fn generate_field_validation(
 ) -> TokenStream2 {
     let mut checks = Vec::new();
 
-    // Check if this is an Option<T> type - extract inner type for validation
-    let (is_optional, _) = extract_option_inner(field_type);
-
-    // Resolve character versus collection length from the actual field type,
-    // including aliases, and count at most once even when both bounds exist.
+    // Resolve nullability and character versus collection length from the
+    // actual field type. Count at most once even when both bounds exist.
     if validation.length_min.is_some() || validation.length_max.is_some() {
         let minimum = validation.length_min.map(|min| {
             quote! {
@@ -991,22 +1000,12 @@ fn generate_field_validation(
                 }
             }
         });
-        let bounds = quote! {
-            let length = fastapi_core::validation::ValidationLength::validation_len(val);
-            #minimum
-            #maximum
-        };
-        checks.push(if is_optional {
-            quote! {
-                if let Some(ref val) = #value {
-                    #bounds
-                }
-            }
-        } else {
-            quote! {{
+        checks.push(quote! {
+            if let Some(length) = fastapi_core::validation::ValidationLength::validation_len_if_present(&#value) {
                 let val = &#value;
-                #bounds
-            }}
+                #minimum
+                #maximum
+            }
         });
     }
 
@@ -1054,97 +1053,51 @@ fn generate_field_validation(
         });
     }
     if !range_checks.is_empty() {
-        let range_validation = quote! {
-            if let Some(numeric) = fastapi_core::validation::ValidationNumberParts::from_number(*val) {
-                #(#range_checks)*
-            } else {
-                errors.push(ValidationError::value_error(#loc, "Input should be a finite number")
-                    .with_input(serde_json::json!(val)));
-            }
-        };
-        checks.push(if is_optional {
-            quote! {
-                if let Some(ref val) = #value {
-                    #range_validation
+        checks.push(quote! {
+            if let Some(val) = fastapi_core::validation::ValidationNumberValue::validation_number(&#value) {
+                if let Some(numeric) = fastapi_core::validation::ValidationNumberParts::from_number(val) {
+                    #(#range_checks)*
+                } else {
+                    errors.push(ValidationError::value_error(#loc, "Input should be a finite number")
+                        .with_input(serde_json::json!(val)));
                 }
             }
-        } else {
-            quote! {{
-                let val = &#value;
-                #range_validation
-            }}
         });
     }
 
-    // Email validation
+    // All text rules share a borrowed view of the actual value. In particular,
+    // a renamed/re-exported Option or a generic Option instantiation is handled
+    // by its trait implementation, never by inspecting the Rust type spelling.
+    let mut text_checks = Vec::new();
     if validation.email {
-        let check = if is_optional {
-            quote! {
-                if let Some(ref val) = #value {
-                    if !fastapi_core::validation::is_valid_email(val) {
-                        errors.push(ValidationError::invalid_email(#loc)
-                            .with_input(serde_json::json!(val)));
-                    }
-                }
+        text_checks.push(quote! {
+            if !fastapi_core::validation::is_valid_email(val) {
+                errors.push(ValidationError::invalid_email(#loc)
+                    .with_input(serde_json::json!(val)));
             }
-        } else {
-            quote! {
-                if !fastapi_core::validation::is_valid_email(&#value) {
-                    errors.push(ValidationError::invalid_email(#loc)
-                        .with_input(serde_json::json!(&#value)));
-                }
-            }
-        };
-        checks.push(check);
+        });
     }
 
-    // URL validation
     if validation.url {
-        let check = if is_optional {
-            quote! {
-                if let Some(ref val) = #value {
-                    if !fastapi_core::validation::is_valid_url(val) {
-                        errors.push(ValidationError::invalid_url(#loc)
-                            .with_input(serde_json::json!(val)));
-                    }
-                }
+        text_checks.push(quote! {
+            if !fastapi_core::validation::is_valid_url(val) {
+                errors.push(ValidationError::invalid_url(#loc)
+                    .with_input(serde_json::json!(val)));
             }
-        } else {
-            quote! {
-                if !fastapi_core::validation::is_valid_url(&#value) {
-                    errors.push(ValidationError::invalid_url(#loc)
-                        .with_input(serde_json::json!(&#value)));
-                }
-            }
-        };
-        checks.push(check);
+        });
     }
 
-    // Phone validation
     if validation.phone {
-        let check = if is_optional {
-            quote! {
-                if let Some(ref val) = #value {
-                    if !fastapi_core::validation::is_valid_phone(val) {
-                        errors.push(ValidationError::value_error(#loc, "Invalid phone number")
-                            .with_input(serde_json::json!(val)));
-                    }
-                }
+        text_checks.push(quote! {
+            if !fastapi_core::validation::is_valid_phone(val) {
+                errors.push(ValidationError::value_error(#loc, "Invalid phone number")
+                    .with_input(serde_json::json!(val)));
             }
-        } else {
-            quote! {
-                if !fastapi_core::validation::is_valid_phone(&#value) {
-                    errors.push(ValidationError::value_error(#loc, "Invalid phone number")
-                        .with_input(serde_json::json!(&#value)));
-                }
-            }
-        };
-        checks.push(check);
+        });
     }
 
-    // Regex pattern validation
     if let Some(ref pattern) = validation.regex {
-        let check = quote! {
+        text_checks.push(quote! {
             static PATTERN: ::std::sync::LazyLock<fastapi_core::validation::ValidationRegex> =
                 ::std::sync::LazyLock::new(|| {
                     fastapi_core::validation::ValidationRegex::new(#pattern)
@@ -1154,76 +1107,41 @@ fn generate_field_validation(
                 errors.push(ValidationError::pattern_mismatch(#loc, #pattern)
                     .with_input(serde_json::json!(val)));
             }
-        };
-        checks.push(if is_optional {
-            quote! { if let Some(val) = &#value { #check } }
-        } else {
-            quote! {{ let val = &#value; #check }}
         });
     }
 
-    // contains / starts_with / ends_with
     if let Some(ref needle) = validation.contains {
-        let check = if is_optional {
-            quote! {
-                if let Some(ref val) = #value {
-                    if !val.contains(#needle) {
-                        errors.push(ValidationError::value_error(#loc, format!("Input should contain '{}'", #needle))
-                            .with_input(serde_json::json!(val)));
-                    }
-                }
+        text_checks.push(quote! {
+            if !val.contains(#needle) {
+                errors.push(ValidationError::value_error(#loc, format!("Input should contain '{}'", #needle))
+                    .with_input(serde_json::json!(val)));
             }
-        } else {
-            quote! {
-                if !#value.contains(#needle) {
-                    errors.push(ValidationError::value_error(#loc, format!("Input should contain '{}'", #needle))
-                        .with_input(serde_json::json!(&#value)));
-                }
-            }
-        };
-        checks.push(check);
+        });
     }
 
     if let Some(ref prefix) = validation.starts_with {
-        let check = if is_optional {
-            quote! {
-                if let Some(ref val) = #value {
-                    if !val.starts_with(#prefix) {
-                        errors.push(ValidationError::value_error(#loc, format!("Input should start with '{}'", #prefix))
-                            .with_input(serde_json::json!(val)));
-                    }
-                }
+        text_checks.push(quote! {
+            if !val.starts_with(#prefix) {
+                errors.push(ValidationError::value_error(#loc, format!("Input should start with '{}'", #prefix))
+                    .with_input(serde_json::json!(val)));
             }
-        } else {
-            quote! {
-                if !#value.starts_with(#prefix) {
-                    errors.push(ValidationError::value_error(#loc, format!("Input should start with '{}'", #prefix))
-                        .with_input(serde_json::json!(&#value)));
-                }
-            }
-        };
-        checks.push(check);
+        });
     }
 
     if let Some(ref suffix) = validation.ends_with {
-        let check = if is_optional {
-            quote! {
-                if let Some(ref val) = #value {
-                    if !val.ends_with(#suffix) {
-                        errors.push(ValidationError::value_error(#loc, format!("Input should end with '{}'", #suffix))
-                            .with_input(serde_json::json!(val)));
-                    }
-                }
+        text_checks.push(quote! {
+            if !val.ends_with(#suffix) {
+                errors.push(ValidationError::value_error(#loc, format!("Input should end with '{}'", #suffix))
+                    .with_input(serde_json::json!(val)));
             }
-        } else {
-            quote! {
-                if !#value.ends_with(#suffix) {
-                    errors.push(ValidationError::value_error(#loc, format!("Input should end with '{}'", #suffix))
-                        .with_input(serde_json::json!(&#value)));
-                }
+        });
+    }
+    if !text_checks.is_empty() {
+        checks.push(quote! {
+            if let Some(val) = fastapi_core::validation::ValidationText::validation_text(&#value) {
+                #(#text_checks)*
             }
-        };
-        checks.push(check);
+        });
     }
 
     // multiple_of
@@ -1233,57 +1151,39 @@ fn generate_field_validation(
             MultipleOf::Decimal(n) => quote! { #n },
             MultipleOf::Expression(expr) => {
                 // Retain the field's type context for existing constants and expressions.
-                let ty = extract_option_inner(field_type).1.unwrap_or(field_type);
-                quote! {{ let typed: #ty = #expr; typed }}
+                quote! {{
+                    let typed: <#field_type as fastapi_core::validation::ValidationNumberValue>::Number = #expr;
+                    typed
+                }}
             }
         };
-        let check = quote! {
-            let divisor = #divisor;
-            if !fastapi_core::validation::is_validation_multiple(*val, divisor) {
-                let input = serde_json::to_value(val).unwrap_or_else(|_| serde_json::Value::String(val.to_string()));
-                errors.push(ValidationError::value_error(#loc, format!("Input should be a multiple of {}", divisor))
-                    .with_input(input));
+        checks.push(quote! {
+            if let Some(val) = fastapi_core::validation::ValidationNumberValue::validation_number(&#value) {
+                let divisor = #divisor;
+                if !fastapi_core::validation::is_validation_multiple(val, divisor) {
+                    let input = serde_json::to_value(val).unwrap_or_else(|_| serde_json::Value::String(val.to_string()));
+                    errors.push(ValidationError::value_error(#loc, format!("Input should be a multiple of {}", divisor))
+                        .with_input(input));
+                }
             }
-        };
-        checks.push(if is_optional {
-            quote! { if let Some(ref val) = #value { #check } }
-        } else {
-            quote! {{ let val = &#value; #check }}
         });
     }
 
-    // nested
+    // Option, collections and other supported wrappers already delegate through
+    // Validate, including aliased or generic instances of those types.
     if validation.nested {
-        let check = if is_optional {
-            quote! {
-                if let Some(ref val) = #value {
-                    if let Err(err) = fastapi_core::validation::Validate::validate(val) {
-                        let mut err = *err;
-                        for e in &mut err.errors {
-                            if e.loc.first().and_then(LocItem::as_str) == Some("body") {
-                                e.loc.remove(0);
-                            }
-                        }
-                        let prefix = #prefix;
-                        errors.merge(err.with_loc_prefix(prefix));
+        checks.push(quote! {
+            if let Err(err) = fastapi_core::validation::Validate::validate(&#value) {
+                let mut err = *err;
+                for e in &mut err.errors {
+                    if e.loc.first().and_then(LocItem::as_str) == Some("body") {
+                        e.loc.remove(0);
                     }
                 }
+                let prefix = #prefix;
+                errors.merge(err.with_loc_prefix(prefix));
             }
-        } else {
-            quote! {
-                if let Err(err) = fastapi_core::validation::Validate::validate(&#value) {
-                    let mut err = *err;
-                    for e in &mut err.errors {
-                        if e.loc.first().and_then(LocItem::as_str) == Some("body") {
-                            e.loc.remove(0);
-                        }
-                    }
-                    let prefix = #prefix;
-                    errors.merge(err.with_loc_prefix(prefix));
-                }
-            }
-        };
-        checks.push(check);
+        });
     }
 
     // Custom validation function
@@ -1323,19 +1223,6 @@ fn type_mentions(ty: &Type, name: &str) -> bool {
         }),
         _ => false,
     }
-}
-
-/// Check if a type is Option<T> and extract the inner type.
-fn extract_option_inner(ty: &Type) -> (bool, Option<&Type>) {
-    if let Type::Path(type_path) = ty
-        && let Some(segment) = type_path.path.segments.last()
-        && segment.ident == "Option"
-        && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
-        && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
-    {
-        return (true, Some(inner));
-    }
-    (false, None)
 }
 
 #[cfg(test)]

@@ -5,6 +5,125 @@ use fastapi_rust::prelude::*;
 use fastapi_rust::testing::TestClient;
 use serde_json::{Value, json};
 
+mod nullable_alias_validation {
+    use super::*;
+    use fastapi_rust::OpenApiConfig;
+    use std::option::Option as MaybeValue;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type Maybe<T> = MaybeValue<T>;
+
+    #[derive(JsonSchema, Serialize, Deserialize, Validate)]
+    #[serde(rename_all = "camelCase")]
+    struct NullableProfile {
+        #[validate(length(min = 2, max = 6))]
+        display_name: Maybe<String>,
+        #[validate(email)]
+        email: MaybeValue<String>,
+        #[validate(range(ge = 1, le = 10), multiple_of = 2)]
+        count: Maybe<u64>,
+    }
+
+    #[post("/nullable-profile")]
+    async fn profile(
+        State(calls): State<Arc<AtomicUsize>>,
+        input: Valid<Json<NullableProfile>>,
+    ) -> ValidatedResponse<NullableProfile> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        ValidatedResponse::new(input.0.0)
+    }
+
+    #[get("/invalid-nullable-profile")]
+    async fn invalid_profile() -> ValidatedResponse<NullableProfile> {
+        ValidatedResponse::new(NullableProfile {
+            display_name: Some("x".to_string()),
+            email: Some("invalid-private-email".to_string()),
+            count: Some(0),
+        })
+    }
+
+    #[test]
+    fn nullable_aliases_keep_served_schema_constraints_and_http_validation_in_agreement() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = App::builder()
+            .state(Arc::clone(&calls))
+            .openapi(OpenApiConfig::new())
+            .route_entry(profile_route())
+            .build();
+        let exported = serde_json::to_value(app.openapi()).unwrap();
+        let client = TestClient::new(app);
+        let spec: Value = client.get("/openapi.json").send().json().unwrap();
+        assert_eq!(spec, exported);
+        let operation = &spec["paths"]["/nullable-profile"]["post"];
+        assert_eq!(
+            operation["requestBody"]["content"]["application/json"]["schema"],
+            json!({"$ref": "#/components/schemas/NullableProfile"})
+        );
+        assert!(operation["responses"]["422"].is_object());
+        let model = &spec["components"]["schemas"]["NullableProfile"];
+        assert!(
+            model
+                .get("required")
+                .is_none_or(|required| required.as_array().unwrap().is_empty())
+        );
+        let fields = &model["properties"];
+        assert_eq!(fields["displayName"]["anyOf"][0]["minLength"], 2);
+        assert_eq!(fields["displayName"]["anyOf"][0]["maxLength"], 6);
+        assert_eq!(fields["email"]["anyOf"][0]["format"], "email");
+        assert_eq!(fields["count"]["anyOf"][0]["minimum"], 1);
+        assert_eq!(fields["count"]["anyOf"][0]["maximum"], 10);
+        assert_eq!(fields["count"]["anyOf"][0]["multipleOf"], 2);
+        for name in ["displayName", "email", "count"] {
+            assert_eq!(fields[name]["anyOf"][1], json!({"type": "null"}));
+        }
+
+        let invalid = client
+            .post("/nullable-profile")
+            .json(&json!({
+                "displayName": "x", "email": "bad", "count": 0
+            }))
+            .send();
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let errors: Value = invalid.json().unwrap();
+        let locations: Vec<_> = errors["detail"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|error| error["loc"].clone())
+            .collect();
+        assert_eq!(
+            locations,
+            vec![
+                json!(["body", "displayName"]),
+                json!(["body", "email"]),
+                json!(["body", "count"])
+            ]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        for body in [
+            json!({}),
+            json!({"displayName": null, "email": null, "count": null}),
+            json!({"displayName": "é😀", "email": "ada@example.com", "count": 2}),
+        ] {
+            assert_eq!(
+                client.post("/nullable-profile").json(&body).send().status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn nullable_alias_constraints_also_reject_invalid_outgoing_models() {
+        let client = TestClient::new(App::builder().route_entry(invalid_profile_route()).build());
+        let response = client.get("/invalid-nullable-profile").send();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!response.text().contains("invalid-private-email"));
+    }
+}
+
 mod built_in_pagination {
     use super::*;
     use fastapi_rust::{Page, PaginationConfig, QueryExtractError};

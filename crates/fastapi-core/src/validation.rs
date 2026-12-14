@@ -53,11 +53,33 @@ pub trait ValidationNumber: Copy + Default + PartialOrd {
     fn decimal_parts(self) -> Option<(u128, i32)>;
 }
 
+/// A numeric field's present value, after resolving optional wrappers.
+///
+/// The associated type retains the primitive's precision and gives expression
+/// constraints such as `multiple_of = LIMIT` their ordinary Rust type context.
+/// Aliases and generic fields use the same implementation as their actual type.
+pub trait ValidationNumberValue {
+    /// Primitive passed to the exact numeric validators.
+    type Number: ValidationNumber + std::fmt::Display + serde::Serialize;
+
+    /// Return the present number. Non-finite numbers remain present so the
+    /// validator can reject them; only an absent optional value returns `None`.
+    fn validation_number(&self) -> Option<Self::Number>;
+}
+
 macro_rules! integer_parts {
     ($($ty:ty => $abs:expr),+ $(,)?) => {$(
         impl ValidationNumber for $ty {
             fn decimal_parts(self) -> Option<(u128, i32)> {
                 Some((($abs)(self) as u128, 0))
+            }
+        }
+
+        impl ValidationNumberValue for $ty {
+            type Number = Self;
+
+            fn validation_number(&self) -> Option<Self::Number> {
+                Some(*self)
             }
         }
     )+};
@@ -92,10 +114,67 @@ macro_rules! float_parts {
                 ))
             }
         }
+
+        impl ValidationNumberValue for $ty {
+            type Number = Self;
+
+            fn validation_number(&self) -> Option<Self::Number> {
+                Some(*self)
+            }
+        }
     };
 }
 float_parts!(f32);
 float_parts!(f64);
+
+impl<T: ValidationNumberValue> ValidationNumberValue for Option<T> {
+    type Number = T::Number;
+
+    fn validation_number(&self) -> Option<Self::Number> {
+        self.as_ref()
+            .and_then(ValidationNumberValue::validation_number)
+    }
+}
+
+impl<T: ValidationNumberValue + ?Sized> ValidationNumberValue for &T {
+    type Number = T::Number;
+
+    fn validation_number(&self) -> Option<Self::Number> {
+        (**self).validation_number()
+    }
+}
+
+impl<T: ValidationNumberValue + ?Sized> ValidationNumberValue for &mut T {
+    type Number = T::Number;
+
+    fn validation_number(&self) -> Option<Self::Number> {
+        (**self).validation_number()
+    }
+}
+
+impl<T: ValidationNumberValue + ?Sized> ValidationNumberValue for Box<T> {
+    type Number = T::Number;
+
+    fn validation_number(&self) -> Option<Self::Number> {
+        (**self).validation_number()
+    }
+}
+
+impl<T: ValidationNumberValue + ?Sized> ValidationNumberValue for std::sync::Arc<T> {
+    type Number = T::Number;
+
+    fn validation_number(&self) -> Option<Self::Number> {
+        (**self).validation_number()
+    }
+}
+
+impl<T: ValidationNumberValue + ?Sized> ValidationNumberValue for std::rc::Rc<T> {
+    type Number = T::Number;
+
+    fn validation_number(&self) -> Option<Self::Number> {
+        (**self).validation_number()
+    }
+}
 
 /// An exact signed JSON decimal value used by generated range checks.
 ///
@@ -223,7 +302,15 @@ pub fn is_validation_multiple<T: ValidationNumber, D: ValidationNumber>(
 /// model fields consistent with their concrete types.
 pub trait ValidationLength {
     /// Return the number of characters or collection entries.
+    /// An absent optional value has length zero; generated constraints use
+    /// [`Self::validation_len_if_present`] to distinguish it from an empty value.
     fn validation_len(&self) -> usize;
+
+    /// Return the length only when a value is present. Existing custom length
+    /// types are present by default; optional wrappers delegate recursively.
+    fn validation_len_if_present(&self) -> Option<usize> {
+        Some(self.validation_len())
+    }
 }
 
 impl ValidationLength for str {
@@ -242,11 +329,19 @@ impl<T: ValidationLength + ?Sized> ValidationLength for &T {
     fn validation_len(&self) -> usize {
         (**self).validation_len()
     }
+
+    fn validation_len_if_present(&self) -> Option<usize> {
+        (**self).validation_len_if_present()
+    }
 }
 
 impl<T: ValidationLength + ?Sized> ValidationLength for &mut T {
     fn validation_len(&self) -> usize {
         (**self).validation_len()
+    }
+
+    fn validation_len_if_present(&self) -> Option<usize> {
+        (**self).validation_len_if_present()
     }
 }
 
@@ -254,11 +349,19 @@ impl<T: ValidationLength + ?Sized> ValidationLength for Box<T> {
     fn validation_len(&self) -> usize {
         (**self).validation_len()
     }
+
+    fn validation_len_if_present(&self) -> Option<usize> {
+        (**self).validation_len_if_present()
+    }
 }
 
 impl<T: ValidationLength + ?Sized> ValidationLength for std::sync::Arc<T> {
     fn validation_len(&self) -> usize {
         (**self).validation_len()
+    }
+
+    fn validation_len_if_present(&self) -> Option<usize> {
+        (**self).validation_len_if_present()
     }
 }
 
@@ -266,11 +369,30 @@ impl<T: ValidationLength + ?Sized> ValidationLength for std::rc::Rc<T> {
     fn validation_len(&self) -> usize {
         (**self).validation_len()
     }
+
+    fn validation_len_if_present(&self) -> Option<usize> {
+        (**self).validation_len_if_present()
+    }
 }
 
 impl<T: ValidationLength + ToOwned + ?Sized> ValidationLength for std::borrow::Cow<'_, T> {
     fn validation_len(&self) -> usize {
         self.as_ref().validation_len()
+    }
+
+    fn validation_len_if_present(&self) -> Option<usize> {
+        self.as_ref().validation_len_if_present()
+    }
+}
+
+impl<T: ValidationLength> ValidationLength for Option<T> {
+    fn validation_len(&self) -> usize {
+        self.validation_len_if_present().unwrap_or_default()
+    }
+
+    fn validation_len_if_present(&self) -> Option<usize> {
+        self.as_ref()
+            .and_then(ValidationLength::validation_len_if_present)
     }
 }
 
@@ -331,6 +453,70 @@ impl<T, S> ValidationLength for std::collections::HashSet<T, S> {
 impl<K, V, S> ValidationLength for std::collections::HashMap<K, V, S> {
     fn validation_len(&self) -> usize {
         self.len()
+    }
+}
+
+/// Text supplied to the built-in email, URL, phone, regex and substring rules.
+///
+/// `None` means an optional value is absent and should not be validated. Empty
+/// strings remain present. Custom string types can expose their borrowed text
+/// without allocating or converting through JSON.
+pub trait ValidationText {
+    /// Borrow the present text for validation.
+    fn validation_text(&self) -> Option<&str>;
+}
+
+impl ValidationText for str {
+    fn validation_text(&self) -> Option<&str> {
+        Some(self)
+    }
+}
+
+impl ValidationText for String {
+    fn validation_text(&self) -> Option<&str> {
+        Some(self.as_str())
+    }
+}
+
+impl<T: ValidationText> ValidationText for Option<T> {
+    fn validation_text(&self) -> Option<&str> {
+        self.as_ref().and_then(ValidationText::validation_text)
+    }
+}
+
+impl<T: ValidationText + ?Sized> ValidationText for &T {
+    fn validation_text(&self) -> Option<&str> {
+        (**self).validation_text()
+    }
+}
+
+impl<T: ValidationText + ?Sized> ValidationText for &mut T {
+    fn validation_text(&self) -> Option<&str> {
+        (**self).validation_text()
+    }
+}
+
+impl<T: ValidationText + ?Sized> ValidationText for Box<T> {
+    fn validation_text(&self) -> Option<&str> {
+        (**self).validation_text()
+    }
+}
+
+impl<T: ValidationText + ?Sized> ValidationText for std::sync::Arc<T> {
+    fn validation_text(&self) -> Option<&str> {
+        (**self).validation_text()
+    }
+}
+
+impl<T: ValidationText + ?Sized> ValidationText for std::rc::Rc<T> {
+    fn validation_text(&self) -> Option<&str> {
+        (**self).validation_text()
+    }
+}
+
+impl<T: ValidationText + ToOwned + ?Sized> ValidationText for std::borrow::Cow<'_, T> {
+    fn validation_text(&self) -> Option<&str> {
+        self.as_ref().validation_text()
     }
 }
 
@@ -792,7 +978,11 @@ mod tests {
         let errors = map.validate().unwrap_err();
         assert_eq!(
             errors.errors[0].loc,
-            [LocItem::field("body"), LocItem::field("body"), LocItem::field("name")]
+            [
+                LocItem::field("body"),
+                LocItem::field("body"),
+                LocItem::field("name")
+            ]
         );
     }
 
