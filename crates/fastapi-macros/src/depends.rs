@@ -3,7 +3,8 @@
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
-    ExprPath, FnArg, GenericArgument, ItemFn, PathArguments, ReturnType, Token, Type, parse::Parse,
+    ExprPath, FnArg, GenericArgument, GenericParam, ItemFn, PathArguments, ReturnType, Token, Type,
+    parse::Parse,
 };
 
 #[derive(Default)]
@@ -12,6 +13,8 @@ pub(crate) struct Options {
     is_missing: Option<ExprPath>,
     provider: Option<syn::Ident>,
     cleanup: bool,
+    infallible: bool,
+    error: Option<Type>,
 }
 
 impl Parse for Options {
@@ -24,6 +27,11 @@ impl Parse for Options {
                     return Err(syn::Error::new(name.span(), "duplicate cleanup option"));
                 }
                 options.cleanup = true;
+            } else if name == "infallible" {
+                if options.infallible {
+                    return Err(syn::Error::new(name.span(), "duplicate infallible option"));
+                }
+                options.infallible = true;
             } else {
                 input.parse::<Token![=]>()?;
                 if name == "security" && options.security.is_none() {
@@ -32,6 +40,8 @@ impl Parse for Options {
                     options.is_missing = Some(input.parse()?);
                 } else if name == "provider" && options.provider.is_none() {
                     options.provider = Some(input.parse()?);
+                } else if name == "error" && options.error.is_none() {
+                    options.error = Some(input.parse()?);
                 } else {
                     return Err(syn::Error::new(
                         name.span(),
@@ -42,6 +52,14 @@ impl Parse for Options {
             if !input.is_empty() {
                 input.parse::<Token![,]>()?;
             }
+        }
+        if let Some(error) = &options.error
+            && !options.infallible
+        {
+            return Err(syn::Error::new_spanned(
+                error,
+                "error = Type is only supported with infallible; fallible providers keep their declared error type",
+            ));
         }
         Ok(options)
     }
@@ -146,6 +164,29 @@ impl ProviderInputs {
         self.arguments.push(quote! { #local });
         true
     }
+
+    /// Emit the input contract separately from the runtime extraction plan.
+    fn registration(&self) -> Option<TokenStream> {
+        let metadata = &self.metadata;
+        let parameter_schema = self.parameter_schema.then(|| {
+            quote! {
+                use fastapi_core::app::ProviderParameterSchema as _;
+            }
+        });
+        let field_schema = self.field_schema.then(|| {
+            quote! {
+                use fastapi_core::app::ProviderBodyFieldSchema as _;
+            }
+        });
+        (!metadata.is_empty()).then(|| quote! {
+            fn register_dependency_inputs(__entry: fastapi_core::RouteEntry) -> fastapi_core::RouteEntry {
+                #parameter_schema
+                #field_schema
+                #(#metadata)*
+                __entry
+            }
+        })
+    }
 }
 
 /// Providers and routes share source lowering, aliases, embedding and conflict
@@ -224,100 +265,233 @@ fn provider_inputs(
     Ok(plan)
 }
 
-pub(crate) fn expand(options: Options, mut function: ItemFn) -> syn::Result<TokenStream> {
-    let mut provider_args = function.sig.inputs.clone();
-    crate::route::strip_parameter_sources(&mut function.sig.inputs);
-    let signature = &function.sig;
-    let result_error = || {
-        syn::Error::new_spanned(
-            &signature.output,
-            "dependency provider must return Result<Value, Error>",
-        )
-    };
-    let ReturnType::Type(_, return_ty) = &signature.output else {
-        return Err(result_error());
-    };
-    let Type::Path(path) = return_ty.as_ref() else {
-        return Err(result_error());
-    };
-    let segment = path.path.segments.last().ok_or_else(result_error)?;
-    let PathArguments::AngleBracketed(args) = &segment.arguments else {
-        return Err(result_error());
-    };
-    let mut args = args.args.iter();
-    let (Some(GenericArgument::Type(value)), Some(GenericArgument::Type(error)), None) =
-        (args.next(), args.next(), args.next())
-    else {
-        return Err(result_error());
-    };
-    if segment.ident != "Result" {
-        return Err(result_error());
-    }
+/// Rust resolves provider aliases and associated outputs; the macro only chooses
+/// whether the declared output is fallible and whether it includes cleanup.
+struct ProviderOutput {
+    declared: Type,
+    success: Type,
+    value: Type,
+    error: Type,
+    bounds: Vec<syn::WherePredicate>,
+}
 
-    let value = if options.cleanup {
-        match value {
-            Type::Tuple(pair) if pair.elems.len() == 2 => &pair.elems[0],
-            _ => {
+/// An unnamed implementation must expose its local self type directly for
+/// Rust's orphan rules. Equality bounds below still verify the actual Result
+/// contract; a user-defined type or misleading alias cannot change its meaning.
+fn direct_result_types(declared: &Type) -> Option<(Type, Type)> {
+    let Type::Path(path) = declared else {
+        return None;
+    };
+    let segment = path.path.segments.last()?;
+    if segment.ident != "Result" {
+        return None;
+    }
+    let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+        return None;
+    };
+    let mut arguments = arguments.args.iter();
+    match (arguments.next(), arguments.next(), arguments.next()) {
+        (Some(GenericArgument::Type(value)), Some(GenericArgument::Type(error)), None) => {
+            Some((value.clone(), error.clone()))
+        }
+        _ => None,
+    }
+}
+
+impl ProviderOutput {
+    fn new(options: &Options, output: &ReturnType) -> syn::Result<Self> {
+        let declared = match output {
+            ReturnType::Type(_, ty) => ty.as_ref().clone(),
+            ReturnType::Default if options.infallible => syn::parse_quote!(()),
+            ReturnType::Default => {
                 return Err(syn::Error::new_spanned(
-                    value,
-                    "cleanup providers must return a value and a cleanup callback as a pair inside Result",
+                    output,
+                    "return Result<Value, Error> (or an alias), or mark a plain-value provider with infallible",
                 ));
             }
+        };
+        let mut bounds = Vec::<syn::WherePredicate>::new();
+        let (success, error): (Type, Type) = if options.infallible {
+            (
+                declared.clone(),
+                options
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| syn::parse_quote!(::core::convert::Infallible)),
+            )
+        } else if options.provider.is_none() {
+            let (value, error) = direct_result_types(&declared).ok_or_else(|| {
+                syn::Error::new_spanned(
+                    &declared,
+                    "use provider = Name for an aliased result; an unnamed provider must expose its local Value as Result<Value, Error> for Rust's orphan rules",
+                )
+            })?;
+            bounds.push(syn::parse_quote!(#declared: fastapi_core::DependencyResult<Value = #value, Error = #error>));
+            (value, error)
+        } else {
+            bounds.push(syn::parse_quote!(#declared: fastapi_core::DependencyResult));
+            (
+                syn::parse_quote!(<#declared as fastapi_core::DependencyResult>::Value),
+                syn::parse_quote!(<#declared as fastapi_core::DependencyResult>::Error),
+            )
+        };
+        let value = if options.cleanup && options.provider.is_none() {
+            let Type::Tuple(pair) = &success else {
+                return Err(syn::Error::new_spanned(
+                    &success,
+                    "use provider = Name for an aliased cleanup pair; an unnamed cleanup provider must expose (Value, Callback) directly",
+                ));
+            };
+            if pair.elems.len() != 2 {
+                return Err(syn::Error::new_spanned(
+                    &success,
+                    "cleanup providers must return a value and a cleanup callback as a pair",
+                ));
+            }
+            let value = pair.elems[0].clone();
+            bounds
+                .push(syn::parse_quote!(#success: fastapi_core::DependencyCleanup<Value = #value>));
+            value
+        } else if options.cleanup {
+            bounds.push(syn::parse_quote!(#success: fastapi_core::DependencyCleanup));
+            syn::parse_quote!(<#success as fastapi_core::DependencyCleanup>::Value)
+        } else {
+            success.clone()
+        };
+        Ok(Self {
+            declared,
+            success,
+            value,
+            error,
+            bounds,
+        })
+    }
+
+    fn resolve(&self, call: TokenStream, options: &Options) -> TokenStream {
+        let Self {
+            declared, success, ..
+        } = self;
+        let value = if options.infallible {
+            call
+        } else {
+            quote! { <#declared as fastapi_core::DependencyResult>::into_result(#call)? }
+        };
+        if options.cleanup {
+            quote! { <#success as fastapi_core::DependencyCleanup>::into_cleanup(#value) }
+        } else {
+            value
         }
-    } else {
-        value
-    };
+    }
+}
 
-    let ProviderInputs {
-        extraction,
-        metadata,
-        arguments,
-        markers,
-        extractors,
-        parameter_schema,
-        field_schema,
-    } = provider_inputs(&mut provider_args, &signature.ident)?;
-
-    let name = &signature.ident;
-    let await_call = signature.asyncness.map(|_| quote!(.await));
-    let (impl_generics, type_generics, where_clause) = signature.generics.split_for_impl();
-    let cfg: Vec<_> = function
+/// Give every generic configuration an injectable identity even when the
+/// resolved value omits it. Function-pointer markers impose no Clone/Send/Sync
+/// requirements on configuration types which are never stored at runtime.
+fn named_provider(
+    function: &ItemFn,
+    name: &syn::Ident,
+    value: &Type,
+    generics: &syn::Generics,
+) -> TokenStream {
+    let visibility = &function.vis;
+    let doc = format!(
+        "Dependency supplied by the `{}` function.",
+        function.sig.ident
+    );
+    let cfg = function
         .attrs
         .iter()
-        .filter(|attr| attr.path().is_ident("cfg"))
-        .collect();
-    let named = options.provider.is_some();
-    let (declaration, provider_type) = if let Some(provider) = options.provider {
-        let visibility = &function.vis;
-        let doc = format!("Dependency supplied by the `{name}` function.");
-        let declaration = quote! {
-            #(#cfg)*
-            #[doc = #doc]
-            #visibility struct #provider #impl_generics (pub #value) #where_clause;
-
-            #(#cfg)*
-            impl #impl_generics ::core::clone::Clone for #provider #type_generics #where_clause {
-                fn clone(&self) -> Self { Self(::core::clone::Clone::clone(&self.0)) }
-            }
-
-            #(#cfg)*
-            impl #impl_generics ::core::ops::Deref for #provider #type_generics #where_clause {
-                type Target = #value;
-
-                fn deref(&self) -> &Self::Target { &self.0 }
-            }
-        };
-        (declaration, quote! { #provider #type_generics })
+        .filter(|attr| attr.path().is_ident("cfg"));
+    let cfg: Vec<_> = cfg.collect();
+    let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
+    let mut clone_generics = generics.clone();
+    clone_generics
+        .make_where_clause()
+        .predicates
+        .push(syn::parse_quote!(#value: ::core::clone::Clone));
+    let (clone_impl_generics, _, clone_where_clause) = clone_generics.split_for_impl();
+    let (marker, initialize) = if generics.params.is_empty() {
+        (TokenStream::new(), quote! { Self(value) })
     } else {
-        (TokenStream::new(), quote! { #value })
+        let parameters = generics
+            .params
+            .iter()
+            .filter_map(|parameter| match parameter {
+                GenericParam::Type(parameter) => {
+                    let name = &parameter.ident;
+                    Some(quote! { *const #name })
+                }
+                GenericParam::Lifetime(parameter) => {
+                    let lifetime = &parameter.lifetime;
+                    Some(quote! { &#lifetime () })
+                }
+                GenericParam::Const(_) => None,
+            });
+        (
+            quote! { , ::core::marker::PhantomData<fn() -> (#(#parameters,)*)> },
+            quote! { Self(value, ::core::marker::PhantomData) },
+        )
     };
-    let call = quote! { #name(#(#arguments),*) #await_call };
-    let (provider_trait, associated, method) = if options.cleanup {
-        let wrap = if named {
-            quote! { Self(value) }
-        } else {
-            quote! { value }
-        };
+    quote! {
+        #(#cfg)*
+        #[doc = #doc]
+        #visibility struct #name #impl_generics (pub #value #marker) #where_clause;
+
+        #(#cfg)*
+        impl #impl_generics #name #type_generics #where_clause {
+            /// Wrap a resolved value, for example when overriding this provider.
+            #[must_use]
+            pub fn from_value(value: #value) -> Self { #initialize }
+        }
+
+        #(#cfg)*
+        impl #clone_impl_generics ::core::clone::Clone for #name #type_generics #clone_where_clause {
+            fn clone(&self) -> Self { Self::from_value(::core::clone::Clone::clone(&self.0)) }
+        }
+
+        #(#cfg)*
+        impl #impl_generics ::core::ops::Deref for #name #type_generics #where_clause {
+            type Target = #value;
+
+            fn deref(&self) -> &Self::Target { &self.0 }
+        }
+    }
+}
+
+/// Render setup or resolution without changing the source function's signature.
+fn dependency_method(
+    signature: &syn::Signature,
+    output: &ProviderOutput,
+    options: &Options,
+    arguments: &[TokenStream],
+    extraction: &[TokenStream],
+) -> (TokenStream, TokenStream, TokenStream) {
+    let name = &signature.ident;
+    let await_call = signature.asyncness.map(|_| quote!(.await));
+    // Explicit type and const arguments also support configuration parameters
+    // which do not occur in either function inputs or its output. Lifetimes
+    // remain inferred, including late-bound borrowed request lifetimes.
+    let call_generics: Vec<_> = signature
+        .generics
+        .params
+        .iter()
+        .filter_map(|parameter| match parameter {
+            GenericParam::Type(parameter) => Some(&parameter.ident),
+            GenericParam::Const(parameter) => Some(&parameter.ident),
+            GenericParam::Lifetime(_) => None,
+        })
+        .collect();
+    let turbofish = (!call_generics.is_empty()).then(|| quote! { ::<#(#call_generics),*> });
+    let call = output.resolve(
+        quote! { #name #turbofish (#(#arguments),*) #await_call },
+        options,
+    );
+    let wrap = if options.provider.is_some() {
+        quote! { Self::from_value(value) }
+    } else {
+        quote! { value }
+    };
+    if options.cleanup {
         (
             quote! { fastapi_core::FromDependencyWithCleanup },
             quote! { type Value = Self; },
@@ -327,17 +501,12 @@ pub(crate) fn expand(options: Options, mut function: ItemFn) -> syn::Result<Toke
                     __req: &mut fastapi_core::Request,
                 ) -> ::core::result::Result<(Self, ::core::option::Option<fastapi_core::CleanupFn>), Self::Error> {
                     #(#extraction)*
-                    let (value, cleanup) = #call?;
-                    Ok((#wrap, cleanup.into()))
+                    let (value, cleanup) = #call;
+                    Ok((#wrap, cleanup))
                 }
             },
         )
     } else {
-        let resolve = if named {
-            quote! { #call.map(Self) }
-        } else {
-            call
-        };
         (
             quote! { fastapi_core::FromDependency },
             TokenStream::new(),
@@ -347,29 +516,107 @@ pub(crate) fn expand(options: Options, mut function: ItemFn) -> syn::Result<Toke
                     __req: &mut fastapi_core::Request,
                 ) -> ::core::result::Result<Self, Self::Error> {
                     #(#extraction)*
-                    #resolve
+                    let value = #call;
+                    Ok(#wrap)
                 }
             },
         )
+    }
+}
+
+/// Keep resolution and metadata bounds on the dependency implementation so
+/// direct calls and value construction retain their original generic bounds.
+fn dependency_impl_generics(
+    provider_generics: &syn::Generics,
+    output: &ProviderOutput,
+    extractors: &[Type],
+) -> syn::Generics {
+    let (value, error) = (&output.value, &output.error);
+    let mut dependency_generics = provider_generics.clone();
+    let resolved_bounds: [syn::WherePredicate; 2] = [
+        syn::parse_quote!(#value: ::core::clone::Clone + ::core::marker::Send + ::core::marker::Sync + 'static),
+        syn::parse_quote!(#error: fastapi_core::IntoResponse + ::core::marker::Send + ::core::marker::Sync + 'static),
+    ];
+    dependency_generics
+        .make_where_clause()
+        .predicates
+        .extend(resolved_bounds);
+    for parameter in &provider_generics.params {
+        match parameter {
+            GenericParam::Type(parameter) => {
+                let name = &parameter.ident;
+                dependency_generics
+                    .make_where_clause()
+                    .predicates
+                    .push(syn::parse_quote!(#name: 'static));
+            }
+            GenericParam::Lifetime(parameter) => {
+                let lifetime = &parameter.lifetime;
+                dependency_generics
+                    .make_where_clause()
+                    .predicates
+                    .push(syn::parse_quote!(#lifetime: 'static));
+            }
+            GenericParam::Const(_) => {}
+        }
+    }
+    for input in extractors {
+        dependency_generics
+            .make_where_clause()
+            .predicates
+            .push(syn::parse_quote!(<#input as fastapi_core::FromRequest>::Error: 'static));
+    }
+    dependency_generics
+}
+
+pub(crate) fn expand(options: Options, mut function: ItemFn) -> syn::Result<TokenStream> {
+    let mut provider_args = function.sig.inputs.clone();
+    crate::route::strip_parameter_sources(&mut function.sig.inputs);
+    let signature = &function.sig;
+    if !signature.generics.params.is_empty() && options.provider.is_none() {
+        return Err(syn::Error::new_spanned(
+            &signature.generics,
+            "generic dependency providers require provider = Name so each configuration has a concrete cache identity; an associated result projection cannot constrain generic impl parameters",
+        ));
+    }
+    let output = ProviderOutput::new(&options, &signature.output)?;
+    let (value, error) = (&output.value, &output.error);
+    let plan = provider_inputs(&mut provider_args, &signature.ident)?;
+    let inputs = plan.registration();
+    let ProviderInputs {
+        extraction,
+        arguments,
+        markers,
+        extractors,
+        ..
+    } = plan;
+
+    let mut provider_generics = signature.generics.clone();
+    if !output.bounds.is_empty() {
+        provider_generics
+            .make_where_clause()
+            .predicates
+            .extend(output.bounds.iter().cloned());
+    }
+    let (_, type_generics, _) = provider_generics.split_for_impl();
+    let cfg: Vec<_> = function
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("cfg"))
+        .collect();
+    let (declaration, provider_type) = if let Some(provider) = &options.provider {
+        (
+            named_provider(&function, provider, value, &provider_generics),
+            quote! { #provider #type_generics },
+        )
+    } else {
+        (TokenStream::new(), quote! { #value })
     };
-    let parameter_schema = parameter_schema.then(|| {
-        quote! {
-            use fastapi_core::app::ProviderParameterSchema as _;
-        }
-    });
-    let field_schema = field_schema.then(|| {
-        quote! {
-            use fastapi_core::app::ProviderBodyFieldSchema as _;
-        }
-    });
-    let inputs = (!metadata.is_empty()).then(|| quote! {
-        fn register_dependency_inputs(__entry: fastapi_core::RouteEntry) -> fastapi_core::RouteEntry {
-            #parameter_schema
-            #field_schema
-            #(#metadata)*
-            __entry
-        }
-    });
+    let (provider_trait, associated, method) =
+        dependency_method(signature, &output, &options, &arguments, &extraction);
+    let dependency_generics = dependency_impl_generics(&provider_generics, &output, &extractors);
+    let (dependency_impl_generics, _, dependency_where_clause) =
+        dependency_generics.split_for_impl();
     let missing = options.is_missing.map(|predicate| {
         quote! {
             fn is_missing(error: &Self::Error) -> bool { #predicate(error) }
@@ -383,18 +630,6 @@ pub(crate) fn expand(options: Options, mut function: ItemFn) -> syn::Result<Toke
             <#ty as fastapi_core::FromRequest>::security_metadata_with_state(state)
         }
     });
-    // Metadata compares exact outward error types. Keep this bound on the
-    // generated dependency implementation so generic provider functions remain
-    // callable independently of registration and exception-handler metadata.
-    let mut dependency_generics = signature.generics.clone();
-    for input in &extractors {
-        dependency_generics
-            .make_where_clause()
-            .predicates
-            .push(syn::parse_quote!(<#input as fastapi_core::FromRequest>::Error: 'static));
-    }
-    let (dependency_impl_generics, _, dependency_where_clause) =
-        dependency_generics.split_for_impl();
     Ok(quote! {
         #function
         #declaration
@@ -711,14 +946,83 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_requires_a_value_and_a_callback() {
-        let function = syn::parse_quote! {
-            fn lease() -> Result<String, Error> { unreachable!() }
-        };
-        let error = expand(syn::parse_str("provider = Lease, cleanup").unwrap(), function)
-            .unwrap_err();
-        assert!(error.to_string().contains("as a pair inside Result"));
+    fn typed_provider_outputs_accept_aliases_and_leave_pair_validation_to_rust() {
+        for (options, function) in [
+            (
+                "provider = AliasedValue",
+                syn::parse_quote! { fn value() -> AppReply { unreachable!() } },
+            ),
+            (
+                "provider = Lease, cleanup",
+                syn::parse_quote! { fn lease() -> LeaseReply { unreachable!() } },
+            ),
+            (
+                "provider = Lease, cleanup, infallible",
+                syn::parse_quote! { fn lease() -> LeasePair { unreachable!() } },
+            ),
+        ] {
+            let expansion = expand(syn::parse_str(options).unwrap(), function).unwrap();
+            syn::parse2::<syn::File>(expansion).unwrap();
+        }
         assert!(syn::parse_str::<Options>("cleanup, cleanup").is_err());
         assert!(syn::parse_str::<Options>("provider = A, provider = B").is_err());
+        assert!(syn::parse_str::<Options>("infallible, infallible").is_err());
+        assert!(syn::parse_str::<Options>("error = Error").is_err());
+        assert!(syn::parse_str::<Options>("infallible, error = A, error = B").is_err());
+    }
+
+    #[test]
+    fn generic_providers_require_an_explicit_identity_and_preserve_direct_functions() {
+        let function: ItemFn = syn::parse_quote! {
+            fn limit<T: Limits, const N: usize>(request: &Request) -> Reply {
+                Ok(T::limit() + N)
+            }
+        };
+        let error = expand(Options::default(), function.clone()).unwrap_err();
+        assert!(error.to_string().contains("provider = Name"));
+        let expanded = expand(
+            syn::parse_str("provider = Limit").unwrap(),
+            function.clone(),
+        )
+        .unwrap();
+        let syntax = syn::parse2::<syn::File>(expanded).unwrap();
+        let syn::Item::Fn(original) = &syntax.items[0] else {
+            panic!("original function")
+        };
+        assert_eq!(quote!(#original).to_string(), quote!(#function).to_string());
+    }
+
+    #[test]
+    fn unnamed_provider_aliases_request_a_nominal_self_type() {
+        for (options, function) in [
+            (
+                "",
+                syn::parse_quote! { fn value() -> Reply { unreachable!() } },
+            ),
+            (
+                "cleanup",
+                syn::parse_quote! { fn value() -> Result<LeasePair, Error> { unreachable!() } },
+            ),
+        ] {
+            let error = expand(syn::parse_str(options).unwrap(), function).unwrap_err();
+            assert!(error.to_string().contains("provider = Name"));
+        }
+    }
+
+    #[test]
+    fn infallible_providers_allow_unit_or_an_explicit_extraction_error() {
+        for (options, function) in [
+            (
+                "provider = Guard, infallible",
+                syn::parse_quote! { fn guard(request: &Request) {} },
+            ),
+            (
+                "provider = Limit, infallible, error = QueryExtractError",
+                syn::parse_quote! { fn limit(#[query] limit: u32) -> u32 { limit } },
+            ),
+        ] {
+            let expansion = expand(syn::parse_str(options).unwrap(), function).unwrap();
+            syn::parse2::<syn::File>(expansion).unwrap();
+        }
     }
 }

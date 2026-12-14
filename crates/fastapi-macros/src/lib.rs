@@ -104,7 +104,8 @@ pub fn routes(input: TokenStream) -> TokenStream {
 
 /// Register a free function as the dependency provider for its local result type.
 ///
-/// Return `Result<Value, Error>`. Owned parameters use `FromRequest` in declaration
+/// Return `Result<Value, Error>`. Named providers also accept Rust result aliases.
+/// Owned parameters use `FromRequest` in declaration
 /// order and their errors convert to `Error` via `From`. The provider may also
 /// borrow `&Cx`, `&RequestContext`, `&Request`, or `&mut Request`. Both sync and
 /// async functions work with the usual `Depends<Value>` cache, scopes and overrides.
@@ -112,6 +113,17 @@ pub fn routes(input: TokenStream) -> TokenStream {
 /// result. Routes can then take `Depends<PrimaryPool>`. Two functions returning
 /// the same type get independent caches and overrides. Direct function calls
 /// retain the declared result type.
+///
+/// A result alias or aliased cleanup pair requires `provider = Name`: Rust's
+/// orphan rules need a concrete local provider type for the generated impl.
+///
+/// Use `infallible` when the function returns its value directly. Its generated
+/// dependency uses `Infallible` by default; add `error = ErrorType` when request
+/// extraction can fail. This keeps direct calls infallible while preserving the
+/// actual HTTP extraction error. Generic functions require `provider = Name`;
+/// the generated provider retains all generic configuration parameters even
+/// when they do not occur in the value. Use `Name::<T>::from_value(value)` to
+/// construct a generic provider for a dependency override.
 ///
 /// With `cleanup`, return `Result<(Value, CleanupFn), Error>` or an optional
 /// callback and take `DependsCleanup<Value>` in consumers. When `provider = Name`

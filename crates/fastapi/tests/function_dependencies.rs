@@ -1054,6 +1054,347 @@ fn generic_provider_keeps_function_bounds_and_shares_the_body() {
     );
 }
 
+mod provider_output_contracts {
+    use super::*;
+    use fastapi_core::extract::QueryExtractError;
+    use serde_json::{Value, json};
+    use std::result::Result as RustResult;
+
+    type QueryReply<T> = RustResult<T, QueryExtractError>;
+    static ALIAS_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Clone)]
+    struct AliasValue(u32);
+    type AliasReply = QueryReply<AliasValue>;
+
+    #[depends(provider = AliasedValue)]
+    fn aliased_value(#[query(alias = "limit")] value: u32) -> AliasReply {
+        ALIAS_CALLS.fetch_add(1, Ordering::SeqCst);
+        Ok(AliasValue(value))
+    }
+
+    #[depends(provider = RenamedResult)]
+    async fn renamed_result(value: Depends<AliasedValue>) -> RustResult<u32, QueryExtractError> {
+        Ok(value.into_inner().0.0 + 1)
+    }
+
+    #[get("/provider-result-alias")]
+    async fn aliased_route(
+        first: Depends<RenamedResult>,
+        repeated: Depends<AliasedValue>,
+        fresh: Depends<AliasedValue, NoCache>,
+    ) -> Json<[u32; 3]> {
+        Json([
+            first.into_inner().0,
+            repeated.into_inner().0.0,
+            fresh.into_inner().0.0,
+        ])
+    }
+
+    #[test]
+    fn result_aliases_preserve_nested_caches_exact_errors_and_openapi() {
+        assert_eq!(aliased_value(4).unwrap().0, 4);
+        ALIAS_CALLS.store(0, Ordering::SeqCst);
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(aliased_route_route())
+            .build();
+        let spec: Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+        let operation = &spec["paths"]["/provider-result-alias"]["get"];
+        assert_eq!(operation["parameters"].as_array().unwrap().len(), 1);
+        assert_eq!(operation["parameters"][0]["name"], "limit");
+        assert_eq!(operation["parameters"][0]["required"], true);
+        assert_eq!(operation["parameters"][0]["schema"]["type"], "integer");
+        assert!(operation["responses"].get("422").is_some());
+        let client = TestClient::new(app);
+        assert_eq!(
+            client
+                .get("/provider-result-alias?limit=7")
+                .send()
+                .json::<[u32; 3]>()
+                .unwrap(),
+            [8, 7, 7]
+        );
+        assert_eq!(ALIAS_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            client
+                .get("/provider-result-alias?limit=invalid")
+                .send()
+                .status_code(),
+            422
+        );
+        assert_eq!(ALIAS_CALLS.load(Ordering::SeqCst), 2);
+
+        let custom = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(aliased_route_route())
+            .exception_handler(|_, _: QueryExtractError| {
+                Response::with_status(StatusCode::CONFLICT)
+            })
+            .build();
+        let spec: Value = serde_json::from_str(custom.openapi_spec().unwrap()).unwrap();
+        assert!(
+            spec["paths"]["/provider-result-alias"]["get"]["responses"]
+                .get("422")
+                .is_none()
+        );
+        assert_eq!(
+            TestClient::new(custom)
+                .get("/provider-result-alias")
+                .send()
+                .status_code(),
+            409
+        );
+    }
+
+    trait Configuration {
+        const BASE: u32;
+    }
+
+    struct NonClone;
+
+    impl Configuration for NonClone {
+        const BASE: u32 = 19;
+    }
+
+    impl Configuration for std::rc::Rc<()> {
+        const BASE: u32 = 7;
+    }
+
+    impl Configuration for std::cell::Cell<()> {
+        const BASE: u32 = 11;
+    }
+
+    static CONFIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+    type ConfigReply = RustResult<u32, Infallible>;
+
+    #[depends(provider = Configured)]
+    fn configured<T: Configuration, const N: u32>() -> ConfigReply {
+        CONFIG_CALLS.fetch_add(1, Ordering::SeqCst);
+        Ok(T::BASE + N)
+    }
+
+    #[get("/provider-generics")]
+    async fn configured_route(
+        first: Depends<Configured<std::rc::Rc<()>, 1>>,
+        repeated: Depends<Configured<std::rc::Rc<()>, 1>>,
+        different_const: Depends<Configured<std::rc::Rc<()>, 2>>,
+        different_type: Depends<Configured<std::cell::Cell<()>, 1>>,
+        fresh: Depends<Configured<std::rc::Rc<()>, 1>, NoCache>,
+    ) -> Json<[u32; 5]> {
+        Json([
+            first.into_inner().0,
+            repeated.into_inner().0,
+            different_const.into_inner().0,
+            different_type.into_inner().0,
+            fresh.into_inner().0,
+        ])
+    }
+
+    #[test]
+    fn generic_configuration_has_independent_identity_without_value_or_auto_trait_bounds() {
+        fn assert_provider<T: Clone + Send + Sync>() {}
+        assert_provider::<Configured<std::rc::Rc<()>, 1>>();
+        assert_provider::<Configured<NonClone, 1>>();
+        assert_eq!(configured::<std::rc::Rc<()>, 3>().unwrap(), 10);
+        assert_eq!(
+            std::mem::size_of::<Configured<std::rc::Rc<()>, 1>>(),
+            std::mem::size_of::<u32>()
+        );
+        CONFIG_CALLS.store(0, Ordering::SeqCst);
+        let app = || App::builder().route_entry(configured_route_route()).build();
+        assert_eq!(
+            TestClient::new(app())
+                .get("/provider-generics")
+                .send()
+                .json::<[u32; 5]>()
+                .unwrap(),
+            [8, 8, 9, 12, 8]
+        );
+        assert_eq!(CONFIG_CALLS.load(Ordering::SeqCst), 4);
+        CONFIG_CALLS.store(0, Ordering::SeqCst);
+        let overridden = app();
+        overridden.override_dependency_value(Configured::<std::rc::Rc<()>, 1>::from_value(99));
+        assert_eq!(
+            TestClient::new(overridden)
+                .get("/provider-generics")
+                .send()
+                .json::<[u32; 5]>()
+                .unwrap(),
+            [99, 99, 9, 12, 99]
+        );
+        assert_eq!(CONFIG_CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    #[derive(Clone)]
+    struct PlainValue(u32);
+
+    #[depends(infallible)]
+    fn plain_value(_request: &Request) -> PlainValue {
+        PlainValue(40)
+    }
+
+    static UNIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[depends(provider = UnitGuard, infallible)]
+    fn unit_guard() {
+        UNIT_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[depends(provider = ResultAsValue, infallible)]
+    fn result_as_value() -> RustResult<u32, ()> {
+        Err(())
+    }
+
+    #[get("/infallible-provider")]
+    async fn infallible_route(
+        value: Depends<PlainValue>,
+        _guard: Depends<UnitGuard>,
+        _cached_guard: Depends<UnitGuard>,
+        result: Depends<ResultAsValue>,
+    ) -> Json<(u32, bool)> {
+        Json((value.into_inner().0, result.into_inner().0.is_err()))
+    }
+
+    #[test]
+    fn infallible_plain_unit_and_result_values_keep_their_declared_semantics() {
+        UNIT_CALLS.store(0, Ordering::SeqCst);
+        assert_eq!(plain_value(&Request::new(Method::Get, "/direct")).0, 40);
+        assert!(result_as_value().is_err());
+        let client = TestClient::new(App::builder().route_entry(infallible_route_route()).build());
+        assert_eq!(
+            client
+                .get("/infallible-provider")
+                .send()
+                .json::<(u32, bool)>()
+                .unwrap(),
+            (40, true)
+        );
+        assert_eq!(UNIT_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[depends(provider = PlainPage, infallible, error = QueryExtractError)]
+    fn plain_page(#[query] page: u32) -> u32 {
+        page + 1
+    }
+
+    #[get("/infallible-input")]
+    async fn infallible_input(value: Depends<PlainPage>) -> Json<u32> {
+        Json(value.into_inner().0)
+    }
+
+    #[test]
+    fn infallible_functions_retain_typed_fallible_input_contracts() {
+        assert_eq!(plain_page(3), 4);
+        let app = App::builder()
+            .openapi(OpenApiConfig::new())
+            .route_entry(infallible_input_route())
+            .build();
+        let spec: Value = serde_json::from_str(app.openapi_spec().unwrap()).unwrap();
+        let operation = &spec["paths"]["/infallible-input"]["get"];
+        assert_eq!(operation["parameters"][0]["name"], "page");
+        assert!(operation["responses"].get("422").is_some());
+        let client = TestClient::new(app);
+        assert_eq!(
+            client
+                .get("/infallible-input?page=5")
+                .send()
+                .json::<u32>()
+                .unwrap(),
+            6
+        );
+        let invalid = client.get("/infallible-input?page=bad").send();
+        assert_eq!(invalid.status_code(), 422);
+        assert_eq!(
+            invalid.json::<Value>().unwrap()["detail"][0]["loc"],
+            json!(["query", "page"])
+        );
+        let custom = App::builder()
+            .route_entry(infallible_input_route())
+            .exception_handler(|_, _: QueryExtractError| {
+                Response::with_status(StatusCode::CONFLICT)
+            })
+            .build();
+        assert_eq!(
+            TestClient::new(custom)
+                .get("/infallible-input")
+                .send()
+                .status_code(),
+            409
+        );
+    }
+
+    type LeasePair<T> = (T, Option<CleanupFn>);
+    type LeaseReply<T> = RustResult<LeasePair<T>, fastapi_core::extract::StateExtractError>;
+
+    #[depends(provider = AliasLease, cleanup)]
+    fn alias_lease(State(events): State<Events>) -> LeaseReply<u32> {
+        events.lock().unwrap().push("alias acquired");
+        let release: CleanupFn = Box::new(move || {
+            Box::pin(async move {
+                events.lock().unwrap().push("alias released");
+            })
+        });
+        Ok((5, Some(release)))
+    }
+
+    #[depends(provider = PlainLease, cleanup, infallible, error = fastapi_core::extract::StateExtractError)]
+    async fn plain_lease(
+        _alias: DependsCleanup<AliasLease>,
+        State(events): State<Events>,
+    ) -> LeasePair<u32> {
+        events.lock().unwrap().push("plain acquired");
+        let release: CleanupFn = Box::new(move || {
+            Box::pin(async move {
+                events.lock().unwrap().push("plain released");
+            })
+        });
+        (7, Some(release))
+    }
+
+    #[get("/provider-output-cleanup")]
+    async fn cleanup_route(
+        local: DependsCleanup<PlainLease, FunctionScope>,
+        request: DependsCleanup<AliasLease>,
+        tasks: BackgroundTasks,
+        State(events): State<Events>,
+    ) -> Json<[u32; 2]> {
+        events.lock().unwrap().push("handler");
+        tasks.add(move || events.lock().unwrap().push("background"));
+        Json([local.into_inner().0, request.into_inner().0])
+    }
+
+    #[test]
+    fn aliased_and_infallible_cleanup_outputs_share_real_resource_lifetimes() {
+        let events = Events::default();
+        let client = TestClient::new(
+            App::builder()
+                .state(Arc::clone(&events))
+                .route_entry(cleanup_route_route())
+                .build(),
+        );
+        assert_eq!(
+            client
+                .get("/provider-output-cleanup")
+                .send()
+                .json::<[u32; 2]>()
+                .unwrap(),
+            [7, 5]
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                "alias acquired",
+                "plain acquired",
+                "handler",
+                "plain released",
+                "background",
+                "alias released"
+            ]
+        );
+    }
+}
+
 mod upload_providers {
     use super::*;
     use serde_json::{Value, json};

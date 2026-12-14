@@ -95,6 +95,8 @@ pub use dependency::{
     DependencyScope, Depends, DependsCleanup, DependsConfig, FromDependency,
     FromDependencyWithCleanup, FunctionScope, NoCache,
 };
+#[doc(hidden)]
+pub use dependency::{DependencyCleanup, DependencyResult};
 pub use digest::{DigestAlgorithm, DigestAuth, DigestAuthError, DigestAuthErrorKind, DigestQop};
 pub use error::{HttpError, LocItem, ResponseValidationError, ValidationError, ValidationErrors};
 pub use extract::{

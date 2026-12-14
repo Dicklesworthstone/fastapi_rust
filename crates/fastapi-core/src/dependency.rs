@@ -68,6 +68,44 @@ pub enum DependencyScope {
 /// first-out) order, similar to Python's `contextlib.ExitStack`.
 pub type CleanupFn = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
+/// Resolve a function provider's fallible output through its concrete Rust type.
+///
+/// Generated providers use this hook instead of inspecting the spelling of
+/// `Result`, so aliases and renamed imports retain their exact value and error
+/// types. The function itself keeps its ordinary return type and call semantics.
+#[doc(hidden)]
+pub trait DependencyResult {
+    type Value;
+    type Error;
+
+    fn into_result(self) -> Result<Self::Value, Self::Error>;
+}
+
+impl<T, E> DependencyResult for Result<T, E> {
+    type Value = T;
+    type Error = E;
+
+    fn into_result(self) -> Result<T, E> {
+        self
+    }
+}
+
+/// Resolve a managed provider's value and teardown callback, including pair aliases.
+#[doc(hidden)]
+pub trait DependencyCleanup {
+    type Value;
+
+    fn into_cleanup(self) -> (Self::Value, Option<CleanupFn>);
+}
+
+impl<T, C: Into<Option<CleanupFn>>> DependencyCleanup for (T, C) {
+    type Value = T;
+
+    fn into_cleanup(self) -> (T, Option<CleanupFn>) {
+        (self.0, self.1.into())
+    }
+}
+
 /// Stack of cleanup functions to run at request completion.
 ///
 /// `CleanupStack` provides generator-style dependency lifecycle management

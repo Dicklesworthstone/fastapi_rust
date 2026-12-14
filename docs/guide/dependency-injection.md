@@ -73,6 +73,78 @@ value. A direct call to `primary()` still returns `Result<String, Infallible>`.
 An application can replace only the primary with
 `app.override_dependency_value(Primary("test".to_owned()))`.
 
+### Result aliases and generic providers
+
+Named fallible providers can return a Rust type alias or a renamed import of
+`std::result::Result`. The compiler determines the success and error types;
+the macro does not depend on the name used to spell the result. This preserves
+the provider's exact error type, extractor error conversions, and exception
+handler dispatch.
+
+Generic functions require a named provider. Its type parameters and const
+parameters remain part of the provider identity even when the returned value
+does not mention them:
+
+```rust
+use fastapi_rust::prelude::*;
+
+type ProviderReply<T> = Result<T, HttpError>;
+
+trait Backend: Send + Sync + 'static {
+    const PORT: u16;
+}
+
+#[depends(provider = BackendPort)]
+fn backend_port<T: Backend>() -> ProviderReply<u16> {
+    Ok(T::PORT)
+}
+```
+
+A handler can request `Depends<BackendPort<ProductionBackend>>`. Different
+concrete backend types have independent cache entries and overrides, although
+both providers contain a `u16`. Use
+`BackendPort::<ProductionBackend>::from_value(9000)` to construct an override.
+The generated value stays accessible as `.0` and through `Deref`. The generic
+marker has no runtime storage cost and does not require configuration types
+themselves to be cloned.
+
+Cleanup providers also support aliases for both the outer result and its
+`(Value, CleanupFn)` success pair. Their cleanup callback and resource lifetime
+follow the same `DependsCleanup` rules as a directly written result type.
+Use `provider = Name` for either kind of alias. Rust's orphan rules require a
+concrete local type when implementing an external dependency trait; an unnamed
+provider therefore retains the explicit `Result<Value, Error>` form (and an
+explicit success tuple for cleanup). A diagnostic explains when a named
+provider is required. Ordinary nongeneric declarations keep working.
+
+### Infallible provider functions
+
+Use `infallible` for a function that returns its value directly:
+
+```rust
+use fastapi_rust::prelude::*;
+use fastapi_rust::QueryExtractError;
+
+#[depends(provider = Greeting, infallible, error = QueryExtractError)]
+fn greeting(#[query] name: String) -> String {
+    format!("Hello, {name}")
+}
+```
+
+Direct Rust calls to `greeting` return a `String`. Resolving `Depends<Greeting>`
+first extracts the query argument and can still return `QueryExtractError`.
+The declared `error` type controls that extraction failure and its HTTP/OpenAPI
+contract. Omitting `error` uses `std::convert::Infallible`, which suits providers
+with no fallible inputs. Every input's error must convert to the declared error,
+just as with a fallible provider. `error = Type` is only valid with `infallible`;
+a fallible function retains the error in its own result type.
+
+The `infallible` option is explicit even when the value happens to be a `Result`.
+That lets a provider intentionally inject a result as data without confusing
+it with a dependency-resolution failure. It also supports unit-returning
+functions and infallible cleanup providers returning their resource/callback
+pair directly.
+
 ### Request parameters consumed by providers
 
 A function provider can take ordinary values using the same named argument
