@@ -182,8 +182,8 @@ pub use logging::{AutoSpan, LogConfig, LogEntry, LogLevel, Span};
 
 // Re-export app utilities
 pub use app::{
-    App, AppBuilder, AppConfig, ExceptionHandlers, OpenApiConfig, RouteEntry, StartupHook,
-    StartupHookError, StartupOutcome, StateContainer, WebSocketRouteEntry,
+    App, AppBuildError, AppBuilder, AppConfig, ExceptionHandlers, OpenApiConfig, RouteEntry,
+    StartupHook, StartupHookError, StartupOutcome, StateContainer, WebSocketRouteEntry,
 };
 
 // Re-export shutdown utilities

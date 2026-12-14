@@ -290,18 +290,18 @@ pub use fastapi_router;
 
 // Re-export commonly used types
 pub use fastapi_core::{
-    APIRouter, App, AppBuilder, AppConfig, CleanupFn, Cors, CorsConfig, Cx, DefaultConfig,
-    DefaultDependencyConfig, DependencyOverrides, DependencyScope, Depends, DependsCleanup,
-    DependsConfig, FileResponse, FileStream, FromDependency, FromDependencyWithCleanup,
-    FromRequest, FunctionScope, HttpError, IncludeConfig, IntoResponse, IntoSseEvent, Method,
-    NDJSON_CONTENT_TYPE, NdjsonResponse, NdjsonStream, NoCache, OpenApiConfig, Request,
-    RequestAuthority, RequestId, RequestIdConfig, RequestIdMiddleware, RequestTrailers, Response,
-    ResponseBody, ResponseContext, ResponseDef, ResponseFieldSelection, ResponseModel,
-    ResponseModelConfig, ResponseValidationError, RouterDependency, RouterRoute, Security,
-    SecurityScopeConfig, SecurityScopes, SseConfig, SseEvent, SseEventError, SseResponse,
-    SseStream, StateContainer, StaticFiles, StaticFilesConfig, StatusCode, StreamConfig,
-    StreamError, ValidatedResponse, ValidationError, ValidationErrors, WebSocket, WebSocketError,
-    WebSocketFrame, WebSocketHandshakeError, WebSocketMessage, WebSocketOpCode,
+    APIRouter, App, AppBuildError, AppBuilder, AppConfig, CleanupFn, Cors, CorsConfig, Cx,
+    DefaultConfig, DefaultDependencyConfig, DependencyOverrides, DependencyScope, Depends,
+    DependsCleanup, DependsConfig, FileResponse, FileStream, FromDependency,
+    FromDependencyWithCleanup, FromRequest, FunctionScope, HttpError, IncludeConfig, IntoResponse,
+    IntoSseEvent, Method, NDJSON_CONTENT_TYPE, NdjsonResponse, NdjsonStream, NoCache,
+    OpenApiConfig, Request, RequestAuthority, RequestId, RequestIdConfig, RequestIdMiddleware,
+    RequestTrailers, Response, ResponseBody, ResponseContext, ResponseDef, ResponseFieldSelection,
+    ResponseModel, ResponseModelConfig, ResponseValidationError, RouteEntry, RouterDependency,
+    RouterRoute, Security, SecurityScopeConfig, SecurityScopes, SseConfig, SseEvent, SseEventError,
+    SseResponse, SseStream, StateContainer, StaticFiles, StaticFilesConfig, StatusCode,
+    StreamConfig, StreamError, ValidatedResponse, ValidationError, ValidationErrors, WebSocket,
+    WebSocketError, WebSocketFrame, WebSocketHandshakeError, WebSocketMessage, WebSocketOpCode,
     WebSocketRouteEntry, ndjson_iter, ndjson_response, sse_response,
 };
 
@@ -406,7 +406,7 @@ pub use fastapi_core::{
 #[cfg(feature = "testing")]
 pub use fastapi_core::{CookieJar, RequestBuilder, TestClient, TestResponse};
 pub use fastapi_macros::{
-    JsonSchema, Validate, delete, depends, get, head, options, patch, post, put,
+    JsonSchema, Validate, delete, depends, get, head, options, patch, post, put, routes,
 };
 pub use fastapi_openapi::{OpenApi, OpenApiBuilder, SchemaRegistry};
 pub use fastapi_router::{
@@ -444,6 +444,7 @@ pub mod prelude {
         ApiKeyConfig,
         ApiVersion,
         App,
+        AppBuildError,
         AppBuilder,
         AppConfig,
         BackgroundTasks,
@@ -526,6 +527,7 @@ pub mod prelude {
         ResponseModelConfig,
         ResponseValidationError,
         Route,
+        RouteEntry,
         Router,
         RouterDependency,
         Security,
@@ -577,6 +579,7 @@ pub mod prelude {
         post,
         put,
         readiness_handler,
+        routes,
         serve,
         sse_response,
     };

@@ -617,6 +617,16 @@ impl APIRouter {
         self
     }
 
+    /// Register a typed collection in declaration order, retaining each handler's
+    /// extractors and OpenAPI metadata under this router's defaults and prefix.
+    #[must_use]
+    pub fn routes(mut self, entries: impl IntoIterator<Item = RouteEntry>) -> Self {
+        for entry in entries {
+            self = self.route_entry(entry);
+        }
+        self
+    }
+
     /// Register a WebSocket session handler. Router and inclusion dependencies
     /// run during HTTP upgrade, before the server accepts the session.
     #[must_use]

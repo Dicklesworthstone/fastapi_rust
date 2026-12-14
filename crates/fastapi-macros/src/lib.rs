@@ -3,6 +3,7 @@
 //! This crate provides the following macros:
 //!
 //! - Route macros: `#[get]`, `#[post]`, `#[put]`, `#[delete]`, `#[patch]`, `#[head]`, `#[options]`
+//! - `routes![handler, module::handler]` for explicit typed route collections
 //! - `#[derive(Validate)]` for compile-time validation
 //! - `#[derive(JsonSchema)]` for OpenAPI schema generation
 //!
@@ -33,6 +34,41 @@ mod param;
 mod response_model;
 mod route;
 mod validate;
+
+/// Construct an explicit, ordered collection of route entries.
+///
+/// Each path names a handler annotated with `#[get]`, `#[post]`, or another
+/// route attribute. This calls its generated `<handler>_route()` factory and
+/// returns `[fastapi_core::RouteEntry; N]`. Only the listed handlers are included;
+/// there is no global registry or linker-dependent discovery. The resulting
+/// entries retain their handlers, extractors, dependencies and OpenAPI metadata.
+///
+/// Pass the collection to `AppBuilder::routes` or `APIRouter::routes`. Prefixes,
+/// middleware, the caller's request context and application validation are
+/// applied through the same path as individually supplied route entries.
+///
+/// # Example
+///
+/// ```ignore
+/// use fastapi_rust::prelude::*;
+///
+/// #[get("/items/{id}")]
+/// async fn get_item(Path(id): Path<u64>) -> Json<u64> {
+///     Json(id)
+/// }
+///
+/// let app = App::builder()
+///     .routes(routes![get_item])
+///     .require_routes()
+///     .try_build()?;
+/// // Use app.handle(&request_context, &mut request).await in the caller's service.
+/// ```
+#[proc_macro]
+pub fn routes(input: TokenStream) -> TokenStream {
+    route::route_collection(input.into())
+        .unwrap_or_else(|error| error.to_compile_error())
+        .into()
+}
 
 /// Register a free function as the dependency provider for its local result type.
 ///

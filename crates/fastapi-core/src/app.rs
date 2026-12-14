@@ -2442,6 +2442,72 @@ impl AppConfig {
 // OpenAPI Configuration
 // ============================================================================
 
+/// A route configuration that cannot be published as a runnable application.
+///
+/// Returned by [`AppBuilder::try_build`] before any listener or startup hook runs.
+#[derive(Debug, Clone)]
+pub enum AppBuildError {
+    /// The application requires routes but has no user HTTP or WebSocket routes.
+    EmptyRoutes,
+    /// A handler's public identity disagrees with its typed route metadata.
+    RouteMetadataMismatch {
+        /// Handler method.
+        method: Method,
+        /// Handler path.
+        path: String,
+        /// Metadata method.
+        metadata_method: Method,
+        /// Metadata path.
+        metadata_path: String,
+    },
+    /// An HTTP route is invalid or conflicts with another route.
+    Route {
+        /// Error from the shared router validator.
+        source: fastapi_router::RouteAddError,
+    },
+    /// A WebSocket route is invalid or conflicts with another WebSocket route.
+    WebSocketRoute {
+        /// Error from the shared router validator.
+        source: fastapi_router::RouteAddError,
+    },
+}
+
+impl std::fmt::Display for AppBuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyRoutes => f.write_str(
+                "application requires at least one user route; register handlers with routes(...), route_entry(...), or include_router(...)",
+            ),
+            Self::RouteMetadataMismatch {
+                method,
+                path,
+                metadata_method,
+                metadata_path,
+            } => write!(
+                f,
+                "handler {} {} disagrees with route metadata {} {}; construct a new RouteEntry or use APIRouter to apply a prefix",
+                method.as_str(),
+                path,
+                metadata_method.as_str(),
+                metadata_path,
+            ),
+            Self::Route { source } => write!(f, "invalid HTTP route registration: {source}"),
+            Self::WebSocketRoute { source } => {
+                write!(f, "invalid WebSocket route registration: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AppBuildError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Route { source } | Self::WebSocketRoute { source } => Some(source),
+            Self::EmptyRoutes | Self::RouteMetadataMismatch { .. } => None,
+        }
+    }
+}
+
 /// Configuration for OpenAPI documentation generation.
 ///
 /// When enabled, the application will automatically generate an OpenAPI 3.1
@@ -2576,6 +2642,7 @@ impl OpenApiConfig {
 pub struct AppBuilder {
     config: AppConfig,
     routes: Vec<RouteEntry>,
+    require_routes: bool,
     webhooks: Vec<(String, RouteEntry)>,
     ws_routes: Vec<WebSocketRouteEntry>,
     mounts: Vec<MountedApp>,
@@ -2598,6 +2665,7 @@ impl Default for AppBuilder {
         Self {
             config: AppConfig::default(),
             routes: Vec::new(),
+            require_routes: false,
             webhooks: Vec::new(),
             ws_routes: Vec::new(),
             mounts: Vec::new(),
@@ -2782,6 +2850,27 @@ impl AppBuilder {
     #[must_use]
     pub fn route_entry(mut self, entry: RouteEntry) -> Self {
         self.routes.push(entry);
+        self
+    }
+
+    /// Register an explicit collection of typed handlers in declaration order.
+    ///
+    /// The same entries provide dispatch, extraction, reverse routing and OpenAPI.
+    /// Accepts arrays, vectors and iterators, including `fastapi_rust::routes![...]`.
+    /// No global discovery, runtime or listener is created.
+    #[must_use]
+    pub fn routes(mut self, entries: impl IntoIterator<Item = RouteEntry>) -> Self {
+        self.routes.extend(entries);
+        self
+    }
+
+    /// Require at least one user HTTP or WebSocket route, including mounted apps.
+    ///
+    /// Generated OpenAPI and documentation endpoints do not satisfy this check.
+    /// Empty applications remain allowed unless this requirement is enabled.
+    #[must_use]
+    pub fn require_routes(mut self) -> Self {
+        self.require_routes = true;
         self
     }
 
@@ -3196,10 +3285,33 @@ impl AppBuilder {
     ///
     /// # Panics
     ///
-    /// Panics if any routes conflict (same method + structurally identical path pattern).
+    /// Panics if route registration is invalid. Use [`Self::try_build`] to handle
+    /// these startup errors explicitly. Invalid root paths or OpenAPI contracts
+    /// also panic.
     #[must_use]
+    pub fn build(self) -> App {
+        self.try_build()
+            .unwrap_or_else(|error| panic!("cannot build application: {error}"))
+    }
+
+    /// Build from a validated, explicit route collection.
+    ///
+    /// Route identities, patterns and conflicts are checked before generating
+    /// schemas. Generated documentation endpoints are checked against user routes
+    /// as well. HTTP and WebSocket routes have separate method/path namespaces.
+    /// No runtime, listener or startup hook is started by this operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable error for invalid or conflicting routes, mismatched
+    /// handler metadata, or an empty application with [`Self::require_routes`].
+    ///
+    /// # Panics
+    ///
+    /// Invalid root paths or OpenAPI contracts retain their construction-time
+    /// assertions, as do their individual configuration APIs.
     #[allow(clippy::too_many_lines)]
-    pub fn build(mut self) -> App {
+    pub fn try_build(mut self) -> Result<App, AppBuildError> {
         // AppConfig fields are public, so validate direct construction as well as setters.
         self.config.root_path = crate::routing::normalize_root_path(&self.config.root_path);
         self.mounts
@@ -3229,6 +3341,14 @@ impl AppBuilder {
             openapi_config.description = Some(description);
         }
 
+        if self.require_routes
+            && self.routes.is_empty()
+            && self.ws_routes.is_empty()
+            && !self.mounts.iter().any(|mount| mount.app.has_user_routes())
+        {
+            return Err(AppBuildError::EmptyRoutes);
+        }
+
         // Apply globals after all registrations, preserving builder-call order
         // independence and prepending them to already-wrapped router handlers.
         // Generated documentation routes are appended later and remain public.
@@ -3238,6 +3358,19 @@ impl AppBuilder {
                 .into_iter()
                 .map(|entry| entry.prepend_dependencies(self.dependencies.clone()))
                 .collect();
+        }
+
+        // Resolve the finalized identity once, before dispatch or schema publication.
+        // Entries remain in exactly the same order as the router's route indices.
+        let mut router = Router::new();
+        for entry in &self.routes {
+            Self::register_route(&mut router, entry)?;
+        }
+        let mut ws_router = Router::new();
+        for entry in &self.ws_routes {
+            ws_router
+                .add(Route::new(Method::Get, &entry.path))
+                .map_err(|source| AppBuildError::WebSocketRoute { source })?;
         }
 
         // Preserve the user routes separately from generated documentation endpoints.
@@ -3352,18 +3485,13 @@ impl AppBuilder {
             middleware_stack.push_arc(mw);
         }
 
-        // Build the trie-based router from registered routes
-        let mut router = Router::new();
+        // Check generated routes against the already validated user collection.
+        for entry in &self.routes[openapi_route_count..] {
+            Self::register_route(&mut router, entry)?;
+        }
         let mut url_registry = crate::routing::UrlRegistry::with_root_path(&self.config.root_path);
-        for entry in &self.routes {
-            let route = entry
-                .route_meta()
-                .cloned()
-                .unwrap_or_else(|| Route::new(entry.method, &entry.path));
-            url_registry.register(&route.operation_id, &entry.path);
-            router
-                .add(route)
-                .expect("route conflict during App::build()");
+        for route in router.routes() {
+            url_registry.register(&route.operation_id, &route.path);
         }
 
         for mount in &self.mounts {
@@ -3376,15 +3504,10 @@ impl AppBuilder {
             }
         }
 
-        // Build the websocket router separately (so websocket + HTTP can share the same path).
-        let mut ws_router = Router::new();
         for entry in &self.ws_routes {
             if let Some(name) = &entry.name {
                 url_registry.register(name, &entry.path);
             }
-            ws_router
-                .add(Route::new(Method::Get, &entry.path))
-                .expect("websocket route conflict during App::build()");
         }
 
         let shutdown_hooks = CleanupStack::new();
@@ -3392,7 +3515,7 @@ impl AppBuilder {
             shutdown_hooks.push(hook);
         }
 
-        App {
+        Ok(App {
             config: self.config,
             routes: self.routes,
             webhooks: self.webhooks,
@@ -3411,7 +3534,26 @@ impl AppBuilder {
             openapi_config,
             openapi_route_count,
             openapi_spec,
-        }
+        })
+    }
+
+    fn register_route(router: &mut Router, entry: &RouteEntry) -> Result<(), AppBuildError> {
+        let route = if let Some(meta) = entry.route_meta() {
+            if entry.method != meta.method || entry.path != meta.path {
+                return Err(AppBuildError::RouteMetadataMismatch {
+                    method: entry.method,
+                    path: entry.path.clone(),
+                    metadata_method: meta.method,
+                    metadata_path: meta.path.clone(),
+                });
+            }
+            meta.clone()
+        } else {
+            Route::new(entry.method, &entry.path)
+        };
+        router
+            .add(route)
+            .map_err(|source| AppBuildError::Route { source })
     }
 
     /// Rebase only the implicit server URL for the current mount. Explicitly
@@ -3606,6 +3748,12 @@ pub struct App {
 }
 
 impl App {
+    fn has_user_routes(&self) -> bool {
+        self.openapi_route_count > 0
+            || !self.ws_routes.is_empty()
+            || self.mounts.iter().any(|mount| mount.app.has_user_routes())
+    }
+
     /// Creates a new application builder.
     #[must_use]
     pub fn builder() -> AppBuilder {
@@ -3697,7 +3845,7 @@ impl App {
                 path,
                 Method::Get,
                 self.config.trailing_slash_mode,
-                |route| self.ws_routes.iter().find(|entry| entry.path == route.path),
+                |index| self.ws_routes.get(index),
             )
             .target,
             AppRouteTarget::Matched(Some(_)) | AppRouteTarget::Redirect(_)
@@ -3879,11 +4027,7 @@ impl App {
                     req.path(),
                     req.method(),
                     self.config.trailing_slash_mode,
-                    |route| {
-                        self.routes
-                            .iter()
-                            .find(|entry| entry.method == route.method && entry.path == route.path)
-                    },
+                    |index| self.routes.get(index),
                 );
                 match selected.store_params(req) {
                     AppRouteTarget::Matched(Some(entry)) => RouteHandler::Matched(entry),
@@ -4012,7 +4156,7 @@ impl App {
                     req.path(),
                     req.method(),
                     self.config.trailing_slash_mode,
-                    |route| self.ws_routes.iter().find(|entry| entry.path == route.path),
+                    |index| self.ws_routes.get(index),
                 );
                 match selected.store_params(req) {
                     AppRouteTarget::Matched(Some(entry)) => RouteHandler::WebSocketUpgrade {
@@ -4228,10 +4372,10 @@ enum AppRouteTarget<'a, T> {
 }
 
 impl<'a, T> AppRouteLookup<'a, T> {
-    fn from_lookup(lookup: RouteLookup<'_>, select: &impl Fn(&Route) -> Option<&'a T>) -> Self {
+    fn from_lookup(lookup: RouteLookup<'_>, select: &impl Fn(usize) -> Option<&'a T>) -> Self {
         let (target, params) = match lookup {
             RouteLookup::Match(matched) => (
-                AppRouteTarget::Matched(select(matched.route)),
+                AppRouteTarget::Matched(select(matched.route_index())),
                 matched
                     .params
                     .into_iter()
@@ -4260,7 +4404,7 @@ fn resolve_app_route<'a, T>(
     path: &str,
     method: Method,
     mode: crate::routing::TrailingSlashMode,
-    select: impl Fn(&Route) -> Option<&'a T>,
+    select: impl Fn(usize) -> Option<&'a T>,
 ) -> AppRouteLookup<'a, T> {
     let exact = router.lookup(path, method);
     if !matches!(exact, RouteLookup::NotFound) {
@@ -4936,6 +5080,151 @@ mod tests {
 
         assert_eq!(app.route_count(), 2);
         assert_eq!(app.config().name, "Test App");
+    }
+
+    #[test]
+    fn route_registration_errors_precede_schema_generation_and_startup() {
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&started);
+        let first = RouteEntry::new(Method::Get, "/items/{id}", test_handler)
+            .request_schema::<ComponentAlias<true>>(true);
+        let second = RouteEntry::new(Method::Get, "/items/{name}", test_handler)
+            .request_schema::<ComponentAlias<false>>(true);
+        // The schema definitions also conflict. Registration must return its
+        // typed error before schema publication or application startup.
+        let error = App::builder()
+            .routes([first, second])
+            .openapi(OpenApiConfig::new())
+            .on_startup(move || {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .try_build()
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AppBuildError::Route {
+                source: fastapi_router::RouteAddError::Conflict(_)
+            }
+        ));
+        assert!(error.to_string().contains("/items/{id}"));
+        assert!(error.to_string().contains("/items/{name}"));
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn route_registration_rejects_handler_metadata_drift() {
+        for change_method in [false, true] {
+            let mut entry =
+                RouteEntry::from_route(Route::new(Method::Get, "/original/{id}"), |ctx, req| {
+                    Box::pin(test_handler(ctx, req))
+                });
+            if change_method {
+                entry.method = Method::Post;
+            } else {
+                entry.path = "/renamed/{id}".to_owned();
+            }
+            let error = App::builder()
+                .route_entry(entry)
+                .openapi(OpenApiConfig::new())
+                .try_build()
+                .unwrap_err();
+            assert!(matches!(error, AppBuildError::RouteMetadataMismatch { .. }));
+            assert!(error.to_string().contains("/original/{id}"));
+            assert!(error.to_string().contains("APIRouter"));
+        }
+    }
+
+    #[test]
+    fn route_registration_checks_generated_docs_and_websocket_namespaces() {
+        let error = App::builder()
+            .get("/openapi.json", test_handler)
+            .openapi(OpenApiConfig::new())
+            .try_build()
+            .unwrap_err();
+        assert!(matches!(error, AppBuildError::Route { .. }));
+        assert!(error.to_string().contains("/openapi.json"));
+
+        let error = App::builder()
+            .websocket("/live/{id}", |_, _, _| async { Ok(()) })
+            .websocket("/live/{name}", |_, _, _| async { Ok(()) })
+            .try_build()
+            .unwrap_err();
+        assert!(matches!(error, AppBuildError::WebSocketRoute { .. }));
+        assert!(error.to_string().contains("WebSocket"));
+
+        let app = App::builder()
+            .get("/live/{id}", test_handler)
+            .websocket("/live/{id}", |_, _, _| async { Ok(()) })
+            .try_build()
+            .unwrap();
+        assert_eq!(app.route_count(), 1);
+        assert_eq!(app.websocket_route_count(), 1);
+    }
+
+    #[test]
+    fn required_route_registration_counts_user_routes_in_mounted_apps() {
+        assert!(App::builder().routes([]).try_build().is_ok());
+        let docs_only = App::builder().openapi(OpenApiConfig::new()).build();
+        let error = App::builder()
+            .mount("/docs-only", docs_only)
+            .require_routes()
+            .try_build()
+            .unwrap_err();
+        assert!(matches!(error, AppBuildError::EmptyRoutes));
+
+        let child = App::builder().get("/ready", health_handler).build();
+        let nested = App::builder().mount("/child", child).build();
+        assert!(
+            App::builder()
+                .mount("/nested", nested)
+                .require_routes()
+                .try_build()
+                .is_ok()
+        );
+        assert!(
+            App::builder()
+                .websocket("/live", |_, _, _| async { Ok(()) })
+                .require_routes()
+                .try_build()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn route_indices_keep_handlers_and_head_fallback_in_registration_order() {
+        let entries = (0..128).map(|index| {
+            RouteEntry::new(Method::Get, format!("/route/{index}"), move |_, _| {
+                std::future::ready(Response::ok().body_text(format!("handler {index}")))
+            })
+        });
+        let app = App::builder()
+            .routes(entries)
+            .route("/route/127", Method::Head, |_, _| {
+                std::future::ready(Response::ok().header("x-explicit-head", b"yes".to_vec()))
+            })
+            .build();
+        let ctx = test_context();
+        for index in [0, 63, 127] {
+            let path = format!("/route/{index}");
+            let mut req = Request::new(Method::Get, &path);
+            let response = futures_executor::block_on(app.handle(&ctx, &mut req));
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(matches!(response.body_ref(), ResponseBody::Bytes(body)
+                if body == format!("handler {index}").as_bytes()));
+        }
+        let mut req = Request::new(Method::Head, "/route/63");
+        let fallback = futures_executor::block_on(app.handle(&ctx, &mut req));
+        assert_eq!(fallback.status(), StatusCode::OK);
+        let mut req = Request::new(Method::Head, "/route/127");
+        let explicit = futures_executor::block_on(app.handle(&ctx, &mut req));
+        assert_eq!(explicit.status(), StatusCode::OK);
+        assert!(
+            explicit
+                .headers()
+                .iter()
+                .any(|(name, value)| { name == "x-explicit-head" && value == b"yes" })
+        );
     }
 
     #[test]

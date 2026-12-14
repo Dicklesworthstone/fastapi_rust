@@ -23,6 +23,63 @@ let app = App::builder()
     .build();
 ```
 
+## Explicit Typed Route Collections
+
+Route attributes generate a `<handler>_route()` factory. `routes!` collects the
+factories you name into a typed array, preserving declaration order and each
+handler's extraction, validation and OpenAPI metadata:
+
+```rust
+use fastapi_rust::prelude::*;
+use fastapi_rust::OpenApiConfig;
+
+#[get("/{id}")]
+async fn read_item(Path(id): Path<u64>) -> Json<u64> {
+    Json(id)
+}
+
+#[post("/")]
+async fn create_item(Json(id): Json<u64>) -> Json<u64> {
+    Json(id)
+}
+
+fn application() -> Result<App, AppBuildError> {
+    let items = APIRouter::new()
+        .prefix("/items")
+        .routes(routes![read_item, create_item]);
+    App::builder()
+        .include_router(APIRouter::new().prefix("/api").include_router(items))
+        .openapi(OpenApiConfig::new())
+        .require_routes()
+        .try_build()
+}
+```
+
+Qualified paths work too: `routes![users::list, users::create]`. Each application
+owns exactly the entries passed to its builder; compiling a handler does not
+register it in any application. Registration uses ordinary safe Rust values on
+every target, including builds with link-time optimization, and works in crates
+that use `#![forbid(unsafe_code)]`. An array or vector of `RouteEntry` values may
+also be passed directly to `.routes(...)`.
+
+Nested router prefixes, shared dependencies and middleware apply normally. The
+final entries drive both request dispatch and the generated OpenAPI document;
+`app.routes()` exposes their deterministic registration order. Static routes
+retain priority over path parameters, and HEAD fallback, OPTIONS handling and
+405 responses retain the ordinary router behavior.
+
+Use `try_build()` to report invalid or ambiguous route definitions before
+accepting requests. `require_routes()` also rejects an empty application route
+inventory, including an application that only serves generated documentation.
+Empty collections are otherwise allowed, so optional route groups can be assembled
+conditionally. `build()` performs the same validation and panics on failure.
+
+Building an application creates neither a listener nor a runtime. An existing
+HTTP service can call `app.handle(&request_context, &mut request).await`, or use
+the application's `Handler` implementation. Construct `RequestContext` from the
+caller's `asupersync::Cx`; the selected handler and middleware use that context.
+The caller continues to own transport admission, request lifetime and shutdown.
+
 ## HTTP Methods
 
 fastapi_rust supports all standard HTTP methods:

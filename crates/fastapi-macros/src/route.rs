@@ -1199,6 +1199,36 @@ pub(super) fn lower_named_parameter(
     Ok(Some(LoweredInput { marker: Some(marker), optional, validated_body: false }))
 }
 
+pub(crate) fn route_collection(
+    input: proc_macro2::TokenStream,
+) -> syn::Result<proc_macro2::TokenStream> {
+    use syn::parse::Parser;
+
+    let handlers = Punctuated::<syn::Path, Token![,]>::parse_terminated.parse2(input)?;
+    let count = handlers.len();
+    let mut factories = Vec::with_capacity(count);
+    for mut path in handlers {
+        for segment in &path.segments {
+            if !matches!(segment.arguments, PathArguments::None) {
+                return Err(syn::Error::new_spanned(
+                    &segment.arguments,
+                    "routes! expects handler paths without generic arguments",
+                ));
+            }
+        }
+        let handler = path
+            .segments
+            .last_mut()
+            .ok_or_else(|| syn::Error::new(Span::call_site(), "routes! expects a handler path"))?;
+        handler.ident = quote::format_ident!("{}_route", handler.ident.unraw());
+        factories.push(path);
+    }
+    Ok(quote! {{
+        let __fastapi_routes: [fastapi_core::RouteEntry; #count] = [#(#factories()),*];
+        __fastapi_routes
+    }})
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenStream {
     let attrs = parse_macro_input!(attr as RouteAttrs);
@@ -1229,8 +1259,9 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
     let fn_asyncness = &input_fn.sig.asyncness;
     let fn_attrs = &input_fn.attrs;
 
-    let route_fn_name = syn::Ident::new(&format!("__route_{fn_name}"), fn_name.span());
-    let route_entry_fn_name = syn::Ident::new(&format!("{fn_name}_route"), fn_name.span());
+    let plain_fn_name = fn_name.unraw();
+    let route_fn_name = syn::Ident::new(&format!("__route_{plain_fn_name}"), fn_name.span());
+    let route_entry_fn_name = syn::Ident::new(&format!("{plain_fn_name}_route"), fn_name.span());
 
     let method_ident = syn::Ident::new(method, proc_macro2::Span::call_site());
     let path = &attrs.path;
@@ -1412,7 +1443,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         .enumerate()
         .map(|(idx, ty)| {
             let check_fn_name = syn::Ident::new(
-                &format!("__assert_from_request_{fn_name}_{idx}"),
+                &format!("__assert_from_request_{plain_fn_name}_{idx}"),
                 Span::call_site(),
             );
             quote! {
@@ -1440,7 +1471,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         && response_model.is_none()
     {
         let check_fn_name = syn::Ident::new(
-            &format!("__assert_into_response_{fn_name}"),
+            &format!("__assert_into_response_{plain_fn_name}"),
             Span::call_site(),
         );
         Some(quote! {
@@ -1666,7 +1697,7 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
         .enumerate()
         .map(|(idx, resp)| {
             let check_fn_name = syn::Ident::new(
-                &format!("__assert_response_schema_{fn_name}_{idx}"),
+                &format!("__assert_response_schema_{plain_fn_name}_{idx}"),
                 Span::call_site(),
             );
             let ty = &resp.type_path;
@@ -2068,6 +2099,59 @@ pub fn route_impl(method: &str, attr: TokenStream, item: TokenStream) -> TokenSt
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn route_collection_keeps_explicit_order_and_qualified_handler_paths() {
+        let output = super::route_collection(quote::quote! {
+            list, crate::admin::create, self::nested::r#type,
+        })
+        .unwrap();
+        let block: syn::ExprBlock = syn::parse2(output).unwrap();
+        let syn::Stmt::Local(local) = &block.block.stmts[0] else {
+            panic!("collection must declare its concrete array type")
+        };
+        let syn::Pat::Type(typed) = &local.pat else {
+            panic!("collection must have an explicit type even when empty")
+        };
+        let syn::Type::Array(array) = typed.ty.as_ref() else {
+            panic!("collection must be an array")
+        };
+        assert_eq!(
+            quote::quote!(#array).to_string(),
+            "[fastapi_core :: RouteEntry ; 3usize]"
+        );
+        let syn::Expr::Array(entries) = local.init.as_ref().unwrap().expr.as_ref() else {
+            panic!("collection must invoke the explicit factories")
+        };
+        let calls: Vec<_> = entries
+            .elems
+            .iter()
+            .map(|entry| quote::quote!(#entry).to_string())
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "list_route ()",
+                "crate :: admin :: create_route ()",
+                "self :: nested :: type_route ()",
+            ]
+        );
+        let empty = super::route_collection(quote::quote! {}).unwrap();
+        assert!(syn::parse2::<syn::ExprBlock>(empty).is_ok());
+    }
+
+    #[test]
+    fn route_collection_rejects_invocations_expressions_and_generic_handlers() {
+        for input in [
+            quote::quote! { handler() },
+            quote::quote! { || handler },
+            quote::quote! { [handler] },
+            quote::quote! { "handler" },
+            quote::quote! { handler::<Item> },
+            quote::quote! { module::<Item>::handler },
+        ] {
+            assert!(super::route_collection(input).is_err());
+        }
+    }
 
     #[test]
     fn route_status_accepts_final_codes_and_preserves_explicit_responses() {
