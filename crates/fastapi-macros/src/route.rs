@@ -95,6 +95,8 @@ impl Parse for RouteAttrs {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         // First argument must be the path string
         let path: LitStr = input.parse()?;
+        fastapi_router::validate_route_path(&path.value())
+            .map_err(|error| syn::Error::new(path.span(), error.to_string()))?;
 
         let mut attrs = RouteAttrs {
             path,
@@ -2601,6 +2603,57 @@ mod tests {
         assert!(attrs.operation_id.is_none());
         assert!(attrs.tags.is_empty());
         assert!(!attrs.deprecated);
+    }
+
+    #[test]
+    fn test_route_attrs_reject_invalid_path_grammar() {
+        for path in [
+            "users",
+            "/users/{id",
+            "/users/id}",
+            "/users/prefix{id}",
+            "/users/{id}suffix",
+            "/users/{{id}}",
+            "/users/{}",
+            "/users/{1id}",
+            "/users/{user-id}",
+            "/users/{id}/{id}",
+            "/users/{id:unknown}",
+            "/users/{id:int:float}",
+            "/files/{*tail}/more",
+            "/files/{tail:path}/more",
+            "/files/{*tail}/",
+            "/files/{tail:path}/",
+        ] {
+            let literal = LitStr::new(path, Span::call_site());
+            assert!(
+                syn::parse2::<RouteAttrs>(quote! { #literal }).is_err(),
+                "invalid route pattern was accepted: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_route_attrs_accept_supported_path_grammar() {
+        for path in [
+            "",
+            "/",
+            "/users/",
+            "/café/日本語",
+            "/users//{id}",
+            "/users/{id}",
+            "/users/{name:str}",
+            "/users/{id:int}",
+            "/measurements/{value:float}",
+            "/users/{id:uuid}",
+            "/files/{tail:path}",
+            "/files/{*tail}",
+        ] {
+            let literal = LitStr::new(path, Span::call_site());
+            let attrs = syn::parse2::<RouteAttrs>(quote! { #literal })
+                .unwrap_or_else(|error| panic!("valid route pattern rejected: {path}: {error}"));
+            assert_eq!(attrs.path.value(), path);
+        }
     }
 
     #[test]

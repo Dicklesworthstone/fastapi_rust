@@ -900,11 +900,20 @@ impl Route {
     }
 }
 
-/// Trie node.
+/// Structural capture kinds are shared across route-specific names and converters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeKind {
+    Static,
+    Param,
+    CatchAll,
+}
+
+/// Trie node. Capture names and converters belong to terminal routes so static
+/// precedence cannot depend on which parameter spelling was registered first.
 struct Node {
     segment: String,
     children: Vec<Node>,
-    param: Option<ParamInfo>,
+    kind: NodeKind,
     routes: HashMap<Method, usize>,
 }
 
@@ -913,7 +922,7 @@ impl Node {
         Self {
             segment: segment.into(),
             children: Vec::new(),
-            param: None,
+            kind: NodeKind::Static,
             routes: HashMap::new(),
         }
     }
@@ -921,7 +930,7 @@ impl Node {
     fn find_static(&self, segment: &str) -> Option<&Node> {
         self.children
             .iter()
-            .find(|c| c.param.is_none() && c.segment == segment)
+            .find(|c| c.kind == NodeKind::Static && c.segment == segment)
     }
 }
 
@@ -963,26 +972,26 @@ impl Router {
         let mut node = &mut self.root;
 
         for seg in segments {
-            let (segment, param) = match seg {
-                PathSegment::Static(s) => (s.to_string(), None),
-                PathSegment::Param { name, converter } => {
-                    let info = ParamInfo::new(name, converter);
-                    (format!("{{{name}}}"), Some(info))
-                }
+            let (segment, kind) = match seg {
+                PathSegment::Static(s) => (s, NodeKind::Static),
+                PathSegment::Param {
+                    converter: Converter::Path,
+                    ..
+                } => ("", NodeKind::CatchAll),
+                PathSegment::Param { .. } => ("", NodeKind::Param),
             };
 
             // Find or create child
-            let child_idx = node.children.iter().position(|child| {
-                child.segment == segment
-                    && child.param.as_ref().map(|p| p.converter)
-                        == param.as_ref().map(|p| p.converter)
-            });
+            let child_idx = node
+                .children
+                .iter()
+                .position(|child| child.kind == kind && child.segment == segment);
 
             if let Some(idx) = child_idx {
                 node = &mut node.children[idx];
             } else {
-                let mut new_node = Node::new(&segment);
-                new_node.param = param;
+                let mut new_node = Node::new(segment);
+                new_node.kind = kind;
                 node.children.push(new_node);
                 node = node.children.last_mut().unwrap();
             }
@@ -996,12 +1005,14 @@ impl Router {
     #[must_use]
     pub fn lookup<'a>(&'a self, path: &'a str, method: Method) -> RouteLookup<'a> {
         let mut allowed = Vec::new();
-        let matched = self.find_route(path, |node| {
-            if let Some(&index) = node.routes.get(&method) {
+        let matched = self.find_route(path, |node, params| {
+            if let Some(&index) = node.routes.get(&method)
+                && self.captures_match(index, params)
+            {
                 return Some(index);
             }
-            for candidate in node.routes.keys() {
-                if !allowed.contains(candidate) {
+            for (candidate, &index) in &node.routes {
+                if self.captures_match(index, params) && !allowed.contains(candidate) {
                     allowed.push(*candidate);
                 }
             }
@@ -1013,8 +1024,12 @@ impl Router {
         // Give an explicitly registered HEAD route the first chance to respond.
         if method == Method::Head
             && allowed.contains(&Method::Get)
-            && let Some(matched) =
-                self.find_route(path, |node| node.routes.get(&Method::Get).copied())
+            && let Some(matched) = self.find_route(path, |node, params| {
+                node.routes
+                    .get(&Method::Get)
+                    .copied()
+                    .filter(|&index| self.captures_match(index, params))
+            })
         {
             return RouteLookup::Match(matched);
         }
@@ -1146,10 +1161,21 @@ impl Router {
         None
     }
 
+    /// Shared capture nodes defer converter checks to each terminal's contract.
+    /// This also filters the allowed-method set by all captures in that route.
+    fn captures_match(&self, index: usize, params: &[(&str, &str)]) -> bool {
+        let expected = &self.routes[index].path_params;
+        expected.len() == params.len()
+            && expected
+                .iter()
+                .zip(params)
+                .all(|(info, (_, value))| info.converter.matches(value))
+    }
+
     fn find_route<'a>(
         &'a self,
         path: &'a str,
-        mut select: impl FnMut(&Node) -> Option<usize>,
+        mut select: impl FnMut(&Node, &[(&str, &str)]) -> Option<usize>,
     ) -> Option<RouteMatch<'a>> {
         // Use zero-allocation iterator for segment ranges
         let mut range_iter = SegmentRangeIter::new(path);
@@ -1192,6 +1218,11 @@ impl Router {
             &mut params,
             &mut select,
         )?;
+        // Reuse the capture buffer; route-specific names never require another
+        // allocation or a scan over the registered handler collection.
+        for ((name, _), info) in params.iter_mut().zip(&self.routes[index].path_params) {
+            *name = info.name.as_str();
+        }
         Some(RouteMatch {
             route: &self.routes[index],
             params,
@@ -1207,10 +1238,10 @@ impl Router {
         ranges: &[(usize, usize)],
         remaining_start: usize,
         params: &mut Vec<(&'a str, &'a str)>,
-        select: &mut impl FnMut(&Node) -> Option<usize>,
+        select: &mut impl FnMut(&Node, &[(&str, &str)]) -> Option<usize>,
     ) -> Option<usize> {
         let Some((&(start, end), tail)) = ranges.split_first() else {
-            return select(node);
+            return select(node, params);
         };
         let segment = &path[start..end];
 
@@ -1222,17 +1253,13 @@ impl Router {
             return Some(found);
         }
 
-        for child in &node.children {
-            let Some(ref info) = child.param else {
-                continue;
-            };
-            if segment.is_empty()
-                || info.converter == Converter::Path
-                || !info.converter.matches(segment)
-            {
-                continue;
-            }
-            params.push((info.name.as_str(), segment));
+        if !segment.is_empty()
+            && let Some(child) = node
+                .children
+                .iter()
+                .find(|child| child.kind == NodeKind::Param)
+        {
+            params.push(("", segment));
             if let Some(found) =
                 Self::walk(child, path, tail, (end + 1).min(path.len()), params, select)
             {
@@ -1242,17 +1269,19 @@ impl Router {
         }
 
         // Catch-alls come after every matching single-segment parameter.
-        for child in &node.children {
-            if let Some(info) = &child.param
-                && info.converter == Converter::Path
-                && let Some(index) = select(child)
-            {
-                // A catch-all owns the entire remainder after the preceding
-                // separator, including repeated and terminal slashes. Segment
-                // normalization must not alter the captured application value.
-                params.push((info.name.as_str(), &path[remaining_start..]));
+        if let Some(child) = node
+            .children
+            .iter()
+            .find(|child| child.kind == NodeKind::CatchAll)
+        {
+            // A catch-all owns the entire remainder after the preceding
+            // separator, including repeated and terminal slashes. Segment
+            // normalization must not alter the captured application value.
+            params.push(("", &path[remaining_start..]));
+            if let Some(index) = select(child, params) {
                 return Some(index);
             }
+            params.pop();
         }
         None
     }
@@ -4513,6 +4542,56 @@ mod tests {
             assert!(std::ptr::eq(
                 matched.route,
                 &router.routes()[matched.route_index()]
+            ));
+        }
+    }
+
+    #[test]
+    fn static_priority_crosses_renamed_parameter_prefixes() {
+        for reverse in [false, true] {
+            let mut routes = [
+                route(Method::Get, "/docs/{key}/{value}"),
+                route(Method::Get, "/docs/{id}/body"),
+            ];
+            if reverse {
+                routes.reverse();
+            }
+            let mut router = Router::new();
+            for route in routes {
+                router.add(route).unwrap();
+            }
+            let matched = router.match_path("/docs/1/body", Method::Get).unwrap();
+            assert_eq!(matched.route.path, "/docs/{id}/body");
+            assert_eq!(matched.params, [("id", "1")]);
+            let fallback = router.match_path("/docs/1/other", Method::Get).unwrap();
+            assert_eq!(fallback.route.path, "/docs/{key}/{value}");
+            assert_eq!(fallback.params, [("key", "1"), ("value", "other")]);
+        }
+    }
+
+    #[test]
+    fn static_priority_crosses_different_converter_prefixes() {
+        for reverse in [false, true] {
+            let mut routes = [
+                route(Method::Get, "/docs/{key:int}/{value}"),
+                route(Method::Get, "/docs/{id}/body"),
+            ];
+            if reverse {
+                routes.reverse();
+            }
+            let mut router = Router::new();
+            for route in routes {
+                router.add(route).unwrap();
+            }
+            let matched = router.match_path("/docs/1/body", Method::Get).unwrap();
+            assert_eq!(matched.route.path, "/docs/{id}/body");
+            assert_eq!(matched.params, [("id", "1")]);
+            let fallback = router.match_path("/docs/1/other", Method::Get).unwrap();
+            assert_eq!(fallback.route.path, "/docs/{key:int}/{value}");
+            assert_eq!(fallback.params, [("key", "1"), ("value", "other")]);
+            assert!(matches!(
+                router.lookup("/docs/text/other", Method::Get),
+                RouteLookup::NotFound
             ));
         }
     }

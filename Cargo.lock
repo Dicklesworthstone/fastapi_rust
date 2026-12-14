@@ -857,6 +857,7 @@ dependencies = [
 name = "fastapi-macros"
 version = "0.6.0"
 dependencies = [
+ "fastapi-router",
  "proc-macro2",
  "quote",
  "regex",
