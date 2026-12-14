@@ -4437,7 +4437,6 @@ impl fmt::Display for LinkHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate as fastapi_core;
     use crate::error::HttpError;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

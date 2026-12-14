@@ -34,6 +34,9 @@
 #![allow(clippy::field_reassign_with_default)]
 #![allow(clippy::trivially_copy_pass_by_ref)]
 
+// Absolute macro paths also resolve inside this package.
+extern crate self as fastapi_openapi;
+
 mod schema;
 mod spec;
 

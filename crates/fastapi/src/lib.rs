@@ -268,6 +268,9 @@
 #![forbid(unsafe_code)]
 // Design doc at PROPOSED_RUST_ARCHITECTURE.md (not embedded - too many conceptual code examples)
 
+// Macro expansion also uses this absolute name in this package's own targets.
+extern crate self as fastapi_rust;
+
 // Re-export crates
 pub use fastapi_core as core;
 pub use fastapi_core::health;
@@ -276,17 +279,20 @@ pub use fastapi_macros as macros;
 pub use fastapi_openapi as openapi;
 pub use fastapi_router as router;
 
-// The attribute/derive macros (`#[get]`, `JsonSchema`, `Validate`, ...) expand to
-// unanchored `fastapi_core::` / `fastapi_router::` / `fastapi_openapi::` paths, so
-// those crate names must be resolvable at the call site. Consumers that depend only
-// on `fastapi-rust` get them from here (the `prelude` glob-imports them); consumers
-// that depend on the component crates directly already have them in scope.
+// Macros resolve the actual Cargo dependency name and use these reexports when
+// the facade is the consumer's only framework dependency. Selective imports,
+// fully qualified macros and renamed facade dependencies all work without a
+// prelude import or direct dependencies on the component crates.
 #[doc(hidden)]
 pub use fastapi_core;
 #[doc(hidden)]
 pub use fastapi_openapi;
 #[doc(hidden)]
 pub use fastapi_router;
+#[doc(hidden)]
+pub use serde;
+#[doc(hidden)]
+pub use serde_json;
 
 // Re-export commonly used types
 pub use fastapi_core::{

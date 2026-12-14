@@ -32,6 +32,9 @@
 #![allow(clippy::match_wildcard_for_single_variants)]
 #![allow(clippy::needless_borrows_for_generic_args)]
 
+// Absolute macro paths also resolve inside this package.
+extern crate self as fastapi_router;
+
 mod r#match;
 mod registry;
 mod trie;

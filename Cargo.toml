@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/fastapi",
+    "crates/fastapi/tests/facade_consumer",
     "crates/fastapi-core",
     "crates/fastapi-http",
     "crates/fastapi-router",

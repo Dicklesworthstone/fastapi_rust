@@ -51,6 +51,14 @@
 #![allow(clippy::elidable_lifetime_names)]
 #![allow(clippy::map_unwrap_or)]
 
+// Macro-generated paths also work inside this crate and its integration tests.
+extern crate self as fastapi_core;
+
+#[doc(hidden)]
+pub use serde;
+#[doc(hidden)]
+pub use serde_json;
+
 pub mod api_router;
 pub mod app;
 mod context;

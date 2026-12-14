@@ -845,6 +845,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastapi-facade-consumer"
+version = "0.0.0"
+dependencies = [
+ "fastapi-rust",
+ "serde",
+]
+
+[[package]]
 name = "fastapi-http"
 version = "0.6.0"
 dependencies = [
@@ -858,11 +866,13 @@ name = "fastapi-macros"
 version = "0.6.0"
 dependencies = [
  "fastapi-router",
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "regex",
  "serde_json",
  "syn 3.0.10",
+ "unicode-ident",
 ]
 
 [[package]]

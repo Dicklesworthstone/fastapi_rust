@@ -29,11 +29,41 @@
 use proc_macro::TokenStream;
 
 mod depends;
+mod expansion;
 mod openapi;
 mod param;
 mod response_model;
 mod route;
 mod validate;
+
+/// Resolve generated library paths without requiring imports at the call site.
+/// Caller tokens are protected before lowering, including paths embedded in
+/// Serde conversion and schema-bound strings, then restored unchanged.
+fn expand_input(input: TokenStream, expand: impl FnOnce(TokenStream) -> TokenStream) -> TokenStream {
+    let input = proc_macro2::TokenStream::from(input);
+    let expansion = expansion::Expansion::new(&[input.clone()]);
+    let output = expand(expansion.protect(input).into());
+    expansion.finish(output.into()).into()
+}
+
+fn expand_attribute(
+    attr: TokenStream,
+    item: TokenStream,
+    expand: impl FnOnce(TokenStream, TokenStream) -> TokenStream,
+) -> TokenStream {
+    let attr = proc_macro2::TokenStream::from(attr);
+    let item = proc_macro2::TokenStream::from(item);
+    let expansion = expansion::Expansion::new(&[attr.clone(), item.clone()]);
+    let output = expand(
+        expansion.protect(attr).into(),
+        expansion.protect(item).into(),
+    );
+    expansion.finish(output.into()).into()
+}
+
+fn route_attribute(method: &str, attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_attribute(attr, item, |attr, item| route::route_impl(method, attr, item))
+}
 
 /// Construct an explicit, ordered collection of route entries.
 ///
@@ -65,9 +95,11 @@ mod validate;
 /// ```
 #[proc_macro]
 pub fn routes(input: TokenStream) -> TokenStream {
-    route::route_collection(input.into())
-        .unwrap_or_else(|error| error.to_compile_error())
-        .into()
+    expand_input(input, |input| {
+        route::route_collection(input.into())
+            .unwrap_or_else(|error| error.to_compile_error())
+            .into()
+    })
 }
 
 /// Register a free function as the dependency provider for its local result type.
@@ -89,13 +121,21 @@ pub fn routes(input: TokenStream) -> TokenStream {
 /// Use `security = ExtractorType` to expose a credential extractor's OpenAPI
 /// metadata, and `is_missing = predicate` to classify absent inputs when a route
 /// takes an optional dependency.
+///
+/// Named `#[path]` parameters read route captures, just as `#[query]`, `#[header]`
+/// and `#[cookie]` select their request sources. For example, `#[path] id: u64`
+/// reads `{id}`, and `#[path(alias = "item_id")] id: u64` reads `{item_id}`.
+/// A grouped `Path<T>` or its type alias can also own captures through nested,
+/// application, and router dependencies.
 #[proc_macro_attribute]
 pub fn depends(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let options = syn::parse_macro_input!(attr as depends::Options);
-    let function = syn::parse_macro_input!(item as syn::ItemFn);
-    depends::expand(options, function)
-        .unwrap_or_else(|error| error.to_compile_error())
-        .into()
+    expand_attribute(attr, item, |attr, item| {
+        let options = syn::parse_macro_input!(attr as depends::Options);
+        let function = syn::parse_macro_input!(item as syn::ItemFn);
+        depends::expand(options, function)
+            .unwrap_or_else(|error| error.to_compile_error())
+            .into()
+    })
 }
 
 /// Mark a function as a GET handler.
@@ -110,31 +150,31 @@ pub fn depends(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_attribute]
 pub fn get(attr: TokenStream, item: TokenStream) -> TokenStream {
-    route::route_impl("Get", attr, item)
+    route_attribute("Get", attr, item)
 }
 
 /// Mark a function as a POST handler.
 #[proc_macro_attribute]
 pub fn post(attr: TokenStream, item: TokenStream) -> TokenStream {
-    route::route_impl("Post", attr, item)
+    route_attribute("Post", attr, item)
 }
 
 /// Mark a function as a PUT handler.
 #[proc_macro_attribute]
 pub fn put(attr: TokenStream, item: TokenStream) -> TokenStream {
-    route::route_impl("Put", attr, item)
+    route_attribute("Put", attr, item)
 }
 
 /// Mark a function as a DELETE handler.
 #[proc_macro_attribute]
 pub fn delete(attr: TokenStream, item: TokenStream) -> TokenStream {
-    route::route_impl("Delete", attr, item)
+    route_attribute("Delete", attr, item)
 }
 
 /// Mark a function as a PATCH handler.
 #[proc_macro_attribute]
 pub fn patch(attr: TokenStream, item: TokenStream) -> TokenStream {
-    route::route_impl("Patch", attr, item)
+    route_attribute("Patch", attr, item)
 }
 
 /// Mark a function as a HEAD handler.
@@ -152,7 +192,7 @@ pub fn patch(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_attribute]
 pub fn head(attr: TokenStream, item: TokenStream) -> TokenStream {
-    route::route_impl("Head", attr, item)
+    route_attribute("Head", attr, item)
 }
 
 /// Mark a function as an OPTIONS handler.
@@ -171,7 +211,7 @@ pub fn head(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_attribute]
 pub fn options(attr: TokenStream, item: TokenStream) -> TokenStream {
-    route::route_impl("Options", attr, item)
+    route_attribute("Options", attr, item)
 }
 
 /// Derive validation for a struct.
@@ -196,7 +236,7 @@ pub fn options(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_derive(Validate, attributes(validate))]
 pub fn derive_validate(input: TokenStream) -> TokenStream {
-    validate::derive_validate_impl(input)
+    expand_input(input, validate::derive_validate_impl)
 }
 
 /// Derive JSON Schema for OpenAPI.
@@ -214,7 +254,7 @@ pub fn derive_validate(input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_derive(JsonSchema, attributes(schema, serde, validate))]
 pub fn derive_json_schema(input: TokenStream) -> TokenStream {
-    openapi::derive_json_schema_impl(input)
+    expand_input(input, openapi::derive_json_schema_impl)
 }
 
 /// Derive response model alias metadata for FastAPI-compatible `by_alias` handling.
@@ -226,5 +266,5 @@ pub fn derive_json_schema(input: TokenStream) -> TokenStream {
 /// transparent output need an explicit mapping instead of this derive.
 #[proc_macro_derive(ResponseModelAliases, attributes(serde))]
 pub fn derive_response_model_aliases(input: TokenStream) -> TokenStream {
-    response_model::derive_response_model_aliases_impl(input)
+    expand_input(input, response_model::derive_response_model_aliases_impl)
 }
