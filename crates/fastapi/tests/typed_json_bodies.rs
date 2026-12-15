@@ -646,3 +646,205 @@ fn typed_planning_preserves_query_only_error_bounds_and_generic_schema_fallbacks
         "fields"
     );
 }
+
+#[derive(Clone, Deserialize, JsonSchema, Validate)]
+struct NestedOrder {
+    #[serde(rename = "line_items", alias = "items")]
+    items: Vec<NestedLine>,
+}
+
+#[derive(Clone, Deserialize, JsonSchema)]
+struct NestedLine {
+    #[serde(rename = "count", alias = "qty")]
+    quantity: u32,
+}
+
+fn order_count(order: &NestedOrder) -> u32 {
+    order.items.iter().map(|line| line.quantity).sum()
+}
+
+#[post("/nested-whole")]
+async fn nested_whole(order: BodyOf<NestedOrder>) -> Json<u32> {
+    Json(order_count(&order))
+}
+
+#[post("/nested-optional")]
+async fn nested_optional(order: OptionalBody<NestedOrder>) -> Json<Option<u32>> {
+    Json(order.as_ref().map(|order| order_count(order)))
+}
+
+#[post("/nested-embedded")]
+async fn nested_embedded(
+    #[body(embed, alias = "order")] order: CheckedBody<NestedOrder>,
+) -> Json<u32> {
+    Json(order_count(&order))
+}
+
+#[post("/nested-shared")]
+async fn nested_shared(
+    order: BodyOf<NestedOrder>,
+    version: BodyOf<u32>,
+    #[query] limit: u32,
+) -> Json<(u32, u32, u32)> {
+    Json((order_count(&order), version.0, limit))
+}
+
+#[depends(provider = NestedProvider)]
+fn nested_provider(
+    #[body(embed, alias = "order")] order: CheckedBody<NestedOrder>,
+) -> Result<NestedOrder, ValidExtractError<JsonExtractError>> {
+    Ok(order.0.0)
+}
+
+#[post("/nested-provider")]
+async fn nested_provider_endpoint(order: Depends<NestedProvider>) -> Json<u32> {
+    Json(order_count(&order.into_inner().0))
+}
+
+fn nested_app() -> App {
+    App::builder()
+        .route_entry(nested_whole_route())
+        .route_entry(nested_optional_route())
+        .route_entry(nested_embedded_route())
+        .route_entry(nested_shared_route())
+        .route_entry(nested_provider_endpoint_route())
+        .build()
+}
+
+#[test]
+fn nested_body_type_errors_keep_wire_aliases_and_array_indices() {
+    let client = TestClient::new(nested_app());
+    for (field, quantity) in [("line_items", "count"), ("items", "qty")] {
+        let body = json!({(field): [{(quantity): 2}, {(quantity): "bad"}]});
+        for path in ["/nested-whole", "/nested-optional"] {
+            let response = client.post(path).json(&body).send();
+            assert_eq!(response.status_code(), 422, "{path}");
+            let errors = response.json::<Value>().unwrap();
+            assert_eq!(errors["detail"].as_array().unwrap().len(), 1);
+            assert_eq!(errors["detail"][0]["type"], "json_type");
+            assert_eq!(
+                errors["detail"][0]["loc"],
+                json!(["body", field, 1, quantity]),
+                "{path}"
+            );
+        }
+        for path in ["/nested-embedded", "/nested-provider"] {
+            let response = client.post(path).json(&json!({"order": body})).send();
+            assert_eq!(response.status_code(), 422, "{path}");
+            let errors = response.json::<Value>().unwrap();
+            assert_eq!(errors["detail"][0]["type"], "json_type");
+            assert_eq!(
+                errors["detail"][0]["loc"],
+                json!(["body", "order", field, 1, quantity]),
+                "{path}"
+            );
+        }
+    }
+    for (path, body) in [
+        ("/nested-whole", json!({"items": [{"qty": 2}]})),
+        (
+            "/nested-embedded",
+            json!({"order": {"items": [{"qty": 2}]}}),
+        ),
+        (
+            "/nested-provider",
+            json!({"order": {"items": [{"qty": 2}]}}),
+        ),
+    ] {
+        let response = client.post(path).json(&body).send();
+        assert_eq!(response.status_code(), 200, "{path}");
+        assert_eq!(response.json::<u32>().unwrap(), 2);
+    }
+    for response in [
+        client.post("/nested-optional").send(),
+        client.post("/nested-optional").json(&Value::Null).send(),
+    ] {
+        assert_eq!(response.status_code(), 200);
+        assert_eq!(response.json::<Value>().unwrap(), Value::Null);
+    }
+}
+
+#[test]
+fn nested_data_errors_aggregate_without_turning_syntax_into_field_errors() {
+    let client = TestClient::new(nested_app());
+    let response = client
+        .post("/nested-shared?limit=bad")
+        .json(&json!({"order": {"items": [{"qty": "bad"}]}, "version": "bad"}))
+        .send();
+    assert_eq!(response.status_code(), 422);
+    let errors = response.json::<Value>().unwrap();
+    let details = errors["detail"].as_array().unwrap();
+    assert_eq!(details.len(), 3);
+    assert_eq!(
+        details[0]["loc"],
+        json!(["body", "order", "items", 0, "qty"])
+    );
+    assert_eq!(details[0]["type"], "json_type");
+    assert_eq!(details[1]["loc"], json!(["body", "version"]));
+    assert_eq!(details[1]["type"], "json_type");
+    assert_eq!(details[2]["loc"], json!(["query", "limit"]));
+
+    for path in ["/nested-whole", "/nested-optional", "/nested-embedded"] {
+        let response = client
+            .post(path)
+            .header("content-type", "application/json")
+            .body_str("{")
+            .send();
+        assert_eq!(response.status_code(), 422, "{path}");
+        let errors = response.json::<Value>().unwrap();
+        assert_eq!(errors["detail"].as_array().unwrap().len(), 1);
+        assert_eq!(errors["detail"][0]["type"], "json_invalid");
+        assert_eq!(errors["detail"][0]["loc"], json!(["body"]));
+    }
+    let trailing = client
+        .post("/nested-whole")
+        .header("content-type", "application/json")
+        .body_str("{\"items\":[]} true")
+        .send();
+    assert_eq!(trailing.status_code(), 422);
+    assert_eq!(
+        trailing.json::<Value>().unwrap()["detail"][0]["type"],
+        "json_invalid"
+    );
+}
+
+#[test]
+fn nested_diagnostics_preserve_exact_json_and_valid_rejection_dispatch() {
+    let client = TestClient::new(
+        App::builder()
+            .route_entry(nested_whole_route())
+            .route_entry(nested_embedded_route())
+            .route_entry(nested_provider_endpoint_route())
+            .exception_handler::<ValidationErrors, _>(|_, _| {
+                Response::with_status(StatusCode::CONFLICT).body_text("aggregate")
+            })
+            .exception_handler::<JsonExtractError, _>(|_, error| {
+                let JsonExtractError::Validation(errors) = error else {
+                    panic!("nested model data errors must retain their typed diagnostics");
+                };
+                assert_eq!(errors.errors[0].error_type, "json_type");
+                Response::with_status(StatusCode::BAD_REQUEST).body_text("json")
+            })
+            .exception_handler::<ValidExtractError<JsonExtractError>, _>(|_, error| {
+                let ValidExtractError::Extract(JsonExtractError::Validation(errors)) = error else {
+                    panic!("deserialization remains extraction, not model validation");
+                };
+                assert_eq!(errors.errors[0].error_type, "json_type");
+                Response::with_status(StatusCode::FORBIDDEN).body_text("valid")
+            })
+            .build(),
+    );
+    let body = json!({"items": [{"qty": "bad"}]});
+    let whole = client.post("/nested-whole").json(&body).send();
+    assert_eq!(whole.status_code(), 400);
+    assert_eq!(whole.text(), "json");
+    let embedded = json!({"order": body});
+    for (path, status, message) in [
+        ("/nested-embedded", 409, "aggregate"),
+        ("/nested-provider", 403, "valid"),
+    ] {
+        let response = client.post(path).json(&embedded).send();
+        assert_eq!(response.status_code(), status, "{path}");
+        assert_eq!(response.text(), message);
+    }
+}

@@ -21,6 +21,9 @@ use std::task::{Context, Poll};
 #[path = "json_body.rs"]
 pub mod json_body;
 
+#[path = "json_diagnostics.rs"]
+mod json_diagnostics;
+
 fn extractor_config<T: Send + Sync + 'static>(req: &Request) -> Option<&T> {
     req.get_extension::<T>()
         .or_else(|| req.get_extension::<AppState>()?.get::<T>())
@@ -971,7 +974,7 @@ mod body_read_tests {
         let mut request = request("application/json", Body::Bytes(br#""hello""#.to_vec()));
         assert!(matches!(
             futures_executor::block_on(Json::<u32>::from_request(&ctx, &mut request),),
-            Err(JsonExtractError::DeserializeError { .. })
+            Err(JsonExtractError::Validation(_))
         ));
         assert_eq!(
             futures_executor::block_on(Json::<String>::from_request(&ctx, &mut request))
@@ -989,7 +992,7 @@ mod body_read_tests {
         }
         assert!(matches!(
             futures_executor::block_on(Json::<u32>::from_request(&ctx, &mut request),),
-            Err(JsonExtractError::DeserializeError { .. })
+            Err(JsonExtractError::Validation(_))
         ));
     }
 
@@ -2321,7 +2324,7 @@ impl<T> DerefMut for Json<T> {
 /// Error returned when JSON extraction fails.
 #[derive(Debug, Clone)]
 pub enum JsonExtractError {
-    /// A named JSON field failed deserialization or model validation.
+    /// A JSON model or named field failed deserialization or model validation.
     Validation(Box<ValidationErrors>),
     /// The Content-Type field is malformed or appears more than once.
     InvalidContentType {
@@ -2399,6 +2402,21 @@ impl std::fmt::Display for JsonExtractError {
 impl std::error::Error for JsonExtractError {}
 
 impl JsonExtractError {
+    fn from_parse_failure(failure: json_diagnostics::Failure) -> Self {
+        if failure.error.is_data() {
+            Self::Validation(Box::new(json_model_errors(
+                failure,
+                crate::error::loc::body(),
+            )))
+        } else {
+            Self::DeserializeError {
+                message: failure.error.to_string(),
+                line: Some(failure.error.line()),
+                column: Some(failure.error.column()),
+            }
+        }
+    }
+
     fn deserialization_errors(
         message: String,
         line: Option<usize>,
@@ -2414,6 +2432,24 @@ impl JsonExtractError {
             msg,
         ))
     }
+}
+
+fn json_model_errors(
+    failure: json_diagnostics::Failure,
+    mut location: Vec<crate::error::LocItem>,
+) -> ValidationErrors {
+    let error_type = if failure.error.is_data() {
+        location.extend(failure.path.into_iter().map(|segment| match segment {
+            json_diagnostics::Segment::Field(field) => crate::error::LocItem::field(field),
+            json_diagnostics::Segment::Index(index) => crate::error::LocItem::index(index),
+        }));
+        crate::error::error_types::JSON_TYPE
+    } else {
+        crate::error::error_types::JSON_INVALID
+    };
+    ValidationErrors::single(
+        ValidationError::new(error_type, location).with_msg(failure.error.to_string()),
+    )
 }
 
 impl From<BodyReadError> for JsonExtractError {
@@ -2508,24 +2544,16 @@ impl<T: DeserializeOwned> FromRequest for Json<T> {
         if bytes.is_empty() {
             return Ok(None);
         }
-        serde_json::from_slice::<Option<T>>(bytes)
+        json_diagnostics::from_slice::<Option<T>>(bytes)
             .map(|value| value.map(Json))
-            .map_err(|error| JsonExtractError::DeserializeError {
-                message: error.to_string(),
-                line: Some(error.line()),
-                column: Some(error.column()),
-            })
+            .map_err(JsonExtractError::from_parse_failure)
     }
 
     async fn from_request(ctx: &RequestContext, req: &mut Request) -> Result<Self, Self::Error> {
         let bytes = read_json_body(ctx, req, false).await?;
-        serde_json::from_slice(bytes)
+        json_diagnostics::from_slice(bytes)
             .map(Json)
-            .map_err(|e| JsonExtractError::DeserializeError {
-                message: e.to_string(),
-                line: Some(e.line()),
-                column: Some(e.column()),
-            })
+            .map_err(JsonExtractError::from_parse_failure)
     }
 }
 
@@ -2602,13 +2630,9 @@ impl JsonBodyFields {
         if !required && bytes.is_empty() {
             return Ok(Self(std::collections::HashMap::new()));
         }
-        serde_json::from_slice(bytes).map(Self).map_err(|error| {
-            JsonExtractError::DeserializeError {
-                message: error.to_string(),
-                line: Some(error.line()),
-                column: Some(error.column()),
-            }
-        })
+        json_diagnostics::from_slice(bytes)
+            .map(Self)
+            .map_err(JsonExtractError::from_parse_failure)
     }
 
     /// Consume a named field and preserve its location on failure.
@@ -2635,14 +2659,9 @@ impl<T: DeserializeOwned> JsonBodyField for Json<T> {
         let location = crate::error::loc::body_field(name);
         let value = value
             .ok_or_else(|| ValidationErrors::single(ValidationError::missing(location.clone())))?;
-        serde_json::from_str(value.get())
+        json_diagnostics::from_slice(value.get().as_bytes())
             .map(Json)
-            .map_err(|error| {
-                ValidationErrors::single(
-                    ValidationError::new(crate::error::error_types::JSON_TYPE, location)
-                        .with_msg(error.to_string()),
-                )
-            })
+            .map_err(|failure| json_model_errors(failure, location))
     }
 }
 
@@ -2705,6 +2724,92 @@ mod tests {
             .insert("content-type", b"application/json".to_vec());
         req.set_body(Body::Bytes(body.as_bytes().to_vec()));
         req
+    }
+
+    #[test]
+    fn nested_json_diagnostics_are_shared_by_whole_optional_and_named_extractors() {
+        #[derive(serde::Deserialize)]
+        struct Item {
+            #[serde(rename = "unit-price", alias = "price")]
+            _price: u32,
+        }
+        #[derive(serde::Deserialize)]
+        struct Payload {
+            #[serde(rename = "line-items", alias = "items")]
+            _items: Vec<Item>,
+        }
+        let context = test_context();
+        let body = r#"{"items":[{"unit-price":1},{"price":"bad"}]}"#;
+        let expected = vec![
+            crate::error::LocItem::field("body"),
+            crate::error::LocItem::field("items"),
+            crate::error::LocItem::index(1),
+            crate::error::LocItem::field("price"),
+        ];
+        for optional in [false, true] {
+            let mut request = json_request(body);
+            let error = if optional {
+                futures_executor::block_on(Option::<Json<Payload>>::from_request(
+                    &context,
+                    &mut request,
+                ))
+                .err()
+                .unwrap()
+            } else {
+                futures_executor::block_on(Json::<Payload>::from_request(&context, &mut request))
+                    .err()
+                    .unwrap()
+            };
+            assert!(matches!(error, JsonExtractError::Validation(_)));
+            let errors = error.into_validation_errors().unwrap();
+            assert_eq!(errors.errors.len(), 1);
+            assert_eq!(errors.errors[0].error_type, "json_type");
+            assert_eq!(errors.errors[0].loc, expected);
+        }
+
+        let mut request = json_request(&format!(r#"{{"payload":{body}}}"#));
+        let mut fields =
+            futures_executor::block_on(JsonBodyFields::from_request(&context, &mut request, true))
+                .unwrap();
+        let errors = fields
+            .take::<Option<Json<Payload>>>("payload")
+            .err()
+            .unwrap();
+        let mut named = expected;
+        named.insert(1, crate::error::LocItem::field("payload"));
+        assert_eq!(errors.errors[0].error_type, "json_type");
+        assert_eq!(errors.errors[0].loc, named);
+    }
+
+    #[test]
+    fn json_models_distinguish_valid_wrong_shape_from_syntax_and_trailing_input() {
+        let context = test_context();
+        for body in ["null", "[]", "42"] {
+            let mut request = json_request(body);
+            let error = futures_executor::block_on(JsonBodyFields::from_request(
+                &context,
+                &mut request,
+                true,
+            ))
+            .unwrap_err();
+            assert!(matches!(error, JsonExtractError::Validation(_)));
+            let errors = error.into_validation_errors().unwrap();
+            assert_eq!(errors.errors[0].error_type, "json_type");
+            assert_eq!(errors.errors[0].loc, crate::error::loc::body());
+        }
+        for body in ["{", "{} null", r#"{"bad":}"#] {
+            let mut request = json_request(body);
+            let error = futures_executor::block_on(JsonBodyFields::from_request(
+                &context,
+                &mut request,
+                true,
+            ))
+            .unwrap_err();
+            assert!(matches!(error, JsonExtractError::DeserializeError { .. }));
+            let errors = error.into_validation_errors().unwrap();
+            assert_eq!(errors.errors[0].error_type, "json_invalid");
+            assert_eq!(errors.errors[0].loc, crate::error::loc::body());
+        }
     }
 
     #[test]
@@ -12087,7 +12192,7 @@ mod optional_tests {
         json.set_body(Body::Bytes(br#"{"first":1}"#.to_vec()));
         assert!(matches!(
             futures_executor::block_on(Option::<Json<Input>>::from_request(&ctx, &mut json)),
-            Err(JsonExtractError::DeserializeError { .. })
+            Err(JsonExtractError::Validation(_))
         ));
         let mut form = Request::new(Method::Post, "/test");
         form.headers_mut().insert(

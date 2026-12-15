@@ -200,6 +200,44 @@ hook applies to request extraction, not errors returned by a handler. Extraction
 remains sequential, and dependencies acquired before an aggregate rejection use
 the ordinary request cleanup lifecycle.
 
+### Nested JSON diagnostics
+
+JSON model errors identify the property or array element that failed
+deserialization. For example, a string where an order's third item requires a
+numeric quantity reports a location such as:
+
+```json
+["body", "order", "items", 2, "quantity"]
+```
+
+The `order` component appears when the route embeds the model in that named body
+parameter. A whole-body model starts directly with `body` and its own fields.
+Locations use the property names actually received, including accepted Serde
+aliases; array positions remain JSON numbers. This applies to ordinary,
+optional, and validated JSON extractors, including JSON parameters in generated
+dependency providers.
+
+Data conversion errors reported by Serde use `json_type`. Parser failures,
+including malformed JSON, incomplete input, and trailing content, report
+`json_invalid` at the body location, with the parser's line and column
+information. Categories follow `serde_json`, including its handling of number
+ranges. An absent required
+named body parameter retains its `missing` error. These errors still participate
+in parameter-level aggregation and retain the existing rejection types for custom
+exception handlers. Whole-body extraction uses `JsonExtractError`; generated
+routes expose named-field failures as `ValidationErrors`. A provider returning
+`ValidExtractError<JsonExtractError>` keeps deserialization failures in its
+`Extract` variant, separate from `Validate` rule failures.
+
+Serde reports the first failing conversion within a model. Missing model fields
+identify their containing object, with the field name retained in the original
+error message. Custom deserializers, buffered enum payloads, and flattened
+representations can hide their inner traversal. Generic `deserialize_any` map
+callbacks can also represent parser internals rather than a JSON object. These
+failures identify the enclosing location that was actually observed; the
+framework does not guess an inner field from an error message or expose internal
+Number/RawValue marker keys as JSON properties.
+
 ## Numeric validation
 
 `#[validate(range(ge = ..., gt = ..., le = ..., lt = ...))]` supports inclusive
