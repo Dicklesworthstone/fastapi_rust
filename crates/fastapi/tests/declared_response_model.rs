@@ -230,6 +230,287 @@ mod route_projection {
     }
 }
 
+mod typed_declared_models {
+    use super::*;
+    use fastapi_rust::ResponseFieldSelection as Selection;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // There is intentionally no Deserialize implementation. Typed output must
+    // not be sent through an input codec or require one merely for projection.
+    #[derive(Serialize, JsonSchema)]
+    struct OutputOnly {
+        #[serde(rename(deserialize = "incoming_id", serialize = "itemId"))]
+        item_id: u32,
+        #[serde(rename(serialize = "displayName"))]
+        display_name: &'static str,
+        #[serde(skip)]
+        validations: Arc<AtomicUsize>,
+    }
+
+    impl Validate for OutputOnly {
+        fn validate(&self) -> Result<(), ValidationErrors> {
+            self.validations.fetch_add(1, Ordering::SeqCst);
+            if self.item_id == 0 {
+                Err(ValidationErrors::single(
+                    ValidationError::greater_than_equal(
+                        fastapi_rust::core::error::loc::body_field("itemId"),
+                        1,
+                    ),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn output(id: u32, validations: Arc<AtomicUsize>) -> OutputOnly {
+        OutputOnly {
+            item_id: id,
+            display_name: "visible",
+            validations,
+        }
+    }
+
+    type OutputAlias = OutputOnly;
+    type OutputRows = Vec<Option<Box<OutputAlias>>>;
+    type Reply = Result<Result<OutputRows, TypedFailure>, TypedFailure>;
+
+    #[derive(Debug)]
+    struct TypedFailure(&'static str);
+
+    impl IntoResponse for TypedFailure {
+        fn into_response(self) -> Response {
+            Response::with_status(StatusCode::BAD_REQUEST).body_text(self.0)
+        }
+    }
+
+    #[get("/typed/{id}", response_model = OutputAlias, status_code = 201)]
+    async fn typed(
+        id: u32,
+        State(validations): State<Arc<AtomicUsize>>,
+        response: ResponseContext,
+    ) -> OutputAlias {
+        response.set_header("x-value", b"typed".to_vec());
+        if id == 1 {
+            response.set_status(StatusCode::ACCEPTED);
+        }
+        output(id, validations)
+    }
+
+    #[get("/typed-empty", response_model = OutputOnly, status_code = 204)]
+    async fn typed_empty(State(validations): State<Arc<AtomicUsize>>) -> OutputOnly {
+        output(1, validations)
+    }
+
+    #[get("/typed-results/{mode}", response_model = OutputRows, status_code = 201)]
+    async fn typed_results(
+        mode: u32,
+        State(validations): State<Arc<AtomicUsize>>,
+        response: ResponseContext,
+    ) -> Reply {
+        response.set_header("x-value", b"typed".to_vec());
+        match mode {
+            0 => Err(TypedFailure("outer")),
+            1 => Ok(Err(TypedFailure("inner"))),
+            _ => Ok(Ok(vec![Some(Box::new(output(7, validations))), None])),
+        }
+    }
+
+    #[derive(Serialize, JsonSchema, Validate, ResponseModelAliases)]
+    struct PolicyRow {
+        #[serde(rename = "itemId")]
+        #[validate(range(min = 1))]
+        id: u32,
+        #[serde(rename = "displayName")]
+        display_name: &'static str,
+        #[serde(rename = "privateKey")]
+        credential: &'static str,
+        note: Option<&'static str>,
+    }
+
+    fn row(id: u32) -> PolicyRow {
+        PolicyRow {
+            id,
+            display_name: "visible",
+            credential: "private",
+            note: None,
+        }
+    }
+
+    type PolicyRows = Vec<PolicyRow>;
+
+    #[get(
+        "/typed-policy/{bad}", response_model = PolicyRows,
+        response_model_by_alias = false, response_model_exclude_none,
+        response_model_include = Selection::items([
+            (0, Selection::All),
+            (-1, Selection::fields(["id", "display_name", "credential", "note"])),
+        ]),
+    )]
+    async fn typed_policy(bad: bool) -> ValidatedResponse<PolicyRows> {
+        let instance = ResponseModelConfig::new()
+            .exclude(["privateKey".to_owned()].into_iter().collect())
+            .exclude_selection(Selection::items([(0, Selection::All)]));
+        ValidatedResponse::new(vec![row(u32::from(!bad)), row(2), row(3)]).with_config(instance)
+    }
+
+    #[get(
+        "/typed-naming", response_model = PolicyRow,
+        response_model_exclude = ["displayName"],
+    )]
+    async fn typed_naming() -> Result<ValidatedResponse<PolicyRow>, TypedFailure> {
+        Ok(ValidatedResponse::new(row(5)).with_config(
+            ResponseModelConfig::new()
+                .with_aliases_from::<PolicyRow>()
+                .exclude(["credential".to_owned()].into_iter().collect())
+                .exclude_none(true),
+        ))
+    }
+
+    fn unexpected_policy() -> Selection {
+        panic!("evaluating model policy for an error or explicit response")
+    }
+
+    #[get(
+        "/typed-raw/{error}", response_model = OutputOnly,
+        response_model_exclude = unexpected_policy(), status_code = 201,
+    )]
+    async fn typed_raw(error: bool) -> Result<Response, TypedFailure> {
+        if error {
+            Err(TypedFailure("raw error"))
+        } else {
+            Ok(Response::with_status(StatusCode::ACCEPTED).body_text("raw response"))
+        }
+    }
+
+    fn application(validations: Arc<AtomicUsize>) -> AppBuilder {
+        App::builder()
+            .state(validations)
+            .route_entry(typed_route())
+            .route_entry(typed_empty_route())
+            .route_entry(typed_results_route())
+            .route_entry(typed_policy_route())
+            .route_entry(typed_naming_route())
+            .route_entry(typed_raw_route())
+            .exception_handler::<TypedFailure, _>(|_, error| {
+                Response::with_status(StatusCode::BAD_GATEWAY).body_text(error.0)
+            })
+            .exception_handler::<ResponseValidationError, _>(|_, _| {
+                Response::with_status(StatusCode::CONFLICT).body_text("invalid typed output")
+            })
+    }
+
+    #[test]
+    fn typed_models_validate_once_and_keep_status_metadata_and_output_names() {
+        let validations = Arc::new(AtomicUsize::new(0));
+        let client = TestClient::new(application(Arc::clone(&validations)).build());
+        for (id, status) in [(1, StatusCode::ACCEPTED), (2, StatusCode::CREATED)] {
+            let response = client.get(&format!("/typed/{id}")).send();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.header_str("x-value"), Some("typed"));
+            assert_eq!(
+                response.json::<Value>().unwrap(),
+                json!({
+                    "itemId": id, "displayName": "visible",
+                })
+            );
+        }
+        assert_eq!(validations.load(Ordering::SeqCst), 2);
+        let invalid = client.get("/typed/0").send();
+        assert_eq!(invalid.status(), StatusCode::CONFLICT);
+        assert_eq!(invalid.header_str("x-value"), None);
+        assert_eq!(validations.load(Ordering::SeqCst), 3);
+        let empty = client.get("/typed-empty").send();
+        assert_eq!(empty.status(), StatusCode::NO_CONTENT);
+        assert!(empty.text().is_empty());
+        assert_eq!(validations.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn typed_collection_aliases_keep_nested_result_error_dispatch() {
+        let validations = Arc::new(AtomicUsize::new(0));
+        let client = TestClient::new(application(Arc::clone(&validations)).build());
+        for (mode, message) in [(0, "outer"), (1, "inner")] {
+            let response = client.get(&format!("/typed-results/{mode}")).send();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(response.text(), message);
+            assert_eq!(response.header_str("x-value"), None);
+        }
+        assert_eq!(validations.load(Ordering::SeqCst), 0);
+        let response = client.get("/typed-results/2").send();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!([
+                {"itemId": 7, "displayName": "visible"}, null,
+            ])
+        );
+        assert_eq!(validations.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn typed_instance_and_route_policies_cannot_reveal_secrets_or_shift_indices() {
+        let client = TestClient::new(application(Arc::new(AtomicUsize::new(0))).build());
+        assert_eq!(
+            client
+                .get("/typed-policy/false")
+                .send()
+                .json::<Value>()
+                .unwrap(),
+            json!([{"id": 3, "display_name": "visible"}])
+        );
+        // Even the first item, which is excluded by the combined selection,
+        // must validate before projection can remove it.
+        assert_eq!(
+            client.get("/typed-policy/true").send().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            client.get("/typed-naming").send().json::<Value>().unwrap(),
+            json!({"id": 5})
+        );
+    }
+
+    #[test]
+    fn typed_declared_models_preserve_explicit_responses_and_lazy_error_paths() {
+        let client = TestClient::new(application(Arc::new(AtomicUsize::new(0))).build());
+        let raw = client.get("/typed-raw/false").send();
+        assert_eq!(raw.status(), StatusCode::ACCEPTED);
+        assert_eq!(raw.text(), "raw response");
+        let error = client.get("/typed-raw/true").send();
+        assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(error.text(), "raw error");
+    }
+
+    #[test]
+    fn typed_declared_models_publish_full_output_contracts() {
+        let validations = Arc::new(AtomicUsize::new(0));
+        let app = application(Arc::clone(&validations))
+            .openapi(fastapi_rust::OpenApiConfig::new())
+            .build();
+        let exported = serde_json::to_value(app.openapi_builder().build()).unwrap();
+        let served = TestClient::new(app)
+            .get("/openapi.json")
+            .send()
+            .json::<Value>()
+            .unwrap();
+        assert_eq!(exported, served);
+        let model = &served["paths"]["/typed/{id}"]["get"]["responses"]["201"]["content"]["application/json"]
+            ["schema"];
+        let model = model["$ref"].as_str().map_or(model, |reference| {
+            served
+                .pointer(reference.strip_prefix('#').unwrap())
+                .unwrap()
+        });
+        assert!(model["properties"]["itemId"].is_object());
+        assert!(model["properties"]["displayName"].is_object());
+        assert!(model["properties"].get("incoming_id").is_none());
+        assert!(model["properties"].get("validations").is_none());
+        assert_eq!(validations.load(Ordering::SeqCst), 0);
+    }
+}
+
 mod route_aliases_and_defaults {
     use super::*;
 

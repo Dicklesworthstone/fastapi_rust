@@ -2929,6 +2929,11 @@ pub struct ResponseModelConfig {
     ///
     /// This is required to implement FastAPI-style `response_model_exclude_unset`.
     set_fields: Option<std::collections::HashSet<String>>,
+
+    /// Earlier policies remain independent constraints on the original value.
+    /// Keeping their own names and indices prevents a later route policy from
+    /// broadening an instance's projection after renaming or removing elements.
+    constraints: Vec<Self>,
 }
 
 /// Compile-time response model metadata: canonical field names to alias field names.
@@ -3142,6 +3147,17 @@ impl ResponseModelConfig {
         self
     }
 
+    /// Add a route policy without replacing this instance's restrictions.
+    fn constrained_by(mut self, mut route: Self) -> Self {
+        let mut constraints = std::mem::take(&mut self.constraints);
+        if self.has_filtering() {
+            constraints.push(self);
+        }
+        constraints.append(&mut route.constraints);
+        route.constraints = constraints;
+        route
+    }
+
     /// Check if any filtering is configured.
     #[must_use]
     pub fn has_filtering(&self) -> bool {
@@ -3154,6 +3170,7 @@ impl ResponseModelConfig {
             || self.exclude_defaults
             || self.by_alias
             || self.aliases.is_some()
+            || !self.constraints.is_empty()
     }
 
     /// Apply field selections and model metadata to a serialized response.
@@ -3173,6 +3190,9 @@ impl ResponseModelConfig {
         if !self.has_filtering() {
             return Ok(value);
         }
+        if !self.constraints.is_empty() {
+            return self.filter_constrained_json(value);
+        }
         let defaults = self.prepare_defaults()?;
         Ok(self
             .filter_value(
@@ -3182,6 +3202,44 @@ impl ResponseModelConfig {
                 true,
                 defaults.as_ref(),
             )?
+            .unwrap_or(serde_json::Value::Null))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn filter_constrained_json(
+        &self,
+        value: serde_json::Value,
+    ) -> Result<serde_json::Value, crate::error::ResponseValidationError> {
+        let policies = self
+            .constraints
+            .iter()
+            .chain(std::iter::once(self))
+            .map(ResponseProjectionPolicy::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        // An omitted route naming option keeps the instance's output names.
+        // An explicit by_alias option supplies its own alias metadata, including
+        // by_alias(false), and therefore controls the final presentation.
+        let naming = policies
+            .iter()
+            .rev()
+            .find(|policy| policy.config.aliases.is_some());
+        let cursors = policies
+            .iter()
+            .map(|policy| ResponseProjectionCursor {
+                policy,
+                include: policy
+                    .config
+                    .include_selection
+                    .as_ref()
+                    .map(std::borrow::Cow::Borrowed),
+                exclude: policy
+                    .config
+                    .exclude_selection
+                    .as_ref()
+                    .map(std::borrow::Cow::Borrowed),
+            })
+            .collect::<Vec<_>>();
+        Ok(filter_constrained_response(value, &cursors, true, naming)?
             .unwrap_or(serde_json::Value::Null))
     }
 
@@ -3358,6 +3416,237 @@ impl ResponseModelConfig {
     }
 }
 
+/// A policy keeps its original field namespace and default baseline.
+struct ResponseProjectionPolicy<'a> {
+    config: &'a ResponseModelConfig,
+    defaults: Option<serde_json::Map<String, serde_json::Value>>,
+    canonical_names: std::collections::BTreeMap<&'static str, &'static str>,
+    alias_names: std::collections::BTreeMap<&'static str, &'static str>,
+}
+
+impl<'a> ResponseProjectionPolicy<'a> {
+    #[allow(clippy::result_large_err)]
+    fn new(config: &'a ResponseModelConfig) -> Result<Self, crate::error::ResponseValidationError> {
+        let aliases = config.aliases.unwrap_or_default();
+        Ok(Self {
+            config,
+            defaults: config.prepare_defaults()?,
+            canonical_names: response_field_renames(
+                aliases.iter().map(|&(canonical, alias)| (alias, canonical)),
+            )?,
+            alias_names: response_field_renames(aliases.iter().copied())?,
+        })
+    }
+
+    fn field_name<'name>(&self, name: &'name str, root_model: bool) -> &'name str {
+        if root_model {
+            self.canonical_names.get(name).copied().unwrap_or(name)
+        } else {
+            name
+        }
+    }
+
+    fn output_name<'name>(&self, name: &'name str) -> &'name str {
+        let canonical = self.field_name(name, true);
+        if self.config.by_alias {
+            self.alias_names
+                .get(canonical)
+                .copied()
+                .unwrap_or(canonical)
+        } else {
+            canonical
+        }
+    }
+}
+
+struct ResponseProjectionCursor<'a, 'config> {
+    policy: &'a ResponseProjectionPolicy<'config>,
+    include: Option<std::borrow::Cow<'a, ResponseFieldSelection>>,
+    exclude: Option<std::borrow::Cow<'a, ResponseFieldSelection>>,
+}
+
+impl ResponseProjectionCursor<'_, '_> {
+    fn include(&self) -> Option<&ResponseFieldSelection> {
+        self.include
+            .as_deref()
+            .filter(|selection| !matches!(selection, ResponseFieldSelection::All))
+    }
+}
+
+/// Intersect policies against one traversal, before any array item is removed
+/// or any field is renamed. Every policy uses the same original values.
+#[allow(clippy::result_large_err)]
+fn filter_constrained_response(
+    value: serde_json::Value,
+    cursors: &[ResponseProjectionCursor<'_, '_>],
+    root_model: bool,
+    naming: Option<&ResponseProjectionPolicy<'_>>,
+) -> Result<Option<serde_json::Value>, crate::error::ResponseValidationError> {
+    if cursors
+        .iter()
+        .any(|cursor| matches!(cursor.exclude.as_deref(), Some(ResponseFieldSelection::All)))
+    {
+        return Ok(None);
+    }
+    if !root_model
+        && cursors.iter().all(|cursor| {
+            cursor.include().is_none()
+                && cursor.exclude.is_none()
+                && !cursor.policy.config.exclude_none
+        })
+    {
+        return Ok(Some(value));
+    }
+    match value {
+        serde_json::Value::Null => Ok(Some(serde_json::Value::Null)),
+        serde_json::Value::Object(map) => {
+            filter_constrained_object(map, cursors, root_model, naming).map(Some)
+        }
+        serde_json::Value::Array(values) => {
+            filter_constrained_array(values, cursors, root_model, naming).map(Some)
+        }
+        value => {
+            if cursors
+                .iter()
+                .any(|cursor| cursor.include().is_some() || cursor.exclude.is_some())
+            {
+                return Err(crate::error::ResponseValidationError::serialization_failed(
+                    "response selection addresses fields or indices of a scalar value",
+                ));
+            }
+            Ok(Some(value))
+        }
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn filter_constrained_object(
+    map: serde_json::Map<String, serde_json::Value>,
+    cursors: &[ResponseProjectionCursor<'_, '_>],
+    root_model: bool,
+    naming: Option<&ResponseProjectionPolicy<'_>>,
+) -> Result<serde_json::Value, crate::error::ResponseValidationError> {
+    let mut selections = Vec::with_capacity(cursors.len());
+    for cursor in cursors {
+        if root_model {
+            let mut names = std::collections::HashSet::with_capacity(map.len());
+            for name in map.keys() {
+                let name = cursor.policy.field_name(name, true);
+                if !names.insert(name) {
+                    return Err(crate::error::ResponseValidationError::serialization_failed(
+                        format!("response model alias mapping produces duplicate field '{name}'"),
+                    ));
+                }
+            }
+        }
+        selections.push((
+            cursor
+                .include()
+                .map(ResponseFieldSelection::object_fields)
+                .transpose()?,
+            cursor
+                .exclude
+                .as_deref()
+                .map(ResponseFieldSelection::object_fields)
+                .transpose()?,
+        ));
+    }
+
+    let mut filtered = serde_json::Map::new();
+    'field: for (wire_name, value) in map {
+        let mut children = Vec::with_capacity(cursors.len());
+        for (cursor, (included, excluded)) in cursors.iter().zip(&selections) {
+            let config = cursor.policy.config;
+            let name = cursor.policy.field_name(&wire_name, root_model);
+            if (config.exclude_none && value.is_null())
+                || (root_model
+                    && ((config.exclude_unset
+                        && config
+                            .set_fields
+                            .as_ref()
+                            .is_some_and(|fields| !fields.contains(name)))
+                        || config
+                            .include
+                            .as_ref()
+                            .is_some_and(|fields| !fields.contains(name))
+                        || config
+                            .exclude
+                            .as_ref()
+                            .is_some_and(|fields| fields.contains(name))
+                        || cursor
+                            .policy
+                            .defaults
+                            .as_ref()
+                            .is_some_and(|defaults| defaults.get(name) == Some(&value))))
+            {
+                continue 'field;
+            }
+            let include = included.and_then(|fields| fields.get(name));
+            if included.is_some() && include.is_none() {
+                continue 'field;
+            }
+            children.push(ResponseProjectionCursor {
+                policy: cursor.policy,
+                include: include.map(std::borrow::Cow::Borrowed),
+                exclude: excluded
+                    .and_then(|fields| fields.get(name))
+                    .map(std::borrow::Cow::Borrowed),
+            });
+        }
+        if let Some(value) = filter_constrained_response(value, &children, false, naming)? {
+            let name = if root_model {
+                naming.map_or(wire_name.as_str(), |policy| policy.output_name(&wire_name))
+            } else {
+                &wire_name
+            }
+            .to_owned();
+            if filtered.insert(name.clone(), value).is_some() {
+                return Err(crate::error::ResponseValidationError::serialization_failed(
+                    format!("response model alias mapping produces duplicate field '{name}'"),
+                ));
+            }
+        }
+    }
+    Ok(serde_json::Value::Object(filtered))
+}
+
+#[allow(clippy::result_large_err)]
+fn filter_constrained_array(
+    values: Vec<serde_json::Value>,
+    cursors: &[ResponseProjectionCursor<'_, '_>],
+    root_model: bool,
+    naming: Option<&ResponseProjectionPolicy<'_>>,
+) -> Result<serde_json::Value, crate::error::ResponseValidationError> {
+    let selections = cursors
+        .iter()
+        .map(|cursor| {
+            Ok((
+                ResponseItemSelection::new(cursor.include(), values.len())?,
+                ResponseItemSelection::new(cursor.exclude.as_deref(), values.len())?,
+            ))
+        })
+        .collect::<Result<Vec<_>, crate::error::ResponseValidationError>>()?;
+    let mut filtered = Vec::with_capacity(values.len());
+    'item: for (index, value) in values.into_iter().enumerate() {
+        let mut children = Vec::with_capacity(cursors.len());
+        for (cursor, (included, excluded)) in cursors.iter().zip(&selections) {
+            let include = included.at(index)?;
+            if cursor.include().is_some() && include.is_none() {
+                continue 'item;
+            }
+            children.push(ResponseProjectionCursor {
+                policy: cursor.policy,
+                include,
+                exclude: excluded.at(index)?,
+            });
+        }
+        if let Some(value) = filter_constrained_response(value, &children, root_model, naming)? {
+            filtered.push(value);
+        }
+    }
+    Ok(serde_json::Value::Array(filtered))
+}
+
 /// An array selector with negative indices resolved against the original length.
 struct ResponseItemSelection<'a> {
     all: Option<&'a ResponseFieldSelection>,
@@ -3450,17 +3739,7 @@ fn rename_response_fields(
     map: &mut serde_json::Map<String, serde_json::Value>,
     renames: impl IntoIterator<Item = (&'static str, &'static str)>,
 ) -> Result<(), crate::error::ResponseValidationError> {
-    let mut names = std::collections::BTreeMap::new();
-    for (source, target) in renames {
-        if let Some(previous) = names.insert(source, target)
-            && previous != target
-        {
-            return Err(crate::error::ResponseValidationError::serialization_failed(
-                format!("response model alias metadata maps field '{source}' to multiple names"),
-            ));
-        }
-    }
-
+    let names = response_field_renames(renames)?;
     let mut renamed = serde_json::Map::new();
     for (name, value) in std::mem::take(map) {
         let target = names.get(name.as_str()).copied();
@@ -3474,6 +3753,27 @@ fn rename_response_fields(
     }
     *map = renamed;
     Ok(())
+}
+
+#[allow(clippy::result_large_err)]
+fn response_field_renames(
+    renames: impl IntoIterator<Item = (&'static str, &'static str)>,
+) -> Result<
+    std::collections::BTreeMap<&'static str, &'static str>,
+    crate::error::ResponseValidationError,
+> {
+    let mut names = std::collections::BTreeMap::new();
+    for (source, target) in renames {
+        if let Some(previous) = names.insert(source, target)
+            && previous != target
+        {
+            return Err(crate::error::ResponseValidationError::serialization_failed(
+                format!("response model alias metadata maps field '{source}' to multiple names"),
+            ));
+        }
+    }
+
+    Ok(names)
 }
 
 /// Trait for types that can be validated as response models.
@@ -3620,11 +3920,32 @@ impl<M: ResponseModel + serde::de::DeserializeOwned> ValidatedResponse<M> {
 
 /// Converts a route result to its explicitly declared response model.
 /// The handler error and explicit response branches retain their normal dispatch.
+/// Exact model values and `ValidatedResponse<M>` retain their Rust value and
+/// require only the output contract. JSON sources instead project through the
+/// declared model's deserialization contract.
 #[doc(hidden)]
 pub trait IntoModelResponse<M> {
     type Output: IntoResponse;
 
     fn into_model_response(self) -> Self::Output;
+}
+
+// An already-typed model is authoritative: it needs validation and output
+// serialization, not a second pass through its possibly different input codec.
+impl<M: ResponseModel> IntoModelResponse<M> for M {
+    type Output = ValidatedResponse<M>;
+
+    fn into_model_response(self) -> Self::Output {
+        ValidatedResponse::new(self)
+    }
+}
+
+impl<M: ResponseModel> IntoModelResponse<M> for ValidatedResponse<M> {
+    type Output = Self;
+
+    fn into_model_response(self) -> Self::Output {
+        self
+    }
 }
 
 impl<S, M> IntoModelResponse<M> for crate::Json<S>
@@ -3668,6 +3989,8 @@ impl<M, T: IntoModelResponse<M>, E: IntoResponse + 'static> IntoModelResponse<M>
 /// Attach route-level serialization options to a successfully projected model.
 /// Generated routes build the options only for a model value, preserving error
 /// dispatch and explicit responses, including those inside nested Results.
+/// Instance policies remain independent constraints on the original values and
+/// array indices. Route options can narrow output without undoing earlier filters.
 #[doc(hidden)]
 pub trait ConfigureModelResponse: Sized {
     #[must_use]
@@ -3675,8 +3998,9 @@ pub trait ConfigureModelResponse: Sized {
 }
 
 impl<T> ConfigureModelResponse for ValidatedResponse<T> {
-    fn configure_model_response(self, config: impl FnOnce() -> ResponseModelConfig) -> Self {
-        self.with_config(config())
+    fn configure_model_response(mut self, config: impl FnOnce() -> ResponseModelConfig) -> Self {
+        self.config = self.config.constrained_by(config());
+        self
     }
 }
 
@@ -6141,6 +6465,207 @@ mod tests {
     // =========================================================================
     // ResponseModelConfig tests
     // =========================================================================
+
+    #[test]
+    fn declared_model_policies_keep_each_field_namespace_and_output_precedence() {
+        let value = serde_json::json!({
+            "privateKey": "private",
+            "displayName": "visible",
+            "nested": {"privateKey": "a different nested field"},
+        });
+        let instance =
+            ResponseModelConfig::new().exclude(["privateKey".to_owned()].into_iter().collect());
+        let route = ResponseModelConfig::new()
+            .with_aliases(&[
+                ("credential", "privateKey"),
+                ("display_name", "displayName"),
+            ])
+            .include(
+                ["credential", "display_name", "nested"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            );
+        assert_eq!(
+            instance
+                .constrained_by(route)
+                .filter_json(value.clone())
+                .unwrap(),
+            serde_json::json!({
+                "display_name": "visible",
+                "nested": {"privateKey": "a different nested field"},
+            })
+        );
+
+        let instance = ResponseModelConfig::new()
+            .with_aliases(&[
+                ("credential", "privateKey"),
+                ("display_name", "displayName"),
+            ])
+            .exclude(["credential".to_owned()].into_iter().collect());
+        let route =
+            ResponseModelConfig::new().exclude(["displayName".to_owned()].into_iter().collect());
+        assert_eq!(
+            instance.constrained_by(route).filter_json(value).unwrap(),
+            serde_json::json!({"nested": {"privateKey": "a different nested field"}})
+        );
+
+        let aliases = &[("public", "private"), ("private", "public")];
+        for by_alias in [false, true] {
+            let instance = ResponseModelConfig::new()
+                .with_aliases(aliases)
+                .exclude(["private".to_owned()].into_iter().collect());
+            let route = ResponseModelConfig::new()
+                .with_aliases(aliases)
+                .by_alias(by_alias);
+            let expected = if by_alias {
+                serde_json::json!({"private": "visible"})
+            } else {
+                serde_json::json!({"public": "visible"})
+            };
+            assert_eq!(
+                instance
+                    .constrained_by(route)
+                    .filter_json(serde_json::json!({"private": "visible", "public": "secret"}))
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn declared_model_policies_intersect_original_array_positions() {
+        use ResponseFieldSelection as Selection;
+        let value = serde_json::json!([
+            {"id": 1, "secret": "first"},
+            {"id": 2, "secret": "second"},
+            {"id": 3, "secret": "third"},
+        ]);
+        let instance = ResponseModelConfig::new().exclude_selection(Selection::Items {
+            all: Some(Box::new(Selection::fields(["secret"]))),
+            indices: [(0, Selection::All)].into_iter().collect(),
+        });
+        let route = ResponseModelConfig::new().include_selection(Selection::items([
+            (0, Selection::All),
+            (-1, Selection::All),
+        ]));
+        assert_eq!(
+            instance
+                .constrained_by(route)
+                .filter_json(value.clone())
+                .unwrap(),
+            serde_json::json!([{"id": 3}])
+        );
+
+        // Positive and negative selectors only intersect after resolving each
+        // against this original array's length, before either policy removes items.
+        let first = ResponseModelConfig::new()
+            .include_selection(Selection::items([(0, Selection::fields(["id"]))]));
+        let same =
+            ResponseModelConfig::new().include_selection(Selection::items([(-3, Selection::All)]));
+        let last = ResponseModelConfig::new()
+            .exclude_selection(Selection::all_items(Selection::fields(["secret"])));
+        assert_eq!(
+            first
+                .constrained_by(same)
+                .constrained_by(last)
+                .filter_json(value)
+                .unwrap(),
+            serde_json::json!([{"id": 1}])
+        );
+    }
+
+    #[test]
+    fn declared_model_policies_compare_original_defaults_before_nested_filtering() {
+        fn defaults() -> Result<serde_json::Value, String> {
+            serde_json::from_str(r#"{"child":{"name":"same"},"active":false}"#)
+                .map_err(|error| error.to_string())
+        }
+        let instance = ResponseModelConfig::new().exclude_selection(
+            ResponseFieldSelection::nested([("child", ResponseFieldSelection::fields(["secret"]))]),
+        );
+        let route = ResponseModelConfig::new()
+            .with_defaults_json_provider(defaults)
+            .exclude_defaults(true);
+        assert_eq!(
+            instance
+                .constrained_by(route)
+                .filter_json(serde_json::json!({
+                    "child": {"name": "same", "secret": "private"}, "active": false,
+                }))
+                .unwrap(),
+            serde_json::json!({"child": {"name": "same"}})
+        );
+    }
+
+    #[test]
+    fn declared_model_policies_retain_unset_null_and_independent_includes() {
+        let instance = ResponseModelConfig::new()
+            .with_set_fields(
+                ["id", "secret", "note"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+            .exclude_unset(true)
+            .include(
+                ["id", "secret", "note", "not_set"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+            .exclude(["secret".to_owned()].into_iter().collect())
+            .exclude_none(true);
+        let route = ResponseModelConfig::new()
+            .include(
+                ["id", "secret", "note", "not_set", "extra"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+            .exclude_none(false);
+        assert_eq!(
+            instance
+                .constrained_by(route)
+                .filter_json(serde_json::json!({
+                    "id": 1, "secret": "private", "note": null, "not_set": "default", "extra": 5,
+                }))
+                .unwrap(),
+            serde_json::json!({"id": 1})
+        );
+    }
+
+    #[test]
+    fn declared_model_policies_validate_every_config_before_empty_or_excluded_output() {
+        for value in [
+            serde_json::json!([]),
+            serde_json::json!(null),
+            serde_json::json!(1),
+        ] {
+            for instance in [
+                ResponseModelConfig::new().exclude_unset(true),
+                ResponseModelConfig::new().exclude_defaults(true),
+                ResponseModelConfig::new().by_alias(true),
+            ] {
+                let route =
+                    ResponseModelConfig::new().exclude_selection(ResponseFieldSelection::All);
+                assert!(
+                    instance
+                        .constrained_by(route)
+                        .filter_json(value.clone())
+                        .is_err()
+                );
+            }
+        }
+        let instance = ResponseModelConfig::new().with_aliases(&[("same", "one"), ("same", "two")]);
+        let route = ResponseModelConfig::new().exclude_selection(ResponseFieldSelection::All);
+        assert!(
+            instance
+                .constrained_by(route)
+                .filter_json(serde_json::json!([]))
+                .is_err()
+        );
+    }
 
     #[test]
     fn response_model_config_default() {

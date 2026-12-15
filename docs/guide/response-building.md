@@ -212,6 +212,28 @@ including any deserialization aliases. Serde flatten maps retain the extra keys
 the model explicitly captures. OpenAPI documents the model's **output** schema.
 For a collection, declare `response_model = Vec<PublicUser>`.
 
+When the handler already constructs the declared model, return that type directly
+or return `ValidatedResponse<Model>`. The framework validates the value once and
+serializes its output representation. This supports models that implement only
+`Serialize` and `Validate`, including distinct Serde input/output names:
+
+```rust
+#[derive(Serialize, Validate, JsonSchema)]
+struct PublicLabel {
+    #[serde(rename(serialize = "displayName"))]
+    display_name: String,
+}
+
+#[get("/label", response_model = PublicLabel)]
+async fn label() -> PublicLabel {
+    PublicLabel { display_name: "Example".into() }
+}
+```
+
+The direct typed path also supports model aliases, collections, and nested
+`Result` success values. `Json<Source>` and `serde_json::Value` keep the source-to-DTO
+projection described above, using the declared model's input names and defaults.
+
 An explicit response model can also select fields on the route:
 
 ```rust
@@ -241,6 +263,22 @@ to select the final array element. `response_model_exclude_none` removes null
 object fields recursively and keeps null elements in arrays. The complete DTO
 must validate before filtering, including fields omitted from the output.
 OpenAPI continues to publish the complete declared DTO.
+
+A handler can return a `ValidatedResponse<Model>` with its own configuration.
+Route options then add constraints to that instance policy: include selections
+intersect, and exclusions accumulate. Each policy evaluates its defaults,
+explicit set-fields metadata, field names, and array indices against the original
+serialized value. Removing an element under one policy cannot shift the indices
+seen by another policy, and changing output names cannot let a field escape an
+instance exclusion. Null and unset restrictions from the instance remain active
+even when the route omits or disables those options.
+
+Each policy retains its own field namespace. A policy with alias metadata uses
+canonical root names; a policy without it uses serialized names. An explicit
+route `response_model_by_alias` option selects the final output naming. When that
+option is absent, the instance's naming is preserved. All supplied policies must
+have their required metadata, including for empty collections or wholly excluded
+output. Per-value unset information is always supplied explicitly.
 
 A missing required field, incompatible value, serialization error or failed
 `Validate` constraint reaches the application's `ResponseValidationError`
