@@ -91,7 +91,9 @@ pub enum OpCode {
 }
 
 impl OpCode {
-    fn from_u8(b: u8) -> Option<Self> {
+    /// Parse a four-bit WebSocket opcode.
+    #[must_use]
+    pub fn from_u8(b: u8) -> Option<Self> {
         match b {
             0x0 => Some(Self::Continuation),
             0x1 => Some(Self::Text),
@@ -103,7 +105,15 @@ impl OpCode {
         }
     }
 
-    fn is_control(self) -> bool {
+    /// Return the opcode's wire value.
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Whether this is a close, ping, or pong control frame.
+    #[must_use]
+    pub const fn is_control(self) -> bool {
         matches!(self, Self::Close | Self::Ping | Self::Pong)
     }
 }
@@ -114,6 +124,17 @@ pub struct Frame {
     pub fin: bool,
     pub opcode: OpCode,
     pub payload: Vec<u8>,
+}
+
+impl Frame {
+    /// Build a validated close frame, truncating the reason on a UTF-8 boundary.
+    pub fn close(code: u16, reason: Option<&str>) -> Result<Self, WebSocketError> {
+        Ok(Self {
+            fin: true,
+            opcode: OpCode::Close,
+            payload: build_close_payload(code, reason)?,
+        })
+    }
 }
 
 /// A complete application message or the peer's closing handshake.
@@ -226,24 +247,49 @@ impl OfferedSubprotocols {
 /// Notes:
 /// - Server -> client frames are not masked.
 /// - Client -> server frames must be masked (enforced).
+/// - Native asupersync I/O can be supplied directly; the default transport is TCP.
 #[derive(Debug)]
-pub struct WebSocket {
-    stream: TcpStream,
+pub struct WebSocket<S = TcpStream> {
+    stream: S,
     rx: Vec<u8>,
     tx: PendingFrame,
     incoming: IncomingMessages,
     pub(crate) subprotocol: Option<String>,
 }
 
-impl WebSocket {
-    /// Create a websocket from a TCP stream and an optional prefix of already-buffered bytes.
+impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
+    /// Create a websocket from native I/O and an optional prefix of already-buffered bytes.
     #[must_use]
-    pub fn new(stream: TcpStream, buffered: Vec<u8>) -> Self {
+    pub fn new(stream: S, buffered: Vec<u8>) -> Self {
+        Self::with_receive_limits(
+            stream,
+            buffered,
+            MAX_TEXT_MESSAGE_BYTES,
+            MAX_TEXT_MESSAGE_BYTES,
+        )
+    }
+
+    /// Create a connection with independent frame and complete-message limits.
+    ///
+    /// Frame lengths and remaining message capacity are checked from the header
+    /// before buffering a payload. Control frames retain their RFC 6455 limit.
+    /// Raw frame reads apply the frame limit without assembling a message.
+    #[must_use]
+    pub fn with_receive_limits(
+        stream: S,
+        buffered: Vec<u8>,
+        max_frame_size: usize,
+        max_message_size: usize,
+    ) -> Self {
         Self {
             stream,
             rx: buffered,
             tx: PendingFrame::default(),
-            incoming: IncomingMessages::default(),
+            incoming: IncomingMessages {
+                max_frame_size,
+                max_message_size,
+                ..IncomingMessages::default()
+            },
             subprotocol: None,
         }
     }
@@ -270,7 +316,11 @@ impl WebSocket {
 
     async fn read_wire_frame(&mut self) -> Result<Frame, WebSocketError> {
         self.flush().await?;
-        poll_fn(|task| poll_wire_frame(&mut self.stream, &mut self.rx, task)).await
+        let limits = FrameLimits {
+            frame: self.incoming.max_frame_size,
+            message: None,
+        };
+        poll_fn(|task| poll_wire_frame(&mut self.stream, &mut self.rx, limits, task)).await
     }
 
     /// Write a frame to the peer (server-side, unmasked).
@@ -298,7 +348,7 @@ impl WebSocket {
     ///
     /// Fragment buffers, automatic pong replies, and close/error outcomes stay
     /// owned by the connection if this future is cancelled. A subsequent message
-    /// read resumes that work. Messages are limited to 64 MiB in aggregate.
+    /// read resumes that work. Messages default to a 64 MiB aggregate limit.
     /// The peer's close is acknowledged once and returned as [`Message::Close`];
     /// later reads return a closed-connection error.
     /// Runs of control frames or fragments periodically yield to let cancellation
@@ -415,22 +465,31 @@ impl WebSocket {
         close_code: u16,
         reason: Option<&str>,
     ) -> Result<(), WebSocketError> {
-        let payload = build_close_payload(close_code, reason)?;
-        let frame = Frame {
-            fin: true,
-            opcode: OpCode::Close,
-            payload,
-        };
+        let frame = Frame::close(close_code, reason)?;
         self.write_frame(&frame).await
     }
 }
 
 /// Receive progress is connection-owned, including outcomes awaiting a control reply.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct IncomingMessages {
     fragment: Option<(OpCode, Vec<u8>)>,
     ready: Option<Result<Message, WebSocketError>>,
     closed: bool,
+    max_frame_size: usize,
+    max_message_size: usize,
+}
+
+impl Default for IncomingMessages {
+    fn default() -> Self {
+        Self {
+            fragment: None,
+            ready: None,
+            closed: false,
+            max_frame_size: MAX_TEXT_MESSAGE_BYTES,
+            max_message_size: MAX_TEXT_MESSAGE_BYTES,
+        }
+    }
 }
 
 impl IncomingMessages {
@@ -450,6 +509,12 @@ impl IncomingMessages {
                         "new data frame before fragmented message completed",
                     ));
                 }
+                if frame.payload.len() > self.max_message_size {
+                    return Err(WebSocketError::MessageTooLarge {
+                        size: frame.payload.len(),
+                        limit: self.max_message_size,
+                    });
+                }
                 if frame.fin {
                     self.ready = Some(Ok(message_from_payload(frame.opcode, frame.payload)?));
                 } else {
@@ -460,7 +525,7 @@ impl IncomingMessages {
                 let Some((_, bytes)) = &mut self.fragment else {
                     return Err(WebSocketError::Protocol("unexpected continuation frame"));
                 };
-                append_message_bytes(bytes, &frame.payload, MAX_TEXT_MESSAGE_BYTES)?;
+                append_message_bytes(bytes, &frame.payload, self.max_message_size)?;
                 if frame.fin
                     && let Some((kind, bytes)) = self.fragment.take()
                 {
@@ -563,12 +628,13 @@ fn receive_checkpoint() -> Result<(), WebSocketError> {
 fn poll_wire_frame<R: AsyncRead + Unpin>(
     stream: &mut R,
     rx: &mut Vec<u8>,
+    limits: FrameLimits,
     task: &mut Context<'_>,
 ) -> Poll<Result<Frame, WebSocketError>> {
     receive_checkpoint()?;
     let mut reads = 0;
     loop {
-        if let Some((frame, consumed)) = decode_frame(rx)? {
+        if let Some((frame, consumed)) = decode_frame(rx, limits)? {
             rx.drain(..consumed);
             return Poll::Ready(Ok(frame));
         }
@@ -619,7 +685,17 @@ fn poll_read_message<S: AsyncRead + AsyncWrite + Unpin>(
         if let Some(message) = ready!(poll_message_ready(stream, tx, incoming, task))? {
             return Poll::Ready(Ok(message));
         }
-        let frame = match ready!(poll_wire_frame(stream, rx, task)) {
+        let limits = FrameLimits {
+            frame: incoming.max_frame_size,
+            message: Some((
+                incoming
+                    .fragment
+                    .as_ref()
+                    .map_or(0, |(_, bytes)| bytes.len()),
+                incoming.max_message_size,
+            )),
+        };
+        let frame = match ready!(poll_wire_frame(stream, rx, limits, task)) {
             Ok(frame) => frame,
             // Cancellation can arrive between ready frames or during a socket
             // read. Preserve the same resumable state as cancellation at entry.
@@ -724,8 +800,62 @@ fn poll_receive_flush<W: AsyncWrite + Unpin>(
     }
 }
 
+/// The decoder checks declared lengths before retaining or allocating payloads.
+#[derive(Clone, Copy)]
+struct FrameLimits {
+    frame: usize,
+    /// Bytes already retained in a fragmented message and its total limit.
+    message: Option<(usize, usize)>,
+}
+
+impl Default for FrameLimits {
+    fn default() -> Self {
+        Self {
+            frame: MAX_TEXT_MESSAGE_BYTES,
+            message: None,
+        }
+    }
+}
+
+impl FrameLimits {
+    fn payload_len(self, opcode: OpCode, length: u64) -> Result<usize, WebSocketError> {
+        let size = usize::try_from(length).map_err(|_| WebSocketError::MessageTooLarge {
+            size: usize::MAX,
+            limit: self.frame,
+        })?;
+        if size > self.frame {
+            return Err(WebSocketError::MessageTooLarge {
+                size,
+                limit: self.frame,
+            });
+        }
+        if !opcode.is_control()
+            && let Some((retained, limit)) = self.message
+        {
+            let retained = if opcode == OpCode::Continuation {
+                retained
+            } else {
+                0
+            };
+            let total = retained
+                .checked_add(size)
+                .ok_or(WebSocketError::MessageTooLarge {
+                    size: usize::MAX,
+                    limit,
+                })?;
+            if total > limit {
+                return Err(WebSocketError::MessageTooLarge { size: total, limit });
+            }
+        }
+        Ok(size)
+    }
+}
+
 /// Inspect incomplete input without consuming a header or mask ahead of its payload.
-fn decode_frame(bytes: &[u8]) -> Result<Option<(Frame, usize)>, WebSocketError> {
+fn decode_frame(
+    bytes: &[u8],
+    limits: FrameLimits,
+) -> Result<Option<(Frame, usize)>, WebSocketError> {
     let Some(header) = bytes.get(..2) else {
         return Ok(None);
     };
@@ -782,18 +912,15 @@ fn decode_frame(bytes: &[u8]) -> Result<Option<(Frame, usize)>, WebSocketError> 
         }
         length => (u64::from(length), 2),
     };
-    let payload_len = usize::try_from(length).map_err(|_| WebSocketError::MessageTooLarge {
-        size: usize::MAX,
-        limit: MAX_TEXT_MESSAGE_BYTES,
-    })?;
-    if payload_len > MAX_TEXT_MESSAGE_BYTES {
-        return Err(WebSocketError::MessageTooLarge {
-            size: payload_len,
-            limit: MAX_TEXT_MESSAGE_BYTES,
-        });
-    }
-    let payload_start = mask_start + 4;
-    let consumed = payload_start + payload_len;
+    let payload_len = limits.payload_len(opcode, length)?;
+    let payload_start: usize = mask_start + 4;
+    let consumed =
+        payload_start
+            .checked_add(payload_len)
+            .ok_or(WebSocketError::MessageTooLarge {
+                size: usize::MAX,
+                limit: limits.frame,
+            })?;
     let Some(payload) = bytes.get(payload_start..consumed) else {
         return Ok(None);
     };
@@ -1360,6 +1487,63 @@ mod tests {
     }
 
     #[test]
+    fn generic_transport_preserves_raw_frame_and_message_mode_boundaries() {
+        let input = ReadyReader {
+            bytes: masked_frame(true, OpCode::Binary, b"four"),
+            offset: 0,
+            chunk_size: usize::MAX,
+            cancel_after_read: None,
+            written: Vec::new(),
+        };
+        let mut socket = WebSocket::with_receive_limits(input, Vec::new(), 8, 3);
+        let mut task = Context::from_waker(Waker::noop());
+        let raw = poll_once(socket.read_frame(), &mut task);
+        assert!(
+            matches!(raw, Poll::Ready(Ok(Frame { opcode: OpCode::Binary, ref payload, .. })) if payload == b"four")
+        );
+
+        let mut input = masked_frame(false, OpCode::Text, b"a");
+        input.extend(masked_frame(true, OpCode::Pong, b"").repeat(MAX_FRAMES_PER_POLL - 1));
+        input.extend(masked_frame(true, OpCode::Continuation, b"bc"));
+        socket.stream.bytes.extend_from_slice(&input);
+        assert!(poll_once(socket.read_message(), &mut task).is_pending());
+        assert!(matches!(
+            poll_once(socket.read_frame(), &mut task),
+            Poll::Ready(Err(WebSocketError::Protocol(
+                "message reader has pending or closed state"
+            )))
+        ));
+        assert!(
+            matches!(poll_once(socket.read_message(), &mut task), Poll::Ready(Ok(Message::Text(ref text))) if text == "abc")
+        );
+    }
+
+    #[test]
+    fn aggregate_limit_arithmetic_rejects_overflow_before_any_payload() {
+        let limits = FrameLimits {
+            frame: usize::MAX,
+            message: Some((usize::MAX, usize::MAX)),
+        };
+        assert!(matches!(
+            decode_frame(&[0x80, 0x81], limits),
+            Err(WebSocketError::MessageTooLarge {
+                size: usize::MAX,
+                limit: usize::MAX
+            })
+        ));
+        // A control frame carries no application bytes and cannot overflow that total.
+        assert!(decode_frame(&[0x89, 0x81], limits).unwrap().is_none());
+        let initial = FrameLimits {
+            frame: 8,
+            message: Some((usize::MAX, 3)),
+        };
+        assert!(matches!(
+            decode_frame(&[0x81, 0x84], initial),
+            Err(WebSocketError::MessageTooLarge { size: 4, limit: 3 })
+        ));
+    }
+
+    #[test]
     fn buffered_pongs_yield_and_resume_without_losing_messages() {
         let mut buffered = masked_frame(true, OpCode::Pong, b"").repeat(MAX_FRAMES_PER_POLL * 3);
         buffered.extend(masked_frame(true, OpCode::Text, b"ready"));
@@ -1766,7 +1950,7 @@ mod tests {
 
         assert!(
             poll_once(
-                poll_fn(|task| poll_wire_frame(&mut input, &mut rx, task)),
+                poll_fn(|task| poll_wire_frame(&mut input, &mut rx, FrameLimits::default(), task)),
                 &mut task
             )
             .is_pending()
@@ -1777,7 +1961,7 @@ mod tests {
         let mut received = None;
         for _ in 0..8 {
             if let Poll::Ready(result) = poll_once(
-                poll_fn(|task| poll_wire_frame(&mut input, &mut rx, task)),
+                poll_fn(|task| poll_wire_frame(&mut input, &mut rx, FrameLimits::default(), task)),
                 &mut task,
             ) {
                 received = Some(result.unwrap());
@@ -1795,7 +1979,7 @@ mod tests {
         assert_eq!(input.offset, wire.len());
         assert!(rx.is_empty());
         assert!(matches!(
-            poll_wire_frame(&mut input, &mut rx, &mut task),
+            poll_wire_frame(&mut input, &mut rx, FrameLimits::default(), &mut task),
             Poll::Ready(Ok(frame)) if frame.payload == b"next"
         ));
     }
@@ -1853,10 +2037,16 @@ mod tests {
         const FIRST: &[u8] = b"\x81\x85\x01\x02\x03\x04igohn";
         const NEXT: &[u8] = b"\x89\x80\x01\x02\x03\x04";
         for split in 0..FIRST.len() {
-            assert!(decode_frame(&FIRST[..split]).unwrap().is_none());
+            assert!(
+                decode_frame(&FIRST[..split], FrameLimits::default())
+                    .unwrap()
+                    .is_none()
+            );
         }
         let received = [FIRST, NEXT].concat();
-        let (frame, consumed) = decode_frame(&received).unwrap().unwrap();
+        let (frame, consumed) = decode_frame(&received, FrameLimits::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             frame,
             Frame {
@@ -1866,7 +2056,9 @@ mod tests {
             }
         );
         assert_eq!(consumed, FIRST.len());
-        let (next, consumed) = decode_frame(&received[consumed..]).unwrap().unwrap();
+        let (next, consumed) = decode_frame(&received[consumed..], FrameLimits::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             next,
             Frame {
@@ -1887,14 +2079,14 @@ mod tests {
             vec![0x89, 0xfe],
         ] {
             assert!(matches!(
-                decode_frame(&prefix),
+                decode_frame(&prefix, FrameLimits::default()),
                 Err(WebSocketError::Protocol(_))
             ));
         }
         let mut oversized = vec![0x82, 0xff];
         oversized.extend_from_slice(&(MAX_TEXT_MESSAGE_BYTES as u64 + 1).to_be_bytes());
         assert!(matches!(
-            decode_frame(&oversized),
+            decode_frame(&oversized, FrameLimits::default()),
             Err(WebSocketError::MessageTooLarge { .. })
         ));
 
@@ -1912,9 +2104,15 @@ mod tests {
                     .map(|(i, b)| b ^ [1, 2, 3, 4][i & 3]),
             );
             for split in [2, 3, 4, 5, 7, 9, wire.len() - 1] {
-                assert!(decode_frame(&wire[..split]).unwrap().is_none());
+                assert!(
+                    decode_frame(&wire[..split], FrameLimits::default())
+                        .unwrap()
+                        .is_none()
+                );
             }
-            let (frame, consumed) = decode_frame(&wire).unwrap().unwrap();
+            let (frame, consumed) = decode_frame(&wire, FrameLimits::default())
+                .unwrap()
+                .unwrap();
             assert_eq!(frame.payload, payload);
             assert_eq!(frame.opcode, OpCode::Binary);
             assert_eq!(consumed, wire.len());

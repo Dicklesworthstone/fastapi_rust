@@ -31,12 +31,14 @@
 //! }
 //! ```
 
-use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
+use asupersync::io::{AsyncRead, AsyncWrite};
 use asupersync::net::TcpStream;
+pub use fastapi_core::WebSocketOpCode as Opcode;
+use fastapi_core::{WebSocket as FramedWebSocket, WebSocketFrame};
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
-use std::task::Poll;
+use std::task::{Context, Poll, ready};
 
 // ============================================================================
 // SHA-1 (RFC 3174) — minimal, safe implementation for WebSocket handshake
@@ -175,56 +177,6 @@ pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 // Types
 // ============================================================================
 
-/// WebSocket frame opcode (RFC 6455 §5.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Opcode {
-    /// Continuation frame (0x0).
-    Continuation,
-    /// Text frame (0x1) — payload must be valid UTF-8.
-    Text,
-    /// Binary frame (0x2).
-    Binary,
-    /// Connection close (0x8).
-    Close,
-    /// Ping (0x9).
-    Ping,
-    /// Pong (0xA).
-    Pong,
-}
-
-impl Opcode {
-    /// Parse an opcode from the low 4 bits of the first frame byte.
-    fn from_u8(value: u8) -> Result<Self, WebSocketError> {
-        match value & 0x0F {
-            0x0 => Ok(Self::Continuation),
-            0x1 => Ok(Self::Text),
-            0x2 => Ok(Self::Binary),
-            0x8 => Ok(Self::Close),
-            0x9 => Ok(Self::Ping),
-            0xA => Ok(Self::Pong),
-            other => Err(WebSocketError::Protocol(format!(
-                "unknown opcode: 0x{other:X}"
-            ))),
-        }
-    }
-
-    fn to_u8(self) -> u8 {
-        match self {
-            Self::Continuation => 0x0,
-            Self::Text => 0x1,
-            Self::Binary => 0x2,
-            Self::Close => 0x8,
-            Self::Ping => 0x9,
-            Self::Pong => 0xA,
-        }
-    }
-
-    /// Returns true for control frames (close, ping, pong).
-    fn is_control(self) -> bool {
-        matches!(self, Self::Close | Self::Ping | Self::Pong)
-    }
-}
-
 /// WebSocket close status code (RFC 6455 §7.4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseCode {
@@ -326,14 +278,6 @@ pub enum Message {
     Close(Option<CloseCode>, Option<String>),
 }
 
-/// A raw WebSocket frame.
-#[derive(Debug, Clone)]
-struct Frame {
-    fin: bool,
-    opcode: Opcode,
-    payload: Vec<u8>,
-}
-
 /// WebSocket error type.
 #[derive(Debug)]
 pub enum WebSocketError {
@@ -381,6 +325,22 @@ impl std::error::Error for WebSocketError {
 impl From<io::Error> for WebSocketError {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
+    }
+}
+
+impl From<fastapi_core::WebSocketError> for WebSocketError {
+    fn from(error: fastapi_core::WebSocketError) -> Self {
+        match error {
+            fastapi_core::WebSocketError::Io(error) => Self::Io(error),
+            fastapi_core::WebSocketError::Protocol("unexpected EOF" | "websocket closed") => {
+                Self::ConnectionClosed
+            }
+            fastapi_core::WebSocketError::Protocol(message) => Self::Protocol(message.to_owned()),
+            fastapi_core::WebSocketError::Utf8(_) => Self::InvalidUtf8,
+            fastapi_core::WebSocketError::MessageTooLarge { size, limit } => {
+                Self::MessageTooLarge { size, limit }
+            }
+        }
     }
 }
 
@@ -545,293 +505,40 @@ pub fn build_accept_response(
 }
 
 // ============================================================================
-// Frame codec
+// Retained opening handshake
 // ============================================================================
 
-/// Read a single WebSocket frame from the stream.
-///
-/// Handles variable-length payload encoding, masking (client-to-server),
-/// and validates control frame constraints (max 125 bytes, must be FIN).
-async fn read_frame(
-    stream: &mut TcpStream,
-    config: &WebSocketConfig,
-) -> Result<Frame, WebSocketError> {
-    // Read first 2 bytes: FIN/opcode + mask/payload-len
-    let mut header = [0u8; 2];
-    read_exact(stream, &mut header).await?;
-
-    let fin = (header[0] & 0x80) != 0;
-    let rsv = (header[0] >> 4) & 0x07;
-    if rsv != 0 {
-        return Err(WebSocketError::Protocol(
-            "reserved bits must be 0 (no extensions negotiated)".into(),
-        ));
-    }
-
-    let opcode = Opcode::from_u8(header[0])?;
-    let masked = (header[1] & 0x80) != 0;
-    let payload_len_byte = header[1] & 0x7F;
-
-    if !masked {
-        return Err(WebSocketError::Protocol(
-            "client-to-server frames must be masked".into(),
-        ));
-    }
-
-    // Determine actual payload length
-    let payload_len: usize = match payload_len_byte {
-        0..=125 => payload_len_byte as usize,
-        126 => {
-            let mut len_bytes = [0u8; 2];
-            read_exact(stream, &mut len_bytes).await?;
-            u16::from_be_bytes(len_bytes) as usize
-        }
-        _ => {
-            // 127 — 8-byte length
-            let mut len_bytes = [0u8; 8];
-            read_exact(stream, &mut len_bytes).await?;
-            let len = u64::from_be_bytes(len_bytes);
-            // RFC 6455 §5.2: most significant bit MUST be 0
-            if (len >> 63) != 0 {
-                return Err(WebSocketError::Protocol(
-                    "64-bit frame length has most significant bit set".into(),
-                ));
-            }
-            // Check for overflow and excessive size
-            if len > usize::MAX as u64 {
-                return Err(WebSocketError::MessageTooLarge {
-                    size: usize::MAX,
-                    limit: config.max_frame_size,
-                });
-            }
-            len as usize
-        }
-    };
-
-    // Validate control frame constraints (RFC 6455 §5.5)
-    if opcode.is_control() {
-        if !fin {
-            return Err(WebSocketError::Protocol(
-                "control frames must not be fragmented".into(),
-            ));
-        }
-        if payload_len > 125 {
-            return Err(WebSocketError::Protocol(
-                "control frame payload must not exceed 125 bytes".into(),
-            ));
-        }
-    }
-
-    // Check frame size limit
-    if payload_len > config.max_frame_size {
-        return Err(WebSocketError::MessageTooLarge {
-            size: payload_len,
-            limit: config.max_frame_size,
-        });
-    }
-
-    // Read masking key (if present)
-    let mask_key = if masked {
-        let mut key = [0u8; 4];
-        read_exact(stream, &mut key).await?;
-        Some(key)
-    } else {
-        None
-    };
-
-    // Read payload
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        read_exact(stream, &mut payload).await?;
-    }
-
-    // Unmask payload (XOR with mask key)
-    if let Some(key) = mask_key {
-        for (i, byte) in payload.iter_mut().enumerate() {
-            *byte ^= key[i % 4];
-        }
-    }
-
-    Ok(Frame {
-        fin,
-        opcode,
-        payload,
-    })
+struct PendingHandshake {
+    bytes: Vec<u8>,
+    offset: usize,
+    subprotocol: Option<String>,
 }
 
-/// Write a single WebSocket frame to the stream.
-///
-/// Server-to-client frames are NOT masked per RFC 6455 §5.1.
-async fn write_frame(
-    stream: &mut TcpStream,
-    fin: bool,
-    opcode: Opcode,
-    payload: &[u8],
-) -> Result<(), WebSocketError> {
-    let mut header = Vec::with_capacity(10);
-
-    // First byte: FIN + opcode
-    let first_byte = if fin { 0x80 } else { 0x00 } | opcode.to_u8();
-    header.push(first_byte);
-
-    // Second byte: mask=0 + payload length
-    let len = payload.len();
-    if len < 126 {
-        header.push(len as u8);
-    } else if len <= 0xFFFF {
-        header.push(126);
-        header.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
-        header.push(127);
-        header.extend_from_slice(&(len as u64).to_be_bytes());
-    }
-
-    // Write header + payload
-    ws_write_all(stream, &header).await?;
-    if !payload.is_empty() {
-        ws_write_all(stream, payload).await?;
-    }
-    ws_flush(stream).await?;
-
-    Ok(())
-}
-
-/// Assemble a complete message from potentially fragmented frames.
-///
-/// Handles continuation frames and interleaved control frames.
-async fn read_message(
-    stream: &mut TcpStream,
-    config: &WebSocketConfig,
-) -> Result<Message, WebSocketError> {
-    let mut message_opcode: Option<Opcode> = None;
-    let mut message_data: Vec<u8> = Vec::new();
-
-    loop {
-        let frame = read_frame(stream, config).await?;
-
-        // Handle control frames (can be interleaved with data frames)
-        if frame.opcode.is_control() {
-            match frame.opcode {
-                Opcode::Close => {
-                    let (code, reason) = parse_close_payload(&frame.payload)?;
-                    return Ok(Message::Close(code, reason));
-                }
-                Opcode::Ping => {
-                    write_frame(stream, true, Opcode::Pong, &frame.payload).await?;
-                    continue;
-                }
-                Opcode::Pong => continue,
-                _ => unreachable!(),
+impl PendingHandshake {
+    fn poll_flush<S: AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut S,
+        task: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut writes = 0;
+        while self.offset < self.bytes.len() {
+            if writes == 32 {
+                task.waker().wake_by_ref();
+                return Poll::Pending;
             }
-        }
-
-        // Data frame handling
-        match frame.opcode {
-            Opcode::Continuation if message_opcode.is_none() => {
-                return Err(WebSocketError::Protocol(
-                    "continuation frame without initial frame".into(),
-                ));
+            let written =
+                ready!(Pin::new(&mut *stream).poll_write(task, &self.bytes[self.offset..]))?;
+            if written == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "websocket handshake write zero",
+                )));
             }
-            Opcode::Continuation => {}
-            Opcode::Text | Opcode::Binary => {
-                if message_opcode.is_some() {
-                    return Err(WebSocketError::Protocol(
-                        "new data frame while previous message is incomplete".into(),
-                    ));
-                }
-                message_opcode = Some(frame.opcode);
-            }
-            _ => {}
+            self.offset += written;
+            writes += 1;
         }
-
-        // Check message size limit
-        let new_size = message_data.len() + frame.payload.len();
-        if new_size > config.max_message_size {
-            return Err(WebSocketError::MessageTooLarge {
-                size: new_size,
-                limit: config.max_message_size,
-            });
-        }
-
-        message_data.extend_from_slice(&frame.payload);
-
-        if frame.fin {
-            break;
-        }
+        Pin::new(stream).poll_flush(task)
     }
-
-    let opcode = message_opcode
-        .ok_or_else(|| WebSocketError::Protocol("empty message (no data frames)".into()))?;
-
-    match opcode {
-        Opcode::Text => {
-            let text = String::from_utf8(message_data).map_err(|_| WebSocketError::InvalidUtf8)?;
-            Ok(Message::Text(text))
-        }
-        Opcode::Binary => Ok(Message::Binary(message_data)),
-        _ => unreachable!(),
-    }
-}
-
-/// Parse a close frame payload into (code, reason).
-fn parse_close_payload(
-    payload: &[u8],
-) -> Result<(Option<CloseCode>, Option<String>), WebSocketError> {
-    if payload.len() < 2 {
-        if payload.is_empty() {
-            return Ok((None, None));
-        }
-        return Err(WebSocketError::Protocol(
-            "close frame payload must be empty or at least 2 bytes".into(),
-        ));
-    }
-    let code_raw = u16::from_be_bytes([payload[0], payload[1]]);
-    if !is_valid_close_code(code_raw) {
-        return Err(WebSocketError::Protocol(format!(
-            "invalid close code in close frame: {code_raw}"
-        )));
-    }
-    let code = CloseCode::from_u16(code_raw);
-    let reason = if payload.len() > 2 {
-        Some(
-            std::str::from_utf8(&payload[2..])
-                .map_err(|_| WebSocketError::Protocol("close reason must be valid UTF-8".into()))?
-                .to_string(),
-        )
-    } else {
-        None
-    };
-    Ok((Some(code), reason))
-}
-
-/// Build a close frame payload from code and reason.
-fn build_close_payload(code: CloseCode, reason: Option<&str>) -> Result<Vec<u8>, WebSocketError> {
-    if !is_valid_close_code(code.to_u16()) {
-        return Err(WebSocketError::Protocol(format!(
-            "invalid close code for close frame: {}",
-            code.to_u16()
-        )));
-    }
-    let mut payload = Vec::with_capacity(2 + reason.map_or(0, str::len));
-    payload.extend_from_slice(&code.to_u16().to_be_bytes());
-    if let Some(reason_str) = reason {
-        // Truncate reason to fit in 125 bytes total
-        let max_reason = 123; // 125 - 2 bytes for code
-        let mut end = reason_str.len().min(max_reason);
-        while end > 0 && !reason_str.is_char_boundary(end) {
-            end -= 1;
-        }
-        payload.extend_from_slice(&reason_str.as_bytes()[..end]);
-    }
-    Ok(payload)
-}
-
-fn is_valid_close_code(code: u16) -> bool {
-    matches!(
-        code,
-        1000 | 1001 | 1002 | 1003 | 1007 | 1008 | 1009 | 1010 | 1011 | 1012 | 1013 | 1014 | 3000
-            ..=4999
-    )
 }
 
 // ============================================================================
@@ -851,10 +558,18 @@ enum WsState {
     Closed,
 }
 
+enum Transport<S> {
+    Handshake(S),
+    Framed(FramedWebSocket<S>),
+}
+
 /// A WebSocket connection.
 ///
-/// Wraps a `TcpStream` that has been upgraded from HTTP. Provides a
-/// high-level API matching FastAPI/Starlette semantics.
+/// Wraps native asupersync I/O, defaulting to `TcpStream`, and provides
+/// a high-level API matching FastAPI/Starlette semantics. Frame and message
+/// progress is owned by the same codec used by application WebSocket routes.
+/// Cancelling an operation retains its progress; use [`Self::flush`] to finish
+/// an abandoned send without submitting the same message again.
 ///
 /// # Lifecycle
 ///
@@ -882,31 +597,30 @@ enum WsState {
 ///     ws.close(CloseCode::Normal, None).await.ok();
 /// }
 /// ```
-pub struct WebSocket {
-    stream: TcpStream,
+pub struct WebSocket<S = TcpStream> {
+    transport: Option<Transport<S>>,
+    handshake: Option<PendingHandshake>,
+    pending_close: Option<WebSocketFrame>,
     state: WsState,
     client_key: String,
     config: WebSocketConfig,
 }
 
-impl WebSocket {
-    /// Create a new WebSocket from an upgraded TCP stream.
+impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
+    /// Create a new WebSocket from native I/O awaiting its opening handshake.
     ///
     /// The `client_key` is the `Sec-WebSocket-Key` header value from the
     /// upgrade request.
-    pub fn new(stream: TcpStream, client_key: String) -> Self {
-        Self {
-            stream,
-            state: WsState::Pending,
-            client_key,
-            config: WebSocketConfig::default(),
-        }
+    pub fn new(stream: S, client_key: String) -> Self {
+        Self::with_config(stream, client_key, WebSocketConfig::default())
     }
 
     /// Create a new WebSocket with custom configuration.
-    pub fn with_config(stream: TcpStream, client_key: String, config: WebSocketConfig) -> Self {
+    pub fn with_config(stream: S, client_key: String, config: WebSocketConfig) -> Self {
         Self {
-            stream,
+            transport: Some(Transport::Handshake(stream)),
+            handshake: None,
+            pending_close: None,
             state: WsState::Pending,
             client_key,
             config,
@@ -916,6 +630,8 @@ impl WebSocket {
     /// Complete the WebSocket handshake by sending the 101 response.
     ///
     /// Optionally specify a subprotocol to include in the response.
+    /// Once output is queued, its selection is immutable. Retrying with the
+    /// same selection or calling [`Self::flush`] resumes its exact byte offset.
     ///
     /// # Errors
     ///
@@ -928,9 +644,67 @@ impl WebSocket {
             ));
         }
 
-        let response_bytes = build_accept_response(&self.client_key, subprotocol)?;
-        ws_write_all(&mut self.stream, &response_bytes).await?;
-        ws_flush(&mut self.stream).await?;
+        if let Some(pending) = &self.handshake {
+            if pending.subprotocol.as_deref() != subprotocol {
+                return Err(WebSocketError::HandshakeFailed(
+                    "cannot change a queued WebSocket subprotocol".into(),
+                ));
+            }
+        } else {
+            self.handshake = Some(PendingHandshake {
+                bytes: build_accept_response(&self.client_key, subprotocol)?,
+                offset: 0,
+                subprotocol: subprotocol.map(str::to_owned),
+            });
+        }
+        self.flush().await
+    }
+
+    /// Finish retained handshake, message, or close output without replaying bytes.
+    ///
+    /// An interrupted operation can be retried. Other I/O failures permanently
+    /// close the connection. A cancelled close remains queued even while an
+    /// earlier message is still being flushed.
+    pub async fn flush(&mut self) -> Result<(), WebSocketError> {
+        if self.state == WsState::Pending {
+            return self.flush_handshake().await;
+        }
+        self.ensure_can_receive()?;
+        let result = match (&mut self.transport, &self.pending_close) {
+            (Some(Transport::Framed(socket)), Some(close)) => socket.write_frame(close).await,
+            (Some(Transport::Framed(socket)), None) => socket.flush().await,
+            _ => unreachable!("accepted WebSocket owns its framed transport"),
+        };
+        self.output_result(result)?;
+        self.pending_close = None;
+        Ok(())
+    }
+
+    async fn flush_handshake(&mut self) -> Result<(), WebSocketError> {
+        let Some(pending) = &mut self.handshake else {
+            return Err(WebSocketError::Protocol(
+                "call accept() before flushing the handshake".into(),
+            ));
+        };
+        let Some(Transport::Handshake(stream)) = &mut self.transport else {
+            unreachable!("pending WebSocket owns its original transport");
+        };
+        if let Err(error) = poll_fn(|task| pending.poll_flush(stream, task)).await {
+            if error.kind() != io::ErrorKind::Interrupted {
+                self.terminate();
+            }
+            return Err(error.into());
+        }
+        let Some(Transport::Handshake(stream)) = self.transport.take() else {
+            unreachable!("completed handshake transfers its original transport");
+        };
+        self.transport = Some(Transport::Framed(FramedWebSocket::with_receive_limits(
+            stream,
+            Vec::new(),
+            self.config.max_frame_size,
+            self.config.max_message_size,
+        )));
+        self.handshake = None;
         self.state = WsState::Open;
         Ok(())
     }
@@ -946,36 +720,40 @@ impl WebSocket {
     /// violation occurs.
     pub async fn receive(&mut self) -> Result<Message, WebSocketError> {
         self.ensure_can_receive()?;
-        let msg = read_message(&mut self.stream, &self.config).await?;
-        match msg {
-            Message::Close(code, reason) => {
-                // If we haven't sent close yet, echo it back
-                if self.state == WsState::Open {
-                    let payload = match code {
-                        Some(close_code) => build_close_payload(close_code, reason.as_deref())?,
-                        None => Vec::new(),
-                    };
-                    write_frame(&mut self.stream, true, Opcode::Close, &payload)
-                        .await
-                        .ok(); // Best-effort
-                }
-                self.state = WsState::Closed;
-                Ok(Message::Close(code, reason))
+        // The codec owns automatic replies and their retained receive outcome.
+        // Let it preserve an original protocol error if that reply fails.
+        if self.pending_close.is_some() {
+            self.flush().await?;
+        }
+        match self.framed().read_message().await {
+            Ok(fastapi_core::WebSocketMessage::Text(text)) => Ok(Message::Text(text)),
+            Ok(fastapi_core::WebSocketMessage::Binary(bytes)) => Ok(Message::Binary(bytes)),
+            Ok(fastapi_core::WebSocketMessage::Close(code, reason)) => {
+                self.terminate();
+                Ok(Message::Close(code.map(CloseCode::from_u16), reason))
             }
-            _ => Ok(msg),
+            Err(error) => {
+                if !matches!(&error, fastapi_core::WebSocketError::Io(io) if io.kind() == io::ErrorKind::Interrupted)
+                {
+                    self.terminate();
+                }
+                Err(error.into())
+            }
         }
     }
 
     /// Send a text message.
     pub async fn send_text(&mut self, text: &str) -> Result<(), WebSocketError> {
         self.ensure_open()?;
-        write_frame(&mut self.stream, true, Opcode::Text, text.as_bytes()).await
+        let result = self.framed().send_text(text).await;
+        self.output_result(result)
     }
 
     /// Send a binary message.
     pub async fn send_bytes(&mut self, data: &[u8]) -> Result<(), WebSocketError> {
         self.ensure_open()?;
-        write_frame(&mut self.stream, true, Opcode::Binary, data).await
+        let result = self.framed().send_bytes(data).await;
+        self.output_result(result)
     }
 
     /// Receive a text message.
@@ -1018,7 +796,8 @@ impl WebSocket {
                 "ping payload must not exceed 125 bytes".into(),
             ));
         }
-        write_frame(&mut self.stream, true, Opcode::Ping, data).await
+        let result = self.framed().ping(data).await;
+        self.output_result(result)
     }
 
     /// Send a pong frame with optional payload.
@@ -1029,7 +808,8 @@ impl WebSocket {
                 "pong payload must not exceed 125 bytes".into(),
             ));
         }
-        write_frame(&mut self.stream, true, Opcode::Pong, data).await
+        let result = self.framed().send_pong(data).await;
+        self.output_result(result)
     }
 
     /// Initiate a close handshake.
@@ -1041,18 +821,57 @@ impl WebSocket {
         code: CloseCode,
         reason: Option<&str>,
     ) -> Result<(), WebSocketError> {
-        if self.state == WsState::Closed || self.state == WsState::CloseSent {
+        if self.state == WsState::Closed {
             return Ok(());
         }
         if self.state == WsState::Pending {
-            self.state = WsState::Closed;
+            self.terminate();
             return Ok(());
         }
-
-        let payload = build_close_payload(code, reason)?;
-        write_frame(&mut self.stream, true, Opcode::Close, &payload).await?;
+        if self.state == WsState::CloseSent {
+            return self.flush().await;
+        }
+        let close = WebSocketFrame::close(code.to_u16(), reason).map_err(WebSocketError::from)?;
+        self.pending_close = Some(close);
         self.state = WsState::CloseSent;
-        Ok(())
+        self.flush().await
+    }
+
+    fn framed(&mut self) -> &mut FramedWebSocket<S> {
+        match &mut self.transport {
+            Some(Transport::Framed(socket)) => socket,
+            _ => unreachable!("accepted WebSocket owns its framed transport"),
+        }
+    }
+
+    fn output_result(
+        &mut self,
+        result: Result<(), fastapi_core::WebSocketError>,
+    ) -> Result<(), WebSocketError> {
+        if matches!(
+            &result,
+            Err(fastapi_core::WebSocketError::Protocol("websocket closed"))
+        ) {
+            // A cancelled receive can retain the peer's close after its reply.
+            // Stop advertising writes while leaving that receive outcome intact.
+            self.state = WsState::CloseSent;
+        }
+        if result.as_ref().is_err_and(|error| match error {
+            fastapi_core::WebSocketError::Io(error) => error.kind() != io::ErrorKind::Interrupted,
+            fastapi_core::WebSocketError::Protocol("websocket output failed") => true,
+            _ => false,
+        }) {
+            self.terminate();
+        }
+        result.map_err(WebSocketError::from)
+    }
+
+    fn terminate(&mut self) {
+        self.state = WsState::Closed;
+        let transport = self.transport.take();
+        let handshake = self.handshake.take();
+        let close = self.pending_close.take();
+        drop((transport, handshake, close));
     }
 
     /// Returns `true` if the connection is open and can send/receive messages.
@@ -1092,66 +911,342 @@ impl WebSocket {
 }
 
 // ============================================================================
-// I/O helpers (using asupersync primitives)
-// ============================================================================
-
-/// Read exactly `buf.len()` bytes from the stream.
-async fn read_exact(stream: &mut TcpStream, buf: &mut [u8]) -> Result<(), WebSocketError> {
-    let mut offset = 0;
-    while offset < buf.len() {
-        let n = ws_read(stream, &mut buf[offset..]).await?;
-        if n == 0 {
-            return Err(WebSocketError::ConnectionClosed);
-        }
-        offset += n;
-    }
-    Ok(())
-}
-
-/// Read some bytes from the stream.
-async fn ws_read(stream: &mut TcpStream, buf: &mut [u8]) -> Result<usize, WebSocketError> {
-    poll_fn(|cx| {
-        let mut read_buf = ReadBuf::new(buf);
-        match Pin::new(&mut *stream).poll_read(cx, &mut read_buf) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(WebSocketError::Io(e))),
-            Poll::Pending => Poll::Pending,
-        }
-    })
-    .await
-}
-
-/// Write all bytes to the stream.
-async fn ws_write_all(stream: &mut TcpStream, mut buf: &[u8]) -> Result<(), WebSocketError> {
-    while !buf.is_empty() {
-        let n = poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, buf))
-            .await
-            .map_err(WebSocketError::Io)?;
-        if n == 0 {
-            return Err(WebSocketError::Io(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "failed to write to WebSocket stream",
-            )));
-        }
-        buf = &buf[n..];
-    }
-    Ok(())
-}
-
-/// Flush the stream.
-async fn ws_flush(stream: &mut TcpStream) -> Result<(), WebSocketError> {
-    poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx))
-        .await
-        .map_err(WebSocketError::Io)
-}
-
-// ============================================================================
 // Tests
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asupersync::io::ReadBuf;
+    use std::future::Future;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::Waker;
+    use std::time::{Duration, Instant};
+
+    const CLIENT_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+
+    #[derive(Default)]
+    struct WireState {
+        input: Vec<u8>,
+        available: usize,
+        consumed: usize,
+        output: Vec<u8>,
+        credit: usize,
+        max_read: usize,
+        max_write: usize,
+        flush_ready: bool,
+        read_error: Option<io::ErrorKind>,
+        write_error: Option<io::ErrorKind>,
+        flush_error: Option<io::ErrorKind>,
+        read_waker: Option<Waker>,
+        write_waker: Option<Waker>,
+        flush_waker: Option<Waker>,
+        drops: usize,
+    }
+
+    struct Wire(Arc<Mutex<WireState>>);
+
+    impl Drop for Wire {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().drops += 1;
+        }
+    }
+
+    impl AsyncRead for Wire {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            task: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut wire = self.0.lock().unwrap();
+            if let Some(kind) = wire.read_error.take() {
+                return Poll::Ready(Err(io::Error::from(kind)));
+            }
+            let count = (wire.available - wire.consumed)
+                .min(buffer.remaining())
+                .min(wire.max_read);
+            if count == 0 && buffer.remaining() != 0 {
+                wire.read_waker = Some(task.waker().clone());
+                return Poll::Pending;
+            }
+            buffer.put_slice(&wire.input[wire.consumed..wire.consumed + count]);
+            wire.consumed += count;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Wire {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            task: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut wire = self.0.lock().unwrap();
+            if let Some(kind) = wire.write_error.take() {
+                return Poll::Ready(Err(io::Error::from(kind)));
+            }
+            let count = bytes.len().min(wire.credit).min(wire.max_write);
+            if count == 0 && !bytes.is_empty() {
+                wire.write_waker = Some(task.waker().clone());
+                return Poll::Pending;
+            }
+            wire.output.extend_from_slice(&bytes[..count]);
+            wire.credit -= count;
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut wire = self.0.lock().unwrap();
+            if let Some(kind) = wire.flush_error.take() {
+                return Poll::Ready(Err(io::Error::from(kind)));
+            }
+            if wire.flush_ready {
+                Poll::Ready(Ok(()))
+            } else {
+                wire.flush_waker = Some(task.waker().clone());
+                Poll::Pending
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.poll_flush(task)
+        }
+    }
+
+    fn change_wire(wire: &Arc<Mutex<WireState>>, change: impl FnOnce(&mut WireState)) {
+        let wakers = {
+            let mut wire = wire.lock().unwrap();
+            change(&mut wire);
+            [
+                wire.read_waker.take(),
+                wire.write_waker.take(),
+                wire.flush_waker.take(),
+            ]
+        };
+        for waker in wakers.into_iter().flatten() {
+            waker.wake();
+        }
+    }
+
+    fn release_wire(wire: &Arc<Mutex<WireState>>) {
+        change_wire(wire, |wire| {
+            wire.available = wire.input.len();
+            wire.credit = usize::MAX;
+            wire.flush_ready = true;
+        });
+    }
+
+    fn feed(wire: &Arc<Mutex<WireState>>, bytes: &[u8]) {
+        change_wire(wire, |wire| {
+            wire.input.extend_from_slice(bytes);
+            wire.available = wire.input.len();
+        });
+    }
+
+    fn connection(config: WebSocketConfig) -> (WebSocket<Wire>, Arc<Mutex<WireState>>) {
+        let wire = Arc::new(Mutex::new(WireState {
+            credit: usize::MAX,
+            max_read: usize::MAX,
+            max_write: usize::MAX,
+            flush_ready: true,
+            ..WireState::default()
+        }));
+        (
+            WebSocket::with_config(Wire(Arc::clone(&wire)), CLIENT_KEY.into(), config),
+            wire,
+        )
+    }
+
+    fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
+        // Each call deliberately drops the operation future after one poll.
+        std::pin::pin!(future)
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    fn ready_result<T>(
+        future: impl Future<Output = Result<T, WebSocketError>>,
+    ) -> Result<T, WebSocketError> {
+        match poll_once(future) {
+            Poll::Ready(result) => result,
+            Poll::Pending => panic!("operation unexpectedly remained pending"),
+        }
+    }
+
+    fn open_connection(config: WebSocketConfig) -> (WebSocket<Wire>, Arc<Mutex<WireState>>) {
+        let (mut socket, wire) = connection(config);
+        ready_result(socket.accept(None)).unwrap();
+        wire.lock().unwrap().output.clear();
+        (socket, wire)
+    }
+
+    // Independent wire fixtures exercise the public API rather than its encoder.
+    fn frame(fin: bool, opcode: u8, payload: &[u8], masked: bool) -> Vec<u8> {
+        let mask_bit = if masked { 0x80 } else { 0 };
+        let mut bytes = vec![(if fin { 0x80 } else { 0 }) | opcode];
+        if payload.len() <= 125 {
+            bytes.push(mask_bit | u8::try_from(payload.len()).unwrap());
+        } else if let Ok(length) = u16::try_from(payload.len()) {
+            bytes.push(mask_bit | 126);
+            bytes.extend_from_slice(&length.to_be_bytes());
+        } else {
+            bytes.push(mask_bit | 127);
+            bytes.extend_from_slice(&u64::try_from(payload.len()).unwrap().to_be_bytes());
+        }
+        if masked {
+            let mask = [1, 2, 3, 4];
+            bytes.extend_from_slice(&mask);
+            bytes.extend(
+                payload
+                    .iter()
+                    .enumerate()
+                    .map(|(index, byte)| byte ^ mask[index & 3]),
+            );
+        } else {
+            bytes.extend_from_slice(payload);
+        }
+        bytes
+    }
+
+    fn build_close_payload(
+        code: CloseCode,
+        reason: Option<&str>,
+    ) -> Result<Vec<u8>, WebSocketError> {
+        WebSocketFrame::close(code.to_u16(), reason)
+            .map(|frame| frame.payload)
+            .map_err(WebSocketError::from)
+    }
+
+    fn parse_close_payload(
+        payload: &[u8],
+    ) -> Result<(Option<CloseCode>, Option<String>), WebSocketError> {
+        let (mut socket, wire) = open_connection(WebSocketConfig::default());
+        feed(&wire, &frame(true, 8, payload, true));
+        match ready_result(socket.receive())? {
+            Message::Close(code, reason) => Ok((code, reason)),
+            message => panic!("expected close, got {message:?}"),
+        }
+    }
+
+    struct CountedTcp {
+        stream: TcpStream,
+        received: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for CountedTcp {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            task: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            let before = buffer.filled().len();
+            let result = Pin::new(&mut this.stream).poll_read(task, buffer);
+            this.received
+                .fetch_add(buffer.filled().len() - before, Ordering::SeqCst);
+            result
+        }
+    }
+
+    impl AsyncWrite for CountedTcp {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            task: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.get_mut().stream).poll_write(task, bytes)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().stream).poll_flush(task)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().stream).poll_shutdown(task)
+        }
+    }
+
+    fn eventually<T>(mut operation: impl FnMut() -> Poll<Result<T, WebSocketError>>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Poll::Ready(result) = operation() {
+                return result.unwrap();
+            }
+            assert!(Instant::now() < deadline, "native I/O did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn native_tcp_resumes_an_abandoned_partial_frame_and_finishes_control_exchange() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client.set_nodelay(true).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let received = Arc::new(AtomicUsize::new(0));
+        let stream = CountedTcp {
+            stream: TcpStream::try_from(server).unwrap(),
+            received: Arc::clone(&received),
+        };
+        let mut socket = WebSocket::new(stream, CLIENT_KEY.into());
+        eventually(|| poll_once(socket.accept(None)));
+        let expected_handshake = build_accept_response(CLIENT_KEY, None).unwrap();
+        let mut handshake = vec![0; expected_handshake.len()];
+        client.read_exact(&mut handshake).unwrap();
+        assert_eq!(handshake, expected_handshake);
+
+        let payload = vec![0xa5; 130];
+        let encoded = frame(true, 2, &payload, true);
+        client.write_all(&encoded[..3]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while received.load(Ordering::SeqCst) < 3 {
+            assert!(poll_once(socket.receive()).is_pending());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            3,
+            "the dropped operation consumed an incomplete extended length"
+        );
+        client.write_all(&encoded[3..]).unwrap();
+        assert_eq!(
+            eventually(|| poll_once(socket.receive())),
+            Message::Binary(payload)
+        );
+
+        let mut input = frame(false, 1, b"before ", true);
+        input.extend(frame(true, 9, b"alive", true));
+        input.extend(frame(true, 0, b"after", true));
+        client.write_all(&input).unwrap();
+        assert_eq!(
+            eventually(|| poll_once(socket.receive())),
+            Message::Text("before after".into())
+        );
+        let mut pong = [0; 7];
+        client.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"\x8a\x05alive");
+        client
+            .write_all(&frame(true, 8, b"\x03\xe8", true))
+            .unwrap();
+        assert_eq!(
+            eventually(|| poll_once(socket.receive())),
+            Message::Close(Some(CloseCode::Normal), None)
+        );
+        let mut close = [0; 4];
+        client.read_exact(&mut close).unwrap();
+        assert_eq!(&close, b"\x88\x02\x03\xe8");
+        assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
+        assert_eq!(socket.state(), "closed");
+    }
 
     #[test]
     fn test_sha1_empty() {
@@ -1161,6 +1256,146 @@ mod tests {
             0x18, 0x90, 0xaf, 0xd8, 0x07, 0x09,
         ];
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn abandoned_handshake_resumes_every_byte_and_keeps_its_selection() {
+        let expected = build_accept_response(CLIENT_KEY, Some("chat")).unwrap();
+        for cut in 0..=expected.len() {
+            let (mut socket, wire) = connection(WebSocketConfig::default());
+            change_wire(&wire, |wire| {
+                wire.credit = cut;
+                wire.flush_ready = cut != expected.len();
+            });
+            assert!(
+                poll_once(socket.accept(Some("chat"))).is_pending(),
+                "cut {cut}"
+            );
+            assert_eq!(socket.state(), "pending");
+            assert_eq!(wire.lock().unwrap().output, expected[..cut]);
+            assert!(matches!(
+                ready_result(socket.send_text("early")),
+                Err(WebSocketError::Protocol(_))
+            ));
+            assert!(matches!(
+                ready_result(socket.accept(Some("other"))),
+                Err(WebSocketError::HandshakeFailed(_))
+            ));
+            assert_eq!(wire.lock().unwrap().output, expected[..cut]);
+            release_wire(&wire);
+            if cut % 2 == 0 {
+                ready_result(socket.accept(Some("chat"))).unwrap();
+            } else {
+                ready_result(socket.flush()).unwrap();
+            }
+            assert!(socket.is_open());
+            assert_eq!(wire.lock().unwrap().output, expected);
+            ready_result(socket.send_text("after")).unwrap();
+            let mut complete = expected.clone();
+            complete.extend(frame(true, 1, b"after", false));
+            assert_eq!(wire.lock().unwrap().output, complete);
+        }
+        let (mut socket, wire) = connection(WebSocketConfig::default());
+        assert!(matches!(
+            ready_result(socket.accept(Some("chat\r\nInjected: value"))),
+            Err(WebSocketError::HandshakeFailed(_))
+        ));
+        assert!(wire.lock().unwrap().output.is_empty());
+        assert_eq!(socket.state(), "pending");
+        ready_result(socket.accept(None)).unwrap();
+    }
+
+    #[test]
+    fn abandoned_receive_retains_partial_header_mask_payload_and_read_ahead() {
+        for size in [5, 130, 65_536] {
+            let payload = vec![0xa5; size];
+            let encoded = frame(true, 2, &payload, true);
+            let cuts: Vec<_> = if size < 1000 {
+                (0..encoded.len()).collect()
+            } else {
+                vec![0, 1, 2, 3, 4, 9, 10, 11, 13, 14, 100, encoded.len() - 1]
+            };
+            for cut in cuts {
+                let (mut socket, wire) = open_connection(WebSocketConfig::default());
+                change_wire(&wire, |wire| {
+                    wire.input.extend_from_slice(&encoded);
+                    wire.input.extend(frame(true, 1, b"next", true));
+                    wire.available = cut;
+                });
+                assert!(
+                    poll_once(socket.receive()).is_pending(),
+                    "size {size}, cut {cut}"
+                );
+                assert_eq!(wire.lock().unwrap().consumed, cut);
+                release_wire(&wire);
+                assert_eq!(
+                    ready_result(socket.receive()).unwrap(),
+                    Message::Binary(payload.clone())
+                );
+                assert_eq!(
+                    ready_result(socket.receive()).unwrap(),
+                    Message::Text("next".into())
+                );
+                assert!(wire.lock().unwrap().output.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn abandoned_fragment_receive_retains_utf8_and_exactly_one_pong() {
+        let pong = frame(true, 10, b"alive", false);
+        for opcode in [1, 2] {
+            for cut in 0..=pong.len() {
+                let (mut socket, wire) = open_connection(WebSocketConfig::default());
+                let mut input = frame(false, opcode, &[0xf0, 0x9f], true);
+                input.extend(frame(true, 9, b"alive", true));
+                input.extend(frame(true, 0, &[0x92, 0xbe], true));
+                feed(&wire, &input);
+                change_wire(&wire, |wire| {
+                    wire.credit = cut;
+                    wire.flush_ready = cut != pong.len();
+                });
+                assert!(poll_once(socket.receive()).is_pending());
+                assert_eq!(wire.lock().unwrap().output, pong[..cut]);
+                release_wire(&wire);
+                let expected = if opcode == 1 {
+                    Message::Text("💾".into())
+                } else {
+                    Message::Binary(vec![0xf0, 0x9f, 0x92, 0xbe])
+                };
+                assert_eq!(ready_result(socket.receive()).unwrap(), expected);
+                assert_eq!(wire.lock().unwrap().output, pong);
+            }
+        }
+    }
+
+    #[test]
+    fn abandoned_send_flushes_once_before_the_next_message() {
+        let payload = vec![b'x'; 130];
+        for opcode in [1, 2] {
+            let encoded = frame(true, opcode, &payload, false);
+            for cut in 0..=encoded.len() {
+                let (mut socket, wire) = open_connection(WebSocketConfig::default());
+                change_wire(&wire, |wire| {
+                    wire.credit = cut;
+                    wire.flush_ready = cut != encoded.len();
+                });
+                let result = if opcode == 1 {
+                    poll_once(socket.send_text(std::str::from_utf8(&payload).unwrap()))
+                } else {
+                    poll_once(socket.send_bytes(&payload))
+                };
+                assert!(result.is_pending());
+                assert_eq!(wire.lock().unwrap().output, encoded[..cut]);
+                release_wire(&wire);
+                ready_result(socket.flush()).unwrap();
+                assert_eq!(wire.lock().unwrap().output, encoded);
+                ready_result(socket.send_text("next")).unwrap();
+                let mut expected = encoded.clone();
+                expected.extend(frame(true, 1, b"next", false));
+                assert_eq!(wire.lock().unwrap().output, expected);
+            }
+        }
     }
 
     #[test]
@@ -1183,10 +1418,337 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_close_remembers_intent_while_an_earlier_send_is_blocked() {
+        let before = frame(true, 1, b"before", false);
+        let close = frame(true, 8, b"\x03\xe8bye", false);
+        for credit in 0..=before.len() + close.len() {
+            let (mut socket, wire) = open_connection(WebSocketConfig::default());
+            change_wire(&wire, |wire| wire.credit = 0);
+            assert!(poll_once(socket.send_text("before")).is_pending());
+            change_wire(&wire, |wire| {
+                wire.credit = credit;
+                wire.flush_ready = credit != before.len() + close.len();
+            });
+            assert!(poll_once(socket.close(CloseCode::Normal, Some("bye"))).is_pending());
+            assert_eq!(socket.state(), "close_sent");
+            assert!(matches!(
+                ready_result(socket.send_text("late")),
+                Err(WebSocketError::ConnectionClosed)
+            ));
+            release_wire(&wire);
+            // A different retry must finish the originally queued close intent.
+            ready_result(socket.close(CloseCode::GoingAway, Some("different"))).unwrap();
+            let mut expected = before.clone();
+            expected.extend_from_slice(&close);
+            assert_eq!(wire.lock().unwrap().output, expected);
+            feed(&wire, &frame(true, 8, b"\x03\xe8bye", true));
+            assert_eq!(
+                ready_result(socket.receive()).unwrap(),
+                Message::Close(Some(CloseCode::Normal), Some("bye".into()))
+            );
+            assert_eq!(
+                wire.lock().unwrap().output,
+                expected,
+                "peer close must not produce a second close frame"
+            );
+            assert_eq!(socket.state(), "closed");
+            assert_eq!(wire.lock().unwrap().drops, 1);
+            ready_result(socket.close(CloseCode::Normal, None)).unwrap();
+        }
+    }
+
+    #[test]
+    fn peer_close_and_its_partial_ack_survive_receive_abandonment() {
+        let acknowledgement = frame(true, 8, b"\x03\xe9gone", false);
+        for cut in 0..=acknowledgement.len() {
+            let (mut socket, wire) = open_connection(WebSocketConfig::default());
+            feed(&wire, &frame(true, 8, b"\x03\xe9gone", true));
+            change_wire(&wire, |wire| {
+                wire.credit = cut;
+                wire.flush_ready = cut != acknowledgement.len();
+            });
+            assert!(poll_once(socket.receive()).is_pending());
+            assert_eq!(wire.lock().unwrap().output, acknowledgement[..cut]);
+            release_wire(&wire);
+            if cut % 2 == 0 {
+                ready_result(socket.close(CloseCode::Normal, Some("local"))).unwrap();
+            } else {
+                assert!(matches!(
+                    ready_result(socket.send_text("late")),
+                    Err(WebSocketError::ConnectionClosed)
+                ));
+                assert_eq!(socket.state(), "close_sent");
+                assert!(!socket.is_open());
+            }
+            assert_eq!(
+                ready_result(socket.receive()).unwrap(),
+                Message::Close(Some(CloseCode::GoingAway), Some("gone".into()))
+            );
+            assert_eq!(wire.lock().unwrap().output, acknowledgement);
+            assert_eq!(socket.state(), "closed");
+            assert!(matches!(
+                ready_result(socket.receive()),
+                Err(WebSocketError::ConnectionClosed)
+            ));
+        }
+    }
+
+    fn assert_size_rejection(config: WebSocketConfig, input: &[u8], size: usize, limit: usize) {
+        let (mut socket, wire) = open_connection(config);
+        feed(&wire, input);
+        assert!(
+            matches!(ready_result(socket.receive()), Err(WebSocketError::MessageTooLarge { size: actual, limit: actual_limit }) if actual == size && actual_limit == limit)
+        );
+        assert_eq!(wire.lock().unwrap().consumed, input.len());
+        assert_eq!(wire.lock().unwrap().output, b"\x88\x02\x03\xf1");
+        assert_eq!(socket.state(), "closed");
+    }
+
+    #[test]
+    fn configured_frame_and_message_limits_reject_lengths_before_payloads_arrive() {
+        assert_size_rejection(
+            WebSocketConfig {
+                max_frame_size: 3,
+                max_message_size: 16,
+            },
+            &[0x82, 0x84],
+            4,
+            3,
+        );
+        for opcode in [1, 2] {
+            for fin in [false, true] {
+                assert_size_rejection(
+                    WebSocketConfig {
+                        max_frame_size: 16,
+                        max_message_size: 3,
+                    },
+                    &[(if fin { 0x80 } else { 0 }) | opcode, 0x84],
+                    4,
+                    3,
+                );
+            }
+            let mut input = frame(false, opcode, b"abc", true);
+            input.extend_from_slice(&[0x80, 0x81]);
+            assert_size_rejection(
+                WebSocketConfig {
+                    max_frame_size: 16,
+                    max_message_size: 3,
+                },
+                &input,
+                4,
+                3,
+            );
+        }
+        let mut huge = vec![0x82, 0xff];
+        huge.extend_from_slice(&u64::from(u32::MAX).to_be_bytes());
+        assert_size_rejection(
+            WebSocketConfig {
+                max_frame_size: 32,
+                max_message_size: 64,
+            },
+            &huge,
+            usize::try_from(u32::MAX).unwrap(),
+            32,
+        );
+
+        let (mut socket, wire) = open_connection(WebSocketConfig {
+            max_frame_size: 16,
+            max_message_size: 3,
+        });
+        let mut input = frame(false, 1, b"a", true);
+        input.extend(frame(true, 9, b"alive", true));
+        input.extend(frame(true, 0, b"bc", true));
+        feed(&wire, &input);
+        assert_eq!(
+            ready_result(socket.receive()).unwrap(),
+            Message::Text("abc".into())
+        );
+        assert_eq!(
+            wire.lock().unwrap().output,
+            frame(true, 10, b"alive", false),
+            "control payloads do not consume the message budget"
+        );
+    }
+
+    #[test]
+    fn failed_control_reply_does_not_replace_the_original_receive_error() {
+        for failure in [io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionReset] {
+            let (mut socket, wire) = open_connection(WebSocketConfig::default());
+            // Server frames must be masked on the client-to-server direction.
+            feed(&wire, &[0x81, 0]);
+            change_wire(&wire, |wire| wire.credit = 1);
+            assert!(poll_once(socket.receive()).is_pending());
+            assert_eq!(wire.lock().unwrap().output, [0x88]);
+            change_wire(&wire, |wire| wire.write_error = Some(failure));
+            let error = ready_result(socket.receive()).unwrap_err();
+            assert!(
+                matches!(error, WebSocketError::Protocol(ref message) if message.contains("masked"))
+            );
+            assert_eq!(socket.state(), "closed");
+            assert_eq!(wire.lock().unwrap().drops, 1);
+        }
+    }
+
+    #[test]
     fn test_accept_key() {
         // RFC 6455 §4.2.2 example
         let key = accept_key("dGhlIHNhbXBsZSBub25jZQ==");
         assert_eq!(key, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    #[test]
+    fn interrupted_handshake_send_and_flush_resume_without_replaying_bytes() {
+        let expected = build_accept_response(CLIENT_KEY, None).unwrap();
+        let (mut socket, wire) = connection(WebSocketConfig::default());
+        change_wire(&wire, |wire| wire.credit = 5);
+        assert!(poll_once(socket.accept(None)).is_pending());
+        change_wire(&wire, |wire| {
+            wire.write_error = Some(io::ErrorKind::Interrupted)
+        });
+        assert!(
+            matches!(ready_result(socket.accept(None)), Err(WebSocketError::Io(error)) if error.kind() == io::ErrorKind::Interrupted)
+        );
+        assert_eq!(socket.state(), "pending");
+        assert_eq!(wire.lock().unwrap().output, expected[..5]);
+        release_wire(&wire);
+        ready_result(socket.accept(None)).unwrap();
+        assert_eq!(wire.lock().unwrap().output, expected);
+
+        for flush_failure in [false, true] {
+            let (mut socket, wire) = open_connection(WebSocketConfig::default());
+            let encoded = frame(true, 1, b"retained", false);
+            change_wire(&wire, |wire| {
+                wire.credit = if flush_failure { encoded.len() } else { 3 };
+                wire.flush_ready = !flush_failure;
+            });
+            assert!(poll_once(socket.send_text("retained")).is_pending());
+            let sent = wire.lock().unwrap().output.clone();
+            change_wire(&wire, |wire| {
+                if flush_failure {
+                    wire.flush_error = Some(io::ErrorKind::Interrupted);
+                } else {
+                    wire.write_error = Some(io::ErrorKind::Interrupted);
+                }
+            });
+            assert!(
+                matches!(ready_result(socket.flush()), Err(WebSocketError::Io(error)) if error.kind() == io::ErrorKind::Interrupted)
+            );
+            assert!(socket.is_open());
+            assert_eq!(wire.lock().unwrap().output, sent);
+            release_wire(&wire);
+            ready_result(socket.flush()).unwrap();
+            assert_eq!(wire.lock().unwrap().output, encoded);
+        }
+    }
+
+    #[test]
+    fn terminal_io_failure_and_unaccepted_close_release_the_transport_once() {
+        for opening in [false, true] {
+            for flushing in [false, true] {
+                let (mut socket, wire) = if opening {
+                    connection(WebSocketConfig::default())
+                } else {
+                    open_connection(WebSocketConfig::default())
+                };
+                change_wire(&wire, |wire| {
+                    if flushing {
+                        wire.flush_error = Some(io::ErrorKind::BrokenPipe);
+                    } else {
+                        wire.write_error = Some(io::ErrorKind::ConnectionReset);
+                    }
+                });
+                let error = if opening {
+                    ready_result(socket.accept(None)).unwrap_err()
+                } else {
+                    ready_result(socket.send_text("failed")).unwrap_err()
+                };
+                assert!(matches!(error, WebSocketError::Io(_)));
+                assert_eq!(socket.state(), "closed");
+                assert_eq!(wire.lock().unwrap().drops, 1);
+                let sent = wire.lock().unwrap().output.clone();
+                assert!(matches!(
+                    ready_result(socket.flush()),
+                    Err(WebSocketError::ConnectionClosed)
+                ));
+                assert!(matches!(
+                    ready_result(socket.send_bytes(b"late")),
+                    Err(WebSocketError::ConnectionClosed)
+                ));
+                assert!(matches!(
+                    ready_result(socket.receive()),
+                    Err(WebSocketError::ConnectionClosed)
+                ));
+                ready_result(socket.close(CloseCode::Normal, None)).unwrap();
+                drop(socket);
+                assert_eq!(wire.lock().unwrap().drops, 1);
+                assert_eq!(wire.lock().unwrap().output, sent);
+            }
+        }
+        let (mut socket, wire) = connection(WebSocketConfig::default());
+        ready_result(socket.close(CloseCode::Normal, None)).unwrap();
+        assert_eq!(socket.state(), "closed");
+        assert_eq!(wire.lock().unwrap().drops, 1);
+        assert!(wire.lock().unwrap().output.is_empty());
+    }
+
+    #[test]
+    fn interrupted_receive_keeps_fragment_state_and_observes_current_context() {
+        let (mut socket, wire) = open_connection(WebSocketConfig::default());
+        feed(&wire, &frame(false, 1, b"before ", true));
+        assert!(poll_once(socket.receive()).is_pending());
+        change_wire(&wire, |wire| {
+            wire.read_error = Some(io::ErrorKind::Interrupted)
+        });
+        assert!(
+            matches!(ready_result(socket.receive()), Err(WebSocketError::Io(error)) if error.kind() == io::ErrorKind::Interrupted)
+        );
+        feed(&wire, &frame(true, 0, b"after", true));
+        let consumed = wire.lock().unwrap().consumed;
+        let cx = asupersync::Cx::for_testing();
+        cx.cancel_fast(asupersync::types::CancelKind::User);
+        {
+            let _current = asupersync::Cx::set_current(Some(cx));
+            assert!(
+                matches!(ready_result(socket.receive()), Err(WebSocketError::Io(error)) if error.kind() == io::ErrorKind::Interrupted)
+            );
+        }
+        assert_eq!(wire.lock().unwrap().consumed, consumed);
+        assert!(socket.is_open());
+        assert_eq!(
+            ready_result(socket.receive()).unwrap(),
+            Message::Text("before after".into())
+        );
+    }
+
+    #[test]
+    fn cooperative_handshake_and_control_bursts_resume_at_the_same_progress() {
+        let (mut socket, wire) = connection(WebSocketConfig::default());
+        change_wire(&wire, |wire| wire.max_write = 1);
+        assert!(poll_once(socket.accept(None)).is_pending());
+        assert_eq!(wire.lock().unwrap().output.len(), 32);
+        change_wire(&wire, |wire| wire.max_write = usize::MAX);
+        ready_result(socket.accept(None)).unwrap();
+        assert_eq!(
+            wire.lock().unwrap().output,
+            build_accept_response(CLIENT_KEY, None).unwrap()
+        );
+        wire.lock().unwrap().output.clear();
+
+        let mut input = frame(true, 10, b"", true).repeat(256);
+        input.extend(frame(true, 1, b"after burst", true));
+        feed(&wire, &input);
+        assert!(
+            poll_once(socket.receive()).is_pending(),
+            "a ready control flood must yield"
+        );
+        for _ in 0..32 {
+            if let Poll::Ready(result) = poll_once(socket.receive()) {
+                assert_eq!(result.unwrap(), Message::Text("after burst".into()));
+                assert!(wire.lock().unwrap().output.is_empty());
+                return;
+            }
+        }
+        panic!("bounded control burst did not finish");
     }
 
     #[test]
@@ -1230,8 +1792,8 @@ mod tests {
 
     #[test]
     fn test_opcode_unknown() {
-        assert!(Opcode::from_u8(0x03).is_err());
-        assert!(Opcode::from_u8(0x07).is_err());
+        assert!(Opcode::from_u8(0x03).is_none());
+        assert!(Opcode::from_u8(0x07).is_none());
     }
 
     #[test]
