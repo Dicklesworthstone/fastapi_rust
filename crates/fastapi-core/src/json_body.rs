@@ -99,7 +99,7 @@ impl<T: FromRequest> JsonBodyContract<T> {
                     validation: error.validation,
                     extractor: ValidExtractError::Extract(error.extractor),
                 })?;
-                inner.validate().map_err(|mut errors| {
+                crate::Validate::validate(&*inner).map_err(|mut errors| {
                     for error in &mut errors.errors {
                         let mut location = crate::error::loc::body_field(name);
                         let relative = if error.loc.first().and_then(crate::error::LocItem::as_str)

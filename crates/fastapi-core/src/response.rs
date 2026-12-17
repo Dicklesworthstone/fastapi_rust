@@ -1398,6 +1398,19 @@ impl Response {
             .body(ResponseBody::Bytes(text.into().into_bytes()))
     }
 
+    /// Set a JSON body and its media type, keeping the response status and other headers.
+    #[must_use]
+    pub fn body_json<T: Serialize>(self, value: &T) -> Self {
+        match serde_json::to_vec(value) {
+            Ok(bytes) => self
+                .remove_header("content-type")
+                .remove_header("content-length")
+                .header("content-type", b"application/json".to_vec())
+                .body(ResponseBody::Bytes(bytes)),
+            Err(_) => Self::internal_error(),
+        }
+    }
+
     /// Set a cookie on the response.
     ///
     /// Adds a `Set-Cookie` header with the serialized cookie value.
@@ -1463,6 +1476,11 @@ impl Response {
     #[must_use]
     pub fn headers(&self) -> &[(String, Vec<u8>)] {
         &self.headers
+    }
+
+    /// Mutably access headers within the crate (e.g., selective cookie filtering).
+    pub(crate) fn headers_mut(&mut self) -> &mut Vec<(String, Vec<u8>)> {
+        &mut self.headers
     }
 
     /// Get the body.

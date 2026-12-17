@@ -95,6 +95,7 @@ struct RouteAttrs {
 }
 
 impl Parse for RouteAttrs {
+    #[allow(clippy::too_many_lines)]
     fn parse(input: ParseStream) -> syn::Result<Self> {
         // First argument must be the path string
         let path: LitStr = input.parse()?;

@@ -26,6 +26,8 @@
 //! }
 //! ```
 
+#![forbid(unsafe_code)]
+
 use proc_macro::TokenStream;
 
 mod depends;
@@ -41,7 +43,7 @@ mod validate;
 /// Serde conversion and schema-bound strings, then restored unchanged.
 fn expand_input(input: TokenStream, expand: impl FnOnce(TokenStream) -> TokenStream) -> TokenStream {
     let input = proc_macro2::TokenStream::from(input);
-    let expansion = expansion::Expansion::new(&[input.clone()]);
+    let expansion = expansion::Expansion::new(std::slice::from_ref(&input));
     let output = expand(expansion.protect(input).into());
     expansion.finish(output.into()).into()
 }

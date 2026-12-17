@@ -1198,7 +1198,7 @@ impl std::error::Error for ValidationErrors {}
 impl fastapi_openapi::JsonSchema for ValidationErrors {
     /// Describe the serialized 422 envelope, including optional error context.
     fn schema() -> fastapi_openapi::Schema {
-        use fastapi_openapi::{JsonSchema as _, Schema};
+        use fastapi_openapi::Schema;
 
         let location = Schema::array(Schema::any_of(vec![Schema::string(), usize::schema()]));
         let error = Schema::object(

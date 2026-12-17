@@ -66,8 +66,8 @@ use asupersync::{Budget, Cx, Time};
 use fastapi_core::app::App;
 use fastapi_core::middleware::RemoteAddr;
 use fastapi_core::{
-    Method, Request, RequestAuthority, RequestBodyStreamError, RequestContext, Response,
-    StatusCode, StreamError,
+    HttpVersion, Method, Request, RequestAuthority, RequestBodyStreamError, RequestContext,
+    Response, StatusCode, StreamError,
 };
 use std::collections::VecDeque;
 use std::future::Future;

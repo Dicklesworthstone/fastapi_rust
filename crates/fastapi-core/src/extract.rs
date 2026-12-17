@@ -4822,7 +4822,8 @@ impl<T: DeserializeOwned> FromRequest for Query<T> {
         req: &mut Request,
     ) -> Result<Option<Self>, Self::Error> {
         let params = QueryParams::for_request(req);
-        Option::<T>::deserialize(QueryDeserializer::new(&params)).map(|value| value.map(Query))
+        <Option<T> as serde::Deserialize>::deserialize(QueryDeserializer::new(&params))
+            .map(|value| value.map(Query))
     }
 
     fn validation_location() -> Vec<crate::error::LocItem> {

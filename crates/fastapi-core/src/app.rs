@@ -3504,8 +3504,8 @@ impl AppBuilder {
     #[must_use]
     pub fn include_router(mut self, mut router: crate::api_router::APIRouter) -> Self {
         self.lifecycle.append(router.lifecycle.get_mut());
-        let (routes, websocket_routes) = router.into_routes();
-        self.routes.extend(routes);
+        let (http_routes, websocket_routes) = router.into_routes();
+        self.routes.extend(http_routes);
         self.ws_routes.extend(websocket_routes);
         self
     }
@@ -4009,8 +4009,9 @@ impl AppBuilder {
                 &openapi_config,
             )
             .build();
-            let spec_json =
-                serde_json::to_string_pretty(&spec).unwrap_or_else(|_| "{}".to_string());
+            let spec_json = serde_json::to_value(&spec)
+                .and_then(|value| serde_json::to_string_pretty(&value))
+                .unwrap_or_else(|_| "{}".to_string());
             (
                 Some(Arc::new(spec_json)),
                 Some(openapi_config.openapi_path.clone()),
@@ -4175,10 +4176,14 @@ impl AppBuilder {
         } else {
             Route::new(entry.method, &entry.path)
         };
-        Self::validate_path_inputs(entry, &route)?;
         router
             .add(route)
-            .map_err(|source| AppBuildError::Route { source })
+            .map_err(|source| AppBuildError::Route { source })?;
+        let registered = router
+            .routes()
+            .last()
+            .expect("router.add appends the validated route");
+        Self::validate_path_inputs(entry, registered)
     }
 
     fn validate_path_inputs(entry: &RouteEntry, route: &Route) -> Result<(), AppBuildError> {
@@ -4277,7 +4282,12 @@ impl AppBuilder {
         } else {
             document.insert("servers".to_owned(), serde_json::Value::Array(servers));
         }
-        Response::ok().body_json(&document)
+        let bytes = serde_json::to_string_pretty(&document)
+            .unwrap_or_else(|_| "{}".to_string())
+            .into_bytes();
+        Response::ok()
+            .header("content-type", b"application/json".to_vec())
+            .body(crate::response::ResponseBody::Bytes(bytes))
     }
 
     /// Populate the shared OpenAPI builder without final security validation.
